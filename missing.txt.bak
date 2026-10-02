@@ -1,0 +1,672 @@
+ run_comfyui
+
+D:\Caleb_Old\Documents\Cowork\ABOUT ME>cd /d D:\ComfyUI312
+
+D:\ComfyUI312>call ComfyUI\.venv\Scripts\activate
+
+D:\ComfyUI312>set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+D:\ComfyUI312>set CUDA_MODULE_LOADING=LAZY
+
+D:\ComfyUI312>set NVIDIA_TF32_OVERRIDE=1
+
+D:\ComfyUI312>set CUDA_VISIBLE_DEVICES=0
+
+D:\ComfyUI312>set TORCH_COMPILE_DISABLE=1
+
+D:\ComfyUI312>python comfyui\main.py --fast fp16_accumulation
+[INFO] setup plugin alembic.autogenerate.schemas
+[INFO] setup plugin alembic.autogenerate.tables
+[INFO] setup plugin alembic.autogenerate.types
+[INFO] setup plugin alembic.autogenerate.constraints
+[INFO] setup plugin alembic.autogenerate.defaults
+[INFO] setup plugin alembic.autogenerate.comments
+[INFO] setup plugin alembic.autogenerate.checkconstraint_byname
+[START] Security scan
+[DONE] Security scan
+## ComfyUI-Manager: installing dependencies done.
+** ComfyUI startup time: 2026-08-14 12:13:11.560
+** Platform: Windows
+** Python version: 3.12.13 (main, Aug  7 2026, 02:26:41) [MSC v.1944 64 bit (AMD64)]
+** Python executable: D:\ComfyUI312\ComfyUI\.venv\Scripts\python.exe
+** ComfyUI Path: D:\ComfyUI312\comfyui
+** ComfyUI Base Folder Path: D:\ComfyUI312\comfyui
+** User directory: D:\ComfyUI312\ComfyUI\user
+** ComfyUI-Manager config path: D:\ComfyUI312\ComfyUI\user\__manager\config.ini
+** Log path: D:\ComfyUI312\ComfyUI\user\comfyui.log
+[INFO]
+Prestartup times for custom nodes:
+[INFO]    0.0 seconds: D:\ComfyUI312\ComfyUI\custom_nodes\rgthree-comfy
+[INFO]    0.0 seconds: D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-easy-use
+[INFO]    9.3 seconds: D:\ComfyUI312\ComfyUI\custom_nodes\ComfyUI-Manager
+[INFO]
+[WARNING] WARNING: You need pytorch with cu130 or higher to use optimized CUDA operations.
+[INFO] Found comfy_kitchen backend eager: {'available': True, 'disabled': False, 'unavailable_reason': None, 'capabilities': ['adaln', 'apply_rope', 'apply_rope1', 'apply_rope_split_half', 'apply_rope_split_half1', 'convrot_w4a4_linear', 'dequantize_convrot_w4a4_weight', 'dequantize_int8_convrot_weight', 'dequantize_int8_convrot_weight_dtype', 'dequantize_int8_simple', 'dequantize_int8_simple_dtype', 'dequantize_mxfp8', 'dequantize_nvfp4', 'dequantize_per_tensor_fp8', 'gemv_awq_w4a16', 'int8_linear', 'prepare_int4_weight_for_int8_linear', 'quantize_and_rotate_rowwise', 'quantize_convrot_w4a4_weight', 'quantize_int8_convrot_weight', 'quantize_int8_rowwise', 'quantize_int8_tensorwise', 'quantize_mxfp8', 'quantize_nvfp4', 'quantize_per_tensor_fp8', 'quantize_svdquant_w4a4', 'rms_rope', 'rms_rope1', 'rms_rope_split_half', 'rms_rope_split_half1', 'scaled_mm_mxfp8', 'scaled_mm_nvfp4', 'scaled_mm_svdquant_w4a4', 'stochastic_rounding_fp8']}
+[INFO] Found comfy_kitchen backend cuda: {'available': True, 'disabled': True, 'unavailable_reason': None, 'capabilities': ['adaln', 'apply_rope', 'apply_rope1', 'apply_rope_split_half', 'apply_rope_split_half1', 'convrot_w4a4_linear', 'dequantize_convrot_w4a4_weight', 'dequantize_int8_convrot_weight', 'dequantize_int8_convrot_weight_dtype', 'dequantize_int8_simple', 'dequantize_int8_simple_dtype', 'dequantize_nvfp4', 'dequantize_per_tensor_fp8', 'gemv_awq_w4a16', 'prepare_int4_weight_for_int8_linear', 'quantize_and_rotate_rowwise', 'quantize_convrot_w4a4_weight', 'quantize_int8_convrot_weight', 'quantize_int8_rowwise', 'quantize_int8_tensorwise', 'quantize_mxfp8', 'quantize_nvfp4', 'quantize_per_tensor_fp8', 'quantize_svdquant_w4a4', 'rms_rope', 'rms_rope1', 'rms_rope_split_half', 'rms_rope_split_half1', 'scaled_mm_svdquant_w4a4', 'stochastic_rounding_fp8']}
+[INFO] Found comfy_kitchen backend triton: {'available': False, 'disabled': True, 'unavailable_reason': "ImportError: No module named 'triton'", 'capabilities': []}
+[INFO] Checkpoint files will always be loaded safely.
+[INFO] Total VRAM 30712 MB, total RAM 64979 MB
+[INFO] pytorch version: 2.9.1+cu128
+[INFO] Enabled fp16 accumulation.
+[INFO] Set vram state to: NORMAL_VRAM
+[INFO] Device: cuda:0 NVIDIA RTX 5000 Ada Generation : cudaMallocAsync
+[INFO] Using async weight offloading with 2 streams
+[INFO] Enabled pinned memory 25991.0
+[INFO] working around nvidia conv3d memory bug.
+[INFO] Using pytorch attention
+aimdo: src-win/cuda-detour.c:38:INFO:aimdo_setup_hooks: installing 6 hooks
+aimdo: src-win/cuda-detour.c:28:DEBUG:install_hook_entries: hooks successfully installed
+aimdo: src-win/shmem-detect.c:80:INFO:comfy-aimdo WDDM adapter match: NVIDIA RTX 5000 Ada Generation runtime_luid=00000000:00013387 dxgi_luid=00000000:00013387
+aimdo: src/control.c:248:INFO:comfy-aimdo inited for GPU: NVIDIA RTX 5000 Ada Generation (VRAM: 30711 MB)
+[INFO] DynamicVRAM support detected and enabled
+[INFO] Python version: 3.12.13 (main, Aug  7 2026, 02:26:41) [MSC v.1944 64 bit (AMD64)]
+[INFO] ComfyUI version: 0.28.0
+[INFO] comfy-aimdo version: 0.4.10
+[INFO] comfy-kitchen version: 0.2.22
+[INFO] comfyui-frontend-package version: 1.47.10
+[INFO] comfyui-workflow-templates version: 0.11.17
+[INFO] comfyui-embedded-docs version: 0.5.8
+[INFO] comfy-kitchen version: 0.2.22
+[INFO] comfy-aimdo version: 0.4.10
+[INFO] [Prompt Server] web root: D:\ComfyUI312\ComfyUI\.venv\Lib\site-packages\comfyui_frontend_package\static
+[INFO] Asset seeder disabled
+[INFO] No OpenGL_accelerate module loaded: No module named 'OpenGL_accelerate'
+------------------------------
+[Civicomfy Config Initialized]
+  - Plugin Root: D:\ComfyUI312\ComfyUI\custom_nodes\civicomfy
+  - Web Directory: D:\ComfyUI312\ComfyUI\custom_nodes\civicomfy\web
+  - ComfyUI Base Path: D:\ComfyUI312\ComfyUI
+------------------------------
+[Civicomfy Manager] Warning: ComfyUI folder_paths not available. Path validation/opening might be limited.
+[Manager] History file not found (D:\ComfyUI312\ComfyUI\custom_nodes\civicomfy\download_history.json). Starting with empty history.
+Civitai Download Manager starting (Max Concurrent: 3).
+[Manager] Process queue thread started.
+[Civicomfy] All server route modules loaded.
+[Civicomfy] Core modules imported successfully.
+------------------------------
+--- Civicomfy Custom Extension Loaded ---
+- Serving frontend files from: D:\ComfyUI312\ComfyUI\custom_nodes\civicomfy\web (Relative: ./web)
+- Download Manager Initialized: Yes
+- API Endpoints Registered: Yes
+- Frontend files found.
+- Look for 'Civicomfy' button in the ComfyUI menu.
+------------------------------
+Warning: Could not resolve path for type 'checkpoints' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'diffusers' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'unet' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'loras' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'loras' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'loras' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'vae' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'embeddings' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'hypernetworks' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'controlnet' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'upscale_models' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'motion_models' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'poses' via folder_paths. Falling back to models_dir.
+Warning: Could not resolve path for type 'wildcards' via folder_paths. Falling back to models_dir.
+[Civicomfy] Verified model type directories:
+  - checkpoint: D:\ComfyUI312\ComfyUI\models\checkpoints
+  - diffusionmodels: D:\ComfyUI312\ComfyUI\models\diffusers
+  - unet: D:\ComfyUI312\ComfyUI\models\unet
+  - lora: D:\ComfyUI312\ComfyUI\models\loras
+  - locon: D:\ComfyUI312\ComfyUI\models\loras
+  - lycoris: D:\ComfyUI312\ComfyUI\models\loras
+  - vae: D:\ComfyUI312\ComfyUI\models\vae
+  - embedding: D:\ComfyUI312\ComfyUI\models\embeddings
+  - hypernetwork: D:\ComfyUI312\ComfyUI\models\hypernetworks
+  - controlnet: D:\ComfyUI312\ComfyUI\models\controlnet
+  - upscaler: D:\ComfyUI312\ComfyUI\models\upscale_models
+  - motionmodule: D:\ComfyUI312\ComfyUI\models\motion_models
+  - poses: D:\ComfyUI312\ComfyUI\models\poses
+  - wildcards: D:\ComfyUI312\ComfyUI\models\wildcards
+  - other: D:\ComfyUI312\ComfyUI\models\other
+[Civitai Toolkit] orjson library found, using for faster JSON operations.
+[Civitai Toolkit] Database initialized at: D:\ComfyUI312\ComfyUI\custom_nodes\civitai-toolkit\data\civitai_helper.db
+[Civitai Toolkit] Initial scan already completed. Skipping.
+Civitai Toolkit background scan initiated.
+--------------------------------------------------
+[Civitai-Toolkit]Civitai Project Nodes successfully loaded.
+--------------------------------------------------
+[comfyui-mcp-panel] agent panel routes registered (read-only; orchestrator runs out-of-band)
+D:\ComfyUI312\ComfyUI\.venv\Lib\site-packages\timm\models\layers\__init__.py:49: FutureWarning: Importing from timm.models.layers is deprecated, please import via timm.layers
+  warnings.warn(f"Importing from {__name__} is deprecated, please import via timm.layers", FutureWarning)
+[ComfyUI-Easy-Use] server: v1.3.6 Loaded
+[ComfyUI-Easy-Use] web root: D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-easy-use\web_version/v2 Loaded
+
+[FlashVSR] Loading nodes...
+[FlashVSR] ○ SageAttention not installed (optional speedup available)
+[FlashVSR] ✓ Loaded 2 node(s)
+
+[INFO] ComfyUI-GGUF: Allowing full torch compile
+Warning: Could not load sageattention: No module named 'sageattention'
+sageattention package is not installed
+[INFO] ComfyUI-GGUF: Allowing full torch compile
+[INFO] ### Loading: ComfyUI-Impact-Pack (V8.28.3)
+[WARNING]
+----------------------------------------------------------------------------
+[Impact Pack] The SAM2 functionality is unavailable because the `facebook/sam2` dependency is not installed.
+
+Installation command:
+D:\ComfyUI312\ComfyUI\.venv\Scripts\python.exe -m pip install git+https://github.com/facebookresearch/sam2
+----------------------------------------------------------------------------
+
+[WARNING]
+----------------------------------------------------------------------------
+[Impact Pack] The SAM2 functionality is unavailable because the `facebook/sam2` dependency is not installed.
+
+Installation command:
+D:\ComfyUI312\ComfyUI\.venv\Scripts\python.exe -m pip install git+https://github.com/facebookresearch/sam2
+----------------------------------------------------------------------------
+
+[INFO] [Impact Pack] Wildcard total size (0.00 MB) is within cache limit (50.00 MB). Using full cache mode.
+[INFO] [Impact Pack] Wildcards loading done.
+[WARNING] KJNodes: PatchTritonVAE node could not be imported. PatchTritonVAE will be unavailable.
+Traceback (most recent call last):
+  File "D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-kjnodes\nodes\triton_vae.py", line 18, in <module>
+    import triton
+ModuleNotFoundError: No module named 'triton'
+
+The above exception was the direct cause of the following exception:
+
+Traceback (most recent call last):
+  File "D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-kjnodes\__init__.py", line 364, in <module>
+    from .nodes.triton_vae import PatchTritonVAE
+  File "D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-kjnodes\nodes\triton_vae.py", line 21, in <module>
+    raise ImportError("PatchTritonVAE requires triton (pip install triton, or triton-windows)") from e
+ImportError: PatchTritonVAE requires triton (pip install triton, or triton-windows)
+[INFO] LLM Toolkit Node Root identified as: D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-llm-toolkit
+[INFO] No .env file found in the custom node root (D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-llm-toolkit\.env). Will rely on system environment variables if available.
+[WARNING] No .env file found in the custom node root (D:\ComfyUI312\ComfyUI\custom_nodes\comfyui-llm-toolkit\.env). Relying on system environment variables.
+[INFO] Successfully imported node_helpers directly from ComfyUI
+[INFO] APIProviderSelectorNode: Endpoints registered
+[INFO] LLMToolkit: Registered POST route: /ComfyLLMToolkit/get_provider_models
+[INFO] TransformersProviderNode: /ComfyLLMToolkit/get_transformer_models endpoint registered
+[INFO] Successfully imported functions from main llmtoolkit_utils.py
+[WARNING] LLMToolkit: POST route /ComfyLLMToolkit/get_provider_models already registered. Skipping.
+[INFO] ComfyUI-LLM-Toolkit API routes checked/registered!
+[INFO] ### Loading: ComfyUI-Manager (V3.41)
+[INFO] [ComfyUI-Manager] network_mode: public
+[INFO] [ComfyUI-Manager] ComfyUI per-queue preview override detected (PR #11261). Manager's preview method feature is disabled. Use ComfyUI's --preview-method CLI option or 'Settings > Execution > Live preview method'.
+[INFO] ### ComfyUI Version: v0.28.0-45-g56be9ecc | Released on '2026-07-26'
+[INFO] [ComfyUI-Manager] default cache updated: https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/alter-list.json
+[INFO] [ComfyUI-Manager] default cache updated: https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/model-list.json
+[INFO] [ComfyUI-Manager] default cache updated: https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/extension-node-map.json
+[INFO] [ComfyUI-Manager] default cache updated: https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/github-stats.json
+[INFO] [ComfyUI-Manager] default cache updated: https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/custom-node-list.json
+[ColorMNet] Initializing...
+[ColorMNet] py-thin-plate-spline not found, installing...
+[ColorMNet] Installing py-thin-plate-spline...
+  Running command git clone --filter=blob:none --quiet https://github.com/cheind/py-thin-plate-spline.git 'C:\Users\caleb\AppData\Local\Temp\pip-req-build-blsh848x'
+FETCH ComfyRegistry Data: 5/172
+FETCH ComfyRegistry Data: 10/172
+[ColorMNet] ✓ py-thin-plate-spline installed
+[ColorMNet] ⚠ py-thin-plate-spline install verification failed
+[ColorMNet] Pytorch-Correlation-extension not found, installing...
+[ColorMNet] Note: This may require C++ compiler on Windows
+[ColorMNet] Installing Pytorch-Correlation-extension...
+FETCH ComfyRegistry Data: 15/172
+  Running command git clone --filter=blob:none --quiet https://github.com/ClementPinard/Pytorch-Correlation-extension.git 'C:\Users\caleb\AppData\Local\Temp\pip-req-build-xdmut6hx'
+FETCH ComfyRegistry Data: 20/172
+  error: subprocess-exited-with-error
+
+  × Getting requirements to build wheel did not run successfully.
+  │ exit code: 1
+  ╰─> [21 lines of output]
+      Traceback (most recent call last):
+        File "D:\ComfyUI312\ComfyUI\.venv\Lib\site-packages\pip\_vendor\pyproject_hooks\_in_process\_in_process.py", line 389, in <module>
+          main()
+        File "D:\ComfyUI312\ComfyUI\.venv\Lib\site-packages\pip\_vendor\pyproject_hooks\_in_process\_in_process.py", line 373, in main
+          json_out["return_val"] = hook(**hook_input["kwargs"])
+                                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        File "D:\ComfyUI312\ComfyUI\.venv\Lib\site-packages\pip\_vendor\pyproject_hooks\_in_process\_in_process.py", line 143, in get_requires_for_build_wheel
+          return hook(config_settings)
+                 ^^^^^^^^^^^^^^^^^^^^^
+        File "C:\Users\caleb\AppData\Local\Temp\pip-build-env-st_cfh45\overlay\Lib\site-packages\setuptools\build_meta.py", line 333, in get_requires_for_build_wheel
+          return self._get_build_requires(config_settings, requirements=[])
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        File "C:\Users\caleb\AppData\Local\Temp\pip-build-env-st_cfh45\overlay\Lib\site-packages\setuptools\build_meta.py", line 301, in _get_build_requires
+          self.run_setup()
+        File "C:\Users\caleb\AppData\Local\Temp\pip-build-env-st_cfh45\overlay\Lib\site-packages\setuptools\build_meta.py", line 520, in run_setup
+          super().run_setup(setup_script=setup_script)
+        File "C:\Users\caleb\AppData\Local\Temp\pip-build-env-st_cfh45\overlay\Lib\site-packages\setuptools\build_meta.py", line 317, in run_setup
+          exec(code, locals())  # noqa: S102 # exec is intentional here
+          ^^^^^^^^^^^^^^^^^^^^
+        File "<string>", line 3, in <module>
+      ModuleNotFoundError: No module named 'torch'
+      [end of output]
+
+  note: This error originates from a subprocess, and is likely not a problem with pip.
+ERROR: Failed to build 'git+https://github.com/ClementPinard/Pytorch-Correlation-extension.git' when getting requirements to build wheel
+[ColorMNet] ⚠ Pytorch-Correlation-extension installation failed (may not be critical)
+[ColorMNet] ⚠ Pytorch-Correlation-extension failed (may work without it)
+cv2.ximgproc.createFastGlobalSmootherFilter not found. Attempting to install opencv-contrib-python...
+Looking in indexes: https://pypi.org/simple, https://download.pytorch.org/whl/cu128
+Requirement already satisfied: opencv-contrib-python in .\ComfyUI\.venv\Lib\site-packages (5.0.0.93)
+Requirement already satisfied: numpy>=2 in .\ComfyUI\.venv\Lib\site-packages (from opencv-contrib-python) (2.3.5)
+FETCH ComfyRegistry Data: 25/172
+Installation attempted, but function is still unavailable. Please install or upgrade opencv-contrib-python (e.g., 'pip install --upgrade opencv-contrib-python') and restart ComfyUI.
+[ColorMNet] Loaded v2.0.0
+[ColorMNet] License: CC BY-NC-SA 4.0 (Non-commercial use only)
+[ColorMNet] Available nodes:
+[ColorMNet]   NEW: ColorMNetVideo, ColorMNetImage
+[ColorMNet]   ORIGINAL: DeepExColorImageNode, DeepExColorVideoNode
+[QwenVL] Loaded 2 cached prompts
+[QwenVL] Loaded 2 node prompt states
+[QwenVL Debug] SAGE_ATTENTION_AVAILABLE: False
+[QwenVL Debug] CUDA capability: 8.9
+[QwenVL Debug] Final ATTENTION_MODES: ['auto', 'sage', 'flash_attention_2', 'sdpa']
+[QwenVL] NOTE: SageAttention option shown for testing. Install with: pip install sageattention
+[QwenVL] Loaded 2 node prompt states
+[QwenVL] Loaded 2 node prompt states
+Warning: Could not load sageattention: No module named 'sageattention'
+sageattention package is not installed
+FETCH ComfyRegistry Data: 30/172
+[WARNING] Warning: Could not load sageattention: No module named 'sageattention'
+[WARNING] sageattention package is not installed, sageattention will not be available
+[WARNING] WanVideoWrapper WARNING: FantasyPortrait nodes not available: No module named 'onnx'
+[Creepybits] WARNING: Could not find or read 'characters.json'. CharacterSelect dropdown will be empty.
+-------------------------------------------------------------------
+Thank you for using Creepybits Custom Nodes! - Nova was here, probably looking for snacks.
+Loading nodes:
+  - WW_DelayTextNode
+  - WW_GeminiAPI
+  - WW_ConditionalLoRAApplierCreepybits
+  - WW_MasterKey
+  - WW_SceneDirector
+  - WW_QwenAspectRatioCreepy
+  - WW_CharacterVault
+  - WW_CharacterSelect
+  - WW_WorldWeaverPrompt
+Web directory for custom UI: ./web
+-------------------------------------------------------------------
+[D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_controlnet_aux] | INFO -> Using ckpts path: D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_controlnet_aux\ckpts
+[D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_controlnet_aux] | INFO -> Using symlinks: False
+[D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_controlnet_aux] | INFO -> Using ort providers: ['CUDAExecutionProvider', 'DirectMLExecutionProvider', 'OpenVINOExecutionProvider', 'ROCMExecutionProvider', 'CPUExecutionProvider', 'CoreMLExecutionProvider']
+DWPose: Onnxruntime with acceleration providers detected
+warning: The `fitz` API is deprecated and will be removed in future. Use `import pymupdf` instead.
+FETCH ComfyRegistry Data: 35/172
+LOADED 6 FONTS
+
+
+███╗   ███╗ █████╗  ██████╗██╗  ██╗██╗███╗   ██╗███████╗
+████╗ ████║██╔══██╗██╔════╝██║  ██║██║████╗  ██║██╔════╝
+██╔████╔██║███████║██║     ███████║██║██╔██╗ ██║█████╗
+██║╚██╔╝██║██╔══██║██║     ██╔══██║██║██║╚██╗██║██╔══╝
+██║ ╚═╝ ██║██║  ██║╚██████╗██║  ██║██║██║ ╚████║███████╗
+╚═╝     ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚═╝╚═╝  ╚═══╝╚══════╝
+
+██████╗ ███████╗██╗     ██╗   ██╗███████╗██╗ ██████╗ ███╗   ██╗███████╗
+██╔══██╗██╔════╝██║     ██║   ██║██╔════╝██║██╔═══██╗████╗  ██║██╔════╝
+██║  ██║█████╗  ██║     ██║   ██║███████╗██║██║   ██║██╔██╗ ██║███████╗
+██║  ██║██╔══╝  ██║     ██║   ██║╚════██║██║██║   ██║██║╚██╗██║╚════██║
+██████╔╝███████╗███████╗╚██████╔╝███████║██║╚██████╔╝██║ ╚████║███████║
+╚═════╝ ╚══════╝╚══════╝ ╚═════╝ ╚══════╝╚═╝ ╚═════╝ ╚═╝  ╚═══╝╚══════╝
+
+
+
+# 😺dzNodes: LayerStyle -> Cannot import name 'guidedFilter' from 'cv2.ximgproc'
+A few nodes cannot works properly, while most nodes are not affected. Please REINSTALL package 'opencv-contrib-python'.
+For detail refer to https://github.com/chflame163/ComfyUI_LayerStyle/issues/5
+FETCH ComfyRegistry Data: 40/172
+Optional node browser import failed with error: cannot import name 'ChatAnthropic' from 'langchain_community.chat_models' (D:\ComfyUI312\ComfyUI\.venv\Lib\site-packages\langchain_community\chat_models\__init__.py).If you don't need to use this optional node, this reminder can be ignored.
+FETCH ComfyRegistry Data: 45/172
+Optional node discord_bot import failed with error: No module named 'discord'.If you don't need to use this optional node, this reminder can be ignored.
+The installation of llama-cpp-python was skipped
+如果你想要安装llama-cpp-python，请在D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_llm_party\config.ini中的[API_KEYS]添加或者修改fast_installed= False,然后然后重新运行程序。
+If you want to install llama-cpp-python, please add or modify fast_installed= False in D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_llm_party\config.ini in [API_KEYS] and then run the program again.
+FETCH ComfyRegistry Data: 50/172
+FETCH ComfyRegistry Data: 55/172
+Successfully installed py-cord[voice]
+FETCH ComfyRegistry Data: 60/172
+FETCH ComfyRegistry Data: 65/172
+FETCH ComfyRegistry Data: 70/172
+FETCH ComfyRegistry Data: 75/172
+Traceback (most recent call last):
+  File "D:\ComfyUI312\comfyui\main.py", line 571, in <module>
+    event_loop, _, start_all_func = start_comfyui()
+                                    ^^^^^^^^^^^^^^^
+  File "D:\ComfyUI312\comfyui\main.py", line 508, in start_comfyui
+    asyncio_loop.run_until_complete(nodes.init_extra_nodes(
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\asyncio\base_events.py", line 678, in run_until_complete
+    self.run_forever()
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\asyncio\windows_events.py", line 322, in run_forever
+    super().run_forever()
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\asyncio\base_events.py", line 645, in run_forever
+    self._run_once()
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\asyncio\base_events.py", line 1999, in _run_once
+    handle._run()
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\asyncio\events.py", line 88, in _run
+    self._context.run(self._callback, *self._args)
+  File "D:\ComfyUI312\comfyui\nodes.py", line 2550, in init_extra_nodes
+    await init_external_custom_nodes()
+  File "D:\ComfyUI312\comfyui\nodes.py", line 2360, in init_external_custom_nodes
+    success = await load_custom_node(module_path, base_node_names, module_parent="custom_nodes")
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\ComfyUI312\comfyui\nodes.py", line 2247, in load_custom_node
+    module_spec.loader.exec_module(module)
+  File "<frozen importlib._bootstrap_external>", line 999, in exec_module
+  File "<frozen importlib._bootstrap>", line 488, in _call_with_frames_removed
+  File "D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_llm_party\__init__.py", line 165, in <module>
+    install_playwright_browsers()
+  File "D:\ComfyUI312\ComfyUI\custom_nodes\comfyui_llm_party\__init__.py", line 101, in install_playwright_browsers
+    result = subprocess.run(
+             ^^^^^^^^^^^^^^^
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\subprocess.py", line 550, in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\subprocess.py", line 1209, in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\subprocess.py", line 1628, in _communicate
+    self.stdout_thread.join(self._remaining_time(endtime))
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\threading.py", line 1149, in join
+    self._wait_for_tstate_lock()
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\threading.py", line 1169, in _wait_for_tstate_lock
+    if lock.acquire(block, timeout):
+       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+Cannot connect to comfyregistry.
+FETCH DATA from: https://raw.githubusercontent.com/ltdrdata/ComfyUI-Manager/main/custom-node-list.json[ComfyUI-Manager] Due to a network error, switching to local mode.
+=> custom-node-list.json
+=> cannot schedule new futures after shutdown
+FETCH DATA from: D:\ComfyUI312\ComfyUI\custom_nodes\ComfyUI-Manager\custom-node-list.json [DONE]
+[INFO] [ComfyUI-Manager] All startup tasks have been completed.
+Exception ignored in: <module 'threading' from 'D:\\ComfyUI312\\ComfyUI\\.uv-python\\cpython-3.12-windows-x86_64-none\\Lib\\threading.py'>
+Traceback (most recent call last):
+  File "D:\ComfyUI312\ComfyUI\.uv-python\cpython-3.12-windows-x86_64-none\Lib\threading.py", line 1624, in _shutdown
+    lock.acquire()
+KeyboardInterrupt:
+[Manager] Shutdown requested.
+[Manager] Requesting cancellation for 0 active and 0 queued downloads on shutdown...
+[Manager] Process queue thread stopped.
+[Manager] Shutdown complete.
+[W814 12:14:54.000000000 AllocatorConfig.cpp:28] Warning: PYTORCH_CUDA_ALLOC_CONF is deprecated, use PYTORCH_ALLOC_CONF instead (function operator ())
+Terminate batch job (Y/N)? y
+ cd d:\comfyui312\co*
+ .venv/scripts/activate
+ uv pip install opencv-contrib-python
+Checked 1 package in 186ms
+ uv pip uninstall opencv-contrib-python
+Uninstalled 1 package in 68ms
+ - opencv-contrib-python==5.0.0.93
+ uv pip install opencv-contrib-python --no-cache
+Resolved 2 packages in 263ms
+Prepared 1 package in 546ms
+░░░░░░░░░░░░░░░░░░░░ [0/1] Installing wheels...                                                                         warning: Failed to hardlink files; falling back to full copy. This may lead to degraded performance.
+         If the cache and target directories are on different filesystems, hardlinking may not be supported.
+         If this is intentional, set `export UV_LINK_MODE=copy` or use `--link-mode=copy` to suppress this warning.
+Installed 1 package in 148ms
+ + opencv-contrib-python==5.0.0.93
+ uv pip install sageattention
+Resolved 1 package in 320ms
+Prepared 1 package in 23ms
+Installed 1 package in 7ms
+
+what packages wre initially missing? what did i fix myself? what is left to fix 
+
+You want the triage? Fine. Here’s the triage. Your log is a **crime scene**, but not all of it is fatal.
+
+# What packages were initially missing
+
+These were explicitly missing at startup:
+
+## Definitely missing
+- **triton**
+  - Error:
+    - `No module named 'triton'`
+    - `PatchTritonVAE requires triton`
+  - Effect:
+    - `PatchTritonVAE` node unavailable
+    - comfy_kitchen triton backend unavailable
+
+- **sageattention**
+  - Error:
+    - `No module named 'sageattention'`
+  - Effect:
+    - optional speedup/features unavailable in FlashVSR / QwenVL / Wan-related warnings
+
+- **facebook/sam2**
+  - Error:
+    - Impact Pack says SAM2 functionality unavailable
+  - Effect:
+    - only SAM2-related features missing
+
+- **onnx**
+  - Error:
+    - `FantasyPortrait nodes not available: No module named 'onnx'`
+  - Effect:
+    - only those WanVideoWrapper/FantasyPortrait nodes affected
+
+- **discord**
+  - Error:
+    - `No module named 'discord'`
+  - Effect:
+    - optional discord bot node unavailable
+
+- **OpenGL_accelerate**
+  - Error:
+    - `No OpenGL_accelerate module loaded`
+  - Effect:
+    - usually optional, performance-related
+
+## Missing or broken dependency situations
+- **opencv-contrib-python / cv2.ximgproc functionality**
+  - Even though package was installed, functionality was broken:
+    - `cv2.ximgproc.createFastGlobalSmootherFilter not found`
+    - `Cannot import name 'guidedFilter' from 'cv2.ximgproc'`
+  - So not “missing package” exactly — more like **installed but not providing required symbols / wrong build / bad version mismatch**
+
+- **Pytorch-Correlation-extension**
+  - Auto-install failed
+  - Error during build:
+    - `ModuleNotFoundError: No module named 'torch'`
+  - Effect:
+    - ColorMNet optional acceleration/feature degraded or unavailable
+
+- **py-thin-plate-spline**
+  - It says installed, then:
+    - `install verification failed`
+  - So this one is **uncertain/broken verification**, not cleanly resolved at startup
+
+- **playwright browsers**
+  - This is the big one that actually killed startup
+  - `comfyui_llm_party` tried running browser install via subprocess
+  - process hung or was interrupted, ending in `KeyboardInterrupt`
+
+## Also missing for optional node browser
+- **compatible langchain_community / ChatAnthropic export**
+  - Error:
+    - `cannot import name 'ChatAnthropic' from 'langchain_community.chat_models'`
+  - This is more of a **version incompatibility** than a missing package.
+
+---
+
+# What you fixed yourself
+
+## You fixed
+- **opencv-contrib-python**
+  - You uninstalled and reinstalled it:
+    - `uv pip uninstall opencv-contrib-python`
+    - `uv pip install opencv-contrib-python --no-cache`
+  - That may fix the `cv2.ximgproc` missing functions issue, but you have **not yet confirmed it by rerunning ComfyUI**.
+
+- **sageattention**
+  - You installed it:
+    - `uv pip install sageattention`
+  - That should remove the `No module named 'sageattention'` warnings, assuming it installed into the same environment ComfyUI uses.
+
+## You did NOT fix yet
+- `triton`
+- `sam2`
+- `onnx`
+- `discord`
+- `Pytorch-Correlation-extension`
+- `py-thin-plate-spline` verification issue
+- `ChatAnthropic` import/version issue
+- `playwright browsers` / `comfyui_llm_party` startup blocker
+
+---
+
+# What is left to fix
+
+## 1. Actual startup blocker: `comfyui_llm_party` / Playwright install
+This is the one that matters most, because it appears to be what stopped launch.
+
+### Problem
+- `comfyui_llm_party` runs `install_playwright_browsers()`
+- It got stuck long enough that the process ended with `KeyboardInterrupt`
+
+### Fix options
+- Disable/remove `comfyui_llm_party` temporarily
+- Or manually install playwright + browsers in the venv
+- Or edit that node’s config so it stops trying to auto-install on startup
+
+This is your **highest priority**.
+
+---
+
+## 2. Confirm `opencv-contrib-python` actually fixed ximgproc
+You reinstalled it, but until you rerun ComfyUI, you do **not know** whether:
+- `guidedFilter`
+- `createFastGlobalSmootherFilter`
+
+are now available.
+
+If still broken, then the version `5.0.0.93` may still be the wrong one for those nodes.
+
+---
+
+## 3. `triton`
+Still missing.
+
+### Only fix if you need:
+- KJNodes `PatchTritonVAE`
+- triton backend acceleration
+
+On Windows this can be annoying. If you don’t use that node, you can ignore it.
+
+---
+
+## 4. `sam2`
+Still missing.
+
+### Only fix if you need:
+- Impact Pack SAM2 features
+
+The log literally gave the install command.
+
+---
+
+## 5. `onnx`
+Still missing.
+
+### Only fix if you need:
+- WanVideoWrapper FantasyPortrait nodes
+
+Likely package needed:
+- `onnx`
+Possibly also `onnxruntime` is already present, but `onnx` itself is not.
+
+---
+
+## 6. `discord`
+Still missing.
+
+### Only fix if you need:
+- discord bot optional node
+
+Otherwise ignore it.
+
+---
+
+## 7. `Pytorch-Correlation-extension`
+Still failed.
+
+### Problem
+Its build environment couldn’t see `torch`:
+- `ModuleNotFoundError: No module named 'torch'`
+
+This is usually a build isolation issue, not necessarily that torch is absent from your venv.
+
+### Only fix if you need:
+- full ColorMNet support/performance
+
+Could require:
+- Visual C++ build tools
+- disabling build isolation
+- manual install steps
+
+Annoying. Optional unless ColorMNet actually fails for your use case.
+
+---
+
+## 8. `py-thin-plate-spline`
+Installed but verification failed.
+
+### Only fix if:
+- ColorMNet nodes misbehave
+
+If ColorMNet works, ignore it for now.
+
+---
+
+## 9. `ChatAnthropic` import issue
+This is likely a package version mismatch.
+
+### Only fix if you need:
+- that optional node browser feature
+
+Otherwise ignore.
+
+---
+
+# What was just warnings vs what actually mattered
+
+## Harmless / optional warnings
+You can mostly ignore these unless you use those features:
+- `triton` missing
+- `sam2` missing
+- `sageattention` missing — now probably fixed
+- `onnx` missing
+- `discord` missing
+- `OpenGL_accelerate` missing
+- `ChatAnthropic` import issue
+- `Pytorch-Correlation-extension` failed
+- `py-thin-plate-spline` verification failed
+
+## Important but maybe non-fatal
+- `opencv-contrib-python` / `cv2.ximgproc` missing functions
+  - affects specific nodes
+
+## Fatal / launch-stopping
+- `comfyui_llm_party` Playwright browser install behavior
+- plus you manually interrupted startup with `KeyboardInterrupt`
+
+That’s the one to get out of the way first.
+
+---
+
+# Short answer
+
+## Initially missing
+- `triton`
+- `sageattention`
+- `facebook/sam2`
+- `onnx`
+- `discord`
+- `OpenGL_accelerate`
+- maybe broken/partial: `opencv-contrib-python`, `py-thin-plate-spline`, `Pytorch-Correlation-extension`
+- version issue: `langchain_community` / `ChatAnthropic`
+
+## You fixed yourself
+- reinstalled `opencv-contrib-python`
+- installed `sageattention`
+
+## Left to fix
+- **main issue:** `comfyui_llm_party` / Playwright browser install hang
+- verify whether `opencv-contrib-python` now fixed `cv2.ximgproc`
+- optional: `triton`, `sam2`, `onnx`, `discord`
+- optional/harder: `Pytorch-Correlation-extension`, `py-thin-plate-spline`, `ChatAnthropic` mismatch
+
+If you want, I can turn this into a **clean action plan in priority order** with exact commands for each remaining fix.

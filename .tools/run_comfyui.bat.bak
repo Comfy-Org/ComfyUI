@@ -1,0 +1,11 @@
+cd /d D:\ComfyUI312
+call ComfyUI\.venv\Scripts\activate
+
+set PYTORCH_ALLOC_CONF=expandable_segments:True
+set CUDA_MODULE_LOADING=LAZY
+set NVIDIA_TF32_OVERRIDE=1
+set CUDA_VISIBLE_DEVICES=0
+set TORCH_COMPILE_DISABLE=1
+set PIP_CONSTRAINT=D:\ComfyUI312\ComfyUI\constraints.txt
+
+python comfyui\main.py --use-flash-attention --listen 0.0.0.0

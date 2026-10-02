@@ -1,0 +1,30 @@
+{
+  "10": { "class_type": "VAELoader", "inputs": { "vae_name": "ae.safetensors" } },
+  "11": { "class_type": "DualCLIPLoader", "inputs": {
+    "clip_name1": "t5xxl_fp16.safetensors",
+    "clip_name2": "clip_l.safetensors",
+    "type": "flux" } },
+  "12": { "class_type": "UNETLoader", "inputs": {
+    "unet_name": "flux1-dev.safetensors",
+    "weight_dtype": "default" } },
+  "5":  { "class_type": "EmptyLatentImage", "inputs": {
+    "width": 1024, "height": 1024, "batch_size": 1 } },
+  "6":  { "class_type": "CLIPTextEncode", "inputs": {
+    "text": "a glass of orange juice on a wooden table, photorealistic",
+    "clip": ["11", 0] } },
+  "26": { "class_type": "FluxGuidance", "inputs": {
+    "guidance": 3.5, "conditioning": ["6", 0] } },
+  "33": { "class_type": "CLIPTextEncode", "inputs": {
+    "text": "", "clip": ["11", 0] } },
+  "3":  { "class_type": "KSampler", "inputs": {
+    "seed": 42, "steps": 20, "cfg": 1.0,
+    "sampler_name": "euler", "scheduler": "simple", "denoise": 1.0,
+    "model": ["12", 0],
+    "positive": ["26", 0],
+    "negative": ["33", 0],
+    "latent_image": ["5", 0] } },
+  "8":  { "class_type": "VAEDecode", "inputs": {
+    "samples": ["3", 0], "vae": ["10", 0] } },
+  "9":  { "class_type": "SaveImage", "inputs": {
+    "filename_prefix": "flux", "images": ["8", 0] } }
+}

@@ -1,11 +1,13 @@
 comfyui-frontend-package==1.47.10
 comfyui-workflow-templates==0.11.17
 comfyui-embedded-docs==0.5.8
-torch==2.9.1+cu128
+# torch / torchvision / torchaudio are deliberately NOT listed here.
+# The CUDA build is installed and managed by hand; pinning it here lets any
+# `pip install -r requirements.txt` (including ComfyUI-Manager installing a
+# custom node) silently replace it with a CPU or mismatched-CUDA build.
+# Versions are frozen in constraints.txt instead. Do not re-add them.
 torchsde
-torchvision==0.24.1+cu128
-torchaudio==2.9.1+cu128
-numpy>=1.25.0
+numpy>=2.4,<2.5
 einops
 transformers>=4.50.3
 tokenizers>=0.13.3

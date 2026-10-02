@@ -1,0 +1,21 @@
+# Hard floor for the CUDA stack. Point pip/uv at this file and nothing can
+# quietly swap your torch build out from under you:
+#
+#   set PIP_CONSTRAINT=D:\ComfyUI312\ComfyUI\constraints.txt
+#   set UV_CONSTRAINT=D:\ComfyUI312\ComfyUI\constraints.txt
+#
+# A custom node that demands a different torch will now FAIL LOUDLY at install
+# time instead of silently downgrading you to a CPU build. That is the point.
+#
+# If you ever intentionally upgrade torch, update these lines to match.
+
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+torchaudio==2.11.0+cu128
+
+xformers==0.0.35
+triton-windows==3.7.1.post27
+flash-attn==2.8.3.post1
+sageattention==1.0.6
+
+numpy>=2.4,<2.5
