@@ -1414,7 +1414,8 @@ def pack_latents(latents):
     tensors = []
     for tensor in latents:
         latent_shapes.append(tensor.shape)
-        tensors.append(tensor.reshape(tensor.shape[0], 1, -1))
+        # Parts can sit on different devices in --gpu-only mode (e.g. an audio latent returned on the CPU).
+        tensors.append(tensor.reshape(tensor.shape[0], 1, -1).to(latents[0].device))
 
     latent = torch.cat(tensors, dim=-1)
     return latent, latent_shapes
