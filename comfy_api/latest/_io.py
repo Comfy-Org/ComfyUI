@@ -1906,6 +1906,8 @@ class Schema:
     """
     loop_boundary: Literal["start", "end"] | None = None
     """Identifies this node as the start or end of a loop for prompt validation."""
+    skip_unlinked_outputs: bool=False
+    """Flags a node as allowed to skip computing outputs that are not linked; the set of linked outputs becomes part of its cache key. Check one with ``hidden.dynprompt.is_output_linked(hidden.unique_id, index)``."""
 
     def validate(self):
         '''Validate the schema:
@@ -2384,6 +2386,14 @@ class _ComfyNodeBaseInternal(_ComfyNodeInternal):
             cls.GET_SCHEMA()
         return cls._NOT_IDEMPOTENT
 
+    _SKIP_UNLINKED_OUTPUTS = None
+    @final
+    @classproperty
+    def SKIP_UNLINKED_OUTPUTS(cls):  # noqa
+        if cls._SKIP_UNLINKED_OUTPUTS is None:
+            cls.GET_SCHEMA()
+        return cls._SKIP_UNLINKED_OUTPUTS
+
     _ACCEPT_ALL_INPUTS = None
     @final
     @classproperty
@@ -2434,6 +2444,8 @@ class _ComfyNodeBaseInternal(_ComfyNodeInternal):
             cls._INPUT_IS_LIST = schema.is_input_list
         if cls._NOT_IDEMPOTENT is None:
             cls._NOT_IDEMPOTENT = schema.not_idempotent
+        if cls._SKIP_UNLINKED_OUTPUTS is None:
+            cls._SKIP_UNLINKED_OUTPUTS = schema.skip_unlinked_outputs
         if cls._ACCEPT_ALL_INPUTS is None:
             cls._ACCEPT_ALL_INPUTS = schema.accept_all_inputs
 
