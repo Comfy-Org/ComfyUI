@@ -1,6 +1,6 @@
 {
   "revision": 0,
-  "last_node_id": "35",
+  "last_node_id": "36",
   "last_link_id": 0,
   "nodes": [
     {
@@ -75,14 +75,6 @@
             "name": "vae_name"
           },
           "link": null
-        },
-        {
-          "name": "negative_prompt",
-          "type": "STRING",
-          "widget": {
-            "name": "negative_prompt"
-          },
-          "link": null
         }
       ],
       "outputs": [
@@ -109,8 +101,7 @@
         1024,
         "mage_flow_turbo_int8_convrot.safetensors",
         "qwen3vl_4b_bf16.safetensors",
-        "mage_flow_vae_bf16.safetensors",
-        ""
+        "mage_flow_vae_bf16.safetensors"
       ],
       "widgets_values_named": {
         "prompt": "",
@@ -119,8 +110,7 @@
         "value_1": 1024,
         "unet_name": "mage_flow_turbo_int8_convrot.safetensors",
         "clip_name": "qwen3vl_4b_bf16.safetensors",
-        "vae_name": "mage_flow_vae_bf16.safetensors",
-        "negative_prompt": ""
+        "vae_name": "mage_flow_vae_bf16.safetensors"
       },
       "title": "Text to Image (Mage-Flow Turbo)"
     }
@@ -134,8 +124,8 @@
         "version": 1,
         "state": {
           "lastGroupId": 6,
-          "lastNodeId": 35,
-          "lastLinkId": 72,
+          "lastNodeId": 36,
+          "lastLinkId": 73,
           "lastRerouteId": 0
         },
         "revision": 0,
@@ -147,7 +137,7 @@
             -2060,
             -50,
             143.044921875,
-            208
+            188
           ]
         },
         "outputNode": {
@@ -244,18 +234,6 @@
             "pos": [
               -1940.955078125,
               94
-            ]
-          },
-          {
-            "id": "1e92bdcb-f2f8-4c05-941a-2eb308410c81",
-            "name": "negative_prompt",
-            "type": "STRING",
-            "linkIds": [
-              72
-            ],
-            "pos": [
-              -1940.955078125,
-              114
             ]
           }
         ],
@@ -520,7 +498,7 @@
                 "widget": {
                   "name": "negative_prompt"
                 },
-                "link": 72
+                "link": null
               },
               {
                 "localized_name": "width",
@@ -556,16 +534,15 @@
                 "name": "positive",
                 "type": "CONDITIONING",
                 "links": [
-                  3
+                  3,
+                  73
                 ]
               },
               {
                 "localized_name": "negative",
                 "name": "negative",
                 "type": "CONDITIONING",
-                "links": [
-                  4
-                ]
+                "links": []
               },
               {
                 "localized_name": "latent",
@@ -595,6 +572,43 @@
             }
           },
           {
+            "id": 36,
+            "type": "ConditioningZeroOut",
+            "pos": [
+              -1020,
+              340
+            ],
+            "size": [
+              210,
+              30
+            ],
+            "flags": {},
+            "order": 4,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "conditioning",
+                "name": "conditioning",
+                "type": "CONDITIONING",
+                "link": 73
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "CONDITIONING",
+                "name": "CONDITIONING",
+                "type": "CONDITIONING",
+                "links": [
+                  4
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "ConditioningZeroOut"
+            },
+            "widgets_values": []
+          },
+          {
             "id": 33,
             "type": "KSampler",
             "pos": [
@@ -606,7 +620,7 @@
               610
             ],
             "flags": {},
-            "order": 4,
+            "order": 5,
             "mode": 0,
             "inputs": [
               {
@@ -732,7 +746,7 @@
               80
             ],
             "flags": {},
-            "order": 5,
+            "order": 6,
             "mode": 0,
             "inputs": [
               {
@@ -836,8 +850,8 @@
           },
           {
             "id": 4,
-            "origin_id": 32,
-            "origin_slot": 1,
+            "origin_id": 36,
+            "origin_slot": 0,
             "target_id": 33,
             "target_slot": 2,
             "type": "CONDITIONING"
@@ -931,12 +945,12 @@
             "type": "INT"
           },
           {
-            "id": 72,
-            "origin_id": -10,
-            "origin_slot": 7,
-            "target_id": 32,
-            "target_slot": 4,
-            "type": "STRING"
+            "id": 73,
+            "origin_id": 32,
+            "origin_slot": 0,
+            "target_id": 36,
+            "target_slot": 0,
+            "type": "CONDITIONING"
           }
         ],
         "extra": {},
