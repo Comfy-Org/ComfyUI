@@ -2512,6 +2512,7 @@ async def init_builtin_extra_nodes():
         "nodes_sparse_attention.py",
         "nodes_audio_encoder.py",
         "nodes_rope.py",
+        "nodes_seamless.py",
         "nodes_logic.py",
         "nodes_resolution.py",
         "nodes_nop.py",

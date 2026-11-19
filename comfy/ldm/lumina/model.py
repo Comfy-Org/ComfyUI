@@ -14,6 +14,7 @@ from comfy.ldm.modules.diffusionmodules.mmdit import TimestepEmbedder
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
 from comfy.ldm.flux.layers import EmbedND
 from comfy.ldm.flux.math import apply_rope
+from comfy.ldm.modules.torus import torus_layout
 import comfy.patcher_extension
 import comfy.utils
 from comfy.ldm.chroma_radiance.layers import NerfEmbedder
@@ -813,7 +814,17 @@ class NextDiT(nn.Module):
             timestep_zero_index = None
 
         x_input = x
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling and not omni and orig_x.ndim == 4:
+            # padding sits at the origin like the text
+            hp, wp = H // self.patch_size, W // self.patch_size
+            n, c = hp * wp, cap_feats.shape[1]
+            pads = [(n, img_len)] if img_len > n else []
+            image_pe = self.rope_embedder(pos_ids_x(0, hp, wp, 1, x.device, transformer_options=transformer_options))[0, 0]
+            transformer_options["torus"] = [torus_layout(img_len, [(0, 1)], pads, (1, hp, wp), tiling, image_pe),
+                                            torus_layout(c + img_len, [(c, 1)], [(0, c)] + [(c + a, c + b) for a, b in pads], (1, hp, wp), tiling, image_pe)]
         for i, layer in enumerate(self.noise_refiner):
+            transformer_options["block_index"] = i
             x = layer(x, padded_img_mask, fc_x, t, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
             if "noise_refiner" in patches:
                 for p in patches["noise_refiner"]:
