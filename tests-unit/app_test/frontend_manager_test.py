@@ -538,6 +538,7 @@ def test_serves_bundled_only_for_the_package_frontend():
         assert FrontendManager.serves_bundled("/site/static") is False
 
 
+
 def test_prerelease_skips_releases_without_a_frontend(mock_releases):
     provider = FrontEndProvider(owner="test-owner", repo="test-repo")
     screenshots = {**_prerelease("evidence/pr-1"), "assets": [{"name": "shot.png", "url": "https://example.com/shot.png"}]}
@@ -562,3 +563,28 @@ def test_prerelease_is_not_picked_from_older_pages(mock_releases):
         with pytest.raises(ValueError, match="No usable pre-release"):
             provider.get_release("prerelease")
     mock_get.assert_called_once_with(provider.release_url, timeout=REQUEST_TIMEOUT)
+
+
+def test_default_frontend_path_resolves_install_symlinks(tmp_path):
+    """Package managers that symlink the install site (uv's symlink link mode
+    points site-packages entries at a cache that may live on another drive)
+    left the static route rooted behind a symlink, and aiohttp's web.static
+    refuses to follow symlinks inside the served tree by design — so every
+    static asset 404'd (issue #17190). The package paths are resolved to their
+    real directories once at startup; symlinks created inside the tree at
+    request time are still refused."""
+    import os
+
+    real_static = tmp_path / "cache" / "static"
+    real_static.mkdir(parents=True)
+    site = tmp_path / "site-packages" / "comfyui_frontend_package"
+    site.parent.mkdir(parents=True)
+    try:
+        os.symlink(real_static.parent, site)
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+
+    with patch("importlib.resources.files", return_value=site):
+        path = FrontendManager.default_frontend_path()
+
+    assert path == os.path.realpath(str(real_static))
