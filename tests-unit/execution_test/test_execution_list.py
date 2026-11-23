@@ -49,6 +49,18 @@ def test_inhibit_nodes_removes_body_and_releases_downstream_node():
     assert graph.execution_cache_listeners["start"] == {("end", 0)}
 
 
+@pytest.mark.parametrize("restore_inputs", [False, True])
+def test_inhibit_nodes_restores_held_inputs_only_when_asked(restore_inputs):
+    graph = execution_list()
+    restored = {}
+    graph.output_cache = type("OutputCache", (), {"set_local": lambda self, node_id, value: restored.update({node_id: value})})()
+    graph.execution_cache["first"] = {"start": "start output", "second": None}
+
+    graph.inhibit_nodes({"first", "second"}, restore_inputs=restore_inputs)
+
+    assert restored == ({"start": "start output"} if restore_inputs else {})
+
+
 def test_inhibit_nodes_ignores_nodes_which_are_not_pending():
     graph = execution_list()
 

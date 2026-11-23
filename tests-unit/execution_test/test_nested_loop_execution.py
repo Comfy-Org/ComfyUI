@@ -4,8 +4,12 @@ import pytest
 
 import nodes
 
+import comfy.system_memory
+import comfy_execution.caching
+
 import comfy_extras.nodes_loop as nodes_loop
 from comfy_api.latest import io
+from comfy_execution.graph import ExecutionList
 from comfy_execution.graph_utils import GraphBuilder
 from comfy_execution.validation import validate_loops
 from execution import CacheType, PromptExecutor
@@ -879,36 +883,67 @@ BODIES_READING_AN_EARLIER_LOOP = {
     "outer_body": (
         {
             **earlier_loop(),
-            "outer": start_loop(["zero", 0], 2),
+            "outer_init": {"class_type": "TestIncrement", "inputs": {"value": ["earlier_close", 0]}},
+            "outer": start_loop(["outer_init", 0], 2),
             "outer_add": {"class_type": "TestAdd", "inputs": {"value": ["outer", 4], "amount": ["earlier_close", 0]}},
             "outer_close": end_loop("outer_add"),
             "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
         },
-        4,
+        7,
     ),
     "inner_body": (
         {
             **earlier_loop(),
-            "outer": start_loop(["zero", 0], 3),
+            "outer_init": {"class_type": "TestIncrement", "inputs": {"value": ["earlier_close", 0]}},
+            "outer": start_loop(["outer_init", 0], 3),
             "inner": start_loop(["outer", 4], 2),
             "inner_add": {"class_type": "TestAdd", "inputs": {"value": ["inner", 4], "amount": ["earlier_close", 0]}},
             "inner_close": end_loop("inner_add"),
             "outer_close": end_loop("inner_close"),
             "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
         },
-        12,
+        15,
     ),
 }
 
 
+@pytest.mark.parametrize("cache_type", [False, CacheType.LRU, CacheType.RAM_PRESSURE])
 @pytest.mark.parametrize("body", sorted(BODIES_READING_AN_EARLIER_LOOP))
-def test_loop_body_reads_an_earlier_loop_after_ram_pressure_evicts_it(body):
+def test_loop_body_reads_an_earlier_loop_after_ram_pressure_evicts_it(monkeypatch, body, cache_type):
+    # With no memory available, the RAM pressure cache evicts every output after each node.
+    monkeypatch.setattr(comfy.system_memory, "virtual_memory_available", lambda: 0)
+    monkeypatch.setattr(comfy_execution.caching, "virtual_memory_available", lambda: 0)
     prompt, expected = BODIES_READING_AN_EARLIER_LOOP[body]
+    Increment.calls = []
     Capture.values = []
-    # Headroom far above any machine's RAM makes the cache evict every output after each node.
-    executor = PromptExecutor(Server(), cache_type=CacheType.RAM_PRESSURE, cache_args={"ram": 1000.0, "ram_inactive": 1000.0})
+    executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"ram": 1.0, "ram_inactive": 1.0, "lru": 100})
 
     executor.execute(prompt, f"evicted-earlier-loop-{body}", execute_outputs=["capture"])
 
     assert executor.success
     assert Capture.values == [expected]
+    assert Increment.calls == [1, 2, 3]
+
+
+@pytest.mark.parametrize("passes", [0, 2])
+def test_start_loop_restores_its_body_inputs_only_for_passes_that_read_them(monkeypatch, passes):
+    restored = {}
+    inhibit_nodes = ExecutionList.inhibit_nodes
+
+    def record(self, node_ids, restore_inputs=False):
+        restored[self.staged_node_id] = restore_inputs
+        return inhibit_nodes(self, node_ids, restore_inputs)
+
+    monkeypatch.setattr(ExecutionList, "inhibit_nodes", record)
+    prompt = {
+        **earlier_loop(),
+        "outer": start_loop(["zero", 0], passes),
+        "outer_add": {"class_type": "TestAdd", "inputs": {"value": ["outer", 4], "amount": ["earlier_close", 0]}},
+        "outer_close": end_loop("outer_add"),
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
+    }
+
+    executor = PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+    executor.execute(prompt, f"restore-inputs-{passes}", execute_outputs=["capture"])
+
+    assert restored["outer"] == (passes > 0)
