@@ -879,31 +879,43 @@ def earlier_loop():
     }
 
 
+def outer_body():
+    return {
+        **earlier_loop(),
+        "outer_init": {"class_type": "TestIncrement", "inputs": {"value": ["earlier_close", 0]}},
+        "outer": start_loop(["outer_init", 0], 2),
+        "outer_add": {"class_type": "TestAdd", "inputs": {"value": ["outer", 4], "amount": ["earlier_close", 0]}},
+        "outer_close": end_loop("outer_add"),
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
+    }
+
+
+def inner_body():
+    return {
+        **earlier_loop(),
+        "outer_init": {"class_type": "TestIncrement", "inputs": {"value": ["earlier_close", 0]}},
+        "outer": start_loop(["outer_init", 0], 3),
+        "inner": start_loop(["outer", 4], 2),
+        "inner_add": {"class_type": "TestAdd", "inputs": {"value": ["inner", 4], "amount": ["earlier_close", 0]}},
+        "inner_close": end_loop("inner_add"),
+        "outer_close": end_loop("inner_close"),
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
+    }
+
+
+def both_inside_a_loop():
+    prompt = outer_body()
+    prompt["top"] = start_loop(["zero", 0], 2)
+    prompt["earlier"] = start_loop(["top", 4], 2)
+    prompt["top_close"] = end_loop("outer_close")
+    prompt["capture"] = {"class_type": "TestCapture", "inputs": {"value": ["top_close", 0]}}
+    return prompt
+
+
 BODIES_READING_AN_EARLIER_LOOP = {
-    "outer_body": (
-        {
-            **earlier_loop(),
-            "outer_init": {"class_type": "TestIncrement", "inputs": {"value": ["earlier_close", 0]}},
-            "outer": start_loop(["outer_init", 0], 2),
-            "outer_add": {"class_type": "TestAdd", "inputs": {"value": ["outer", 4], "amount": ["earlier_close", 0]}},
-            "outer_close": end_loop("outer_add"),
-            "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
-        },
-        7,
-    ),
-    "inner_body": (
-        {
-            **earlier_loop(),
-            "outer_init": {"class_type": "TestIncrement", "inputs": {"value": ["earlier_close", 0]}},
-            "outer": start_loop(["outer_init", 0], 3),
-            "inner": start_loop(["outer", 4], 2),
-            "inner_add": {"class_type": "TestAdd", "inputs": {"value": ["inner", 4], "amount": ["earlier_close", 0]}},
-            "inner_close": end_loop("inner_add"),
-            "outer_close": end_loop("inner_close"),
-            "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
-        },
-        15,
-    ),
+    "outer_body": (outer_body, 7, [1, 2, 3]),
+    "inner_body": (inner_body, 15, [1, 2, 3]),
+    "both_inside_a_loop": (both_inside_a_loop, 28, [1, 2, 3, 8, 9, 10]),
 }
 
 
@@ -913,16 +925,18 @@ def test_loop_body_reads_an_earlier_loop_after_ram_pressure_evicts_it(monkeypatc
     # With no memory available, the RAM pressure cache evicts every output after each node.
     monkeypatch.setattr(comfy.system_memory, "virtual_memory_available", lambda: 0)
     monkeypatch.setattr(comfy_execution.caching, "virtual_memory_available", lambda: 0)
-    prompt, expected = BODIES_READING_AN_EARLIER_LOOP[body]
+    build_prompt, expected, increments = BODIES_READING_AN_EARLIER_LOOP[body]
     Increment.calls = []
     Capture.values = []
     executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"ram": 1.0, "ram_inactive": 1.0, "lru": 100})
 
-    executor.execute(prompt, f"evicted-earlier-loop-{body}", execute_outputs=["capture"])
+    executor.execute(build_prompt(), f"evicted-earlier-loop-{body}", execute_outputs=["capture"])
 
     assert executor.success
     assert Capture.values == [expected]
-    assert Increment.calls == [1, 2, 3]
+    assert Increment.calls == increments
+    if cache_type == CacheType.RAM_PRESSURE:
+        assert executor.caches.outputs.full_evictions
 
 
 @pytest.mark.parametrize("passes", [0, 2])

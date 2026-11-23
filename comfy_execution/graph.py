@@ -270,10 +270,12 @@ class ExecutionList(TopologicalSort):
     def inhibit_nodes(self, node_ids, restore_inputs=False):
         """Remove pending nodes selected by the currently executing control node.
 
-        With restore_inputs, the values they held are put back in the output cache for the nodes replacing them.
+        With restore_inputs, the values they held from outside the selection are put back in the output cache
+        for the nodes replacing them.
         """
         assert self.staged_node_id is not None, "Nodes may only be inhibited while a control node is staged"
-        node_ids = set(node_ids).intersection(self.pendingNodes)
+        selected = set(node_ids)
+        node_ids = selected.intersection(self.pendingNodes)
         assert self.staged_node_id not in node_ids, "A control node cannot inhibit itself"
 
         for from_node_id, blocked_nodes in self.blocking.items():
@@ -288,7 +290,7 @@ class ExecutionList(TopologicalSort):
             del self.blockCount[node_id]
             del self.blocking[node_id]
             for from_node_id, value in self.execution_cache.pop(node_id, {}).items():
-                if restore_inputs and value is not None:
+                if restore_inputs and value is not None and from_node_id not in selected:
                     self.output_cache.set_local(from_node_id, value)
             self.execution_cache_listeners.pop(node_id, None)
         for listeners in self.execution_cache_listeners.values():

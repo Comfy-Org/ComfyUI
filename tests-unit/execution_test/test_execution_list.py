@@ -54,9 +54,10 @@ def test_inhibit_nodes_restores_held_inputs_only_when_asked(restore_inputs):
     graph = execution_list()
     restored = {}
     graph.output_cache = type("OutputCache", (), {"set_local": lambda self, node_id, value: restored.update({node_id: value})})()
-    graph.execution_cache["first"] = {"start": "start output", "second": None}
+    graph.execution_cache["first"] = {"start": "start output", "earlier": None}
+    graph.execution_cache["second"] = {"finished": "finished body output"}
 
-    graph.inhibit_nodes({"first", "second"}, restore_inputs=restore_inputs)
+    graph.inhibit_nodes({"first", "second", "finished"}, restore_inputs=restore_inputs)
 
     assert restored == ({"start": "start output"} if restore_inputs else {})
 
