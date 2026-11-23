@@ -8,7 +8,7 @@ import comfy_extras.nodes_loop as nodes_loop
 from comfy_api.latest import io
 from comfy_execution.graph_utils import GraphBuilder
 from comfy_execution.validation import validate_loops
-from execution import PromptExecutor
+from execution import CacheType, PromptExecutor
 
 
 class Constant:
@@ -37,6 +37,18 @@ class Increment:
         value += 1
         self.calls.append(value)
         return (value,)
+
+
+class Add:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"value": ("INT",), "amount": ("INT",)}}
+
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+
+    def execute(self, value, amount):
+        return (value + amount,)
 
 
 class ExpandIncrement:
@@ -296,6 +308,7 @@ def register_internal_loop_nodes(monkeypatch):
         "LoopResult": nodes_loop.LoopResult,
         "TestConstant": Constant,
         "TestIncrement": Increment,
+        "TestAdd": Add,
         "TestExpandIncrement": ExpandIncrement,
         "TestFalseBranch": FalseBranch,
         "TestTrueBranch": TrueBranch,
@@ -843,3 +856,59 @@ def test_nested_loop_does_not_flatten_list_backed_scalars():
         [[0]],
         [[1]],
     ]
+
+
+def start_loop(initial, passes):
+    return {"class_type": "StartLoop", "inputs": {"mode": "simple", "mode.num_iterations": passes, "initial_iteration_value": initial}}
+
+
+def end_loop(source):
+    return {"class_type": "EndLoop", "inputs": {"output_value": [source, 0], "next_iteration_value": [source, 0], "accumulate": False}}
+
+
+def earlier_loop():
+    return {
+        "zero": {"class_type": "TestConstant", "inputs": {"value": 0}},
+        "earlier": start_loop(["zero", 0], 2),
+        "earlier_increment": {"class_type": "TestIncrement", "inputs": {"value": ["earlier", 4]}},
+        "earlier_close": end_loop("earlier_increment"),
+    }
+
+
+BODIES_READING_AN_EARLIER_LOOP = {
+    "outer_body": (
+        {
+            **earlier_loop(),
+            "outer": start_loop(["zero", 0], 2),
+            "outer_add": {"class_type": "TestAdd", "inputs": {"value": ["outer", 4], "amount": ["earlier_close", 0]}},
+            "outer_close": end_loop("outer_add"),
+            "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
+        },
+        4,
+    ),
+    "inner_body": (
+        {
+            **earlier_loop(),
+            "outer": start_loop(["zero", 0], 3),
+            "inner": start_loop(["outer", 4], 2),
+            "inner_add": {"class_type": "TestAdd", "inputs": {"value": ["inner", 4], "amount": ["earlier_close", 0]}},
+            "inner_close": end_loop("inner_add"),
+            "outer_close": end_loop("inner_close"),
+            "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
+        },
+        12,
+    ),
+}
+
+
+@pytest.mark.parametrize("body", sorted(BODIES_READING_AN_EARLIER_LOOP))
+def test_loop_body_reads_an_earlier_loop_after_ram_pressure_evicts_it(body):
+    prompt, expected = BODIES_READING_AN_EARLIER_LOOP[body]
+    Capture.values = []
+    # Headroom far above any machine's RAM makes the cache evict every output after each node.
+    executor = PromptExecutor(Server(), cache_type=CacheType.RAM_PRESSURE, cache_args={"ram": 1000.0, "ram_inactive": 1000.0})
+
+    executor.execute(prompt, f"evicted-earlier-loop-{body}", execute_outputs=["capture"])
+
+    assert executor.success
+    assert Capture.values == [expected]

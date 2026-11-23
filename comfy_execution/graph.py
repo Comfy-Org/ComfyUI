@@ -284,7 +284,9 @@ class ExecutionList(TopologicalSort):
             del self.pendingNodes[node_id]
             del self.blockCount[node_id]
             del self.blocking[node_id]
-            self.execution_cache.pop(node_id, None)
+            for from_node_id, value in self.execution_cache.pop(node_id, {}).items():
+                if value is not None:
+                    self.output_cache.set_local(from_node_id, value)
             self.execution_cache_listeners.pop(node_id, None)
         for listeners in self.execution_cache_listeners.values():
             listeners.difference_update({listener for listener in listeners if listener[0] in node_ids})
