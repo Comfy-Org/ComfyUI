@@ -15,7 +15,6 @@ from typing_extensions import override
 from comfy_api.latest import IO, ComfyExtension, Input, InputImpl
 from comfy_api_nodes.apis.runway import (
     RunwayImageToVideoRequest,
-    RunwayImageToVideoResponse,
     RunwayTaskStatusResponse as TaskStatusResponse,
     RunwayModelEnum as Model,
     RunwayDurationEnum as Duration,
@@ -23,7 +22,6 @@ from comfy_api_nodes.apis.runway import (
     RunwayPromptImageObject,
     RunwayPromptImageDetailedObject,
     RunwayTextToImageRequest,
-    RunwayTextToImageResponse,
     Model4,
     ReferenceImage,
     RunwayTextToImageAspectRatioEnum,
@@ -33,7 +31,6 @@ from comfy_api_nodes.apis.runway import (
     RunwayAleph2PromptImageChain,
     RunwayAleph2PromptImageItem,
     RunwayAleph2Request,
-    RunwayAleph2Response,
     RunwayAleph2KeyframeSeconds,
     RunwayAleph2KeyframeAt,
     RunwayAleph2PromptImage,
@@ -55,19 +52,8 @@ from comfy_api_nodes.util import (
     upload_video_to_comfyapi,
     download_url_to_video_output,
     download_url_to_image_tensor,
-    ApiEndpoint,
-    sync_op,
-    poll_op,
+    router_op,
 )
-
-PATH_IMAGE_TO_VIDEO = "/proxy/runway/image_to_video"
-PATH_VIDEO_TO_VIDEO = "/proxy/runway/video_to_video"
-PATH_TEXT_TO_IMAGE = "/proxy/runway/text_to_image"
-PATH_GET_TASK_STATUS = "/proxy/runway/tasks"
-
-AVERAGE_DURATION_I2V_SECONDS = 64
-AVERAGE_DURATION_FLF_SECONDS = 256
-AVERAGE_DURATION_T2I_SECONDS = 41
 
 
 class RunwayGen4TurboAspectRatio(str, Enum):
@@ -95,32 +81,11 @@ def get_image_url_from_task_status(response: TaskStatusResponse) -> str | None:
     return None
 
 
-async def get_response(
-    cls: type[IO.ComfyNode], task_id: str, estimated_duration: int | None = None
-) -> TaskStatusResponse:
-    return await poll_op(
-        cls,
-        ApiEndpoint(path=f"{PATH_GET_TASK_STATUS}/{task_id}"),
-        response_model=TaskStatusResponse,
-        status_extractor=lambda r: r.status,
-        estimated_duration=estimated_duration,
-        progress_extractor=lambda r: r.progress * 100 if r.progress is not None else None,
-    )
-
-
 async def generate_video(
     cls: type[IO.ComfyNode],
     request: RunwayImageToVideoRequest,
-    estimated_duration: int | None = None,
 ) -> InputImpl.VideoFromFile:
-    initial_response = await sync_op(
-        cls,
-        endpoint=ApiEndpoint(path=PATH_IMAGE_TO_VIDEO, method="POST"),
-        response_model=RunwayImageToVideoResponse,
-        data=request,
-    )
-
-    final_response = await get_response(cls, initial_response.id, estimated_duration)
+    final_response = await router_op(cls, "runway/gen4_turbo", response_model=TaskStatusResponse, data=request)
     if not final_response.output:
         raise ValueError("Runway task succeeded but no video data found in response.")
 
@@ -218,7 +183,6 @@ class RunwayImageToVideoNodeGen4(IO.ComfyNode):
                         root=[RunwayPromptImageDetailedObject(uri=str(download_urls[0]), position="first")]
                     ),
                 ),
-                estimated_duration=AVERAGE_DURATION_FLF_SECONDS,
             )
         )
 
@@ -286,22 +250,16 @@ class RunwayTextToImageNode(IO.ComfyNode):
             )
             reference_images = [ReferenceImage(uri=str(download_urls[0]))]
 
-        initial_response = await sync_op(
+        final_response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path=PATH_TEXT_TO_IMAGE, method="POST"),
-            response_model=RunwayTextToImageResponse,
+            "runway/gen4_image",
+            response_model=TaskStatusResponse,
             data=RunwayTextToImageRequest(
                 promptText=prompt,
                 model=Model4.gen4_image,
                 ratio=ratio,
                 referenceImages=reference_images,
             ),
-        )
-
-        final_response = await get_response(
-            cls,
-            initial_response.id,
-            estimated_duration=AVERAGE_DURATION_T2I_SECONDS,
         )
         if not final_response.output:
             raise ValueError("Runway task succeeded but no image data found in response.")
@@ -598,10 +556,10 @@ class RunwayAleph2VideoToVideoNode(IO.ComfyNode):
                     position = RunwayAleph2RelativePosition(positionPercentage=item.value)
                 prompt_image_models.append(RunwayAleph2PromptImage(position=position, uri=image_url))
 
-        initial_response = await sync_op(
+        final_response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path=PATH_VIDEO_TO_VIDEO, method="POST"),
-            response_model=RunwayAleph2Response,
+            "runway/aleph2",
+            response_model=TaskStatusResponse,
             data=RunwayAleph2Request(
                 promptText=prompt,
                 videoUri=video_url,
@@ -611,8 +569,6 @@ class RunwayAleph2VideoToVideoNode(IO.ComfyNode):
                 promptImage=prompt_image_models or None,
             ),
         )
-
-        final_response = await get_response(cls, initial_response.id)
         if not final_response.output:
             raise ValueError("Runway task succeeded but no video data found in response.")
 
