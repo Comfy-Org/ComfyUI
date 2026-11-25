@@ -254,6 +254,16 @@ class TripoSplat(LatentFormat):
     def process_out(self, latent):
         return latent
 
+class Direct3DV3(LatentFormat):
+    # Sparse SDF (B, 512, tokens, 1): the 8^3 voxel values of each patch token, no latent space
+    latent_channels = 512
+
+    def process_in(self, latent):
+        return latent
+
+    def process_out(self, latent):
+        return latent
+
 class Trellis2(LatentFormat):
     latent_channels = 32
 
