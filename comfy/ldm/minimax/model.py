@@ -192,7 +192,7 @@ class Attention(nn.Module):
             k = k.view(1, s, self.heads, self.head_dim)
             rot = rope_freqs.shape[-3] * 2
             if comfy.model_management.in_training:
-                with self.q_norm.cast_weight(q) as (qw, _), self.k_norm.cast_weight(k) as (kw, _):
+                with self.q_norm.comfy_rmsnorm_cast_weight(q) as (qw, _), self.k_norm.comfy_rmsnorm_cast_weight(k) as (kw, _):
                     q, k = eager.rms_rope_split_half(q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
             else:
                 qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
