@@ -12,7 +12,18 @@ import comfy.sd
 import nodes
 from comfy_extras.nodes_hidream_o1 import HiDreamO1ReferenceImages
 from comfy.ldm.sensenova import model as sensenova_model
-from comfy.ldm.sensenova.conditioning import prepare_interleave_image
+from comfy.ldm.sensenova.conditioning import (
+    IMAGE_CONTEXT_ID,
+    IMAGE_END_ID,
+    IMAGE_START_ID,
+    IM_END_ID,
+    IM_START_ID,
+    NEWLINE_ID,
+    prepare_incremental_prefix_inputs,
+    prepare_interleave_image,
+    prepare_prefix_inputs,
+    window_multi_turn_history,
+)
 from comfy.text_encoders.sensenova import (
     INTERLEAVE_SYSTEM_MESSAGE,
     SenseNovaQwenTokenizer,
@@ -1042,3 +1053,202 @@ def test_sensenova_generate_requires_clip_for_text():
             conditioning=[[torch.empty(1), {}]],
             task={"task": "image thinking"}, max_tokens=8,
         )
+
+
+def _record_multi_turn_encodes(monkeypatch):
+    calls = []
+
+    def encode(clip, tokens):
+        calls.append(tokens)
+        ids = tokens["text_input_ids"]
+        kv = torch.zeros(1, 1, ids.shape[1], 1)
+        return [[ids.unsqueeze(-1).float(), {
+            "text_input_ids": ids, "prefix_keys": [kv], "prefix_values": [kv],
+            "prefix_time": torch.tensor([ids.shape[1]]), "sensenova_reference_count": len(tokens["reference_latents"]),
+        }]]
+
+    monkeypatch.setattr(comfy.sd.CLIP, "encode_from_tokens_scheduled", encode)
+    return calls
+
+
+def _small_prefix_model(monkeypatch, device):
+    monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 32)
+    monkeypatch.setattr(sensenova_model, "INTERMEDIATE_SIZE", 64)
+    monkeypatch.setattr(sensenova_model, "NUM_LAYERS", 2)
+    monkeypatch.setattr(sensenova_model, "NUM_HEADS", 2)
+    monkeypatch.setattr(sensenova_model, "NUM_KV_HEADS", 1)
+    monkeypatch.setattr(sensenova_model, "HEAD_DIM", 16)
+
+    torch.manual_seed(0)
+    text_model = sensenova_model.SenseNovaTextModel(
+        has_lm_head=False, device=device, dtype=torch.float32, operations=comfy.ops.manual_cast
+    )
+    text_model.vision_model = PatchEmbedding(3, 32, kernel_size=32, stride=32, device=device)
+    for name, param in text_model.named_parameters():
+        if "norm" in name:
+            torch.nn.init.ones_(param)
+        else:
+            torch.nn.init.normal_(param, std=0.05)
+    text_model.eval()
+    return text_model
+
+
+@pytest.mark.parametrize("device", [
+    "cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")),
+])
+def test_sensenova_incremental_prefix_matches_full_prefill(monkeypatch, device):
+    text_model = _small_prefix_model(monkeypatch, device)
+    seed, previous = [torch.rand(1, 32, 32, 3, device=device) for _ in range(2)]
+    turn0_ids = torch.tensor([[
+        IM_START_ID, 872, NEWLINE_ID, IMAGE_START_ID, IMAGE_CONTEXT_ID, IMAGE_END_ID,
+        100, IM_END_ID, NEWLINE_ID, IM_START_ID, 77091, NEWLINE_ID, IMAGE_START_ID,
+    ]], device=device)
+    suffix_ids = torch.tensor([[
+        IMAGE_CONTEXT_ID, IMAGE_END_ID, IM_END_ID, NEWLINE_ID, IM_START_ID, 872, NEWLINE_ID,
+        200, IM_END_ID, NEWLINE_ID, IM_START_ID, 77091, NEWLINE_ID, IMAGE_START_ID,
+    ]], device=device)
+    full_ids = torch.cat((turn0_ids, suffix_ids), dim=1)
+    initial = prepare_prefix_inputs(turn0_ids, [seed], 32, torch.float32, expand_images=False)
+    keys, values, time = text_model.preprocess_prefix(*initial, compute_dtype=torch.float32, output_device="cpu")
+    suffix = prepare_incremental_prefix_inputs(
+        suffix_ids, [previous], 32, torch.float32, past_length=keys[0].shape[2], start_time=time.item(),
+    )
+    full = prepare_prefix_inputs(full_ids, [seed, previous], 32, torch.float32, expand_images=False)
+    full_keys, full_values, full_time = text_model.preprocess_prefix(*full, compute_dtype=torch.float32)
+    output_devices = (None, "cpu") if device == "cuda" else (None,)
+    for output_device in output_devices:
+        inc_keys, inc_values, inc_time = text_model.preprocess_prefix(
+            *suffix, compute_dtype=torch.float32, past_keys=keys, past_values=values, output_device=output_device,
+        )
+        assert torch.equal(inc_time, full_time)
+        for actual, expected in zip(inc_keys + inc_values, full_keys + full_values, strict=True):
+            assert actual.device.type == (output_device or device)
+            torch.testing.assert_close(actual, expected.to(actual.device), atol=1e-5, rtol=1e-5)
+
+
+def test_sensenova_multi_turn_edit_continues_from_samples_and_checks_clip_cache(native_sensenova_clip, monkeypatch):
+    clip = native_sensenova_clip
+    first, second, negative = [nodes.CLIPTextEncode().encode(clip, text)[0] for text in ("first", "second", "")]
+    seed = torch.zeros(1, 32, 32, 3)
+    first, negative = HiDreamO1ReferenceImages.execute(positive=first, negative=negative, images={"image_1": seed}).args
+    first[0][1]["mask"] = torch.ones(1, 4, 4)
+    second[0][1].update(strength=0.75, sensenova_thinking_start=3)
+    calls = _record_multi_turn_encodes(monkeypatch)
+    history, _, neg_history, _ = SenseNovaConditioning.execute(
+        clip=clip, conditioning=first, negative=negative, task={"task": "multi-turn edit"}, max_tokens=1,
+    ).args
+    samples = torch.linspace(-2, 2, 32 * 32).reshape(1, 1, 32, 32).expand(1, 3, 32, 32)
+    task = {"task": "multi-turn edit", "previous": history, "samples": {"samples": samples}}
+
+    def resume(current_clip, negative=None):
+        return SenseNovaConditioning.execute(clip=current_clip, conditioning=second, negative=negative, task=task, max_tokens=1).args
+
+    continued, _, continued_neg, _ = resume(clip.clone(), neg_history)
+    meta = continued[0][1]
+    result = (samples.movedim(1, -1) * 0.5 + 0.5).clamp(0, 1)
+    torch.testing.assert_close(torch.cat(meta["reference_latents"]), torch.cat([seed, result]))
+    torch.testing.assert_close(torch.cat(continued_neg[0][1]["reference_latents"]), torch.cat([seed, result]))
+    torch.testing.assert_close(torch.cat(calls[-2]["suffix_reference_latents"]), result)
+    assert "past_prefix_keys" in calls[-2]
+    assert meta["strength"] == 0.75 and "mask" not in meta and "sensenova_thinking_start" not in meta
+    assert "strength" not in calls[-2] and "sensenova_thinking_start" not in calls[-2]
+    prepare_prefix_inputs(meta["text_input_ids"], meta["reference_latents"], 32, torch.float32, expand_images=False)
+
+    other_device = clip.clone()
+    other_device.patcher.load_device = torch.device("cuda:0")
+    patched = clip.clone()
+    patched.patcher.set_model_compute_dtype(torch.float16)
+    injected = clip.clone()
+    injected.patcher.set_injections("bypass_lora", [object()])
+    for changed in (other_device, patched, injected):
+        resume(changed)
+        assert "past_prefix_keys" not in calls[-1]
+
+
+def test_sensenova_multi_turn_edit_pinned_fifo_window_and_seed_kv_reuse(native_sensenova_clip, monkeypatch):
+    clip = native_sensenova_clip
+    tokenizer = clip.tokenizer.sensenova_u15.tokenizer
+    prompts = ["\n" + r"Write \(A\)", "\n" + r"Write \(B\)", " \n\nedit 3", *(f"edit {n}" for n in range(4, 11))]
+    # CLIP Text Encode consumes one backslash before each escaped parenthesis.
+    inputs = [nodes.CLIPTextEncode().encode(clip, prompt.replace("\\", "\\\\"))[0] for prompt in prompts]
+    seed = torch.zeros(1, 32, 32, 3)
+    with pytest.raises(ValueError, match="reference image for the first"):
+        SenseNovaConditioning.execute(clip=clip, conditioning=inputs[0], task={"task": "multi-turn edit"}, max_tokens=1)
+    inputs[0], _ = HiDreamO1ReferenceImages.execute(
+        positive=inputs[0], negative=nodes.CLIPTextEncode().encode(clip, "")[0], images={"image_1": seed},
+    ).args
+    results = [torch.full_like(seed, n / 16) for n in range(1, 10)]
+    block = "<img><IMG_CONTEXT></img>"
+    system = build_generation_prompt("").split("<|im_start|>user", 1)[0]
+    calls = _record_multi_turn_encodes(monkeypatch)
+    positive = None
+    for turn, current in enumerate(inputs, 1):
+        task = {"task": "multi-turn edit"}
+        if positive is not None:
+            previous_length = positive[0][1]["text_input_ids"].shape[1]
+            task.update(previous=positive, samples={"samples": results[turn - 2].movedim(-1, 1) * 2 - 1})
+        positive, text, negative, requested = SenseNovaConditioning.execute(
+            clip=clip, conditioning=current, task=task, max_tokens=16,
+        ).args
+        assert requested and not text and not negative
+
+        first = max(1, turn - 7)
+        expected_text = system
+        for n in range(first, turn + 1):
+            reference = block if n == first else ""
+            result = block + "<|im_end|>\n" if n < turn else "<img>"
+            expected_text += (
+                f"<|im_start|>user\n{reference}{prompts[n - 1]}<|im_end|>\n"
+                f"<|im_start|>assistant\n<think>\n\n</think>\n\n{result}"
+            )
+
+        meta = positive[0][1]
+        assert meta["text_input_ids"][0].tolist() == tokenizer.encode(expected_text, add_special_tokens=False)
+        expected_images = [seed, *results[first - 1:turn - 1]]
+        torch.testing.assert_close(torch.cat(meta["reference_latents"]), torch.cat(expected_images))
+        if turn == 1:
+            seed_end = meta["text_input_ids"][0].tolist().index(IMAGE_END_ID) + 1
+        else:
+            assert calls[-1]["past_prefix_keys"][0].shape[2] == (previous_length if turn <= 8 else seed_end)
+
+
+def test_sensenova_fifo_seed_kv_slice_matches_full_prefill(monkeypatch):
+    text_model = _small_prefix_model(monkeypatch, "cpu")
+    imgs = [torch.rand(1, 32, 32, 3) for _ in range(4)]
+    # The previous turn ends at its open image request.
+    turn3 = torch.tensor([[
+        IM_START_ID, 872, NEWLINE_ID, IMAGE_START_ID, IMAGE_CONTEXT_ID, IMAGE_END_ID,
+        101, IM_END_ID, NEWLINE_ID, IM_START_ID, 77091, NEWLINE_ID, IMAGE_START_ID, IMAGE_CONTEXT_ID, IMAGE_END_ID, IM_END_ID, NEWLINE_ID,
+        IM_START_ID, 872, NEWLINE_ID, 102, IM_END_ID, NEWLINE_ID, IM_START_ID, 77091, NEWLINE_ID, IMAGE_START_ID, IMAGE_CONTEXT_ID, IMAGE_END_ID, IM_END_ID, NEWLINE_ID,
+        IM_START_ID, 872, NEWLINE_ID, 103, IM_END_ID, NEWLINE_ID, IM_START_ID, 77091, NEWLINE_ID, IMAGE_START_ID,
+    ]])
+    turn4 = torch.tensor([[
+        IMAGE_CONTEXT_ID, IMAGE_END_ID, IM_END_ID, NEWLINE_ID,
+        IM_START_ID, 872, NEWLINE_ID, 104, IM_END_ID, NEWLINE_ID, IM_START_ID, 77091, NEWLINE_ID, IMAGE_START_ID,
+    ]])
+    full_4 = torch.cat((turn3, turn4), dim=1)
+    p_ids, p_refs, p_idx, p_mask = prepare_prefix_inputs(turn3, imgs[:3], 32, torch.float32, expand_images=False)
+    k_prev, v_prev, _ = text_model.preprocess_prefix(p_ids, p_refs, p_idx, p_mask, compute_dtype=torch.float32)
+
+    windowed_ids, windowed_refs, prefix_end, suffix_ids, suffix_refs, prefix_time = window_multi_turn_history(
+        full_4, imgs, max_images=3
+    )
+    assert len(windowed_refs) == 3
+    assert prefix_end == 6
+
+    s_ids, s_refs, s_idx, s_mask = prepare_incremental_prefix_inputs(
+        suffix_ids, suffix_refs, 32, torch.float32, past_length=prefix_end, start_time=prefix_time
+    )
+    k_win, v_win, t_win = text_model.preprocess_prefix(
+        s_ids, s_refs, s_idx, s_mask, compute_dtype=torch.float32,
+        past_keys=[k[:, :, :prefix_end] for k in k_prev],
+        past_values=[v[:, :, :prefix_end] for v in v_prev],
+    )
+
+    f_ids, f_refs, f_idx, f_mask = prepare_prefix_inputs(windowed_ids, windowed_refs, 32, torch.float32, expand_images=False)
+    k_full, v_full, t_full = text_model.preprocess_prefix(f_ids, f_refs, f_idx, f_mask, compute_dtype=torch.float32)
+
+    assert torch.equal(t_win, t_full)
+    for layer_idx in range(len(k_full)):
+        torch.testing.assert_close(k_win[layer_idx], k_full[layer_idx], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(v_win[layer_idx], v_full[layer_idx], atol=1e-5, rtol=1e-5)
