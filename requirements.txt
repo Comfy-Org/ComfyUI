@@ -20,7 +20,7 @@ psutil
 alembic
 SQLAlchemy>=2.0.0
 filelock
-av>=17.0.0
+av>=17.1.0
 comfy-aimdo==0.6.0
 comfy-kitchen==0.2.42
 requests
