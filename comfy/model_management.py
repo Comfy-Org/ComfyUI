@@ -985,17 +985,20 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         to_unload = {model_id: cur for model_id, cur in to_unload.items() if model_id in current_ids}
         if not to_unload:
             continue
-        current_loaded_models[:] = [cur for cur in current_loaded_models if id(cur) not in to_unload]
-
         finalizers = {}
+        error = None
         for model_to_unload in reversed(list(to_unload.values())):
-            if model_to_unload.model is not None:
-                model_to_unload.model.detach(unpatch_all=False)
+            current_loaded_models[:] = [cur for cur in current_loaded_models if cur is not model_to_unload]
+            try:
+                if model_to_unload.model is not None:
+                    model_to_unload.model.detach(unpatch_all=False)
+            except Exception as exc:
+                error = exc
+                break
             if model_to_unload.model_finalizer is not None:
                 finalizers[id(model_to_unload.model_finalizer)] = model_to_unload.model_finalizer
 
         retained_finalizers = {id(cur.model_finalizer) for cur in current_loaded_models if cur.model_finalizer is not None}
-        error = None
         for finalizer_id, finalizer in finalizers.items():
             if finalizer_id in retained_finalizers:
                 continue
