@@ -67,8 +67,8 @@ MIXAMO_RETARGET_ERROR = "Tripo cannot retarget animation presets onto a v1.0 rig
 
 
 FACE_LIMIT_TOOLTIP = (
-    "Maximum face count. -1 lets Tripo pick adaptively (about 1.4M faces on v3.x standard, 2M on detailed). "
-    "Tripo clamps quad meshes silently at 150,000."
+    "Maximum face count. -1 lets Tripo pick adaptively (about 1.4M faces on v3.1, 1.9M on v3.5; "
+    "with detailed geometry 2M and 4.7M). Tripo clamps quad meshes silently at 150,000."
 )
 
 
@@ -254,6 +254,16 @@ def texture_quality_input() -> IO.Combo.Input:
     )
 
 
+def upscale_input() -> IO.Boolean.Input:
+    return IO.Boolean.Input(
+        "upscale",
+        default=False,
+        optional=True,
+        tooltip="Upscale the input image before generation (on Text to Model, the generated concept image). "
+        "Large gain for images under about 256 px, little above. Only with model_version v3.5-20261108.",
+    )
+
+
 def texture_alignment_input() -> IO.Combo.Input:
     return IO.Combo.Input(
         "texture_alignment",
@@ -276,7 +286,7 @@ def orientation_input() -> IO.Combo.Input:
 
 def geometry_inputs(auto_size: bool) -> list:
     return [
-        IO.Int.Input("face_limit", default=-1, min=-1, max=2000000, optional=True, advanced=True, tooltip=FACE_LIMIT_TOOLTIP),
+        IO.Int.Input("face_limit", default=-1, min=-1, max=5000000, optional=True, advanced=True, tooltip=FACE_LIMIT_TOOLTIP),
         IO.Boolean.Input(
             "quad",
             default=False,
@@ -315,6 +325,7 @@ def generation_price_badge(untextured: int, textured: int) -> IO.PriceBadge:
     return IO.PriceBadge(
         depends_on=IO.PriceBadgeDepends(
             widgets=[
+                "model_version",
                 "texture",
                 "quad",
                 "smart_low_poly",
@@ -324,12 +335,12 @@ def generation_price_badge(untextured: int, textured: int) -> IO.PriceBadge:
         ),
         expr=f"""
                 (
+                  $h35 := widgets.model_version = "v3.5-20261108";
                   $tq := widgets.texture_quality;
                   $textureAddon := widgets.texture ? ($tq = "extreme" ? 20 : ($tq = "detailed" ? 10 : 0)) : 0;
-                  $geometryAddon := widgets.geometry_quality = "detailed" ? 20 : 0;
-                  $credits := (widgets.texture ? {textured} : {untextured})
-                    + (widgets.quad ? 5 : 0)
-                    + (widgets.smart_low_poly ? 10 : 0)
+                  $geometryAddon := widgets.geometry_quality = "detailed" ? ($h35 ? 15 : 20) : 0;
+                  $credits := ($h35 ? (widgets.texture ? 40 : 30) : (widgets.texture ? {textured} : {untextured}))
+                    + ($h35 ? 0 : (widgets.quad ? 5 : 0) + (widgets.smart_low_poly ? 10 : 0))
                     + $textureAddon
                     + $geometryAddon;
                   {{"type":"usd","usd": $credits * 0.01, "format": {{"approximate": true}}}}
@@ -360,6 +371,7 @@ def text_to_model_inputs(legacy: bool) -> list:
         seed_input("texture_seed"),
         texture_quality_input(),
         *geometry_inputs(auto_size=True),
+        upscale_input(),
     ]
 
 
@@ -380,6 +392,7 @@ async def text_to_model(
     quad: bool | None,
     smart_low_poly: bool | None,
     auto_size: bool,
+    upscale: bool,
 ) -> tuple[str, Types.File3D]:
     if not prompt.strip():
         raise RuntimeError("Prompt is required")
@@ -403,6 +416,7 @@ async def text_to_model(
             auto_size=auto_size,
             quad=quad,
             smart_low_poly=smart_low_poly,
+            upscale=upscale or None,
         ),
     )
     return await poll_until_finished(cls, response, average_duration=80)
@@ -446,6 +460,7 @@ class TripoTextToModelNode(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await text_to_model(
@@ -464,6 +479,7 @@ class TripoTextToModelNode(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             )
         )
 
@@ -501,6 +517,7 @@ class TripoTextToModelNodeV2(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await text_to_model(
@@ -519,6 +536,7 @@ class TripoTextToModelNodeV2(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             ),
             legacy=False,
         )
@@ -530,6 +548,7 @@ def image_to_model_inputs(legacy: bool) -> list:
         IO.Combo.Input(
             "model_version",
             options=TripoModelVersion,
+            default=TripoModelVersion.v3_1_20260211,
             tooltip="The model version to use for generation",
             optional=True,
         ),
@@ -541,6 +560,7 @@ def image_to_model_inputs(legacy: bool) -> list:
         texture_quality_input(),
         texture_alignment_input(),
         *geometry_inputs(auto_size=True),
+        upscale_input(),
     ]
 
 
@@ -561,6 +581,7 @@ async def image_to_model(
     quad: bool | None,
     smart_low_poly: bool | None,
     auto_size: bool,
+    upscale: bool,
 ) -> tuple[str, Types.File3D]:
     if image is None:
         raise RuntimeError("Image is required")
@@ -585,6 +606,7 @@ async def image_to_model(
             auto_size=auto_size,
             quad=quad,
             smart_low_poly=smart_low_poly,
+            upscale=upscale or None,
         ),
     )
     return await poll_until_finished(cls, response, average_duration=80)
@@ -628,6 +650,7 @@ class TripoImageToModelNode(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await image_to_model(
@@ -646,6 +669,7 @@ class TripoImageToModelNode(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             )
         )
 
@@ -683,6 +707,7 @@ class TripoImageToModelNodeV2(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await image_to_model(
@@ -701,6 +726,7 @@ class TripoImageToModelNodeV2(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             ),
             legacy=False,
         )
@@ -725,6 +751,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
                 IO.Combo.Input(
                     "model_version",
                     options=TripoModelVersion,
+                    default=TripoModelVersion.v3_1_20260211,
                     optional=True,
                     tooltip="The model version to use for generation",
                 ),
@@ -735,6 +762,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
                 texture_quality_input(),
                 texture_alignment_input(),
                 *geometry_inputs(auto_size=False),
+                upscale_input(),
             ],
             outputs=model_outputs(legacy=True),
             hidden=hidden_inputs(),
@@ -763,6 +791,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = False,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         if image is None:
             raise RuntimeError("front image for multiview is required")
@@ -792,6 +821,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
                 auto_size=auto_size,
                 quad=quad,
                 smart_low_poly=smart_low_poly,
+                upscale=upscale or None,
             ),
         )
         return glb_or_fbx_output(*await poll_until_finished(cls, response, average_duration=80))
