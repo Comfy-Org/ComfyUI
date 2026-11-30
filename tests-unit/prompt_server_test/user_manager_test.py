@@ -1,3 +1,5 @@
+import errno
+import json
 import pytest
 import os
 from aiohttp import web
@@ -25,6 +27,38 @@ def app(user_manager):
     user_manager.add_routes(routes)
     app.add_routes(routes)
     return app
+
+
+@pytest.mark.parametrize(
+    ("url", "body"),
+    [("/settings", '{"theme": "light"}'), ("/settings/theme", '"light"')],
+)
+async def test_failed_settings_save_preserves_previous_file(aiohttp_client, app, tmp_path, monkeypatch, url, body):
+    settings_file = tmp_path / "comfy.settings.json"
+    previous_settings = '{"theme": "dark", "zoom": 2}'
+    settings_file.write_text(previous_settings)
+    client = await aiohttp_client(app)
+
+    original_iterencode = json.JSONEncoder.iterencode
+
+    def interrupted_encode(encoder, value, _one_shot=False):
+        if value == {"theme": "light", "zoom": 2}:
+            yield "{"
+            raise OSError(errno.ENOSPC, "No space left on device")
+        yield from original_iterencode(encoder, value, _one_shot)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(json.JSONEncoder, "iterencode", interrupted_encode)
+        response = await client.post(url, data=body, headers={"Content-Type": "application/json"})
+
+    assert response.status == 500
+    assert settings_file.read_text() == previous_settings
+    assert list(tmp_path.iterdir()) == [settings_file]
+
+    response = await client.post(url, data=body, headers={"Content-Type": "application/json"})
+    assert response.status == 200
+    assert json.loads(settings_file.read_text()) == {"theme": "light", "zoom": 2}
+    assert list(tmp_path.iterdir()) == [settings_file]
 
 
 async def test_listuserdata_empty_directory(aiohttp_client, app, tmp_path):

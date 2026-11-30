@@ -2,6 +2,7 @@ import os
 import json
 from aiohttp import web
 import logging
+import tempfile
 
 
 class AppSettings():
@@ -30,8 +31,16 @@ class AppSettings():
     def save_settings(self, request, settings):
         file = self.user_manager.get_request_user_filepath(
             request, "comfy.settings.json")
-        with open(file, "w") as f:
-            f.write(json.dumps(settings, indent=4))
+        fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(file))
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(settings, f, indent=4)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(temp_path, file)
+        except BaseException:
+            os.unlink(temp_path)
+            raise
 
     def add_routes(self, routes):
         @routes.get("/settings")
