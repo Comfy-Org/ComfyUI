@@ -2,6 +2,7 @@ import os
 import json
 from aiohttp import web
 import logging
+import stat
 import tempfile
 
 
@@ -34,13 +35,17 @@ class AppSettings():
         # Follow existing settings symlinks before replacing the file.
         try:
             file = os.path.realpath(file, strict=True)
+            mode = stat.S_IMODE(os.stat(file).st_mode)
         except FileNotFoundError:
             file = os.path.realpath(file)
+            mode = None
         fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(file))
         try:
             with os.fdopen(fd, "w") as f:
                 json.dump(settings, f, indent=4)
                 f.flush()
+                if mode is not None:
+                    os.chmod(temp_path, mode)
                 os.fsync(f.fileno())
             os.replace(temp_path, file)
         except BaseException:

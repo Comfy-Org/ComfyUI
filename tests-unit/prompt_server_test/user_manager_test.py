@@ -2,6 +2,7 @@ import errno
 import json
 import pytest
 import os
+import stat
 from aiohttp import web
 from app.user_manager import UserManager
 from unittest.mock import patch
@@ -80,6 +81,20 @@ async def test_save_settings_preserves_symlink(aiohttp_client, app, tmp_path):
     assert response.status == 200
     assert settings_file.is_symlink()
     assert json.loads(target.read_text()) == {"theme": "light", "zoom": 2}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+async def test_save_settings_preserves_file_mode(aiohttp_client, app, tmp_path):
+    settings_file = tmp_path / "comfy.settings.json"
+    settings_file.write_text('{"theme": "dark"}')
+    settings_file.chmod(0o640)
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 200
+    assert json.loads(settings_file.read_text()) == {"theme": "light"}
+    assert stat.S_IMODE(settings_file.stat().st_mode) == 0o640
 
 
 async def test_listuserdata_empty_directory(aiohttp_client, app, tmp_path):
