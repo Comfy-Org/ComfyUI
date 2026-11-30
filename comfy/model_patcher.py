@@ -344,6 +344,7 @@ class LazyCastingParamPiece(torch.nn.Parameter):
 class ModelPatcher:
     def __init__(self, model, load_device, offload_device, size=0, weight_inplace_update=False, fast_disk=False):
         self.size = size
+        self.extra_memory_reservations: dict[str, int] = {}
         self.model = model
         self.fast_disk = fast_disk
         if not hasattr(self.model, 'device'):
@@ -409,12 +410,33 @@ class ModelPatcher:
 
     def model_size(self):
         if self.size > 0:
-            return self.size
+            return self.size + self.extra_memory_reserved()
         self.size = comfy.model_management.module_size(self.model)
-        return self.size
+        return self.size + self.extra_memory_reserved()
 
     def loaded_size(self):
-        return self.model.model_loaded_weight_memory
+        return self.model.model_loaded_weight_memory + self.extra_memory_reserved()
+
+    def extra_memory_reserved(self) -> int:
+        """Total bytes reserved via add_extra_memory_reservation (e.g. a patch's own
+        off-module prepared artifacts that aren't part of self.model's state_dict)."""
+        return sum(self.extra_memory_reservations.values())
+
+    def add_extra_memory_reservation(self, key: str, nbytes: int):
+        """Let a patch (model_patch / weight_wrapper_patch / custom node) declare extra
+        resident memory it holds outside self.model's own parameters/buffers -- e.g. a
+        prepared quantization artifact a third-party kernel keeps in a side cache. Without
+        this, model_size()/loaded_size() silently undercount real usage and load_models_gpu
+        can over-commit VRAM by exactly that amount. Call again with the same key to update
+        the reservation (e.g. after a recompute); call remove_extra_memory_reservation when
+        the artifact is freed.
+        """
+        if nbytes < 0:
+            raise ValueError(f"extra memory reservation must be >= 0, got {nbytes}")
+        self.extra_memory_reservations[key] = nbytes
+
+    def remove_extra_memory_reservation(self, key: str):
+        self.extra_memory_reservations.pop(key, None)
 
     def lowvram_patch_counter(self):
         return self.model.lowvram_patch_counter
@@ -454,6 +476,7 @@ class ModelPatcher:
         n.patches_uuid = self.patches_uuid
 
         n.object_patches = self.object_patches.copy()
+        n.extra_memory_reservations = self.extra_memory_reservations.copy()
         n.weight_wrapper_patches = self.weight_wrapper_patches.copy()
         n.model_options = comfy.utils.deepcopy_list_dict(self.model_options)
         n.parent = self
@@ -1904,7 +1927,7 @@ class ModelPatcherDynamic(ModelPatcher):
 
     def loaded_size(self):
         vbar = self._vbar_get()
-        return (vbar.loaded_size() if vbar is not None else 0) + self.model.model_loaded_weight_memory
+        return (vbar.loaded_size() if vbar is not None else 0) + self.model.model_loaded_weight_memory + self.extra_memory_reserved()
 
     #Pinning is deferred to ops time. Assert against this API to avoid pin leaks.
 
