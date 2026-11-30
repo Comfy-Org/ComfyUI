@@ -21,26 +21,28 @@ class OpenModelState(io.ComfyNode):
     def define_schema(cls) -> io.Schema:
         return io.Schema(
             node_id="OpenModelState",
-            display_name="Open Model State",
+            display_name="Load or Create Model State",
             category="model_state",
             search_aliases=["KV cache", "conversation", "resume"],
             description="Opens a model state file in the output folder, such as a text generation conversation, so a sampler can continue from it. The file is only written by Save Model State.",
             inputs=[
                 io.String.Input("filename", default="model_states/ComfyUI.safetensors"),
-                io.Combo.Input("create", options=["if_missing", "never", "always"], default="if_missing", tooltip="What to do when the file is missing: start from an empty state, or fail. always ignores the file and starts empty on every run."),
+                io.Combo.Input("mode", options=["load state", "create state"], default="load state", tooltip="load state continues an existing state or starts empty if missing. create state always starts empty; saving replaces the existing file."),
             ],
-            outputs=[io.ModelState.Output(display_name="state")],
+            outputs=[io.ModelState.Output(display_name="model_state")],
         )
 
     @classmethod
-    def fingerprint_inputs(cls, filename, create):
+    def fingerprint_inputs(cls, filename, mode):
+        create = {"load state": "if_missing", "create state": "always"}[mode]
         if create == "always":
             return float("NaN")
         path = state_path(filename)
         return comfy.model_state.ModelState.fingerprint(path)
 
     @classmethod
-    def execute(cls, filename, create) -> io.NodeOutput:
+    def execute(cls, filename, mode) -> io.NodeOutput:
+        create = {"load state": "if_missing", "create state": "always"}[mode]
         return io.NodeOutput(comfy.model_state.ModelState.open(state_path(filename), create))
 
 
@@ -54,17 +56,17 @@ class SaveModelState(io.ComfyNode):
             description="Writes a model state's values to a file in the folder output/model_states.",
             is_output_node=True,
             inputs=[
-                io.ModelState.Input("state"),
+                io.ModelState.Input("model_state"),
                 io.String.Input("filename", default="model_states/ComfyUI.safetensors"),
                 io.Boolean.Input("writethrough", default=True, optional=True, tooltip="Write the file now. When disabled, keep the saved state resident and write it when its model is evicted from RAM."),
             ],
-            outputs=[io.ModelState.Output(display_name="state", tooltip="The saved state, for chaining or ending a loop.")],
+            outputs=[io.ModelState.Output(display_name="model_state", tooltip="The saved state, for chaining or ending a loop.")],
         )
 
     @classmethod
-    def execute(cls, state, filename, writethrough=True) -> io.NodeOutput:
-        state.save(state_path(filename), writethrough=writethrough)
-        return io.NodeOutput(state)
+    def execute(cls, model_state, filename, writethrough=True) -> io.NodeOutput:
+        model_state.save(state_path(filename), writethrough=writethrough)
+        return io.NodeOutput(model_state)
 
 
 class ModelStateExtension(ComfyExtension):
