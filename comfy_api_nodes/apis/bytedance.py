@@ -432,6 +432,69 @@ class SeedAudioResponse(BaseModel):
     message: str | None = Field(default=None)
 
 
+class SeedAudio15MediaUrl(BaseModel):
+    url: str = Field(...)
+
+
+class SeedAudio15Content(BaseModel):
+    type: str = Field(...)
+    text: str | None = Field(default=None)
+    audio_url: SeedAudio15MediaUrl | None = Field(default=None)
+    image_url: SeedAudio15MediaUrl | None = Field(default=None)
+    video_url: SeedAudio15MediaUrl | None = Field(default=None)
+    role: str | None = Field(default=None)
+
+
+class SeedAudio15AudioConfig(BaseModel):
+    speech_rate: int | None = Field(default=None)
+    pitch_rate: int = Field(...)
+
+
+class SeedAudio15Glossary(BaseModel):
+    source: str = Field(...)
+    target: str = Field(...)
+
+
+class SeedAudio15CustomSubtitle(BaseModel):
+    format: str = Field(...)
+    url: str = Field(...)
+
+
+class SeedAudio15DubbingConfig(BaseModel):
+    target_language: str = Field(...)
+    glossaries: list[SeedAudio15Glossary] | None = Field(default=None)
+    custom_subtitle: SeedAudio15CustomSubtitle | None = Field(default=None)
+    dialogue_enhancement: str = Field(...)
+
+
+class SeedAudio15Request(BaseModel):
+    content: list[SeedAudio15Content] = Field(...)
+    include: list[str] | None = Field(default=None)
+    audio_config: SeedAudio15AudioConfig | None = Field(default=None)
+    dubbing_config: SeedAudio15DubbingConfig | None = Field(default=None)
+
+
+class SeedAudio15Audio(BaseModel):
+    url: str = Field(...)
+    type: str | None = Field(default=None)
+
+
+class SeedAudio15Subtitle(BaseModel):
+    format: str | None = Field(default=None)
+    url: str = Field(...)
+
+
+class SeedAudio15Output(BaseModel):
+    audios: list[SeedAudio15Audio] = Field(default_factory=list)
+    video_url: str | None = Field(default=None)
+    subtitles: list[SeedAudio15Subtitle] = Field(default_factory=list)
+    subtitles_source: list[SeedAudio15Subtitle] = Field(default_factory=list)
+
+
+class SeedAudio15Response(BaseModel):
+    content: SeedAudio15Output = Field(...)
+
+
 class MediaKitVideoEnhanceRequest(BaseModel):
     video_url: str = Field(...)
     tool_version: str = Field(...)

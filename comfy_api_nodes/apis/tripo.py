@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, RootModel
 
 
 class TripoModelVersion(str, Enum):
+    v3_5_20261108 = "v3.5-20261108"
     v3_1_20260211 = "v3.1-20260211"
     v3_0_20250812 = "v3.0-20250812"
 
@@ -273,6 +274,7 @@ class TripoTextToModelRequest(BaseModel):
     auto_size: bool | None = Field(False, description="Whether to auto-size the model")
     quad: bool | None = Field(False, description="Whether to apply quad to the generated model")
     smart_low_poly: bool | None = Field(None, description="Low-poly output with clean, hand-crafted style topology")
+    upscale: bool | None = None
 
 
 class TripoImageToModelRequest(BaseModel):
@@ -292,6 +294,7 @@ class TripoImageToModelRequest(BaseModel):
     orientation: TripoOrientation | None = TripoOrientation.DEFAULT
     quad: bool | None = Field(False, description="Whether to apply quad to the generated model")
     smart_low_poly: bool | None = Field(None, description="Low-poly output with clean, hand-crafted style topology")
+    upscale: bool | None = None
 
 
 class TripoMultiviewToModelRequest(BaseModel):
@@ -309,6 +312,7 @@ class TripoMultiviewToModelRequest(BaseModel):
     orientation: TripoOrientation | None = Field(TripoOrientation.DEFAULT, description="The orientation for the model")
     quad: bool | None = Field(False, description="Whether to apply quad to the generated model")
     smart_low_poly: bool | None = Field(None, description="Low-poly output with clean, hand-crafted style topology")
+    upscale: bool | None = None
 
 
 class TripoTexturePrompt(BaseModel):
