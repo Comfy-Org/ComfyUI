@@ -1497,18 +1497,20 @@ class VideoFromComponents(VideoInput):
                 if audio_sample_rate != source_audio_sample_rate:
                     audio_resampler = av.audio.resampler.AudioResampler(format="fltp", layout=layout, rate=audio_sample_rate)
 
-            # Encode video. Frames are converted 8 at a time: per-frame torch ops compete with the
-            # encoder's threads and were measured at up to 4x slower.
+            # Encode video. Small frames are converted up to 8 at a time: per-frame torch ops compete with
+            # the encoder's threads and were measured at up to 4x slower. Batches are capped at ~2 MP so
+            # HD and larger frames keep the per-frame peak memory, where batching gives no speedup.
             dst_colorspace = None
             if color_space == "sRGB":
                 dst_colorspace = BT709_NCL
             elif color_space in HDR_COLOR_TRANSFERS:
                 dst_colorspace = BT2020_NCL
             images = self.__components.images
-            for start in range(0, images.shape[0], 8):
-                chunk = images[start:start + 8]
+            batch = max(1, min(8, (1 << 21) // (images.shape[1] * images.shape[2])))
+            for start in range(0, images.shape[0], batch):
+                chunk = images[start:start + batch]
                 if save_alpha and self.__components.alpha is not None:
-                    chunk = torch.cat((chunk[..., :3], self.__components.alpha[start:start + 8].reshape(*chunk.shape[:3], 1).to(chunk)), dim=-1)
+                    chunk = torch.cat((chunk[..., :3], self.__components.alpha[start:start + batch].reshape(*chunk.shape[:3], 1).to(chunk)), dim=-1)
                 elif not save_alpha:
                     chunk = chunk[..., :3]
                 if high_bit_depth:
