@@ -35,7 +35,9 @@ python -u main.py --intel-iris-xe --cpu-vae --fp32-unet --fp32-vae \
     --lowvram --disable-dynamic-vram
 ```
 
-The switch enables the same workarounds as `LTX25_IRIS_CPU_UNPACK=1`. They cover the sampler's empty-latent check, LTX positional tables and keyframe masks, GGUF Q4_K/Q6_K unpacking and GGUF FP16-to-FP32 weight casts. For the 9-frame LTX-2.5 workflow use the CPU device in CLIPLoader. With these flags VideoVAE decodes on the CPU and the latent upscaler runs on XPU in FP32.
+The switch enables the same workarounds as `LTX25_IRIS_CPU_UNPACK=1`. They cover the sampler's empty-latent check, LTX positional tables, guide-mask counts and keyframe masks, GGUF Q4_K/Q6_K unpacking and GGUF FP16-to-FP32 weight casts. For the 9-frame LTX-2.5 workflow use the CPU device in CLIPLoader. With these flags VideoVAE decodes on the CPU and the latent upscaler runs on XPU in FP32.
+
+With `--intel-iris-xe` enabled, the final LTX VideoVAE `PixelNorm` operation is also run on CPU when its input is on XPU, then copied back to XPU for the remaining decode stages. This is a narrow workaround for observed i915 fence timeouts in this operation on the Iris Xe setup; it does not move the whole VAE to CPU or affect CUDA/other devices. Use `--cpu-vae` to run the complete VideoVAE on CPU. The detailed per-stage diagnostic instrumentation from the investigation is kept separately in `ltx-vae-final-stage-debug.patch` and is not part of the normal runtime change.
 
 For the 9-frame 640×384 text-to-video benchmark on the i5-1340P, omit `--cpu-vae` to run the FP32 VideoVAE on XPU as well. Use the same VAE device for both sides of a sampler comparison.
 

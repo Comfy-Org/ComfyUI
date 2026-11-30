@@ -1160,6 +1160,14 @@ class LTXVModel(LTXBaseModel):
             # their pre_filter_counts partition the kf_grid_mask.
             guide_entries = kwargs.get("guide_attention_entries", None)
             if guide_entries:
+                # PyTorch 2.15.0+xpu on Iris Xe can raise Level Zero error 45 in this mask reduction and .item().
+                # Count on CPU, but keep kf_grid_mask on XPU for subsequent indexing.
+                if (kf_grid_mask.device.type == "xpu"
+                        and os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1"):
+                    kf_grid_mask_for_counts = kf_grid_mask.detach().to(device="cpu")
+                else:
+                    kf_grid_mask_for_counts = kf_grid_mask
+
                 total_pfc = sum(e["pre_filter_count"] for e in guide_entries)
                 if total_pfc != len(kf_grid_mask):
                     raise ValueError(
@@ -1170,7 +1178,7 @@ class LTXVModel(LTXBaseModel):
                 offset = 0
                 for entry in guide_entries:
                     pfc = entry["pre_filter_count"]
-                    entry_mask = kf_grid_mask[offset:offset + pfc]
+                    entry_mask = kf_grid_mask_for_counts[offset:offset + pfc]
                     surviving = int(entry_mask.sum().item())
                     resolved_entries.append({
                         **entry,
