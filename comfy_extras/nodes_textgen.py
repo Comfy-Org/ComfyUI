@@ -82,7 +82,7 @@ class TextGenerateV2(io.ComfyNode):
                 io.DynamicCombo.Input("sampling_mode", options=sampling_options, display_name="Sampling Mode"),
                 io.Boolean.Input("thinking", optional=True, default=False, tooltip="Operate in thinking mode if the model supports it."),
                 io.Boolean.Input("use_default_template", optional=True, default=True, tooltip="Use the built in system prompt/template if the model has one.", advanced=True),
-                io.Combo.Input("mtp", options=["auto", "off", "dflash m8", "dflash m16", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], default="auto", optional=True, tooltip="Speculative decoding. auto uses M8 DFlash when bundled with the checkpoint, otherwise adaptive native MTP when available. dflash m8 and dflash m16 fix the DFlash verification width. Other modes use the checkpoint's MTP head; off uses ordinary generation. Sampled output differs from ordinary generation for the same seed."),
+                io.Combo.Input("mtp", options=["auto", "off", "dflash m8", "dflash m16", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], default="auto", optional=True, tooltip="Speculative decoding. auto uses adaptive M8/M16 DFlash when bundled with the checkpoint, otherwise adaptive native MTP when available. dflash m8 and dflash m16 fix the DFlash verification width. Other modes use the checkpoint's MTP head; off uses ordinary generation. Sampled output differs from ordinary generation for the same seed."),
                 io.String.Input("system_prompt", force_input=True, optional=True, tooltip="Replaces the system prompt in the model's chat template. Ignored when the default template is not used."),
             ],
             outputs=[
