@@ -278,7 +278,13 @@ class UnpackBoundingBox(IO.ComfyNode):
 
     @classmethod
     def execute(cls, bounding_box) -> IO.NodeOutput:
-        return IO.NodeOutput(bounding_box["x"], bounding_box["y"], bounding_box["width"], bounding_box["height"])
+        # Detectors and Create Bounding Boxes emit list[list[dict]]; a single detection is still one box.
+        box = bounding_box
+        while isinstance(box, list) and len(box) == 1:
+            box = box[0]
+        if not isinstance(box, dict):
+            raise ValueError("Unpack Bounding Box needs exactly one bounding box, but the input holds none or several.")
+        return IO.NodeOutput(*(round(box[key]) for key in ("x", "y", "width", "height")))
 
 
 class RepeatImageBatch(IO.ComfyNode):
