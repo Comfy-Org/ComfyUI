@@ -22,6 +22,16 @@ from .token_stream import report_generated_tokens
 SPEC_ROWS = 8
 
 
+def get_graph_owner(module, graph_owners):
+    if graph_owners is None:
+        return module
+    if module not in graph_owners:
+        graph_owners[module] = nn.Module()
+    owner = graph_owners[module]
+    owner._v_block = getattr(module, "_v_block", None)
+    return owner
+
+
 @dataclass
 class FixedKV:
     key: torch.Tensor
@@ -1006,7 +1016,7 @@ class Llama2_(nn.Module):
                                     device=device)
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None, final_layer_norm_intermediate=True,
-                dtype=None, position_ids=None, embeds_info=[], past_key_values=None, input_ids=None,deepstack_embeds=None, visual_pos_masks=None, decode_buffers=None, freqs_cis=None):
+                dtype=None, position_ids=None, embeds_info=[], past_key_values=None, input_ids=None,deepstack_embeds=None, visual_pos_masks=None, decode_buffers=None, freqs_cis=None, graph_owners=None):
         if embeds is not None:
             x = embeds
         else:
@@ -1101,7 +1111,7 @@ class Llama2_(nn.Module):
                     next_key_values[i] = current_kv
 
             comfy.model_prefetch.prefetch_queue_pop(
-                prefetch_queue, x.device, layer, x.dtype, core=core, enable_graph=enable_graph,
+                prefetch_queue, x.device, get_graph_owner(layer, graph_owners), x.dtype, core=core, enable_graph=enable_graph,
                 malloc_scope="block"
             )
             if fixed_kv:

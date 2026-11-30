@@ -5,8 +5,10 @@ from dataclasses import dataclass, field
 from tokenizers import Tokenizer
 from tqdm import tqdm
 import contextlib
+import json
 import os
 import time
+from types import SimpleNamespace
 
 import comfy.model_management
 import comfy.model_prefetch
@@ -20,6 +22,7 @@ import comfy.text_encoders.qwen_vl
 
 from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
 from .token_stream import report_generated_tokens
+from .dflash import DFlash
 
 
 @dataclass
@@ -862,14 +865,21 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
 
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
+        config_dict = config_dict.copy()
+        dflash_config = config_dict.pop("dflash", None)
         config = _make_config(self.model_type, config_dict)
         self.num_layers = config.num_hidden_layers
         self.model = Qwen35Transformer(config, device=device, dtype=dtype, ops=operations)
         self.mtp = None
         if config.mtp:
             self.mtp = MTPHead(config, device=device, dtype=dtype, ops=operations)
+        self.dflash = None
+        if dflash_config is not None:
+            if dflash_config["hidden_size"] != config.hidden_size or dflash_config["num_target_layers"] != config.num_hidden_layers or dflash_config["vocab_size"] != config.vocab_size:
+                raise ValueError("DFlash configuration does not match the target's hidden size, layers, and vocabulary")
+            self.dflash = DFlash(SimpleNamespace(**dflash_config), device, dtype, operations)
         # Prefer small-M execution for autoregressive linears, including the draft/head.
-        decode_units = [self.model.layers] + ([self.mtp] if config.mtp else []) + ([self.model.lm_head] if config.lm_head else [])
+        decode_units = [self.model.layers] + [m for m in (self.mtp, self.dflash) if m is not None] + ([self.model.lm_head] if config.lm_head else [])
         for unit in decode_units:
             for m in unit.modules():
                 if isinstance(m, comfy.ops.MixedPrecisionOp):
@@ -887,7 +897,10 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # a separate embedding goes last: evicted, its rows are gathered from the host copy instead.
         # a tied table is the head, so it stays first.
         head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
-        hot = head if self.mtp is None else (head, self.mtp)
+        hot = [head] if self.mtp is None else [head, self.mtp]
+        if self.dflash is not None:
+            hot.extend((self.dflash.norm, self.dflash.candidate_selector))
+            units = [[self.dflash.fc, self.dflash.hidden_norm], *self.dflash.layers, *units]
         if hasattr(self.model, "lm_head"):
             return [hot, *units], [*last_units, self.model.embed_tokens]
         return [hot, *units], last_units
@@ -1333,8 +1346,10 @@ def tokenizer(model_type="qwen35_2b"):
     return Qwen35ImageTokenizer_
 
 
-def te(dtype_llama=None, llama_quantization_metadata=None, model_type="qwen35_2b", mtp=False, vocab_size=Qwen35Config.vocab_size, tokenizer_json=None):
+def te(dtype_llama=None, llama_quantization_metadata=None, model_type="qwen35_2b", mtp=False, vocab_size=Qwen35Config.vocab_size, tokenizer_json=None, dflash_config=None):
     config = {"vocab_size": vocab_size}
+    if dflash_config is not None:
+        config["dflash"] = json.loads(dflash_config.numpy().tobytes())
     if tokenizer_json is not None:
         vocab = Tokenizer.from_str(tokenizer_json).get_vocab()
         config["stop_tokens"] = [vocab["<|endoftext|>"], vocab["<|im_end|>"]]
