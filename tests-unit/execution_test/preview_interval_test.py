@@ -1,7 +1,8 @@
+import pytest
 import torch
 from unittest.mock import MagicMock, patch
 
-from comfy.cli_args import args
+from comfy.cli_args import args, parser
 
 args.cpu = True
 
@@ -39,3 +40,13 @@ def test_interval_skips_steps_and_keeps_last():
 def test_last_step_always_previewed():
     # steps 0, 4, 8 plus the last step 9
     assert _run_steps(4, 10) == [0, 4, 8, 9]
+
+
+@pytest.mark.parametrize("value", ["0", "-2"])
+def test_non_positive_interval_is_rejected(value):
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--preview-interval", value])
+
+
+def test_positive_interval_is_accepted():
+    assert parser.parse_args(["--preview-interval", "5"]).preview_interval == 5
