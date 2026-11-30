@@ -1,4 +1,5 @@
 import os
+import logging
 from typing import Tuple
 import torch
 import torch.nn as nn
@@ -11,6 +12,7 @@ from comfy.ldm.lightricks.model import (
     PixArtAlphaTextProjection,
     NormSingleLinearTextProjection,
     LTXVModel,
+    ChunkedRopeMatrix,
     apply_cross_attention_adaln,
     compute_prompt_timestep,
 )
@@ -20,6 +22,8 @@ import comfy.ldm.common_dit
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.quant_ops
+
+logger = logging.getLogger(__name__)
 
 class CompressedTimestep:
     """Store video timestep embeddings in compressed form using per-frame indexing."""
@@ -887,7 +891,28 @@ class LTXAVModel(LTXVModel):
             coords = [coord.cpu() for coord in pixel_coords]
             rate = frame_rate.cpu() if torch.is_tensor(frame_rate) else frame_rate
             tables = self._prepare_positional_embeddings(coords, rate, x_dtype)
-            return [tuple((matrix.to(device), split) for matrix, split in pair) for pair in tables]
+            max_chunk_bytes = 1 << 30
+            result = []
+            for pair in tables:
+                moved = []
+                for matrix, split in pair:
+                    matrix_bytes = matrix.numel() * matrix.element_size()
+                    if matrix_bytes <= max_chunk_bytes:
+                        moved.append((matrix.to(device), split))
+                        continue
+
+                    bytes_per_token = matrix[:, :1].numel() * matrix.element_size()
+                    chunk_tokens = max(1, max_chunk_bytes // bytes_per_token)
+                    chunks = []
+                    for start in range(0, matrix.shape[1], chunk_tokens):
+                        chunks.append(matrix[:, start:start + chunk_tokens].to(device))
+                    logger.info(
+                        "LTX RoPE: split XPU transfer shape=%s size=%.1f GiB chunks=%d",
+                        tuple(matrix.shape), matrix_bytes / (1 << 30), len(chunks),
+                    )
+                    moved.append((ChunkedRopeMatrix(chunks, matrix.shape), split))
+                result.append(tuple(moved))
+            return result
         v_pixel_coords = pixel_coords[0]
         v_pe = super()._prepare_positional_embeddings(v_pixel_coords, frame_rate, x_dtype)
 

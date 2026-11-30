@@ -22,6 +22,16 @@ from .symmetric_patchifier import SymmetricPatchifier, latent_to_pixel_coords
 
 logger = logging.getLogger(__name__)
 
+class ChunkedRopeMatrix:
+    """A RoPE matrix stored as token chunks to stay below XPU allocation limits."""
+
+    __slots__ = ("chunks", "shape")
+
+    def __init__(self, chunks, shape):
+        self.chunks = tuple(chunks)
+        self.shape = torch.Size(shape)
+
+
 def _log_base(x, base):
     return np.log(x) / np.log(base)
 
@@ -348,8 +358,7 @@ class FeedForward(nn.Module):
                 return out
         return comfy.ops.linear_input_act(self.net[2], self.net[0].proj(x), "gelu_tanh")
 
-def apply_rotary_emb(input_tensor, freqs_cis):
-    rotation_matrix, split_pe = freqs_cis
+def _apply_rotary_emb_dense(input_tensor, rotation_matrix, split_pe):
     original_shape = input_tensor.shape
     input_tensor = input_tensor.reshape(
         input_tensor.shape[0], input_tensor.shape[1], rotation_matrix.shape[2], -1
@@ -371,11 +380,32 @@ def apply_rotary_emb(input_tensor, freqs_cis):
         output = comfy.quant_ops.ck.apply_rope1(input_tensor, rotation_matrix)
     return output.reshape(original_shape)
 
+
+def apply_rotary_emb(input_tensor, freqs_cis):
+    rotation_matrix, split_pe = freqs_cis
+    if isinstance(rotation_matrix, ChunkedRopeMatrix):
+        if input_tensor.shape[1] != rotation_matrix.shape[1]:
+            raise ValueError(
+                f"Chunked RoPE token count {rotation_matrix.shape[1]} does not match "
+                f"input token count {input_tensor.shape[1]}"
+            )
+        outputs = []
+        start = 0
+        for matrix_chunk in rotation_matrix.chunks:
+            end = start + matrix_chunk.shape[1]
+            outputs.append(_apply_rotary_emb_dense(input_tensor[:, start:end], matrix_chunk, split_pe))
+            start = end
+        return torch.cat(outputs, dim=1)
+    return _apply_rotary_emb_dense(input_tensor, rotation_matrix, split_pe)
+
+
 def apply_rotary_emb_qk(q, k, freqs_cis):
     if comfy.model_management.in_training:
         return apply_rotary_emb(q, freqs_cis), apply_rotary_emb(k, freqs_cis)
 
     rotation_matrix, split_pe = freqs_cis
+    if isinstance(rotation_matrix, ChunkedRopeMatrix):
+        return apply_rotary_emb(q, freqs_cis), apply_rotary_emb(k, freqs_cis)
     q_shape = q.shape
     k_shape = k.shape
     q = q.reshape(q.shape[0], q.shape[1], rotation_matrix.shape[2], -1)
