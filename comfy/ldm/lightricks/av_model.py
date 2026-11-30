@@ -795,14 +795,25 @@ class LTXAVModel(LTXVModel):
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
             )
+            # Without spatial masks, all video patches in a frame share the
+            # same timestep. Reuse the per-frame inputs already computed
+            # above instead of projecting one identical row per video token.
+            av_ca_video_timestep_flat = (
+                per_frame.flatten() * self.timestep_scale_multiplier
+                if per_frame_path else timestep_flat
+            )
             av_ca_video_scale_shift_timestep, _ = self.av_ca_video_scale_shift_adaln_single(
-                timestep_flat,
+                av_ca_video_timestep_flat,
                 {"resolution": None, "aspect_ratio": None},
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
             )
+            av_ca_a2v_timestep = (
+                a_timestep_scaled.max().expand_as(per_frame).flatten() * av_ca_factor
+                if per_frame_path else a_timestep_scaled.max().expand_as(timestep_flat) * av_ca_factor
+            )
             av_ca_a2v_gate_noise_timestep, _ = self.av_ca_a2v_gate_adaln_single(
-                a_timestep_scaled.max().expand_as(timestep_flat) * av_ca_factor,
+                av_ca_a2v_timestep,
                 {"resolution": None, "aspect_ratio": None},
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
@@ -818,8 +829,8 @@ class LTXAVModel(LTXVModel):
             # v_patches_per_frame is None for spatial masks, set for temporal masks or no mask
             cross_av_timestep_ss = [
                 av_ca_audio_scale_shift_timestep.view(batch_size, -1, av_ca_audio_scale_shift_timestep.shape[-1]),
-                CompressedTimestep(av_ca_video_scale_shift_timestep.view(batch_size, -1, av_ca_video_scale_shift_timestep.shape[-1]), v_patches_per_frame),  # video - compressed if possible
-                CompressedTimestep(av_ca_a2v_gate_noise_timestep.view(batch_size, -1, av_ca_a2v_gate_noise_timestep.shape[-1]), v_patches_per_frame),  # video - compressed if possible
+                CompressedTimestep(av_ca_video_scale_shift_timestep.view(batch_size, -1, av_ca_video_scale_shift_timestep.shape[-1]), v_patches_per_frame, per_frame=per_frame_path),  # video - projected per frame when unmasked
+                CompressedTimestep(av_ca_a2v_gate_noise_timestep.view(batch_size, -1, av_ca_a2v_gate_noise_timestep.shape[-1]), v_patches_per_frame, per_frame=per_frame_path),  # video - projected per frame when unmasked
                 av_ca_v2a_gate_noise_timestep.view(batch_size, -1, av_ca_v2a_gate_noise_timestep.shape[-1]),
             ]
 
