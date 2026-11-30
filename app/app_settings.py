@@ -30,27 +30,39 @@ class AppSettings():
             return {}
 
     def save_settings(self, request, settings):
+        """Replace the settings file after a successful write.
+
+        Atomic replacement also requires write access to the target directory.
+        """
         file = self.user_manager.get_request_user_filepath(
             request, "comfy.settings.json")
         # Follow existing settings symlinks before replacing the file.
         try:
             file = os.path.realpath(file, strict=True)
-            mode = stat.S_IMODE(os.stat(file).st_mode)
+            fd = os.open(file, os.O_WRONLY)
         except FileNotFoundError:
             file = os.path.realpath(file)
-            mode = None
-        fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(file))
-        try:
-            with os.fdopen(fd, "w") as f:
+            previous = None
+        else:
+            try:
+                previous = os.fstat(fd)
+            finally:
+                os.close(fd)
+
+        # A private staging directory lets open() honor the usual creation mode.
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(file)) as staging_dir:
+            temp_path = os.path.join(staging_dir, "comfy.settings.json")
+            with open(temp_path, "w") as f:
                 json.dump(settings, f, indent=4)
                 f.flush()
-                if mode is not None:
-                    os.chmod(temp_path, mode)
+                if previous is not None:
+                    if os.name == "posix":
+                        staged = os.fstat(f.fileno())
+                        if (staged.st_uid, staged.st_gid) != (previous.st_uid, previous.st_gid):
+                            os.fchown(f.fileno(), previous.st_uid, previous.st_gid)
+                    os.chmod(temp_path, stat.S_IMODE(previous.st_mode))
                 os.fsync(f.fileno())
             os.replace(temp_path, file)
-        except BaseException:
-            os.unlink(temp_path)
-            raise
 
     def add_routes(self, routes):
         @routes.get("/settings")

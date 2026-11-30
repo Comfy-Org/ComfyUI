@@ -97,6 +97,37 @@ async def test_save_settings_preserves_file_mode(aiohttp_client, app, tmp_path):
     assert stat.S_IMODE(settings_file.stat().st_mode) == 0o640
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+async def test_first_settings_save_uses_default_file_mode(aiohttp_client, app, tmp_path):
+    control = tmp_path / "control.txt"
+    control.touch()
+    settings_file = tmp_path / "comfy.settings.json"
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 200
+    assert stat.S_IMODE(settings_file.stat().st_mode) == stat.S_IMODE(control.stat().st_mode)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+async def test_save_settings_respects_read_only_file(aiohttp_client, app, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can write read-only files")
+
+    settings_file = tmp_path / "comfy.settings.json"
+    previous_settings = '{"theme": "dark"}'
+    settings_file.write_text(previous_settings)
+    settings_file.chmod(0o440)
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 500
+    assert settings_file.read_text() == previous_settings
+    assert list(tmp_path.iterdir()) == [settings_file]
+
+
 async def test_listuserdata_empty_directory(aiohttp_client, app, tmp_path):
     client = await aiohttp_client(app)
     resp = await client.get("/userdata?dir=test_dir")
