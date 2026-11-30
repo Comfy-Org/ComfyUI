@@ -109,8 +109,8 @@ class TextGenerateV2(io.ComfyNode):
         if not use_default_template or (model_state is not None and model_state.metadata):
             system_prompt = ""
         state = comfy.model_state.ModelState() if model_state is None else model_state.copy()
-        dynprompt = cls.hidden.dynprompt
-        if not any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
+        dynprompt = cls.hidden.dynprompt if cls.hidden is not None else None
+        if dynprompt is None or not any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
             comfy.model_management.register_ephemeral_model(state)
         tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt)
 
