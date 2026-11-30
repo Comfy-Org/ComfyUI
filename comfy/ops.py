@@ -1827,16 +1827,17 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
     return MixedPrecisionOps
 
 def get_disabled_quant_formats(device=None):
-    if device is not None and comfy.model_management.is_device_cpu(device):
-        return set(QUANT_ALGOS) | set(_GROUPED_INT8_FORMATS)
     disabled = set()
-    if not comfy.model_management.supports_nvfp4_compute(device):
-        disabled.add("nvfp4")
-    if not comfy.model_management.supports_mxfp8_compute(device):
-        disabled.add("mxfp8")
-    if not comfy.model_management.supports_fp8_compute(device):
-        disabled.add("float8_e4m3fn")
-        disabled.add("float8_e5m2")
+    if device is not None and comfy.model_management.is_device_cpu(device):
+        disabled.update(("nvfp4", "mxfp8", "float8_e4m3fn", "float8_e5m2"))
+    else:
+        if not comfy.model_management.supports_nvfp4_compute(device):
+            disabled.add("nvfp4")
+        if not comfy.model_management.supports_mxfp8_compute(device):
+            disabled.add("mxfp8")
+        if not comfy.model_management.supports_fp8_compute(device):
+            disabled.add("float8_e4m3fn")
+            disabled.add("float8_e5m2")
     if not comfy.model_management.supports_int8_compute(device):
         disabled.add("int8_tensorwise")
         disabled.add("convrot_w4a4")
