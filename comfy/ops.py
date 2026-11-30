@@ -1700,9 +1700,6 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 ):
                     dtype = self.factory_kwargs.get("dtype", torch.bfloat16)
                     weight = weight.to(dtype=torch.bfloat16 if dtype in fp8_dtypes else dtype)
-                    if not return_weight:
-                        self.layout_type = None
-                        self.quant_format = None
                 elif getattr(self, 'layout_type', None) is not None:
                     weight = self.weight.requantize_from_float(weight, scale="recalculate", stochastic_rounding=seed, inplace_ops=True).to(self.weight.dtype)
                 else:
