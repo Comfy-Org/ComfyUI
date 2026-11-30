@@ -31,6 +31,11 @@ class AppSettings():
     def save_settings(self, request, settings):
         file = self.user_manager.get_request_user_filepath(
             request, "comfy.settings.json")
+        # Follow existing settings symlinks before replacing the file.
+        try:
+            file = os.path.realpath(file, strict=True)
+        except FileNotFoundError:
+            file = os.path.realpath(file)
         fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(file))
         try:
             with os.fdopen(fd, "w") as f:

@@ -61,6 +61,27 @@ async def test_failed_settings_save_preserves_previous_file(aiohttp_client, app,
     assert list(tmp_path.iterdir()) == [settings_file]
 
 
+async def test_save_settings_preserves_symlink(aiohttp_client, app, tmp_path):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    target = shared_dir / "settings.json"
+    target.write_text('{"theme": "dark", "zoom": 2}')
+    settings_file = tmp_path / "comfy.settings.json"
+    try:
+        settings_file.symlink_to(target.relative_to(tmp_path))
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("creating symlinks requires additional privileges on Windows")
+        raise
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 200
+    assert settings_file.is_symlink()
+    assert json.loads(target.read_text()) == {"theme": "light", "zoom": 2}
+
+
 async def test_listuserdata_empty_directory(aiohttp_client, app, tmp_path):
     client = await aiohttp_client(app)
     resp = await client.get("/userdata?dir=test_dir")
