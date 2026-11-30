@@ -1679,7 +1679,31 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     return weight
 
             def set_weight(self, weight, inplace_update=False, seed=None, return_weight=False, **kwargs):
-                if getattr(self, 'layout_type', None) is not None:
+                # Casting a merged weight to float8 crashes on MPS, so the model
+                # never runs. Keep that weight in the compute dtype instead: the
+                # layer uses more memory, and the load finishes.
+                # Remove this branch once stochastic FP8 rounding works on MPS.
+                # Other devices still take the requantize path below.
+                fp8_dtypes = (torch.float8_e4m3fn, torch.float8_e5m2)
+                fp8_formats = ("float8_e4m3fn", "float8_e5m2")
+                param = getattr(self, "weight", None)
+                stored_dtype = getattr(param, "storage_dtype", None)
+                if stored_dtype is None:
+                    stored_dtype = getattr(param, "dtype", None)
+                on_mps = (
+                    getattr(getattr(weight, "device", None), "type", None) == "mps"
+                    or getattr(getattr(param, "device", None), "type", None) == "mps"
+                )
+                if on_mps and (
+                    getattr(self, "quant_format", None) in fp8_formats
+                    or stored_dtype in fp8_dtypes
+                ):
+                    dtype = self.factory_kwargs.get("dtype", torch.bfloat16)
+                    weight = weight.to(dtype=torch.bfloat16 if dtype in fp8_dtypes else dtype)
+                    if not return_weight:
+                        self.layout_type = None
+                        self.quant_format = None
+                elif getattr(self, 'layout_type', None) is not None:
                     weight = self.weight.requantize_from_float(weight, scale="recalculate", stochastic_rounding=seed, inplace_ops=True).to(self.weight.dtype)
                 else:
                     weight = weight.to(self.weight.dtype)
