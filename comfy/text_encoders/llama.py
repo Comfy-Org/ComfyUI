@@ -1070,7 +1070,9 @@ class Llama2_(nn.Module):
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
                 if only_layers is None or (i in only_layers):
-                    all_intermediate.append(x.unsqueeze(1).clone())
+                    # Snapshots outlive the current block's allocation scope.
+                    with comfy.model_prefetch.pause_malloc_graph():
+                        all_intermediate.append(x.unsqueeze(1).clone())
 
             past_kv = None
             if past_key_values is not None:
