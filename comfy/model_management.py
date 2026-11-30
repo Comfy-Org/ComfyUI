@@ -2083,7 +2083,7 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
     if is_vulkan():
         # Current torchvulkan release does not have dtype checking support.
         # This feature is implemented, and will be available in future releases.
-        props = torchvulkan.get_device_properties(device)
+        props = torchvulkan.get_device_properties(device if device is not None else get_torch_device())  # the current device is per thread
         if hasattr(props, "has_fp16"):
             return props.has_fp16
         return False
@@ -2152,7 +2152,7 @@ def should_use_bf16(device=None, model_params=0, prioritize_performance=True, ma
         return False
     
     if is_vulkan():
-        props = torchvulkan.get_device_properties(device)
+        props = torchvulkan.get_device_properties(device if device is not None else get_torch_device())  # the current device is per thread
         if hasattr(props, "has_bf16"):
             return props.has_bf16
         return False
