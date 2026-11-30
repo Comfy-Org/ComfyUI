@@ -369,6 +369,10 @@ def is_oom(e):
     if isinstance(e, ACCELERATOR_ERROR) and (getattr(e, 'error_code', None) == 2 or "out of memory" in str(e).lower()):
         discard_cuda_async_error()
         return True
+    if is_intel_xpu() and isinstance(e, RuntimeError):
+        msg = str(e)
+        if "UR_RESULT_ERROR_OUT_OF_RESOURCES" in msg or "UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY" in msg:
+            return True
     return False
 
 def raise_non_oom(e):
