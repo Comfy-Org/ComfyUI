@@ -55,19 +55,18 @@ class SaveModelState(io.ComfyNode):
             node_id="SaveModelState",
             display_name="Save Model State",
             category="model/merging",
-            description="Writes a model state to models/model_states, adding .safetensors automatically.",
+            description="Writes a model state to models/model_states, adding .safetensors automatically. Completes when the file has been written.",
             is_output_node=True,
             inputs=[
                 io.ModelState.Input("model_state"),
                 io.String.Input("filename", default="ComfyUI"),
-                io.Boolean.Input("writethrough", default=True, optional=True, tooltip="Write the file now. When disabled, keep the saved state resident and write it when its model is evicted from RAM."),
             ],
             outputs=[io.ModelState.Output(display_name="model_state", tooltip="The saved state, for chaining or ending a loop.")],
         )
 
     @classmethod
-    def execute(cls, model_state, filename, writethrough=True) -> io.NodeOutput:
-        model_state.save(state_path(filename), writethrough=writethrough)
+    async def execute(cls, model_state, filename) -> io.NodeOutput:
+        await model_state.save_async(state_path(filename))
         return io.NodeOutput(model_state)
 
 

@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import itertools
 import json
@@ -179,6 +180,18 @@ class ModelState:
         metadata = json.dumps(self.metadata)
         if writethrough or self.patcher is None:
             _save_tensors(self._values.read(self.patcher), path, metadata)
+        self._record_save(path, metadata, writethrough)
+
+    async def save_async(self, path):
+        self._values.check_valid(self.patcher)
+        path = os.path.abspath(path)
+        metadata = json.dumps(self.metadata)
+        # Read back on the execution thread before other nodes can reuse or offload the model.
+        tensors = self._values.read(self.patcher)
+        await asyncio.to_thread(_save_tensors, tensors, path, metadata)
+        self._record_save(path, metadata, True)
+
+    def _record_save(self, path, metadata, writethrough):
         previous = SAVED_STATES.get(path)
         if previous is not None and previous is not self._values:
             previous.remove_pending(path)
