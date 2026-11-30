@@ -19,7 +19,7 @@ from . import qwen_vl
 from .token_stream import report_generated_tokens
 
 # widest speculative verify (draft chain or tree rows) the decode caches serve in one step
-SPEC_ROWS = 8
+SPEC_ROWS = comfy_kitchen.gated_delta_slot_max
 
 
 def get_graph_owner(module, graph_owners):
