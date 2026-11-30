@@ -1497,29 +1497,34 @@ class VideoFromComponents(VideoInput):
                 if audio_sample_rate != source_audio_sample_rate:
                     audio_resampler = av.audio.resampler.AudioResampler(format="fltp", layout=layout, rate=audio_sample_rate)
 
-            # Encode video
-            for i, frame in enumerate(self.__components.images):
+            # Encode video. Frames are converted 8 at a time: per-frame torch ops compete with the
+            # encoder's threads and were measured at up to 4x slower.
+            dst_colorspace = None
+            if color_space == "sRGB":
+                dst_colorspace = BT709_NCL
+            elif color_space in HDR_COLOR_TRANSFERS:
+                dst_colorspace = BT2020_NCL
+            images = self.__components.images
+            for start in range(0, images.shape[0], 8):
+                chunk = images[start:start + 8]
                 if save_alpha and self.__components.alpha is not None:
-                    frame = torch.cat((frame[..., :3], self.__components.alpha[i].reshape(*frame.shape[:2], 1).to(frame)), dim=-1)
+                    chunk = torch.cat((chunk[..., :3], self.__components.alpha[start:start + 8].reshape(*chunk.shape[:3], 1).to(chunk)), dim=-1)
                 elif not save_alpha:
-                    frame = frame[..., :3]
+                    chunk = chunk[..., :3]
                 if high_bit_depth:
                     # Keep 16-bit precision until conversion to the encoder's pixel format.
-                    img = (frame.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)
-                    frame = av.VideoFrame.from_ndarray(img, format="rgba64le" if save_alpha else "rgb48le")
+                    imgs = (chunk.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)
                 else:
-                    img = (frame * 255).clamp(0, 255).byte().cpu().numpy()
-                    frame = av.VideoFrame.from_ndarray(img, format='rgba' if save_alpha else 'rgb24')
-                dst_colorspace = None
-                if color_space == "sRGB":
-                    dst_colorspace = BT709_NCL
-                elif color_space in HDR_COLOR_TRANSFERS:
-                    dst_colorspace = BT2020_NCL
-                frame = frame.reformat(format=pix_fmt, dst_colorspace=dst_colorspace)
-                if color_space is not None:
-                    set_video_color_properties(frame, color_space)
-                packet = video_stream.encode(frame)
-                output.mux(packet)
+                    imgs = (chunk * 255).clamp(0, 255).byte().cpu().numpy()
+                for img in imgs:
+                    if high_bit_depth:
+                        frame = av.VideoFrame.from_ndarray(img, format="rgba64le" if save_alpha else "rgb48le")
+                    else:
+                        frame = av.VideoFrame.from_ndarray(img, format='rgba' if save_alpha else 'rgb24')
+                    frame = frame.reformat(format=pix_fmt, dst_colorspace=dst_colorspace)
+                    if color_space is not None:
+                        set_video_color_properties(frame, color_space)
+                    output.mux(video_stream.encode(frame))
 
             # Flush video
             packet = video_stream.encode(None)
