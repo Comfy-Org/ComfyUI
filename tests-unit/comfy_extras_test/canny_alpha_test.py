@@ -74,4 +74,5 @@ def test_batch_runs_one_frame_per_kornia_call(monkeypatch):
 
     assert batch_sizes == [1, 1, 1]
     assert out.shape == batch.shape
-    assert torch.equal(out[1:2], Canny.execute(batch[1:2], 0.4, 0.8).result[0])
+    expected = torch.cat([Canny.execute(batch[i:i + 1], 0.4, 0.8).result[0] for i in range(batch.shape[0])])
+    assert torch.equal(out, expected)
