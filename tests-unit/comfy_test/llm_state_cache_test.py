@@ -33,13 +33,13 @@ def fresh_cache(monkeypatch):
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
 
 
-def _tiny_model(monkeypatch):
+def _tiny_model(monkeypatch, layers=4):
     import comfy.text_encoders.qwen35 as qwen35
     monkeypatch.setitem(qwen35.QWEN35_MODELS, "tiny", dict(vision=dict(hidden_size=32, num_heads=2, intermediate_size=64, depth=1)))
 
     class Tiny(qwen35.Qwen35):
         model_type = "tiny"
-    config = dict(vocab_size=97, hidden_size=64, intermediate_size=128, num_hidden_layers=4, layer_types=qwen35._qwen35_layer_types(4),
+    config = dict(vocab_size=97, hidden_size=64, intermediate_size=128, num_hidden_layers=layers, layer_types=qwen35._qwen35_layer_types(layers),
                   num_attention_heads=2, num_key_value_heads=1, head_dim=64, linear_num_key_heads=2, linear_num_value_heads=2,
                   linear_key_head_dim=16, linear_value_head_dim=16, mtp=True, lm_head=True, stop_tokens=[])
     torch.manual_seed(0)
@@ -241,7 +241,7 @@ def test_a_failed_reply_checkpoint_keeps_the_output_and_the_prompt(monkeypatch):
     monkeypatch.setattr(cache, "_snapshot", failing)
     out, _, _ = _generate(model, ids, cached=True)  # the generation itself succeeded
     monkeypatch.setattr(cache, "_snapshot", snapshot)
-    assert out == plain
+    assert len(calls) == 3 and out == plain
     assert not cache._current and len(cache._entries) == 1 and cache._entries[0].ids == ids
 
 
@@ -510,9 +510,12 @@ def test_checkpoints_sit_on_message_boundaries_with_room_for_a_segment():
     # 27 is 5 tokens after 22: too short a segment; 49 leaves exactly MIN_SUFFIX
     assert cache._checkpoint_positions(ids, 0) == [22, 49]
     assert cache._checkpoint_positions(ids, 22) == [49]
+    # only the system message's end and the last boundary with room after it; the one before the assistant header has none
+    ids = [5] * 20 + END + [6] * 20 + END + [7] * 20 + END + [8] * 20 + END + [9] * 5
+    assert cache._boundaries(ids) == [22, 44, 66, 88] and cache._checkpoint_positions(ids, 0) == [22, 66]
 
 
-def test_text_encoder_uses_the_cache_only_without_a_state_to_continue():
+def test_text_encoder_uses_the_cache_only_without_a_state_to_continue(caplog):
     from comfy.text_encoders.qwen35 import Qwen35ClipModel
     image = torch.rand(1, 8, 8, 3)
     calls = []
@@ -526,7 +529,7 @@ def test_text_encoder_uses_the_cache_only_without_a_state_to_continue():
         clip = SimpleNamespace(model_state=comfy.model_state.ModelState(metadata=metadata), execution_device="cpu",
                                process_tokens=lambda toks, device: (torch.zeros(1, size, 64), None, None, info),
                                transformer=SimpleNamespace(generate=lambda *a, **kw: calls.append(kw["prefix_cache"]),
-                                                           model=SimpleNamespace(layers=layers)))
+                                                           model=SimpleNamespace(layers=layers), mtp=None))
         with cache.call_mode(mode):
             Qwen35ClipModel.generate(clip, [[(t, 1.0) for t in tokens]] * batch, False, 8, 1.0, 50, 1.0, 0.0, 1.0, 0, mtp=mtp)
         return calls[-1]
@@ -539,7 +542,22 @@ def test_text_encoder_uses_the_cache_only_without_a_state_to_continue():
     ids = generate_with({}, [1, 2, {"type": "image", "data": image}, 3], "on")
     assert ids[:2] == [1, 2] and len(ids) == 7 and ids[2][0].startswith("img:")
     attention.comfy_attention.method = "comfy_kitchen_int8"  # a checkpoint's own attention method
+    assert generate_with({}, [1, 2, 3], "off") is None
+    assert generate_with({"pending": [5], "position": 3}, [1, 2, 3], "on") is None
+    assert "llm state cache" not in caplog.text  # silent unless the cache was asked for
     assert generate_with({}, [1, 2, 3], "on") is None
+    assert "llm state cache: off" in caplog.text
+
+
+def test_cache_is_off_when_any_attention_layer_sets_a_method(monkeypatch):
+    model = _tiny_model(monkeypatch, layers=8)
+    attentions = [layer.self_attn for layer in model.model.layers if hasattr(layer, "self_attn")]
+    assert len(attentions) == 2 and cache.supported(model)
+    attentions[-1].comfy_attention.method = "comfy_kitchen_int8"  # a later layer only, as a checkpoint or LoRA can
+    assert not cache.supported(model)
+    attentions[-1].comfy_attention.method = None
+    model.mtp.layers[0].self_attn.comfy_attention.method = "comfy_kitchen_int8"
+    assert not cache.supported(model)
 
 
 def test_cache_is_off_under_kitchen_attention(monkeypatch, caplog):
