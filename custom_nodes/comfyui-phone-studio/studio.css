@@ -55,9 +55,11 @@ dialog{padding:18px;width:min(94%,580px);max-height:82dvh;border:1px solid var(-
 }
 .result-setting{display:grid;grid-template-columns:3.25rem minmax(0,1fr);gap:3px 8px;margin:7px 0;font-size:14px;line-height:1.5}
 .result-setting>span{grid-column:2;overflow-wrap:anywhere}
-.result-nav{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:12px}
-.result-nav button{padding-inline:10px}.result-nav button:first-child{margin-right:auto}
+.result-nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px 8px;margin-bottom:12px}
+.result-nav button{padding-inline:10px}
+.result-nav button:first-child{margin-right:auto}
 .result-nav .hint:empty{display:none}
+#queue-detail>.result-nav{position:sticky;top:0;z-index:1;padding-block:6px;background:var(--bg,Canvas)}
 .lora-weight{display:grid;grid-template-columns:auto minmax(0,1fr) 4.8rem;gap:10px;align-items:center;margin:-9px 0 20px}
 .lora-weight span{font-size:14px}.lora-weight input{min-width:0;width:100%;min-height:44px}
 .lora-weight input[type=range]{accent-color:var(--accent)}
