@@ -47,6 +47,7 @@ _entries = []  # cached conversations, most recently used last
 _tick = [0]
 _call = [None]  # the running TextGenerate node's mode; None outside one (direct callers never use the cache)
 _current = {}
+_warned = []  # the off warning was logged
 
 
 def enabled():
@@ -54,18 +55,18 @@ def enabled():
 
 
 def supported(model):
-    """Whether this model's attention decodes through the plain bf16 KV cache, the one the cache continues from."""
+    """Whether every attention layer, the MTP head's included, decodes through the plain bf16 KV cache the cache
+    continues from: no attention method set on it and no comfy-kitchen attention (the conditions of
+    GatedAttention.kv_cache_type and of the attend() branch in GatedAttention.forward)."""
     import comfy.model_management
-    attention = next(layer.self_attn for layer in model.model.layers if hasattr(layer, "self_attn"))
-    if attention.comfy_attention.method is None and not comfy.model_management.comfy_kitchen_attention_enabled():
+    layers = list(model.model.layers) + (list(model.mtp.layers) if model.mtp is not None else [])
+    methods = [layer.self_attn.comfy_attention.method for layer in layers if hasattr(layer, "self_attn")]
+    if not comfy.model_management.comfy_kitchen_attention_enabled() and all(m is None for m in methods):
         return True
     if not _warned:
         _warned.append(True)
         logging.warning("llm state cache: off, because attention uses comfy-kitchen or a set attention method")
     return False
-
-
-_warned = []
 
 
 @contextlib.contextmanager
@@ -264,11 +265,12 @@ def _shared_start(ids):
 
 
 def _checkpoint_positions(ids, start):
-    ends = _boundaries(ids)
-    want = sorted(set(ends[:1] + ends[-CKPT_RECENT:])) if CKPT_RECENT > 0 else []
+    """Segment ends inside the prompt: the system message's end and the last message boundary, each leaving a segment
+    of at least MIN_SUFFIX (the retention in _keep keeps these, the prompt's end and the reply's)."""
+    ends = [p for p in _boundaries(ids) if len(ids) - p >= MIN_SUFFIX]
     out, prev = [], start
-    for pos in want:
-        if pos - prev >= MIN_SUFFIX and len(ids) - pos >= MIN_SUFFIX:
+    for pos in sorted(set(ends[:1] + ends[-1:])):
+        if pos - prev >= MIN_SUFFIX:
             out.append(pos)
             prev = pos
     return out
