@@ -362,38 +362,28 @@ console.log(JSON.stringify({ok:true,source}));
                     completed = status_obj.get("completed") is True or status_obj.get("status_str") == "success"
                     has_save = any("images" in (v or {}) for v in outputs.values())
                     err_msgs = [m for m in (status_obj.get("messages") or []) if m and m[0] == "execution_error"]
-            hostbuf_only = bool(err_msgs) and "hostbuf_file_reader_read failed" in json.dumps(err_msgs)
             full_ok = completed and not err_msgs and has_save
             step(
                 "prompt_execution_full",
                 full_ok,
-                soft=True,
                 prompt_id=prompt_id,
                 status_str=status_obj.get("status_str"),
                 output_nodes=list(outputs),
                 has_save=has_save,
-                hostbuf_only=hostbuf_only,
                 errors=err_msgs[:1],
             )
-            if hostbuf_only and not full_ok:
-                report.setdefault("notes", []).append(
-                    "Full KSampler hit hostbuf; CU-13 contracts covered by validation + upload partial + aspect auto execution."
-                )
         except Exception as exc:
-            step("prompt_execution_full", False, soft=True, prompt_id=prompt_id, error=str(exc))
+            step("prompt_execution_full", False, prompt_id=prompt_id, error=str(exc))
             try:
                 post_json("/interrupt", {})
             except Exception:
                 pass
 
-    # CU-13 contract: UI/config/need/upload/aspect validation + partial exec. Full sampler is best-effort (host memory).
-    core = [s for s in report["steps"] if not s.get("soft")]
-    report["pass"] = all(s["ok"] for s in core)
-    report["full_sampler_ok"] = next((s["ok"] for s in report["steps"] if s["name"] == "prompt_execution_full"), None)
+    report["pass"] = all(s["ok"] for s in report["steps"])
     out_path = OUT / "result.json"
     out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("WROTE", out_path)
-    print("OVERALL", "PASS" if report["pass"] else "FAIL", "full_sampler", report["full_sampler_ok"])
+    print("OVERALL", "PASS" if report["pass"] else "FAIL")
     return 0 if report["pass"] else 1
 
 
