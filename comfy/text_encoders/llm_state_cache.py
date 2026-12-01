@@ -34,8 +34,18 @@ import comfy.model_state
 # older clients' mode names
 LEGACY_CACHE_MODES = {"vram": "on", "gpu": "on", "cpu": "on", "disk": "on", "stats": "off"}
 MODE = LEGACY_CACHE_MODES.get(os.environ.get("COMFY_LLM_PREFIX_CACHE", "off"), os.environ.get("COMFY_LLM_PREFIX_CACHE", "off"))
-BUDGET = int(float(os.environ.get("COMFY_LLM_STATE_CACHE_GB", "16")) * 2**30)
-MAX_ENTRIES = int(os.environ.get("COMFY_LLM_STATE_CACHE_ENTRIES", "4"))
+
+
+def _env_number(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        logging.warning("llm state cache: ignoring %s=%r", name, os.environ[name])
+        return default
+
+
+BUDGET = int(_env_number("COMFY_LLM_STATE_CACHE_GB", 16) * 2**30)
+MAX_ENTRIES = int(_env_number("COMFY_LLM_STATE_CACHE_ENTRIES", 4))
 HEADROOM = 8192  # capacity beyond this call, for later turns
 CKPT_RECENT = 6  # message-boundary checkpoints kept
 MSG_END = (248046, 198)  # "<|im_end|>\n" in the Qwen3.5 vocab: a checkpoint may sit after it
@@ -280,11 +290,8 @@ def _enforce_budget(keep, model, device, dtype):
             break
         total -= e.nbytes()
         held = [h for h in held if h is not e]
-        if e.model() is not model:
-            _drop(e)  # another text encoder's: nothing here can load it back
-            continue
         try:
-            _spill(e, model, device, dtype)
+            _spill(e, e.model(), torch.device(e.key[1]), e.key[2])  # possibly another text encoder's
         except Exception as error:  # e.g. a full disk: the generation already succeeded, so just forget it
             logging.warning("llm state cache: could not spill a conversation, dropping it: %s", error)
             _drop(e)
@@ -329,6 +336,9 @@ def _take(model, owner, ids, need, device, dtype):
             entry.state.release()
             entry.state, entry.capacity, stats["grow"] = grown, capacity, True
     kvm = model.init_kv_cache(1, entry.capacity, device, dtype, mtp=True).load(entry.state, device)
+    for e in _entries:
+        if e.state is not None and e.state.tensors is not None and e.state.patcher is not None and e.state.patcher is not entry.state.patcher:
+            e.state.release()  # a copied-out entry would otherwise keep a replaced KV model alive
     try:
         if n:
             _restore_linear(model, kvm, entry.checkpoints[n], device)
