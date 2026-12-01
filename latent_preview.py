@@ -1,4 +1,5 @@
 import torch
+import math
 from PIL import Image
 from comfy.cli_args import args, LatentPreviewMethod
 from comfy.taesd.taesd import TAESD
@@ -26,6 +27,40 @@ def preview_to_image(latent_image, do_scale=True):
         latents_ubyte = latents_ubyte.to(device="cpu", dtype=torch.uint8, non_blocking=comfy.model_management.device_supports_non_blocking(latent_image.device))
 
         return Image.fromarray(latents_ubyte.numpy())
+
+def calculate_best_grid(n, w, h, target_ratio=None):
+    """
+    Calculates the optimal grid layout (cols, rows) for n images of size w x h
+    to get as close to a target aspect ratio as possible.
+    """
+    if target_ratio is None:
+        target_ratio = w/h
+    best_cols = n
+    best_rows = 1
+    min_diff = float('inf')
+
+    # Check all possible row counts from 1 up to n
+    for rows in range(1, n + 1):
+        # Calculate matching columns needed to fit all n images
+        cols = math.ceil(n / rows)
+
+        # Calculate the resulting grid aspect ratio
+        grid_ratio = (cols * w) / (rows * h)
+
+        # Measure deviation from the target 16:9 ratio
+        diff = abs(grid_ratio - target_ratio)
+
+        # Track the configuration with the smallest error
+        if diff < min_diff:
+            min_diff = diff
+            best_cols = cols
+            best_rows = rows
+
+        # Optional optimization: stop early if cols drop to 1
+        if cols == 1:
+            break
+
+    return best_cols, best_rows
 
 class LatentPreviewer:
     def decode_latent_to_preview(self, x0):
@@ -55,9 +90,8 @@ class TAESDPreviewerImpl(LatentPreviewer):
             # samples[i] has shape [h, w, 3]
             h, w = samples[0].shape[0], samples[0].shape[1]
 
-            # Compute a grid layout that fits all items, as square as possible
-            layout_x = 1
-            layout_y = 1
+            # Compute a grid layout that fits all items, as close to the aspect ratio of the images as possible
+            layout_x, layout_y = calculate_best_grid(len(samples), w, h)
             while (layout_x * layout_y) < x0.shape[0]:
                 if ((layout_x + 1) * w) <= ((layout_y + 1) * h):
                     layout_x = layout_x + 1
@@ -70,7 +104,7 @@ class TAESDPreviewerImpl(LatentPreviewer):
                 y = i // layout_x
                 grid[y*h:(y+1)*h, x*w:(x+1)*w, :] = sample
 
-            return preview_to_image(grid, do_scale=False)
+            return preview_to_image(grid)
 
         # Default (no --preview-full-batch): preview only the first batch member
         # RGB only: previews are JPEG
@@ -83,7 +117,7 @@ class TAEHVPreviewerImpl(TAESDPreviewerImpl):
         self.compile_preview = compile_preview
 
     def decode_latent_to_preview(self, x0):
-        if args.preview_full_batch:
+        if args.preview_1ch:
             # For 5-D (video) latents [bs, C, T, H, W], select the first temporal
             # frame of every batch item so the TAE decoder (Conv2d) receives a
             # valid 4-D [1, C, H, W] input
@@ -113,7 +147,7 @@ class TAEHVPreviewerImpl(TAESDPreviewerImpl):
                 y = i // layout_x
                 grid[y*h:(y+1)*h, x*w:(x+1)*w, :] = sample
 
-            return preview_to_image(grid, do_scale=False)
+            return preview_to_image(grid)
 
         # Default (no --preview-full-batch): preview only the first batch member, first frame
         samples = x0[:1, :, :1]
