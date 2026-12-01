@@ -245,7 +245,7 @@ class RunwayTextToImageNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.11}""",
+                expr="""{"type":"usd","usd":0.1144}""",
             ),
         )
 
