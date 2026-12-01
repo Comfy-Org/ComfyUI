@@ -76,11 +76,67 @@
         "title": "CFG1 부정"
       }
     },
+    "10": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_turbo_4step_ckpt850.safetensors",
+        "strength_model": 0,
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 1"
+      }
+    },
+    "11": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_image_character_swap_multiple_by_color_fro_v0.1.safetensors",
+        "strength_model": 0,
+        "model": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 2"
+      }
+    },
+    "12": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_turbo_4step_ckpt850.safetensors",
+        "strength_model": 0,
+        "model": [
+          "11",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 3"
+      }
+    },
+    "13": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_turbo_4step_ckpt850.safetensors",
+        "strength_model": 0,
+        "model": [
+          "12",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 4"
+      }
+    },
     "7": {
       "class_type": "KSampler",
       "inputs": {
         "model": [
-          "1",
+          "13",
           0
         ],
         "positive": [
