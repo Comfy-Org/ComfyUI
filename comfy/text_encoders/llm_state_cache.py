@@ -33,8 +33,8 @@ import comfy.model_state
 MODE = os.environ.get("COMFY_LLM_PREFIX_CACHE", "off")
 BUDGET = int(float(os.environ.get("COMFY_LLM_STATE_CACHE_GB", "16")) * 2**30)
 MAX_ENTRIES = int(os.environ.get("COMFY_LLM_STATE_CACHE_ENTRIES", "4"))
-HEADROOM = int(os.environ.get("COMFY_LLM_PREFIX_CACHE_HEADROOM", "8192"))  # capacity beyond this call, for later turns
-CKPT_RECENT = int(os.environ.get("COMFY_LLM_PREFIX_CACHE_CKPTS", "6"))  # message-boundary checkpoints kept
+HEADROOM = 8192  # capacity beyond this call, for later turns
+CKPT_RECENT = 6  # message-boundary checkpoints kept
 MSG_END = (248046, 198)  # "<|im_end|>\n" in the Qwen3.5 vocab: a checkpoint may sit after it
 MIN_SUFFIX = 9  # segments of llama.SPEC_ROWS (8) or fewer tokens would take the decode/verify paths
 ROUND = 4096
