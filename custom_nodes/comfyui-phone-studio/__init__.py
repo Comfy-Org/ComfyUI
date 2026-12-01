@@ -18,7 +18,7 @@ from .prompt_reuse import CACHE_NODE, PromptReuse, attach_cache
 ROOT = Path(__file__).parent
 ROUTES = PromptServer.instance.routes
 NODE_CLASS_MAPPINGS = {CACHE_NODE: PromptReuse}
-CONFIG_KEYS = {"image", "video", "extend", "edit"}
+CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit"}
 PromptServer.instance.add_on_prompt_handler(attach_cache)
 register(ROUTES)
 register_queue(ROUTES, PromptServer.instance)
@@ -41,7 +41,7 @@ async def asset(request):
     return web.FileResponse(ROOT / request.match_info["asset"], headers={"Cache-Control":"no-cache"})
 
 
-@ROUTES.get("/mobile/config/{key:image|video|extend|edit}")
+@ROUTES.get("/mobile/config/{key:image|image_h3|video|extend|edit}")
 async def template(request):
     key = request.match_info["key"]
     if key not in CONFIG_KEYS:

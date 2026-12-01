@@ -1,7 +1,10 @@
 const $=s=>document.querySelector(s);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
 const button=(label,fn)=>{const b=el('button',label);b.type='button';b.onclick=()=>Promise.resolve().then(fn).catch(error=>message(error.message));return b};
-const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
+const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],image_h3:['이미지','이미지 생성','MINIMAX H3 IMAGE','이미지 생성하기','▧'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
+const isImageMode=k=>k==='image'||k==='image_h3';
+const imageNavMode=k=>isImageMode(k)?'image':k;
+const H3_SHEET_PROMPT='A single finished photograph of the person shown in <Picture 1> in a real location. Preserve facial identity from the face close-up on the sheet and clothing from the full-body views. Discard the character-sheet layout, grey studio backdrop and demonstration poses. One camera view, natural light.';
 const editLoras={'1.2':{identity:'krea2_identity_edit_v1_2_r128.safetensors'},'2.0':{identity:'krea2_identity_edit_v2.safetensors',general:'krea2_general_edit_v2.safetensors'}};
 const editPositions=[['aligned (trained)','aligned · 출력에 고정'],['beside (right of target)','beside · 옆에 배치'],['bag of features','bag of features · 실험']];
 function editTask(d){return d.version==='2.0'&&d.task==='general'?'general':'identity'}
@@ -40,7 +43,7 @@ let stored={};try{stored=JSON.parse(localStorage.getItem(key)||'{}')}catch{}
 const priorImage=stored.drafts?.image;
 const drafts={...stored.drafts,image:stored.drafts?.sceneImage}, jobs=stored.jobs||[], configs={}, locked=new Set(), filesPending=new Set();
 let mode=modes[stored.mode]?stored.mode:'image', libRequest=0, modelList=[], loras=[];
-const save=()=>{try{localStorage.setItem(key,JSON.stringify({mode,drafts:{...drafts,image:priorImage,sceneImage:drafts.image},jobs:jobs.slice(0,40)}))}catch{}};
+const save=()=>{try{localStorage.setItem(key,JSON.stringify({mode,imageEngine:stored.imageEngine||(mode==='image_h3'?'h3':'krea2'),drafts:{...drafts,image:priorImage,sceneImage:drafts.image},jobs:jobs.slice(0,40)}))}catch{}};
 const message=t=>{$('#notice').textContent=t||''};
 const REF_MAX=10;
 function imageRefCount(d){return Math.min(REF_MAX,Math.max(1,Number(d?.refCount)||1))}
@@ -140,6 +143,9 @@ function defaults(k){
     instructionMode:String(n(29).value),rule32:n(32).value,rule33:n(33).value,rule34:n(34).value,rule35:n(35).value,
     negative:n(5).text,rebalance:String(n(28).index),upscale:n(26).mode,qualityTier:n(45).mode,
     seed:n(7).seed,unet:n(1).unet_name,imageSheetMethod:n(64).sheet_method||'한 장으로 생성',imageSheetQuality:n(7).sheet_quality||'20스텝',...imageSamplingDefaults()};
+  if(k==='image_h3')return {prompt:H3_SHEET_PROMPT,sheet:'',refCount:'1',image:'',width:1024,height:1536,sizeMode:'portrait',
+    seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
+    unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,useVaeRef:true};
   if(k==='edit'){
     const patch=n(7),pos=n(10),sampler=n(12);
     return {prompt:pos.prompt,image:'',person:'',version:'1.2',task:'identity',recipe:'turbo',
@@ -191,6 +197,9 @@ function refreshMedia(owner,name){
   $('#run').disabled=locked.has(owner)||Array.from(filesPending).some(key=>key.startsWith(owner+':'));
 }
 async function openMode(k){
+  if(k==='image'&&stored.imageEngine==='h3')k='image_h3';
+  if(k==='image_h3')stored.imageEngine='h3';
+  if(k==='image')stored.imageEngine='krea2';
   mode=k;save();$('#fields').replaceChildren();$('#result').replaceChildren();message('');$('#run').disabled=true;
   $('#writer-result-link').hidden=true;
   if(k==='writer'){
@@ -198,7 +207,9 @@ async function openMode(k){
     showResult();void syncLatestWriter();
   }
   $('#heading').textContent=modes[k][1];$('#engine').textContent=modes[k][2];$('#run').textContent=modes[k][3];
-  for(const b of document.querySelectorAll('nav button')){if(b.dataset.mode===k)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')}
+  for(const b of document.querySelectorAll('nav button')){
+    if(b.dataset.mode===imageNavMode(k))b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
+  }
   try{
     if(k!=='writer'&&!configs[k])configs[k]=await api('/mobile/config/'+k);
     if(k==='image'&&!imageRatios){
@@ -231,7 +242,7 @@ async function openMode(k){
       drafts.edit.canvasRatio=migrateEditRatio(drafts.edit.canvasRatio,editRatios);
     }
     if(mode!==k)return;
-    if(k==='image')$('#engine').textContent=configs.image.name;
+    if(isImageMode(k))$('#engine').textContent=configs[k].name;
     if(k==='edit')$('#engine').textContent=configs.edit.name;
     draw();window.scrollTo(0,0);
     if(k==='writer'&&drafts.writer.pendingWriter&&!locked.has(k))void submitStudio();
@@ -536,8 +547,39 @@ function imageControls(parent){
   seedControls(details);
 }
 function loraSlots(k,pov=false){
-  if(k==='edit')return [];
+  if(k==='edit'||k==='image_h3')return [];
   return k==='image'?[60,61,62,63]:k==='extend'?[24,51,52,53]:pov?[33]:[14,15,16,17];
+}
+function imageEngineToggle(p){
+  const box=el('div',undefined,'segments');
+  for(const [value,title,target] of [['krea2','Krea 2','image'],['h3','H3','image_h3']]){
+    const b=button(title,()=>openMode(target));
+    b.setAttribute('aria-pressed',String((mode==='image_h3'?'h3':'krea2')===value));
+    box.append(b);
+  }
+  p.append(box);
+}
+function imageH3Controls(p,d){
+  media(p,'sheet','캐릭터 시트 · Picture 1','image');
+  p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다.','hint'));
+  const count=imageRefCount(d);
+  select(p,'refCount','참조 장 수 · 시트 포함',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
+  for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'추가 참조 · Picture '+i,'image',i);
+  if(count>1)p.append(el('p','프롬프트에서 <Picture 2>부터 순서대로 지칭합니다.','hint'));
+  field(p,'prompt','장면 설명 · 영어','area',{required:true,placeholder:'A single finished photograph of the person shown in <Picture 1> …'});
+  select(p,'sizeMode','출력 크기',[['portrait','세로 1024×1536'],['landscape','가로 1536×1024'],['square','정사각 1024'],['from_sheet','시트 비율 · 자동']],true);
+  const a=adv(p);
+  const label=el('label',undefined,'writer-option'),check=el('input');
+  check.type='checkbox';check.name='useVaeRef';check.checked=d.useVaeRef!==false;
+  label.append(check,el('span','VAE 참조 고정 · 정체성 강화'));a.append(label);
+  check.onchange=()=>setDraft('useVaeRef',check.checked);
+  seedControls(a);
+  num(a,'steps','스텝',1,40,1);num(a,'cfg','CFG',0,8,.05);
+  select(a,'sampler','샘플러',['euler','euler_ancestral','dpmpp_2m']);
+  select(a,'scheduler','스케줄러',['simple','normal','sgm_uniform','karras']);
+  field(a,'unet','UNET 파일','text');
+  field(a,'clipName','CLIP 파일','text');
+  field(a,'vaeName','VAE 파일','text');
 }
 function editControls(p,d){
   media(p,'image','편집할 이미지','image');
@@ -732,14 +774,16 @@ function imagePromptControls(p,d){
 }
 function draw(){
   const p=$('#fields'),d=drafts[mode];p.replaceChildren();const k=mode;
+  if(isImageMode(k))imageEngineToggle(p);
   if(k==='image')imagePromptControls(p,d);
+  if(k==='image_h3')imageH3Controls(p,d);
   if(k==='edit')editControls(p,d);
   if(k==='video')segment(p,'branch',[['ref','이미지로 시작'],['text','텍스트로 시작']]);
   if(k==='video'&&d.branch==='ref'){
     d.frameUse||='first';
-    select(p,'frameUse','참조 프레임',[['first','첫 프레임'],['last','마지막 프레임'],['both','첫 + 마지막']],true);
-    if(d.frameUse!=='last')media(p,'image','첫 프레임','image');
-    if(d.frameUse==='last'||d.frameUse==='both')media(p,'last','마지막 프레임','image');
+    select(p,'frameUse','참조 사진',[['first','이전 사진'],['last','이후 사진'],['both','이전 + 이후']],true);
+    if(d.frameUse!=='last')media(p,'image','이전 사진','image');
+    if(d.frameUse==='last'||d.frameUse==='both')media(p,'last','이후 사진','image');
     const sheetLabel=el('label',undefined,'writer-option'),sheetOn=el('input');sheetOn.type='checkbox';sheetOn.name='useSheet';
     sheetOn.checked=!!d.useSheet;sheetLabel.append(sheetOn,el('span','캐릭터 시트로 인물 고정'));p.append(sheetLabel);
     sheetOn.onchange=()=>{setDraft('useSheet',sheetOn.checked,k);draw();p.querySelector('[name=useSheet]')?.focus({preventScroll:true})};
@@ -759,9 +803,9 @@ function draw(){
   }
   if(k==='extend'){media(p,'video','이어갈 원본 영상','video');continuationReferences(p,d);if(d.restore==='2')media(p,'manual','첫 프레임 PNG','image')}
   if(k==='writer'){select(p,'wmode','입력 방식',[['T2VA','텍스트'],['I2VA','첫 이미지'],['Reference','레퍼런스']],true);if(d.wmode!=='T2VA')media(p,'image','프롬프트용 이미지','image')}
-  if(k!=='image'&&k!=='edit')field(p,'prompt',k==='extend'?'이어질 행동':'장면과 행동','area',
+  if(k!=='image'&&k!=='image_h3'&&k!=='edit')field(p,'prompt',k==='extend'?'이어질 행동':'장면과 행동','area',
     {required:true,placeholder:'누가 무엇을 하는지 적으세요.'});
-  if(k!=='image'&&k!=='edit')filmingChoices(p,d);
+  if(k!=='image'&&k!=='image_h3'&&k!=='edit')filmingChoices(p,d);
   if(k==='video'||k==='extend'){
     const label=el('label',undefined,'writer-option'),check=el('input');check.type='checkbox';check.name='queueWriter';
     check.checked=!!d.queueWriter;label.append(check,el('span','현재 Writer 설정으로 프롬프트 작성 후 생성'));p.append(label);
@@ -783,6 +827,8 @@ function draw(){
     select(output,'upscale','SeedVR2 업스케일 · #26',[['Force Index 0','끔'],['Force Index 1','켬'],['Auto','VRAM에 따라 자동']]);
     const g=configs.image.graph;
     select(output,'qualityTier','업스케일 품질 · #45',[['Auto','VRAM에 따라 자동'],['Force Index 0','저용량 · '+g[46].inputs.value+'px'],['Force Index 1','고화질 · '+g[47].inputs.value+'px']]);
+  }else if(k==='image_h3'){
+    /* Controls are rendered in imageH3Controls(). */
   }else if(k==='edit'){
     /* Controls are rendered in editControls(). */
   }else if(k==='video'){
@@ -807,7 +853,7 @@ function draw(){
     writerFormat(d.target).then(format=>{context.textContent=format.label}).catch(e=>{context.textContent=e.message});
     const a=adv(p);select(a,'model','PC 로컬 모델',modelList.map(m=>[m.id,m.id.split(/[\\/]/).pop()]));select(a,'thinking','Thinking',[['off','끔'],['on','켬']]);select(a,'autoVram','Auto VRAM',[['on','켬'],['off','끔']]);
   }
-  if(k!=='writer'&&k!=='edit')showLoras(p,k);
+  if(k!=='writer'&&k!=='edit'&&k!=='image_h3')showLoras(p,k);
   $('#run').disabled=locked.has(k)||Array.from(filesPending).some(x=>x.startsWith(k+':'));
   $('#run').textContent=locked.has(k)?'처리 중…':modes[k][3];
   showResult();
@@ -837,6 +883,25 @@ function graphFor(k,d){
       if(!d.ref_position||d.ref_position.startsWith('aligned'))n(7).ref_position='beside (right of target)';
       if(!d.ref_position_a||d.ref_position_a.startsWith('beside'))n(7).ref_position_a='aligned (trained)';
     }
+    return g;
+  }
+  if(k==='image_h3'){
+    Object.assign(n(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
+    n(2).clip_name=d.clipName;n(3).vae_name=d.vaeName;
+    n(4).image=need(d.sheet,'캐릭터 시트');
+    const sizes={portrait:[1024,1536],landscape:[1536,1024],square:[1024,1024],from_sheet:[0,0]};
+    const [width,height]=sizes[d.sizeMode]||sizes.portrait;
+    Object.assign(n(5),{prompt:need((d.prompt||'').trim(),'장면 설명'),width,height});
+    for(const key of Object.keys(n(5)))if(key.startsWith('images.'))delete n(5)[key];
+    n(5)['images.image_1']=['4',0];
+    if(d.useVaeRef===false)delete n(5).vae;else n(5).vae=['3',0];
+    const count=imageRefCount(d);
+    for(let i=2;i<=count;i++){
+      const loadId=String(10+i),file=need(d[imageRefKey(i-1)],'Picture '+i+' 참조');
+      g[loadId]={class_type:'LoadImage',inputs:{image:file},_meta:{title:'Picture '+i}};
+      n(5)['images.image_'+i]=[loadId,0];
+    }
+    Object.assign(n(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
     return g;
   }
   if(k==='image'){
@@ -1006,6 +1071,7 @@ async function submitStudio(preview=false){
   const k=mode,d={...drafts[k]},photo=k==='image'&&d.branch==='1';
   if(locked.has(k)||Array.from(filesPending).some(key=>key.startsWith(k+':')))return;
   if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
+  if(k==='image_h3'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
   if(!(k==='writer'&&d.pendingWriter)&&!photo&&!d.prompt.trim()&&!(k==='image'&&d.fixedConditions.trim())){message(k==='edit'?'편집 지시를 입력하세요.':'장면 설명이나 고정 조건을 입력하세요.');return}
   locked.add(k);draw();message(k==='writer'?'PC에서 프롬프트를 작성하고 있습니다…':'PC에 작업을 보내고 있습니다…');
   try{
@@ -1028,8 +1094,8 @@ async function submitStudio(preview=false){
           setDraft('canvasRatio',d.canvasRatio,'edit');
         }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
       }
-      const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||'';
-      const targets=k==='image'?(preview?['65']:['9','65']):k==='edit'?['14']:({video:['29'],extend:['14','37','39']})[k];
+      const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
+      const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?['14']:({video:['29'],extend:['14','37','39']})[k];
       const graph=graphFor(k,d);
       if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
       const result=await post('/prompt',{prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{})},partial_execution_targets:targets});
@@ -1044,6 +1110,14 @@ async function sendMedia(item,k,target){
   if(k==='video')setDraft('branch','ref',k);
   if(k==='extend'&&target==='sheet')setDraft('withoutSheet',false,k);
   if($('#panel').open)$('#panel').close();draw();message('선택한 결과를 입력에 넣었습니다.');
+}
+async function useAsStoryPhoto(item,slot){
+  await sendMedia(item,'video',slot);
+  const d=drafts.video;
+  if(slot==='image')setDraft('frameUse',d.last?'both':'first','video');
+  else setDraft('frameUse',d.image?'both':'last','video');
+  draw();
+  message(slot==='image'?'이전 사진 칸에 넣었습니다.':'이후 사진 칸에 넣었습니다.');
 }
 const detailRequests=new Set();
 async function detailAction(container,name,jobId){
@@ -1080,10 +1154,12 @@ function resultItem(container,item,jobId){
   asset.className='preview';container.append(el('h3',item.label),asset);const actions=el('div',undefined,'actions');
   if(type==='output'&&/\.(mp4|webm|mkv|mov)$/i.test(item.name))actions.append(button('이 영상 이어가기',()=>sendMedia(item,'extend','video')));
   else if(type==='output'&&/\.(jpg|jpeg|png|webp)$/i.test(item.name))actions.append(
+    button('이전 사진으로',()=>useAsStoryPhoto(item,'image')),
+    button('이후 사진으로',()=>useAsStoryPhoto(item,'last')),
     button('편집에 사용',()=>sendMedia(item,'edit','image')),
-    button('첫 프레임으로 사용',()=>sendMedia(item,'video','image')),
     button('영상 시트로 사용',async()=>{await sendMedia(item,'video','sheet');setDraft('branch','ref','video');setDraft('useSheet',true,'video');draw()}),
-    button('이어가기 시트로 사용',()=>sendMedia(item,'extend','sheet')));
+    button('이어가기 시트로 사용',()=>sendMedia(item,'extend','sheet')),
+    button('H3 시트로 사용',()=>sendMedia(item,'image_h3','sheet')));
   const a=el('a','파일 열기','download');a.href=url;a.target='_blank';a.rel='noopener';actions.append(a);container.append(hint,actions);
   if(type==='output'&&!item.video)detailAction(container,item.name,jobId);
 }
@@ -1097,7 +1173,7 @@ function mediaResult(file){
 }
 function jobMedia(outputs,modeKey){
   const seen=new Set(),items=[];
-  const preferred=({image:['9'],video:['29'],extend:['39','37','14']})[modeKey]||[];
+  const preferred=({image:['9'],image_h3:['9'],edit:['14'],video:['29'],extend:['39','37','14']})[modeKey]||[];
   for(const id of new Set([...preferred,...Object.keys(outputs||{})])){
     for(const files of Object.values(outputs?.[id]||{})){
       if(!Array.isArray(files))continue;
@@ -1726,7 +1802,10 @@ async function poll(){
   }
 }
 $('#jobs').onclick=openJobs;
-for(const [k,v] of Object.entries(modes)){const b=button('',()=>openMode(k));b.dataset.mode=k;const icon=el('b',v[4]);icon.setAttribute('aria-hidden','true');b.append(icon,el('span',v[0]));$('nav div').append(b)}
+for(const [k,v] of Object.entries(modes)){
+  if(k==='image_h3')continue;
+  const b=button('',()=>openMode(k));b.dataset.mode=k;const icon=el('b',v[4]);icon.setAttribute('aria-hidden','true');b.append(icon,el('span',v[0]));$('nav div').append(b);
+}
 function updateJobs(){if(!document.hidden){poll();refreshQueue();refreshWriterStatus()}}
 desktopLayout.addEventListener('change',fitWorkspace);
 fitWorkspace();openMode(mode);updateJobs();setInterval(updateJobs,4000);document.addEventListener('visibilitychange',updateJobs);
