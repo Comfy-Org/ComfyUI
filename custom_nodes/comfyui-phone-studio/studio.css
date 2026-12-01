@@ -65,12 +65,12 @@ dialog{padding:18px;width:min(94%,580px);max-height:82dvh;border:1px solid var(-
 ::selection{background:var(--accent);color:var(--on-accent)}
 #writer-result-link:not([hidden]){display:inline-flex;align-items:center;min-height:44px;margin-bottom:8px}
 #result{scroll-margin-top:70px}
-#queue-failures{margin-bottom:18px}
-#queue-failures .queue-list{margin:0}
-#queue-failures .hint:empty{display:none}
-.failure-row{padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
-.failure-row small{display:block;color:var(--muted)}
-.failure-row p{margin:4px 0 0;color:var(--danger);white-space:pre-wrap}
+#queue-recent{margin:8px 0 18px}
+#queue-recent .hint:empty{display:none}
+#queue-recent .completed-row.is-failed strong{color:var(--danger)}
+.completed-cover.is-failed{color:var(--danger);font-weight:700}
+.failure-reason{margin:12px 0;padding:12px;border-left:3px solid var(--danger);background:var(--surface);color:var(--danger);white-space:pre-wrap;overflow-wrap:anywhere}
+#queue-detail:not([hidden]){display:grid;gap:10px}
 .writer-option{display:flex;align-items:center;gap:10px;min-height:44px;margin-bottom:6px;font-weight:600;cursor:pointer}
 .writer-option input{width:20px;height:20px;flex:none;margin:0;accent-color:var(--accent)}
 .filming-choices{border:0;padding:0;margin:0 0 12px;min-width:0;display:flex;flex-wrap:wrap;gap:0 16px}

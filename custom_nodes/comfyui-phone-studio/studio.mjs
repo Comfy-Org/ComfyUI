@@ -1312,52 +1312,79 @@ function openHistory(){
       }
       resultDetails(box,j.settings,j.english)});list.append(row)}overview.append(list);
 }
+function jobsScrollHost(){return desktopLayout.matches?$('#desktop-jobs'):$('#panel')}
+function recentJobTitle(job){
+  const own=jobs.find(j=>j.id===job.id);
+  if(own?.detailSource)return '디테일 +12스텝';
+  if(own)return modes[own.k][1];
+  if(job.status==='failed')return '실패한 작업';
+  return mediaResult(job.preview_output)?.label||'작업 결과';
+}
+function jobThumbCover(job){
+  const item=mediaResult(job.preview_output);
+  const cover=el('span',job.status==='failed'?'실패':(item?.video?'▶':'보기'),'completed-cover');
+  if(job.status==='failed')cover.classList.add('is-failed');
+  if(item&&(item.type==='output'||!item.video)){
+    const pic=el('img');pic.alt='';pic.loading='lazy';
+    pic.src=item.type==='output'?outputThumb(item.name):view(item.name,item.type);
+    pic.onerror=()=>pic.remove();cover.append(pic);
+  }
+  return cover;
+}
+async function fillCompletedJob(contents,job){
+  contents.textContent='결과를 불러오는 중…';
+  try{
+    const full=await api('/api/jobs/'+encodeURIComponent(job.id));
+    const own=jobs.find(j=>j.id===job.id),graph=full.workflow?.prompt;
+    const continuation=['SaveVideo','H3ContinuationSaveVideo'].includes(graph?.['39']?.class_type)&&graph?.['38']?.class_type==='ConcatenateVideo';
+    const items=jobMedia(full.outputs,own?.k||(continuation?'extend':undefined));
+    if(!contents.isConnected)return;
+    contents.replaceChildren();
+    const english=own?.english||(Array.isArray(full.outputs?.['65']?.text)?full.outputs['65'].text.join('\n'):'');
+    for(const item of items)resultItem(contents,item,job.id);
+    const settings=full.workflow?.prompt?jobSettings(full):own?.settings;
+    if(!items.length&&!english&&!settings?.prompts?.length)contents.textContent='이 작업에 표시할 사진이나 영상이 없습니다.';
+    resultDetails(contents,settings,english);
+  }catch(e){contents.textContent=e.message+' · 저장된 사진이나 영상에서도 파일을 확인할 수 있습니다.'}
+}
+function fillFailedJob(contents,job){
+  const err=job.execution_error||{};
+  const reason=String(err.exception_message||err.exception_type||'상세 오류가 기록되지 않았습니다.').trim();
+  const node=[err.node_id!=null?'#'+err.node_id:'',err.node_type||''].filter(Boolean).join(' ').trim();
+  contents.replaceChildren();
+  contents.append(el('p',reason,'failure-reason'));
+  if(node)contents.append(el('p','노드 · '+node,'hint'));
+  contents.append(el('p','작업 ID · '+job.id,'hint'));
+}
 function openCompleted(){
   const panel=$('#panel'),body=modal('완료된 작업'),overview=el('div'),detail=el('div');
   const archives=el('div',undefined,'actions'),list=el('div',undefined,'completed-list'),status=el('p','','hint');
   const more=button('이전 작업 더 보기',load),seen=new Set();let offset=0,busy=false,listScroll=0;
   archives.append(button('저장된 사진',()=>library(null,'image','저장된 사진',true)),button('저장된 영상',()=>library(null,'video','저장된 영상',true)));
   const heading=el('div',undefined,'dialog-head'),refresh=button('새로고침',()=>{if(!busy){seen.clear();offset=0;list.replaceChildren();load()}});
-  heading.append(el('h3','작업별 결과'),refresh);
+  heading.append(el('h3','과거 기록 · 작업별 결과'),refresh);
   status.setAttribute('role','status');overview.append(button('작업 현황으로',openJobs),archives,heading,list,status,more);
   body.append(overview,detail);panel.scrollTop=0;
   async function inspect(job,opener){
     if(!overview.hidden)listScroll=panel.scrollTop;
     overview.hidden=true;detail.replaceChildren();panel.scrollTop=0;
     const back=button('완료 목록으로',()=>{detail.replaceChildren();overview.hidden=false;opener.focus({preventScroll:true});panel.scrollTop=listScroll});
-    const contents=el('div');detail.append(resultNavigation(back,opener,()=>!more.hidden,load),contents);back.focus();contents.textContent='결과를 불러오는 중…';
-    try{
-      const full=await api('/api/jobs/'+encodeURIComponent(job.id));
-      const own=jobs.find(j=>j.id===job.id),graph=full.workflow?.prompt;
-      const continuation=['SaveVideo','H3ContinuationSaveVideo'].includes(graph?.['39']?.class_type)&&graph?.['38']?.class_type==='ConcatenateVideo';
-      const items=jobMedia(full.outputs,own?.k||(continuation?'extend':undefined));
-      if(!contents.isConnected)return;
-      contents.replaceChildren();
-      const english=own?.english||(Array.isArray(full.outputs?.['65']?.text)?full.outputs['65'].text.join('\n'):'');
-      for(const item of items)resultItem(contents,item,job.id);
-      const settings=full.workflow?.prompt?jobSettings(full):own?.settings;
-      if(!items.length&&!english&&!settings?.prompts?.length)contents.textContent='이 작업에 표시할 사진이나 영상이 없습니다.';
-      resultDetails(contents,settings,english);
-    }catch(e){contents.textContent=e.message+' · 저장된 사진이나 영상에서도 파일을 확인할 수 있습니다.'}
+    const contents=el('div');detail.append(resultNavigation(back,opener,()=>!more.hidden,load),contents);back.focus();
+    await fillCompletedJob(contents,job);
   }
   async function load(){
-    if(busy)return;busy=true;more.disabled=refresh.disabled=true;status.textContent='완료 기록을 불러오는 중…';
+    if(busy)return;busy=true;more.disabled=refresh.disabled=true;status.textContent='과거 완료 기록을 불러오는 중…';
     try{
       const page=await api('/api/jobs?'+new URLSearchParams({status:'completed',sort_by:'created_at',sort_order:'desc',offset,limit:24}));
       if(!list.isConnected)return;
       for(const job of page.jobs){
         if(!job.outputs_count||seen.has(job.id))continue;seen.add(job.id);
-        const item=mediaResult(job.preview_output),row=button('',()=>inspect(job,row)),caption=el('span');
+        const row=button('',()=>inspect(job,row)),caption=el('span');
         row.className='completed-row';
-        const cover=el('span',item?.video?'▶':'보기','completed-cover');
-        if(item&&(item.type==='output'||!item.video)){
-          const pic=el('img');pic.alt='';pic.loading='lazy';pic.src=item.type==='output'?outputThumb(item.name):view(item.name,item.type);
-          pic.onerror=()=>pic.remove();cover.append(pic);
-        }
-        const own=jobs.find(j=>j.id===job.id),when=job.execution_end_time||job.create_time;
-        caption.append(el('strong',own?.detailSource?'디테일 +12스텝':own?modes[own.k][1]:item?.label||'작업 결과'),
+        const when=job.execution_end_time||job.create_time;
+        caption.append(el('strong',recentJobTitle(job)),
           el('small',[when?new Date(when).toLocaleString('ko',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'','결과 '+job.outputs_count+'개',job.id.slice(0,8)].filter(Boolean).join(' · ')));
-        row.append(cover,caption);list.append(row);
+        row.append(jobThumbCover(job),caption);list.append(row);
       }
       offset+=page.jobs.length;more.hidden=!page.pagination.has_more||!page.jobs.length;more.textContent='이전 작업 더 보기';
       status.textContent=list.childElementCount?'':'현재 PC 작업 기록에 결과가 없습니다. 저장된 파일은 위에서 열 수 있습니다.';
@@ -1475,6 +1502,8 @@ function openJobs(){
   buildJobs(modal('작업 현황'));
 }
 function buildJobs(p){
+  const overview=el('div');overview.id='queue-overview';
+  const detail=el('div');detail.id='queue-detail';detail.hidden=true;
   const notice=el('p','','queue-notice');
   notice.id='queue-notice';notice.setAttribute('role','status');
   const running=el('div'),pending=el('ol',undefined,'queue-list');
@@ -1482,14 +1511,31 @@ function buildJobs(p){
   const pendingTitle=el('h3','대기 순서');pendingTitle.id='queue-title';
   const writer=el('p','','hint');writer.id='queue-writer';writer.hidden=true;
   const completed=button('완료된 작업 보기',openCompleted);completed.className='completed-open';
+  completed.title='이번 세션이 아닌 과거 PC 완료 기록';
   const stopped=el('div');stopped.id='queue-stopped';
-  const failures=el('section');failures.id='queue-failures';
-  const failedList=el('ul',undefined,'queue-list'),failureStatus=el('p','불러오는 중…','hint');
-  const older=button('이전 실패 더 보기',()=>{failures.dataset.limit=String(Number(failures.dataset.limit)+12);refreshFailures()});
-  older.hidden=true;failures.dataset.limit='3';
-  failures.append(el('h3','실패한 작업'),failedList,failureStatus,older);
-  p.append(completed,notice,el('h3','진행 중'),running,writer,stopped,pendingTitle,pending,failures,button('이 기기의 작업 기록',openHistory));
+  const recent=el('section');recent.id='queue-recent';recent.dataset.limit='12';
+  const recentList=el('div',undefined,'completed-list');recentList.id='queue-recent-list';
+  const recentStatus=el('p','불러오는 중…','hint');recentStatus.id='queue-recent-status';recentStatus.setAttribute('role','status');
+  const older=button('이전 결과 더 보기',()=>{recent.dataset.limit=String(Number(recent.dataset.limit)+12);refreshRecentResults()});
+  older.id='queue-recent-more';older.hidden=true;
+  recent.append(el('h3','최근 결과 · 실패와 완료'),el('p','아래로 스크롤하면 방금 끝난 작업의 썸네일을 볼 수 있습니다.','hint'),recentList,recentStatus,older);
+  overview.append(completed,notice,el('h3','진행 중'),running,writer,stopped,pendingTitle,pending,recent,button('이 기기의 작업 기록',openHistory));
+  p.append(overview,detail);
   renderQueue();refreshQueue();refreshWriterStatus();
+}
+function openQueueDetail(opener,title,fill){
+  const overview=$('#queue-overview'),detail=$('#queue-detail'),host=jobsScrollHost();
+  if(!overview||!detail)return;
+  const scroll=host?.scrollTop||0;
+  overview.hidden=true;detail.hidden=false;detail.replaceChildren();
+  if(host)host.scrollTop=0;
+  const back=button('작업 현황으로',()=>{
+    detail.replaceChildren();detail.hidden=true;overview.hidden=false;
+    opener?.focus({preventScroll:true});if(host)host.scrollTop=scroll;
+  });
+  const contents=el('div');
+  detail.append(el('h3',title),back,contents);back.focus();
+  return fill(contents,back);
 }
 function fitWorkspace(){
   const rail=$('#desktop-jobs'), queue=$('#desktop-queue'), result=$('#result');
@@ -1593,30 +1639,44 @@ function renderQueue(){
     li.append(el('b',String(i+1),'queue-position'),info,cancel);list.append(li);
   });
 }
-async function refreshFailures(){
-  const section=$('#queue-failures');
-  if(!section||section.dataset.loading)return;
-  const list=section.querySelector('ul'),status=section.querySelector('p'),older=section.querySelector('button');
-  section.dataset.loading='1';older.disabled=true;
+async function refreshRecentResults(){
+  const section=$('#queue-recent'),list=$('#queue-recent-list'),status=$('#queue-recent-status'),older=$('#queue-recent-more');
+  if(!section||!list||section.dataset.loading||$('#queue-overview')?.hidden)return;
+  const limit=Math.max(1,Number(section.dataset.limit)||12);
+  section.dataset.loading='1';if(older)older.disabled=true;
   try{
-    const page=await api('/mobile/failures?limit='+section.dataset.limit,{cache:'no-store',signal:AbortSignal.timeout(10000)});
+    const page=await api('/api/jobs?'+new URLSearchParams({status:'completed,failed',sort_by:'created_at',sort_order:'desc',limit:String(limit)}),{cache:'no-store',signal:AbortSignal.timeout(12000)});
     if(!section.isConnected)return;
-    const snapshot=JSON.stringify(page.jobs);
+    const rows=page.jobs||[];
+    const snapshot=JSON.stringify(rows.map(j=>[j.id,j.status,j.execution_end_time,j.preview_output?.filename,j.execution_error?.exception_message]));
     if(list.dataset.snapshot!==snapshot){
-      const rows=page.jobs.map(j=>{
-        const row=el('li',undefined,'failure-row');
-        const when=new Date(j.ended).toLocaleString('ko',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'});
-        row.append(el('strong',j.title),el('small',[when,j.node,j.id.slice(0,8)].filter(Boolean).join(' · ')),el('p',j.reason));
-        return row;
-      });
-      list.replaceChildren(...rows);list.dataset.snapshot=snapshot;
+      list.replaceChildren();list.dataset.snapshot=snapshot;
+      for(const job of rows){
+        if(job.status==='completed'&&!job.outputs_count&&!job.preview_output)continue;
+        const row=button('',()=>{
+          if(job.status==='failed'){
+            openQueueDetail(row,'실패 · '+recentJobTitle(job),(contents)=>fillFailedJob(contents,job));
+            return;
+          }
+          openQueueDetail(row,recentJobTitle(job),(contents)=>fillCompletedJob(contents,job));
+        });
+        row.className='completed-row';
+        if(job.status==='failed')row.classList.add('is-failed');
+        const when=job.execution_end_time||job.create_time;
+        const meta=[when?new Date(when).toLocaleString('ko',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'',
+          job.status==='failed'?'실패':('결과 '+(job.outputs_count||0)+'개'),job.id.slice(0,8)].filter(Boolean).join(' · ');
+        const caption=el('span');
+        caption.append(el('strong',recentJobTitle(job)),el('small',meta));
+        row.append(jobThumbCover(job),caption);list.append(row);
+      }
     }
-    status.textContent=page.jobs.length?'':'기록된 실패가 없습니다.';older.hidden=!page.more;
-  }catch{status.textContent='실패 기록을 불러오지 못했습니다. 다시 연결되면 갱신합니다.'}
-  finally{delete section.dataset.loading;older.disabled=false}
+    if(status)status.textContent=list.childElementCount?'':'아직 표시할 실패·완료 결과가 없습니다.';
+    if(older)older.hidden=!page.pagination?.has_more;
+  }catch{if(status)status.textContent='최근 결과를 불러오지 못했습니다. 다시 연결되면 갱신합니다.'}
+  finally{delete section.dataset.loading;if(older)older.disabled=false}
 }
 function refreshQueue(){
-  refreshFailures();
+  refreshRecentResults();
   if(!queueRequest)queueRequest=api('/mobile/queue',{cache:'no-store',signal:AbortSignal.timeout(10000)})
     .then(async data=>{
       liveQueue=data;queueOffline=false;
