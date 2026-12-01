@@ -69,10 +69,6 @@ def _fp16_accum_conv(conv, x, weight, bias, residual):
     ck = comfy.quant_ops.ck
     if not hasattr(ck, "fp16_conv3d") or not (comfy.ops._fp16_linear_wanted(x) or (torch.version.hip and x.dtype == torch.float16)):
         return None
-    if torch.version.hip and weight.shape[2:] == (1, 1, 1) and tuple(conv.stride) == (1, 1, 1):
-        # the kitchen conv declines pointwise convs and MIOpen is off; the NDHWC channels are a GEMM operand as they are
-        out = F.linear(x.movedim(1, -1), weight.flatten(1), bias).movedim(-1, 1)
-        return out if residual is None else out.add_(residual)
     return ck.fp16_conv3d(x, weight, bias, residual, conv.stride)
 
 
