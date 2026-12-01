@@ -185,15 +185,21 @@ def validate_turn(data):
             "choice_rules": remote_choice_rules(draft, media_type)}
 
 
-def prepare_local_edit(queued_prompt_id):
+def prepare_local_edit(queued_prompt_id, *, allow_cpu_beside_queue=False):
     queue = PromptServer.instance.prompt_queue
+    busy = bool(queue.get_tasks_remaining())
     if queued_prompt_id is not None:
         running, _pending = queue.get_current_queue()
         allowed = len(running) == 1 and running[0][1] == queued_prompt_id
+    elif allow_cpu_beside_queue:
+        # Phone H3 image writes use n_gpu_layers=0; do not block or unload mid-generation.
+        allowed = True
     else:
-        allowed = not queue.get_tasks_remaining()
+        allowed = not busy
     if not allowed:
         raise RuntimeError("이미지·영상 생성이 끝난 뒤 샷 계획을 다시 요청해 주세요.")
+    if busy and allow_cpu_beside_queue:
+        return
     model_management.unload_all_models()
     model_management.soft_empty_cache()
     try:
@@ -238,7 +244,7 @@ async def edit_events(instruction, current_text, *, session_id, allow_local_fall
                     # Drop any resident GPU Gemma before a CPU-only phone write.
                     if n_gpu_layers == 0:
                         await runtime.close()
-                    prepare_local_edit(queued_prompt_id)
+                    prepare_local_edit(queued_prompt_id, allow_cpu_beside_queue=(n_gpu_layers == 0))
                     if remote_settings:
                         print("[Gemma Interview] Mac unavailable; using Windows local Gemma4 for this request.")
                 config = validate_turn({

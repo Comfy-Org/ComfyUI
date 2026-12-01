@@ -60,7 +60,7 @@ function offlineError(err){
 async function api(path,options){
   let r;
   try{r=await fetch(path,options)}
-  catch(err){throw Object.assign(offlineError(err),{cause:err,offline:true})}
+  catch(err){throw Object.assign(offlineError(err),{cause:err,offline:true,name:err.name})}
   const text=await r.text();
   let body=null;try{body=text?JSON.parse(text):null}catch{body=null}
   if(!r.ok){
@@ -70,7 +70,9 @@ async function api(path,options){
     const fallback=gateway
       ?('ComfyUI가 응답하지 않습니다 ('+r.status+'). PC에서 ComfyUI 실행과 Tailscale Serve(→8188)를 확인하세요.')
       :('요청 실패 ('+r.status+')');
-    throw Object.assign(Error(detail||fallback),{status:r.status,code:err?.code,offline:!!gateway});
+    // error may be a string while code sits on the body root (COMFYUI_BUSY).
+    const code=(typeof err==='object'&&err?.code)||body?.code;
+    throw Object.assign(Error(detail||fallback),{status:r.status,code,offline:!!gateway});
   }
   return body;
 }
@@ -212,21 +214,29 @@ async function unloadWriterIfLoaded(){
   }catch{/* Best-effort: H3 still needs Comfy unload below. */}
   return status;
 }
+function comfyQueueBusy(status){
+  return Number(status?.comfyui?.queue_running||0)>0||Number(status?.comfyui?.queue_pending||0)>0;
+}
 async function prepareEngineVram({label='모델 메모리',requireIdle=true}={}){
   let status;
   try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
-  catch(err){throw Object.assign(Error('PC VRAM 상태를 확인할 수 없습니다. ComfyUI 연결을 확인하세요.'),{cause:err,offline:true})}
+  catch(err){
+    // Keep timeout/offline wording from api(); do not collapse every failure into a fake disconnect.
+    if(err.offline||err.code==='COMFYUI_BUSY')throw err;
+    throw Object.assign(Error('PC VRAM 상태를 확인할 수 없습니다. ComfyUI 연결을 확인하세요.'),{cause:err,offline:true});
+  }
   if(status?.comfyui?.available!==true)throw Error('PC VRAM 상태를 확인할 수 없습니다.');
-  const busy=()=>Number(status.comfyui.queue_running||0)>0||Number(status.comfyui.queue_pending||0)>0;
-  if(requireIdle&&busy())
+  if(requireIdle&&comfyQueueBusy(status))
     throw Object.assign(Error('PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'),{code:'COMFYUI_BUSY'});
   await unloadWriterIfLoaded();
   // Server-side unload catches weights /free alone can miss on DynamicVRAM, then free twice.
   try{await api('/mobile/prepare-vram',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(60000)})}
   catch(err){if(err.code==='COMFYUI_BUSY'||err.status===409)throw Object.assign(Error(err.message||'PC가 생성 중입니다.'),{code:'COMFYUI_BUSY'});}
   for(let round=0;round<2;round++){
-    const r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({unload_models:true,free_memory:true}),signal:AbortSignal.timeout(30000)});
+    let r;
+    try{r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({unload_models:true,free_memory:true}),signal:AbortSignal.timeout(30000)})}
+    catch(err){throw Object.assign(offlineError(err),{cause:err,offline:true,name:err.name})}
     if(!r.ok)throw Error('PC의 '+label+'를 해제할 수 없습니다.');
     if(round===0)await new Promise(resolve=>setTimeout(resolve,500));
   }
@@ -235,7 +245,7 @@ async function prepareEngineVram({label='모델 메모리',requireIdle=true}={})
     await new Promise(resolve=>setTimeout(resolve,400));
     try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(8000)})}catch{break}
     if(status?.comfyui?.available!==true)break;
-    if(busy())throw Object.assign(Error('대기열이 다시 시작됐습니다. VRAM 정리 전에 생성이 끼어들었습니다.'),{code:'COMFYUI_BECAME_BUSY'});
+    if(comfyQueueBusy(status))throw Object.assign(Error('대기열이 다시 시작됐습니다. VRAM 정리 전에 생성이 끼어들었습니다.'),{code:'COMFYUI_BECAME_BUSY'});
     if(Number(status.comfyui.loaded_models||0)===0){
       const free=Number(status.gpu_memory?.free_mb);
       const flat=!Number.isFinite(free)||(previous!=null&&Math.abs(free-previous)<=96);
@@ -1118,14 +1128,19 @@ async function writerResult(session){
 async function writeImageH3Prompt(d){
   // Avoid /gemma_interview/turn: Comfy Origin middleware + require_same_origin return 403 when
   // the phone opens via Tailscale IP/Serve while Host stays 127.0.0.1 (empty-body 403).
-  await prepareEngineVram({label:'프롬프트 작성용 메모리'});
+  // CPU-only Gemma may run while a diffusion job is already on the queue; never /free mid-job.
+  let status=null;
+  try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
+  catch(err){if(err.offline||err.code==='COMFYUI_BUSY')throw err;throw Object.assign(Error('PC 상태를 확인할 수 없습니다.'),{cause:err,offline:true})}
+  if(!comfyQueueBusy(status))await prepareEngineVram({label:'프롬프트 작성용 메모리'});
   const style=d.writingStyle==='enriched'?'enriched':'faithful';
   const body={prompt:need((d.prompt||'').trim(),'장면 설명'),writing_style:style,sheet:!!d.sheet};
   const result=await api('/mobile/h3-image-prompt',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(body),signal:AbortSignal.timeout(390000)});
   const prompt=(result?.positive_prompt||'').trim();
   if(!prompt)throw Error('Gemma4가 이미지 프롬프트를 반환하지 않았습니다.');
-  await prepareEngineVram({label:'H3용 메모리'});
+  try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}catch{status=null}
+  if(!comfyQueueBusy(status))await prepareEngineVram({label:'H3용 메모리'});
   return prompt;
 }
 async function writePrompt(d,{aspectRatio,durationSeconds,imageFile,brief}={}){
@@ -1215,9 +1230,9 @@ async function submitStudio(preview=false){
         body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{})},partial_execution_targets:targets})});
       jobs.unshift({id:result.prompt_id,k,preview,when:Date.now(),status:'대기 중'});jobs.splice(40);save();if(k===mode)message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'접수했습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');poll()}
   }catch(err){if(mode===k)message(err.name==='TimeoutError'||err.name==='AbortError'?'PC 응답이 지연되고 있습니다. 연결을 확인한 뒤 다시 눌러 주세요.':
-    err.code==='COMFYUI_BUSY'?'PC가 생성 중입니다. 대기열이 끝난 뒤 Writer를 실행하세요.':
+    err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY'?(err.message||'PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'):
     err.code==='GENERATION_BUSY'?'PC의 Writer가 이미 작업 중입니다. 완료 후 다시 눌러 주세요.':
-    err.offline||err instanceof TypeError?'PC에 연결할 수 없습니다. ComfyUI와 Tailscale 연결을 확인한 뒤 다시 눌러 주세요.':err.message)
+    err.offline||err instanceof TypeError?(err.message||'PC에 연결할 수 없습니다. ComfyUI와 Tailscale 연결을 확인한 뒤 다시 눌러 주세요.'):err.message)
   }finally{if(k==='writer')setDraft('pendingWriter',null,'writer');locked.delete(k);if(mode===k)draw()}
 }
 async function sendMedia(item,k,target){

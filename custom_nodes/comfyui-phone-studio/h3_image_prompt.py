@@ -68,8 +68,12 @@ async def _release_stale_phone_h3(interview):
         await asyncio.sleep(0.05)
 
 
+def _queue_busy():
+    return bool(PromptServer.instance.prompt_queue.get_tasks_remaining())
+
+
 async def prepare_vram(request):
-    if PromptServer.instance.prompt_queue.get_tasks_remaining():
+    if _queue_busy():
         return web.json_response(
             {"error": "PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.", "code": "COMFYUI_BUSY"},
             status=409,
@@ -90,11 +94,8 @@ async def write_h3_image_prompt(request):
         return web.json_response({"error": "장면 설명을 입력하세요."}, status=400)
     style = data.get("writing_style") if data.get("writing_style") in H3_IMAGE_WRITE else "faithful"
     sheet = bool(data.get("sheet"))
-    if PromptServer.instance.prompt_queue.get_tasks_remaining():
-        return web.json_response(
-            {"error": "PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.", "code": "COMFYUI_BUSY"},
-            status=409,
-        )
+    # CPU-only Gemma writes are allowed while diffusion runs; never unload models mid-job.
+    busy = _queue_busy()
 
     interview = _interview()
     await _release_stale_phone_h3(interview)
@@ -103,7 +104,8 @@ async def write_h3_image_prompt(request):
         await interview.runtime.close()
     except Exception:
         pass
-    await asyncio.to_thread(free_generation_vram)
+    if not busy:
+        await asyncio.to_thread(free_generation_vram)
 
     sheet_note = (
         "\n캐릭터 시트는 <Picture 1> 정체성(얼굴·의상)만 유지하고, 시트 배치·회색 배경·포즈 전시는 버린 완성 장면으로 쓰세요."
@@ -135,14 +137,19 @@ async def write_h3_image_prompt(request):
         message = str(error)
         if message.startswith(("다른 인터뷰", "이미지·영상 생성", "기존 Gemma", "Gemma 인터뷰", "수정 요청")):
             status = 409 if ("인터뷰" in message or "생성" in message) else 400
-            return web.json_response({"error": message}, status=status)
+            code = "COMFYUI_BUSY" if status == 409 and "생성" in message else None
+            payload = {"error": message}
+            if code:
+                payload["code"] = code
+            return web.json_response(payload, status=status)
         return web.json_response({"error": "Gemma 연결을 확인한 뒤 다시 시도해 주세요."}, status=502)
     finally:
         try:
             await interview.runtime.close(session_id)
         except Exception:
             pass
-        await asyncio.to_thread(free_generation_vram)
+        if not _queue_busy():
+            await asyncio.to_thread(free_generation_vram)
 
     if not final:
         return web.json_response({"error": "Gemma4가 이미지 프롬프트를 반환하지 않았습니다."}, status=502)
