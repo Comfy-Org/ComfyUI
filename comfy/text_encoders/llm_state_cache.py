@@ -279,6 +279,7 @@ def _enforce_budget(keep, model, device, dtype):
         if total <= BUDGET and len(held) <= MAX_ENTRIES:
             break
         total -= e.nbytes()
+        held = [h for h in held if h is not e]
         if e.model() is not model:
             _drop(e)  # another text encoder's: nothing here can load it back
             continue
@@ -287,7 +288,6 @@ def _enforce_budget(keep, model, device, dtype):
         except Exception as error:  # e.g. a full disk: the generation already succeeded, so just forget it
             logging.warning("llm state cache: could not spill a conversation, dropping it: %s", error)
             _drop(e)
-        held = [h for h in held if h is not e]
     spilled = sorted((e for e in _entries if e.state is None), key=lambda e: e.used)
     while len(spilled) > MAX_ENTRIES:
         _drop(spilled.pop(0))
@@ -432,7 +432,6 @@ def finish(ids, generated):
     """Checkpoint the prompt plus the generated tokens the DeltaNet state has committed, keep the entry, and spill
     others past the budget."""
     entry, kvm, device, dtype, model = (_current.get(k) for k in ("entry", "kvm", "device", "dtype", "model"))
-    _current.clear()
     stats["gen_tokens"] = len(generated)
     full = list(ids) + list(generated)
     lin = next(iter(_linear(kvm).values()))
@@ -440,8 +439,9 @@ def finish(ids, generated):
     # index by the last step's still-uncommitted tokens
     idx = lin.index - lin.uncommitted
     if len(ids) < idx <= len(full):
-        entry.checkpoints[idx] = _snapshot(model, kvm, device)
+        entry.checkpoints[idx] = _snapshot(model, kvm, device)  # if this fails, abort() keeps the prompt
         entry.ids = full[:idx]
+    _current.clear()
     _keep(entry, entry.ids, model, device, dtype)
     stats["entries"] = len(_entries)
     stats["in_memory"] = sum(1 for e in _entries if e.state is not None)
