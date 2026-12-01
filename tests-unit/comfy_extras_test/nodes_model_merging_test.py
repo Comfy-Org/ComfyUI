@@ -82,3 +82,48 @@ def test_model_merge_batches_patches(node, parameters, strength_patch, strength_
     assert "other" not in merged.patches
     torch.testing.assert_close(model1.model.diffusion_model.weight, torch.full((2, 2), 2.0))
     torch.testing.assert_close(model2.model.diffusion_model.weight, torch.full((2, 2), 6.0))
+
+
+@pytest.mark.parametrize(
+    "node,parameters,strength_patch,strength_model",
+    [
+        (ModelMergeSimple, {"ratio": 0.25}, 0.75, 0.25),
+        (ModelSubtract, {"multiplier": 0.5}, -0.5, 0.5),
+        (ModelAdd, {}, 1.0, 1.0),
+    ],
+)
+@pytest.mark.parametrize("empty_source", [True, False], ids=["empty-source", "partial-match"])
+def test_model_merge_empty_or_mismatched_source(node, parameters, strength_patch, strength_model, empty_source):
+    destination = make_patcher(2.0)
+    source = make_patcher(6.0)
+    weight = "diffusion_model.weight"
+    bias = "diffusion_model.bias"
+    destination.add_patches({weight: (torch.ones(2, 2),)}, 0.5)
+    if empty_source:
+        source.model.diffusion_model = torch.nn.Identity()
+    else:
+        destination.model.diffusion_model.register_parameter("bias", None)
+
+    patches = source.get_key_patches("diffusion_model.")
+    assert list(patches) == ([] if empty_source else [weight, bias])
+    reference = destination.clone()
+    for key, patch_value in patches.items():
+        reference.add_patches({key: patch_value}, strength_patch, strength_model)
+
+    original_uuid = destination.patches_uuid
+    with patch.object(destination.model, "state_dict", wraps=destination.model.state_dict) as state_dict:
+        merged, = node().merge(destination, source, **parameters)
+        assert state_dict.call_count == (0 if empty_source else 1)
+
+    assert merged is not destination
+    assert destination.patches_uuid == original_uuid
+    assert (merged.patches_uuid == original_uuid) == (reference.patches_uuid == original_uuid)
+    assert list(merged.patches) == list(reference.patches) == [weight]
+    assert len(destination.patches[weight]) == 1
+    for key in destination.model.state_dict():
+        torch.testing.assert_close(
+            merged.patch_weight_to_device(key, return_weight=True),
+            reference.patch_weight_to_device(key, return_weight=True),
+            rtol=0,
+            atol=0,
+        )

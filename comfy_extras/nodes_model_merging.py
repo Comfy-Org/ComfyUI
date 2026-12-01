@@ -26,7 +26,8 @@ class ModelMergeSimple:
     def merge(self, model1, model2, ratio):
         m = model1.clone()
         kp = model2.get_key_patches("diffusion_model.")
-        m.add_patches(kp, 1.0 - ratio, ratio)
+        if kp:
+            m.add_patches(kp, 1.0 - ratio, ratio)
         return (m, )
 
 class ModelSubtract:
@@ -44,7 +45,8 @@ class ModelSubtract:
     def merge(self, model1, model2, multiplier):
         m = model1.clone()
         kp = model2.get_key_patches("diffusion_model.")
-        m.add_patches(kp, - multiplier, multiplier)
+        if kp:
+            m.add_patches(kp, - multiplier, multiplier)
         return (m, )
 
 class ModelAdd:
@@ -61,7 +63,8 @@ class ModelAdd:
     def merge(self, model1, model2):
         m = model1.clone()
         kp = model2.get_key_patches("diffusion_model.")
-        m.add_patches(kp, 1.0, 1.0)
+        if kp:
+            m.add_patches(kp, 1.0, 1.0)
         return (m, )
 
 
