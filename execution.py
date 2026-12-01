@@ -1099,7 +1099,7 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
             if x not in validate_function_inputs and not validate_has_kwargs:
                 is_combo = isinstance(input_type, list) or input_type == io.Combo.io_type
                 is_bounded_selection = is_combo and combo_selection_limits(extra_info) is not None
-                if not is_bounded_selection and "min" in extra_info and val < extra_info["min"]:
+                if not is_combo and "min" in extra_info and val < extra_info["min"]:
                     error = {
                         "type": "value_smaller_than_min",
                         "message": "Value {} smaller than min of {}".format(val, extra_info["min"]),
@@ -1112,7 +1112,7 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                     }
                     errors.append(error)
                     continue
-                if not is_bounded_selection and "max" in extra_info and val > extra_info["max"]:
+                if not is_combo and "max" in extra_info and val > extra_info["max"]:
                     error = {
                         "type": "value_bigger_than_max",
                         "message": "Value {} bigger than max of {}".format(val, extra_info["max"]),

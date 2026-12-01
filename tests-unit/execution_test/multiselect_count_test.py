@@ -65,6 +65,7 @@ def v1_picker(upload_flag="image_upload", **bounds):
     pytest.param({"min": 2, "max": 3}, {"__value__": ["a.png"]}, {"value_smaller_than_min"}, id="one-below-min"),
     pytest.param({"min": 0, "max": 1}, "a.png", set(), id="legacy-string-counts-as-one"),
     pytest.param({"min": 2, "max": 3}, "a.png", {"value_smaller_than_min"}, id="legacy-string-below-min"),
+    pytest.param({"min": 2, "max": 1}, {"__value__": ["a.png"]}, {"value_smaller_than_min"}, id="min-above-max-rejects-at-validation"),
     pytest.param({"min": 0, "max": 2}, {"__value__": ["a.png", "x.png"]}, {"value_not_in_list"}, id="unknown-file-reported-once"),
 ])
 async def test_combo_selection_count_is_validated(monkeypatch, make_picker, bounds, value, expected_errors):
@@ -96,3 +97,13 @@ async def test_bounded_combo_without_upload_flag_still_rejects_a_list(monkeypatc
 
     assert valid is False
     assert "probe" in errors
+
+
+async def test_multicombo_bounds_without_upload_are_ignored(monkeypatch):
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "Picker", v3_picker(upload=None, min=2, max=3))
+    prompt = {"probe": {"class_type": "Picker", "inputs": {"image": {"__value__": ["a.png"]}}}}
+
+    valid, _, _, errors = await execution.validate_prompt("count", prompt, None)
+
+    assert valid is True
+    assert errors == {}
