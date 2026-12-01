@@ -48,14 +48,17 @@ def _tiny_model(monkeypatch):
     return model
 
 
-def _vector(token):
+def _vector(model, token):
+    # in-vocab tokens use the model's own embedding, as decode does for the tokens it feeds back
+    if isinstance(token, int) and token < model.model.embed_tokens.weight.shape[0]:
+        return model.model.embed_tokens.weight[token]
     g = torch.Generator().manual_seed(hash(("tok", token)) % 2**31)
     return torch.randn(64, generator=g)
 
 
-def _prompt(ids):
+def _prompt(model, ids):
     """Embeds and MRoPE positions for cache ids: an image span is (digest, k) ids, laid out as an 8x8 grid."""
-    embeds = torch.stack([_vector(t) for t in ids]).unsqueeze(0)
+    embeds = torch.stack([_vector(model, t) for t in ids]).unsqueeze(0)
     info, i = [], 0
     while i < len(ids):
         if isinstance(ids[i], tuple):
@@ -71,15 +74,22 @@ def _prompt(ids):
 
 
 def _generate(model, ids, cached, state=None, max_length=12):
-    embeds, positions = _prompt(ids)
+    embeds, positions = _prompt(model, ids)
     if state is None:
         state = comfy.model_state.ModelState()
         comfy.model_management.register_ephemeral_model(state)
     state.owner = model.owner
-    with cache.call_mode("on" if cached else "off") as call:
-        out = model.generate(embeds, do_sample=False, max_length=max_length, mtp=True, position_ids=positions,
-                             model_state=state, prefix_cache=list(ids) if cached else None)
+    logits = model.logits
+    first = []
+    model.logits = lambda x: first.append(x[:, -1].clone()) or logits(x)
+    try:
+        with cache.call_mode("on" if cached else "off") as call:
+            out = model.generate(embeds, do_sample=False, max_length=max_length, mtp=True, position_ids=positions,
+                                 model_state=state, prefix_cache=list(ids) if cached else None)
+    finally:
+        del model.logits
     comfy.model_management.cleanup_ephemeral_models()
+    model.last_hidden = first[0]  # the prompt's last position, after prefill
     return out, dict(cache.stats), call.get("state")
 
 
@@ -90,8 +100,11 @@ def _message(seed, n=12):
 def _check(model, ids):
     """Greedy output with the cache equals a fresh generate; returns the cache's stats line."""
     plain, _, _ = _generate(model, ids, cached=False)
+    expected = model.last_hidden
     out, stats, _ = _generate(model, ids, cached=True)
     assert out == plain
+    # the prefill's last hidden state too: greedy ids of a tiny random model can hide a wrong DeltaNet state
+    torch.testing.assert_close(model.last_hidden, expected, rtol=1e-4, atol=1e-4)
     return out, stats
 
 
@@ -99,12 +112,15 @@ def test_multi_turn_chat_reuses_each_turn(monkeypatch):
     model = _tiny_model(monkeypatch)
     ids = _message(1) + _message(2)
     prefixes = []
+    lengths = []
     for turn in range(3):
         out, stats = _check(model, ids)
         prefixes.append(stats["prefix_len"])
-        ids = ids + out[:6] + END + _message(3 + turn)
-    assert prefixes[0] == 0 and all(p > 0 for p in prefixes[1:])
-    assert prefixes[2] > prefixes[1]
+        lengths.append(len(ids))
+        ids = ids + out + END + _message(3 + turn)  # the reply as generated, then the next message
+    # each turn resumes inside the previous reply: from the checkpoint after the generated tokens the DeltaNet state
+    # has committed, not from the end of the previous prompt
+    assert prefixes[0] == 0 and all(lengths[t - 1] < prefixes[t] < lengths[t] for t in (1, 2))
 
 
 def test_history_edit_cuts_back_to_a_checkpoint(monkeypatch):
@@ -179,6 +195,8 @@ def test_capacity_grows_for_a_longer_conversation(monkeypatch):
 def test_entry_is_a_valid_state_to_continue(monkeypatch):
     model = _tiny_model(monkeypatch)
     ids = _message(1) + _message(2)
+    first, _, _ = _generate(model, ids, cached=True)
+    ids = ids + first + END + _message(3)  # a second turn on the same entry: its metadata is this call's alone
     explicit = comfy.model_state.ModelState()
     explicit.owner = model.owner
     _generate(model, ids, cached=False, state=explicit)
