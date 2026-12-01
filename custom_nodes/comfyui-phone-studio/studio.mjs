@@ -219,6 +219,34 @@ async function unloadWriterIfLoaded(){
 function comfyQueueBusy(status){
   return Number(status?.comfyui?.queue_running||0)>0||Number(status?.comfyui?.queue_pending||0)>0;
 }
+function liveQueueBusy(){
+  return Boolean(liveQueue&&(liveQueue.running?.length||liveQueue.pending?.length));
+}
+function appendStageProgress(host,stages,{empty='실행 중 · 단계 정보 대기'}={}){
+  if(!stages?.length){host.append(el('span',empty,'hint'));return}
+  for(const s of stages){
+    const measured=s.max>1||s.value>0;
+    const line=el('div',undefined,'queue-stage');
+    const label=s.max>1?'스텝 진행 · '+s.name:'현재 단계 · '+s.name;
+    line.append(el('span',label));
+    if(measured&&s.max>0){
+      const value=Math.min(s.max,Math.max(0,s.value));
+      const pct=Math.round(100*Math.min(1,value/s.max));
+      const bar=el('progress');bar.max=s.max;bar.value=value;bar.setAttribute('aria-label',s.name+' 단계 진행률');
+      const unit=s.max>1?'스텝 ':'';
+      line.append(el('b',unit+value+' / '+s.max+' · '+pct+'%'),bar);
+    }else line.append(el('small','처리 중'));
+    host.append(line);
+  }
+}
+function progressForJob(jobId){
+  if(!liveQueue||!jobId)return null;
+  const running=liveQueue.running?.find(j=>j.id===jobId);
+  if(running)return {phase:'running',stages:running.stages||[],pendingIndex:-1};
+  const pendingIndex=liveQueue.pending?.findIndex(j=>j.id===jobId)??-1;
+  if(pendingIndex>=0)return {phase:'pending',stages:[],pendingIndex};
+  return null;
+}
 async function prepareEngineVram({label='모델 메모리',requireIdle=true}={}){
   let status;
   try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
@@ -1259,13 +1287,22 @@ async function submitStudio(preview=false){
       selectedWriterResult=null;setDraft('written',text,k);if(k===mode)message('프롬프트를 작성했습니다.')}
     else{
       if(k==='image_h3'){
+        let status=null;
+        try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
+        catch(err){if(err.offline)throw err;/* status probe failed — still enqueue if live queue shows work */}
+        const busy=comfyQueueBusy(status)||liveQueueBusy();
         if(d.queueWriter){
-          if(mode===k)message('대기열에 넣은 뒤 순서가 되면 첨부 참조로 Gemma4가 작성합니다…');
+          if(mode===k)message(busy
+            ?'생성 중이므로 대기열에 바로 추가합니다. 순서가 되면 첨부 참조로 Gemma4가 작성합니다…'
+            :'대기열에 넣은 뒤 순서가 되면 첨부 참조로 Gemma4가 작성합니다…');
+        }else if(busy){
+          // Do not block regenerate with VRAM prep while another H3/Comfy job is already running.
+          if(mode===k)message('생성 중이므로 대기열에 바로 추가합니다…');
         }else{
           if(mode===k)message('H3 실행 전 VRAM을 비우는 중…');
           await prepareEngineVram({label:'H3용 메모리'});
         }
-        if(mode===k)message('PC에 작업을 보내고 있습니다…');
+        if(mode===k)message(busy?'대기열에 추가하는 중…':'PC에 작업을 보내고 있습니다…');
       }
       if(k==='edit'&&!loras.length){
         const inputs=(await api('/object_info/LoraLoaderModelOnly')).LoraLoaderModelOnly.input.required;
@@ -1565,6 +1602,14 @@ function showResult(){
     ||owned.find(j=>j.status==='실패'&&j.error&&Date.now()-j.when<120000);
   if(j){
     r.append(el('h2',j.status==='완료'?'최근 결과':j.status));if(j.error)r.append(el('p',j.error));
+    if(['대기 중','생성 중'].includes(j.status)){
+      const box=el('div',undefined,'job-progress');box.id='job-progress';
+      const progress=progressForJob(j.id);
+      if(!progress)box.append(el('p',j.status==='생성 중'?'실행 중 · 단계 정보를 불러오는 중…':'대기열 위치를 확인하는 중…','hint'));
+      else if(progress.phase==='pending')box.append(el('p','대기 순서 · '+(progress.pendingIndex+1)+'번째','hint'));
+      else appendStageProgress(box,progress.stages);
+      r.append(box);
+    }
     for(const i of j.items||[])resultItem(r,i,j.id);resultDetails(r,j.settings,j.english);restoreResultSettings(j);
   }
   if(recent){
@@ -1889,17 +1934,7 @@ function renderQueue(){
     if(!q.running.length)running.append(el('p','진행 중인 생성 작업이 없습니다.','hint'));
     for(const j of q.running){
       const box=el('div',undefined,'queue-current');box.append(el('strong',j.title),el('small',jobCaption(j)));
-      if(!j.stages.length)box.append(el('span','실행 중 · 단계 정보 대기','hint'));
-      for(const s of j.stages){
-        const measured=s.max>1||s.value>0;
-        const line=el('div',undefined,'queue-stage');line.append(el('span','현재 단계 · '+s.name));
-        if(measured&&s.max>0){
-          const pct=Math.round(100*Math.min(1,Math.max(0,s.value/s.max)));
-          const bar=el('progress');bar.max=s.max;bar.value=s.value;bar.setAttribute('aria-label',s.name+' 단계 진행률');
-          line.append(el('b',s.value+' / '+s.max+' · '+pct+'%'),bar);
-        }else line.append(el('small','처리 중'));
-        box.append(line);
-      }
+      appendStageProgress(box,j.stages);
       const stopping=cancelling.has(j.id)||retryRows.some(row=>row.id===j.id);
       const cancel=button(stopping?'중지 요청 중…':'진행 중 작업 취소',()=>cancelJob(j,true));
       cancel.disabled=stopping||retryUnavailable;box.append(cancel);running.append(box);
@@ -1952,6 +1987,32 @@ async function refreshRecentResults(){
   }catch{if(status)status.textContent='최근 결과를 불러오지 못했습니다. 다시 연결되면 갱신합니다.'}
   finally{delete section.dataset.loading;if(older)older.disabled=false}
 }
+function refreshActiveJobProgress(){
+  const active=jobs.find(j=>j.k===mode&&['대기 중','생성 중'].includes(j.status)&&!j.preview);
+  if(!active)return;
+  const progress=progressForJob(active.id);
+  const box=$('#job-progress');
+  if(box){
+    box.replaceChildren();
+    if(!progress)box.append(el('p',active.status==='생성 중'?'실행 중 · 단계 정보를 불러오는 중…':'대기열 위치를 확인하는 중…','hint'));
+    else if(progress.phase==='pending')box.append(el('p','대기 순서 · '+(progress.pendingIndex+1)+'번째','hint'));
+    else appendStageProgress(box,progress.stages);
+  }else if($('#result'))showResult();
+  const notice=$('#notice');
+  if(!notice||notice.textContent===DISCONNECT_NOTICE)return;
+  const soft=/^(접수|대기열|생성 중|PC에 작업|H3 실행|실행 중)/.test(notice.textContent||'');
+  if(!soft&&notice.textContent)return;
+  if(progress?.phase==='running'){
+    const step=(progress.stages||[]).find(s=>s.max>1)||progress.stages?.[0];
+    if(!step||!(step.max>0)){notice.textContent='생성 중…';return}
+    const value=Math.min(step.max,Math.max(0,step.value));
+    const pct=Math.round(100*Math.min(1,value/step.max));
+    notice.textContent=step.max>1
+      ?('생성 중 · '+step.name+' '+value+' / '+step.max+' 스텝 ('+pct+'%)')
+      :('생성 중 · '+step.name+(step.value>0?(' · '+pct+'%'):' 처리 중'));
+  }else if(progress?.phase==='pending')
+    notice.textContent='대기열 '+(progress.pendingIndex+1)+'번째 · 앞 작업이 끝나면 시작합니다.';
+}
 function refreshQueue(){
   refreshRecentResults();
   if(!queueRequest)queueRequest=api('/mobile/queue',{cache:'no-store',signal:AbortSignal.timeout(10000)})
@@ -1960,7 +2021,7 @@ function refreshQueue(){
       if(!$('#queue-running'))return;
       try{retryRows=await retrySnapshot(data);retryUnavailable=false}catch{retryRows=[];retryUnavailable=true}
     }).catch(()=>{queueOffline=true})
-    .finally(()=>{queueRequest=null;renderQueue()});
+    .finally(()=>{queueRequest=null;renderQueue();refreshActiveJobProgress()});
   return queueRequest;
 }
 let healthProbe=null;
@@ -2066,8 +2127,14 @@ for(const [k,v] of Object.entries(modes)){
   const b=button('',()=>openMode(k));b.dataset.mode=k;const icon=el('b',v[4]);icon.setAttribute('aria-hidden','true');b.append(icon,el('span',v[0]));$('nav div').append(b);
 }
 function updateJobs(){if(!document.hidden){poll();refreshQueue();refreshWriterStatus()}}
+let jobsTimer=null;
+function scheduleJobsTimer(){
+  if(jobsTimer)clearInterval(jobsTimer);
+  const active=liveQueueBusy()||jobs.some(j=>['대기 중','생성 중'].includes(j.status));
+  jobsTimer=setInterval(updateJobs,active?1000:4000);
+}
 desktopLayout.addEventListener('change',fitWorkspace);
-fitWorkspace();openMode(mode);updateJobs();setInterval(updateJobs,4000);document.addEventListener('visibilitychange',updateJobs);
+fitWorkspace();openMode(mode);updateJobs();scheduleJobsTimer();setInterval(scheduleJobsTimer,2000);document.addEventListener('visibilitychange',()=>{updateJobs();scheduleJobsTimer()});
 setInterval(syncLatestWriter,5000);document.addEventListener('visibilitychange',syncLatestWriter);
 function keyboard(){document.body.classList.toggle('typing',Boolean(window.visualViewport&&innerHeight-visualViewport.height>150&&document.activeElement?.matches('textarea,input')))}
 window.visualViewport?.addEventListener('resize',keyboard);document.addEventListener('focusout',()=>requestAnimationFrame(keyboard));

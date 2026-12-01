@@ -32,6 +32,8 @@ dialog{padding:18px;width:min(94%,580px);max-height:82dvh;border:1px solid var(-
 .queue-current{display:grid;gap:5px;padding:12px 0 16px;border-top:2px solid var(--accent);overflow-wrap:anywhere}
 .queue-current small,.queue-row small{display:block;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
 .queue-stage{display:flex;gap:4px 12px;align-items:baseline;justify-content:space-between;flex-wrap:wrap;font-size:14px;margin-top:8px}.queue-stage progress{width:100%;height:8px;accent-color:var(--accent)}
+.job-progress{margin:10px 0 16px;padding:12px;border:1px solid var(--line);border-radius:6px;background:color-mix(in srgb,var(--media) 70%,transparent)}
+.job-progress .queue-stage{margin-top:6px}.job-progress .hint{margin:0}
 .queue-list{list-style:none;margin:0 0 20px;padding:0}.queue-row{display:grid;grid-template-columns:2ch minmax(0,1fr) auto;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line)}.queue-row strong{overflow-wrap:anywhere}.queue-position{color:var(--accent);font-variant-numeric:tabular-nums}.queue-row button{color:var(--danger)}.queue-notice{font-size:14px;color:var(--accent)}.queue-notice:empty{display:none}
 .ref-num{display:inline-grid;place-items:center;min-width:1.55em;height:1.55em;padding:0 5px;margin-right:7px;border-radius:4px;background:var(--selected);color:var(--accent);font:700 12px/1 ui-monospace,monospace;vertical-align:middle}
 .asset .selected-media{display:flex;align-items:center;gap:14px;width:100%;margin:8px 0 12px;padding:0;text-align:left;border:0;background:transparent}
