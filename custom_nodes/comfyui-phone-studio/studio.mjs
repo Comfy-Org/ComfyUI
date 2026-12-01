@@ -69,7 +69,8 @@ async function api(path,options){
 }
 const post=(p,b)=>api(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
 const view=(name,type='input')=>{const parts=name.replaceAll('\\','/').split('/');const filename=parts.pop();return '/view?'+new URLSearchParams({filename,subfolder:parts.join('/'),type})};
-const presets=['캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤','1인칭 POV · 촬영자 눈높이','아이폰 핸드헬드 · 일상 사진','없음 · 원작 방식'];
+const presets=['캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤','시트 참조 · 다른 장면/행동','1인칭 POV · 촬영자 눈높이','아이폰 핸드헬드 · 일상 사진','없음 · 원작 방식'];
+const presetShort=['캐릭터 시트','시트→장면','1인칭 POV','아이폰 핸드헬드','없음'];
 const emptyImage='(이미지 선택 안 함)';
 const noDirection='적용 없음';
 const cutChoices=[noDirection,'컷 없이 한 번에'];
@@ -95,7 +96,36 @@ const newSheet='영상에서 시트 전체 새로 생성';
 const subjects=[[0,'자동'],[-1,'자동 · 여성'],[-2,'자동 · 남성'],[-3,'두 명 모두'],
   ...Array.from({length:8},(_,i)=>[i+1,'왼쪽부터 '+(i+1)+'번'])];
 const subjectCode=value=>subjects.find(([id,title])=>String(id)===String(value)||title===value)?.[0]??0;
-let canvasRatios;
+let imageRatios, editRatios;
+const editRatioAliases={
+  '9:16 (Portrait)':'9:16 (Portrait Widescreen)','16:9 (Landscape)':'16:9 (Widescreen)',
+  '2:3 (Portrait)':'2:3 (Portrait Photo)','3:4 (Portrait)':'3:4 (Portrait Standard)',
+  '3:2 (Landscape)':'3:2 (Photo)','4:3 (Landscape)':'4:3 (Standard)','1:1 (Square)':'1:1 (Square)',
+  '21:9 (Landscape)':'21:9 (Ultrawide)'
+};
+function migrateEditRatio(value,options=editRatios){
+  if(!value)return options?.[0]||value;
+  if(options?.includes(value))return value;
+  if(editRatioAliases[value]&&options?.includes(editRatioAliases[value]))return editRatioAliases[value];
+  const prefix=String(value).split(' ')[0];
+  return options?.find(item=>item.startsWith(prefix+' '))||options?.[0]||value;
+}
+function closestEditRatio(width,height,options=editRatios){
+  const target=width/Math.max(1,height);
+  let best=options[0],score=Infinity;
+  for(const item of options){
+    const [a,b]=item.split(' ')[0].split(':').map(Number);
+    const diff=Math.abs(a/b-target);
+    if(diff<score){score=diff;best=item}
+  }
+  return best;
+}
+async function measureImageSize(name){
+  const img=new Image();
+  await new Promise((ok,err)=>{img.onload=ok;img.onerror=()=>err(Error('이미지를 열 수 없습니다.'));img.src=view(name)});
+  if(!img.naturalWidth)throw Error('이미지 크기를 읽을 수 없습니다.');
+  return {width:img.naturalWidth,height:img.naturalHeight};
+}
 function imageSamplingDefaults(){
   const g=configs.image.graph,s=g[7].inputs;
   return {steps:s.steps,cfg:s.cfg,sampler:s.sampler_name,scheduler:s.scheduler,denoise:s.denoise,
@@ -112,7 +142,7 @@ function defaults(k){
   if(k==='edit'){
     const patch=n(7),pos=n(10),sampler=n(12);
     return {prompt:pos.prompt,image:'',person:'',version:'1.2',task:'identity',recipe:'turbo',
-      canvasRatio:n(9).aspect_ratio,megapixels:n(9).megapixels,seed:sampler.seed,seedPolicy:'random',
+      ratioMode:'auto',canvasRatio:n(9).aspect_ratio,megapixels:n(9).megapixels,seed:sampler.seed,seedPolicy:'random',
       unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,
       grounding_px:pos.grounding_px,ref_boost:patch.ref_boost,ref_boost_a:patch.ref_boost_a,fit_mode:patch.fit_mode,
       ref_position:patch.ref_position,ref_position_a:patch.ref_position_a,loraStrength:n(4).strength_model,
@@ -170,13 +200,13 @@ async function openMode(k){
   for(const b of document.querySelectorAll('nav button')){if(b.dataset.mode===k)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')}
   try{
     if(k!=='writer'&&!configs[k])configs[k]=await api('/mobile/config/'+k);
-    if(k==='image'&&!canvasRatios){
+    if(k==='image'&&!imageRatios){
       const spec=(await api('/object_info/Resolution')).Resolution.input.required.aspect_ratio;
-      canvasRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
+      imageRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
     }
-    if(k==='edit'&&!canvasRatios){
+    if(k==='edit'&&!editRatios){
       const spec=(await api('/object_info/ResolutionSelector')).ResolutionSelector.input.required.aspect_ratio;
-      canvasRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
+      editRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
     }
     if(k==='writer'&&!modelList.length)modelList=(await api('/h3studio/models')).models.filter(m=>m.runtime_ready && m.family==='gguf');
     const saved=drafts[k];drafts[k]={...defaults(k),...saved};
@@ -184,7 +214,7 @@ async function openMode(k){
       drafts.extend.restore='1';drafts.extend.seedvrContinuation=true;save();
     }
     if(k==='image'&&!saved&&priorImage){
-      const d=Object.assign(drafts.image,priorImage),photo=d.branch==='1',preset=d.preset!==presets[3];
+      const d=Object.assign(drafts.image,priorImage),photo=d.branch==='1',preset=d.preset!==presets[presets.length-1];
       if(photo&&!preset&&priorImage.instructionMode===undefined&&priorImage.prompt)d['rule'+imageRuleId(d)]=priorImage.prompt;
       const scene=preset?(priorImage.sceneRequest??(photo?priorImage.prompt:'')):'';
       d.prompt=[photo?'':priorImage.prompt,scene].filter(Boolean).join('\n');save();
@@ -194,6 +224,10 @@ async function openMode(k){
       const old=saved??priorImage;
       if(old?.canvasRatio===undefined && old?.shape!==undefined)
         drafts.image.canvasRatio=String(old.shape)==='1'?'9:16 (Portrait)':'16:9 (Landscape)';
+    }
+    if(k==='edit'){
+      drafts.edit.ratioMode??= 'auto';
+      drafts.edit.canvasRatio=migrateEditRatio(drafts.edit.canvasRatio,editRatios);
     }
     if(mode!==k)return;
     if(k==='image')$('#engine').textContent=configs.image.name;
@@ -425,11 +459,11 @@ function canvasControls(p,d){
   const labels={'1:1':'정사각','4:5':'세로 피드','3:4':'세로 사진','2:3':'세로 인물',
     '9:16':'릴스 · 쇼츠','16:9':'가로 영상','3:2':'가로 사진','4:3':'가로 사진','21:9':'울트라와이드'};
   const group=pair(p);
-  const options=canvasRatios.map(value=>{
+  const options=(imageRatios||[]).map(value=>{
     const ratio=value.split(' ')[0];
     return [value,ratio+' · '+(labels[ratio]??(value.includes('Portrait')?'세로':'가로'))];
   });
-  const ratioInput=select(group,'canvasRatio','화면 비율',options);
+  const ratioInput=select(group,'canvasRatio','화면 비율',options.length?options:[[d.canvasRatio,d.canvasRatio]]);
   const sizes=[...new Set([0.5,0.75,1,1.5,2,2.1,2.36,3,4,4.19,Number(d.megapixels)])].sort((a,b)=>a-b);
   const mpInput=select(group,'megapixels','생성 해상도',sizes.map(mp=>[String(mp),mp+' MP']));
   const out=el('output',undefined,'hint');out.setAttribute('aria-live','polite');p.append(out);
@@ -518,10 +552,33 @@ function editControls(p,d){
   p.append(el('p','이미지 탭 Turbo와 맞춰 기본 10스텝/CFG1. 삭제·큰 제거는 Raw 20/CFG3. 레시피를 고르면 스텝·CFG가 맞춰지고, 아래에서 직접 바꿔도 됩니다.','hint'));
   field(p,'prompt','편집 지시 · 영어로 구체적으로','area',{required:true,placeholder:'예: Change her outfit to a red raincoat. Preserve the exact facial identity.'});
   p.append(el('p','가이드: 전신이면 신발·자세까지 쓰고, 옷은 무엇을 입을지/벗을지 명시하세요. 빛은 “어디를 비추는지”로 적습니다. 한 번에 LoRA 하나만 씁니다(둘 다 1.0이면 깨집니다).','hint'));
+  d.ratioMode??='auto';
+  d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
+  select(p,'ratioMode','출력 비율 방식',[['auto','1번 사진 비율 유지 · 자동'],['fixed','직접 선택']],true);
   const row=pair(p);
-  select(row,'canvasRatio','출력 비율',canvasRatios||[d.canvasRatio]);
+  if(d.ratioMode==='fixed'){
+    const labels={'1:1':'정사각','2:3':'세로 사진','3:2':'가로 사진','3:4':'세로 표준','4:3':'가로 표준',
+      '9:16':'세로 와이드','16:9':'가로 와이드','21:9':'울트라와이드'};
+    const options=(editRatios||[]).map(value=>{
+      const ratio=value.split(' ')[0];
+      return [value,ratio+' · '+(labels[ratio]||value)];
+    });
+    select(row,'canvasRatio','출력 비율',options.length?options:[[d.canvasRatio,d.canvasRatio]]);
+  }else{
+    const note=el('p','','hint');note.setAttribute('role','status');
+    note.textContent=d.image?'1번 사진 픽셀 비율에 가장 가까운 허용 값으로 맞춥니다.':'1번 사진을 선택하면 그 비율을 따릅니다.';
+    p.append(note);
+    if(d.image&&editRatios?.length){
+      measureImageSize(d.image).then(size=>{
+        if(!note.isConnected)return;
+        const matched=closestEditRatio(size.width,size.height,editRatios);
+        drafts.edit.canvasRatio=matched;save();
+        note.textContent='감지 '+size.width+'×'+size.height+' → '+matched;
+      }).catch(err=>{if(note.isConnected)note.textContent=err.message});
+    }
+  }
   num(row,'megapixels','메가픽셀',.1,2,.05);
-  p.append(el('p','≤2MP 권장. fit_mode=fit이면 비율이 달라도 소스에 맞춥니다.','hint'));
+  p.append(el('p','≤2MP 권장. ResolutionSelector 허용 라벨만 사용합니다(예: 9:16 (Portrait Widescreen)).','hint'));
   const a=adv(p);
   num(a,'grounding_px','grounding_px',0,1536,64);
   num(a,'ref_boost','ref_boost',0,20,.1);
@@ -651,8 +708,9 @@ function imagePromptControls(p,d){
     'hint'));
   }
   const row=pair(p);
-  select(row,'preset','사진 프리셋 · #64',presets.map((v,i)=>[v,['캐릭터 시트','1인칭 POV','아이폰 핸드헬드','없음'][i]]),true);
+  select(row,'preset','사진 프리셋 · #64',presets.map((v,i)=>[v,presetShort[i]]),true);
   select(row,'instructionMode','작성 지침 · #29',[['0','Safe'],['1','Mature']],true);
+  if(d.preset===presets[1])p.append(el('p','시트 PNG를 참조 사진에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
   if(d.preset===presets[0]&&configs.image.graph[7].class_type==='KreaSheetKSampler'){
     select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
     select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
@@ -767,7 +825,7 @@ function graphFor(k,d){
     n(5).image=need(d.image,'편집할 이미지');
     Object.assign(n(7),{ref_boost:Number(d.ref_boost),ref_boost_a:Number(d.ref_boost_a),fit_mode:d.fit_mode,
       ref_position:d.ref_position,ref_position_a:d.ref_position_a});
-    Object.assign(n(9),{aspect_ratio:d.canvasRatio,megapixels:Number(d.megapixels)});
+    Object.assign(n(9),{aspect_ratio:migrateEditRatio(d.canvasRatio,editRatios),megapixels:Number(d.megapixels)});
     Object.assign(n(10),{prompt:need((d.prompt||'').trim(),'편집 지시'),grounding_px:Number(d.grounding_px)});
     Object.assign(n(11),{prompt:'',grounding_px:Number(d.grounding_px)});
     Object.assign(n(12),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
@@ -788,6 +846,7 @@ function graphFor(k,d){
     Object.assign(n(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
     if(g[7].class_type==='KreaSheetKSampler')n(7).sheet_quality=d.imageSheetQuality||'20스텝';
     if('sheet_method' in n(64))n(64).sheet_method=d.imageSheetMethod||'한 장으로 생성';
+    n(64).scene_request=(d.preset!==presets[0]&&d.preset!==presets[presets.length-1])?(d.prompt||'').trim():'';
     n(67).value=d.prompt;n(68).value=d.fixedConditions;n(29).value=Number(d.instructionMode);
     for(const id of [32,33,34,35])n(id).value=d['rule'+id];
     n(5).text=d.negative;n(28).index=Number(d.rebalance);n(26).mode=d.upscale;n(45).mode=d.qualityTier;
@@ -956,6 +1015,18 @@ async function submitStudio(preview=false){
       if(k==='edit'&&!loras.length){
         const inputs=(await api('/object_info/LoraLoaderModelOnly')).LoraLoaderModelOnly.input.required;
         loras=Array.isArray(inputs.lora_name[0])?inputs.lora_name[0]:inputs.lora_name[1].options;
+      }
+      if(k==='edit'){
+        if(!editRatios){
+          const spec=(await api('/object_info/ResolutionSelector')).ResolutionSelector.input.required.aspect_ratio;
+          editRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
+        }
+        if((d.ratioMode||'auto')==='auto'){
+          const source=need(d.image,'편집할 이미지');
+          const size=await measureImageSize(source);
+          d.canvasRatio=closestEditRatio(size.width,size.height,editRatios);
+          setDraft('canvasRatio',d.canvasRatio,'edit');
+        }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
       }
       const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||'';
       const targets=k==='image'?(preview?['65']:['9','65']):k==='edit'?['14']:({video:['29'],extend:['14','37','39']})[k];

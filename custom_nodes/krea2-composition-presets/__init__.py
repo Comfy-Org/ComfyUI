@@ -1,6 +1,7 @@
 """Composition and QwenVL writing instructions for the Civitai dual-mode graph."""
 
 SHEET = "캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤"
+SHEET_SCENE = "시트 참조 · 다른 장면/행동"
 POV = "1인칭 POV · 촬영자 눈높이"
 IPHONE = "아이폰 핸드헬드 · 일상 사진"
 NONE = "없음 · 원작 방식"
@@ -22,6 +23,9 @@ LAYOUTS = {
             "front clothing view from the base of the neck to both shoes, with the head entirely outside the frame. Only the left view shows a face. Right: full-length rear view including the back "
             "of the head and both shoes. Center each subject horizontally within their own panel with "
             "balanced margins on both sides. Even soft lighting, plain light gray backdrop, no lettering."),
+    SHEET_SCENE: ("A single finished photograph of one person in a real location — not a character sheet, "
+                  "montage, three-panel layout, or plain grey studio backdrop. One camera view, natural light "
+                  "and environment matching the requested action and setting."),
     POV: ("A single photograph from the viewer's literal first-person perspective, through their own eyes. "
           "Frame the scene from where the viewer stands or sits. The viewer is behind the viewpoint. "
           "Include the viewer's own limbs only when the requested action calls for them."),
@@ -69,6 +73,12 @@ class KreaCompositionPreset:
             shared = ("\nDescribe the single subject for a studio character reference in English. Preserve the "
                       "specified identity, appearance, hair, clothing, colors and accessories. The renderer "
                       "supplies the camera layout. Write only the character description.")
+        elif preset == SHEET_SCENE:
+            shared = ("\nRestage the person from the character-sheet reference into the user's requested action and setting. "
+                      "Preserve facial identity from the face close-up and body, clothing and accessories from the full-body views. "
+                      "Discard the sheet's panel layout, grey studio backdrop and demonstration poses. "
+                      "Write one natural English photograph prompt of that same person doing the requested action in the new location. "
+                      "Do not describe a reference sheet.")
         if scene_request.strip():
             shared += "\nUser's scene direction (translate faithfully to English): " + scene_request.strip()
         photo = photo_instruction + SHEET_REFERENCE_CLAUSE
