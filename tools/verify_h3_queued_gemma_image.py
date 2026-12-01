@@ -61,11 +61,11 @@ def main():
 
     status, js = req(base, "/mobile/studio.mjs")
     markers = {
-        "has_gemma4_engine": "gemma4_image" in js,
-        "has_queue_checkbox_label": "현재 Writer 설정으로 프롬프트 작성 후 생성" in js,
-        "no_old_immediate_checkbox": "Gemma4로 이미지 프롬프트 작성 후 생성" not in js,
-        "has_attach_queued_image": "attachQueuedImageWriter" in js,
+        "has_h3_local_gemma_checkbox": "Gemma4로 프롬프트 작성 후 생성" in js,
+        "no_writer_roundtrip_gate": "Writer 탭에서 Gemma4 · 정지 이미지를 선택하세요" not in js,
+        "has_attach_from_h3_tab": "imageH3PictureNotes" in js and "attachQueuedImageWriter" in js,
         "has_iphone_flash": "iphone_flash" in js,
+        "uses_h3_attachments": "첨부 참조:" in js,
     }
     evidence.append({"check": "studio_js", "status": status, **markers})
     if status != 200 or not all(markers.values()):
@@ -89,7 +89,13 @@ def main():
         if node.get("class_type") == "LoraLoaderModelOnly":
             node["inputs"]["strength_model"] = 0
 
-    brief = "흰 셔츠를 입은 여자가 창가에서 오른손을 살짝 든다. 배경은 밝은 거실."
+    # Mirror H3-tab attachQueuedImageWriter: scene text + local attachment notes only.
+    brief = (
+        "흰 셔츠를 입은 여자가 창가에서 오른손을 살짝 든다. 배경은 밝은 거실.\n"
+        "첨부 참조:\n"
+        f"<Picture 1> = 캐릭터 시트 · {sheet}"
+    )
+    evidence.append({"check": "h3_tab_attachments", "brief_has_notes": "첨부 참조:" in brief, "sheet": sheet})
     graph["90"] = {"class_type": "PrimitiveStringMultiline", "inputs": {"value": brief}, "_meta": {"title": "장면 설명"}}
     graph["91"] = {
         "class_type": "H3QueuedImagePromptWriter",

@@ -151,7 +151,8 @@ function defaults(k){
     negative:n(5).text,rebalance:String(n(28).index),upscale:n(26).mode,qualityTier:n(45).mode,
     seed:n(7).seed,unet:n(1).unet_name,imageSheetMethod:n(64).sheet_method||'한 장으로 생성',imageSheetQuality:n(7).sheet_quality||'20스텝',...imageSamplingDefaults()};
   if(k==='image_h3')return {prompt:H3_SHEET_PROMPT,sheet:'',refCount:'1',image:'',canvasRatio:'9:16 (Portrait)',megapixels:1.5,
-    queueWriter:false,seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
+    queueWriter:false,writingStyle:'faithful',imagePreset:'sheet',autoVram:'on',
+    seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
     unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,useVaeRef:true};
   if(k==='edit'){
     const patch=n(7),pos=n(10),sampler=n(12);
@@ -635,6 +636,16 @@ function imageEngineToggle(p){
   }
   p.append(box);
 }
+function imageH3PictureNotes(d){
+  const notes=[];
+  if(d.sheet)notes.push('<Picture 1> = 캐릭터 시트 · '+(d.sheetSelectedFile?.label||d.sheet.split('/').pop()));
+  const count=imageRefCount(d);
+  for(let i=2;i<=count;i++){
+    const file=d[imageRefKey(i-1)];
+    if(file)notes.push('<Picture '+i+'> = 추가 참조 · '+(d[imageRefKey(i-1)+'SelectedFile']?.label||file.split('/').pop()));
+  }
+  return notes;
+}
 function imageH3Controls(p,d){
   media(p,'sheet','캐릭터 시트 · Picture 1','image');
   p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
@@ -642,9 +653,31 @@ function imageH3Controls(p,d){
   select(p,'refCount','참조 장 수 · 시트 포함',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
   for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'추가 참조 · Picture '+i,'image',i);
   if(count>1)p.append(el('p','프롬프트에서 <Picture 2>부터 순서대로 지칭합니다.','hint'));
-  field(p,'prompt','장면 설명','area',{required:true,placeholder:'누가 무엇을 하는지. Writer 예약을 켜면 대기열 순서가 될 때 Gemma4가 영문으로 정리합니다.'});
+  field(p,'prompt','장면 설명','area',{required:true,placeholder:'누가 무엇을 하는지. Gemma 작성을 켜면 대기열 순서가 될 때 첨부 시트·참조를 반영해 영문으로 정리합니다.'});
   canvasControls(p,d,{grid:32});
+  const writer=el('label',undefined,'writer-option'),writerOn=el('input');
+  writerOn.type='checkbox';writerOn.name='queueWriter';writerOn.checked=!!d.queueWriter;
+  writer.append(writerOn,el('span','Gemma4로 프롬프트 작성 후 생성'));p.append(writer);
+  writerOn.onchange=()=>{setDraft('queueWriter',writerOn.checked,'image_h3');draw();p.querySelector('[name=queueWriter]')?.focus({preventScroll:true})};
+  if(writerOn.checked){
+    d.writingStyle=d.writingStyle==='enriched'?'enriched':'faithful';
+    d.imagePreset=['pov','sheet','iphone_flash','none'].includes(d.imagePreset)?d.imagePreset:(d.sheet?'sheet':'none');
+    d.autoVram??='on';
+    segment(p,'writingStyle',[['faithful','담백'],['enriched','풍성 보충']]);
+    select(p,'imagePreset','작성 프리셋',[
+      ['sheet','캐릭터 시트 · 정체성 유지'],
+      ['pov','1인칭 POV'],
+      ['iphone_flash','아이폰 플래시 스냅'],
+      ['none','프리셋 없음'],
+    ],true);
+    const notes=imageH3PictureNotes(d);
+    const hint=el('p',notes.length
+      ?('대기열 순서가 되면 이 탭에 첨부한 참조로 Gemma4가 작성합니다. '+notes.join(' · '))
+      :'대기열 순서가 되면 Gemma4가 장면 설명만으로 작성합니다. 시트나 추가 참조를 넣으면 그대로 반영됩니다.','hint');
+    hint.id='writer-queue-help';writerOn.setAttribute('aria-describedby',hint.id);p.append(hint);
+  }
   const a=adv(p);
+  if(writerOn.checked)select(a,'autoVram','작성 직전 VRAM 비우기',[['on','켬'],['off','끔']]);
   const label=el('label',undefined,'writer-option'),check=el('input');
   check.type='checkbox';check.name='useVaeRef';check.checked=d.useVaeRef!==false;
   label.append(check,el('span','VAE 참조 고정 · 정체성 강화'));a.append(label);
@@ -891,7 +924,7 @@ function draw(){
         ['iphone_flash','아이폰 플래시 스냅'],
         ['none','프리셋 없음'],
       ],true);
-      p.append(el('p','H3 이미지 탭에서 「현재 Writer 설정으로 프롬프트 작성 후 생성」을 켜면, 대기열 순서가 될 때 이 설정으로 Gemma4가 작성합니다.','hint'));
+      p.append(el('p','여기서 바로 작성해 볼 수 있습니다. H3 이미지 생성은 그 탭에 첨부한 시트·참조와 그 탭의 Gemma 설정만 사용합니다.','hint'));
     }else{
       select(p,'wmode','입력 방식',[['T2VA','텍스트'],['I2VA','첫 이미지'],['Reference','레퍼런스']],true);
       if(d.wmode!=='T2VA')media(p,'image','프롬프트용 이미지','image');
@@ -900,25 +933,15 @@ function draw(){
   if(k!=='image'&&k!=='image_h3'&&k!=='edit')field(p,'prompt',k==='extend'?'이어질 행동':'장면과 행동','area',
     {required:true,placeholder:'누가 무엇을 하는지 적으세요.'});
   if(k!=='image'&&k!=='image_h3'&&k!=='edit'&&!(k==='writer'&&d.engine==='gemma4_image'))filmingChoices(p,d);
-  if(k==='video'||k==='extend'||k==='image_h3'){
+  if(k==='video'||k==='extend'){
     const label=el('label',undefined,'writer-option'),check=el('input');check.type='checkbox';check.name='queueWriter';
     check.checked=!!d.queueWriter;label.append(check,el('span','현재 Writer 설정으로 프롬프트 작성 후 생성'));p.append(label);
     check.onchange=()=>{setDraft('queueWriter',check.checked,k);draw();p.querySelector('[name=queueWriter]')?.focus({preventScroll:true})};
     if(check.checked){
       const w=drafts.writer||defaults('writer');
-      let hint;
-      if(k==='image_h3'){
-        if(w.engine!=='gemma4_image'){
-          hint=el('p','Writer 탭에서 Gemma4 · 정지 이미지를 선택한 뒤 다시 켜 주세요.','hint');
-        }else{
-          const presetLabel=({sheet:'캐릭터 시트',pov:'1인칭 POV',iphone_flash:'아이폰 플래시',none:'프리셋 없음'})[w.imagePreset||'sheet']||w.imagePreset;
-          hint=el('p','예약 순서가 되면 Gemma4가 작성합니다. '+(w.writingStyle==='enriched'?'풍성 보충':'담백')+' · '+presetLabel,'hint');
-        }
-      }else{
-        const source=w.wmode==='T2VA'?'텍스트':w.image?'Writer 이미지 · '+(w.imageSelectedFile?.label||w.image.split('/').pop()):
-          w.wmode==='I2VA'?'이 영상의 시작 이미지':'Writer에서 참조 이미지 선택 필요';
-        hint=el('p','예약 순서가 되면 Writer가 작성합니다. '+source+' · Thinking '+(w.thinking==='on'?'켬':'끔'),'hint');
-      }
+      const source=w.wmode==='T2VA'?'텍스트':w.image?'Writer 이미지 · '+(w.imageSelectedFile?.label||w.image.split('/').pop()):
+        w.wmode==='I2VA'?'이 영상의 시작 이미지':'Writer에서 참조 이미지 선택 필요';
+      const hint=el('p','예약 순서가 되면 Writer가 작성합니다. '+source+' · Thinking '+(w.thinking==='on'?'켬':'끔'),'hint');
       hint.id='writer-queue-help';check.setAttribute('aria-describedby',hint.id);p.append(hint);
     }
   }
@@ -1135,19 +1158,20 @@ async function attachQueuedWriter(graph,k,d){
   graph[k==='video'?'4':'20'].inputs.prompt=[id,0];
 }
 function attachQueuedImageWriter(graph,d){
-  const w={...defaults('writer'),...drafts.writer};
-  if(w.engine!=='gemma4_image')throw Error('Writer 탭에서 Gemma4 · 정지 이미지를 선택하세요.');
+  // Use only H3 image-tab attachments/settings — no Writer-tab round trip.
   const brief=need((d.prompt||'').trim(),'장면 설명');
+  const notes=imageH3PictureNotes(d);
+  const guided=notes.length?brief+'\n첨부 참조:\n'+notes.join('\n'):brief;
   const id=String(Math.max(...Object.keys(graph).map(Number))+1);
   const briefId=String(Number(id)+1);
-  const preset=['pov','sheet','iphone_flash','none'].includes(w.imagePreset)?w.imagePreset:(d.sheet?'sheet':'none');
-  graph[briefId]={class_type:'PrimitiveStringMultiline',inputs:{value:brief},_meta:{title:'장면 설명'}};
+  const preset=['pov','sheet','iphone_flash','none'].includes(d.imagePreset)?d.imagePreset:(d.sheet?'sheet':'none');
+  graph[briefId]={class_type:'PrimitiveStringMultiline',inputs:{value:guided},_meta:{title:'장면 설명'}};
   graph[id]={class_type:'H3QueuedImagePromptWriter',inputs:{
     brief:[briefId,0],
-    writing_style:w.writingStyle==='enriched'?'enriched':'faithful',
+    writing_style:d.writingStyle==='enriched'?'enriched':'faithful',
     preset,
     sheet:!!d.sheet,
-    auto_vram:w.autoVram!=='off',
+    auto_vram:d.autoVram!=='off',
   },_meta:{title:'Gemma4 · 예약 이미지 프롬프트'}};
   graph['5'].inputs.prompt=[id,0];
 }
@@ -1236,9 +1260,7 @@ async function submitStudio(preview=false){
     else{
       if(k==='image_h3'){
         if(d.queueWriter){
-          const w={...defaults('writer'),...drafts.writer};
-          if(w.engine!=='gemma4_image')throw Error('Writer 탭에서 Gemma4 · 정지 이미지를 선택하세요.');
-          if(mode===k)message('대기열에 넣은 뒤 순서가 되면 Gemma4가 작성합니다…');
+          if(mode===k)message('대기열에 넣은 뒤 순서가 되면 첨부 참조로 Gemma4가 작성합니다…');
         }else{
           if(mode===k)message('H3 실행 전 VRAM을 비우는 중…');
           await prepareEngineVram({label:'H3용 메모리'});
