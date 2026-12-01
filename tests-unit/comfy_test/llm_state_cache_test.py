@@ -287,6 +287,34 @@ def test_byte_budget_spills(monkeypatch):
     assert [e.state is None for e in cache._entries] == [True, False]  # over budget: the older one is on disk
 
 
+def test_a_failed_spill_drops_the_entry_and_keeps_the_output(monkeypatch, tmp_path):
+    import safetensors.torch
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
+    _check(model, _message(1) + _message(2))
+
+    def full_disk(tensors, path, metadata=None):
+        open(path, "wb").write(b"partial")
+        raise OSError("No space left on device")
+    monkeypatch.setattr(safetensors.torch, "save_file", full_disk)
+    _check(model, _message(3) + _message(4))  # the spill of the first conversation fails; this output still returns
+    assert len(cache._entries) == 1 and not os.listdir(tmp_path / "spill")
+
+
+def test_a_failed_checkpoint_restore_keeps_the_entry(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    ids = _message(1) + _message(2)
+    _check(model, ids)
+    restore = cache._restore_linear
+    monkeypatch.setattr(cache, "_restore_linear", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        _generate(model, ids + _message(3), cached=True)
+    monkeypatch.setattr(cache, "_restore_linear", restore)
+    assert not cache._current and len(cache._entries) == 1
+    _, stats = _check(model, ids + _message(3))
+    assert stats["prefix_len"] == len(ids)
+
+
 def test_a_missing_spill_file_is_a_miss(monkeypatch):
     model = _tiny_model(monkeypatch)
     monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
@@ -311,7 +339,12 @@ def test_failed_calls_are_bounded_too(monkeypatch):
 
 def test_entries_of_another_text_encoder_are_dropped(monkeypatch):
     first, second = _tiny_model(monkeypatch), _tiny_model(monkeypatch)
+    second.owner.patches_uuid = first.owner.patches_uuid  # only the model tells them apart (as multi-GPU clones)
     monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
+    _check(first, _message(1) + _message(2))
+    _, stats = _check(second, _message(1) + _message(2) + _message(3))
+    assert stats["prefix_len"] == 0
+    cache._entries.clear()
     _check(first, _message(1) + _message(2))
     _check(second, _message(1) + _message(2))
     assert len(cache._entries) == 1 and cache._entries[0].model() is second

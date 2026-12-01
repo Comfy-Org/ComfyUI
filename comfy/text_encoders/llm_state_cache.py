@@ -230,8 +230,13 @@ def _spill(entry, model, device, dtype):
             tensors[f"ckpt.{pos}.{i}.rec"] = r.contiguous()
     path = os.path.join(_cache_dir(), f"spill-{os.getpid()}-{id(entry)}.safetensors")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    safetensors.torch.save_file(tensors, path + ".tmp", {"llm_state_cache": json.dumps({"metadata": entry.state.metadata})})
-    os.replace(path + ".tmp", path)
+    try:
+        safetensors.torch.save_file(tensors, path + ".tmp", {"llm_state_cache": json.dumps({"metadata": entry.state.metadata})})
+        os.replace(path + ".tmp", path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(path + ".tmp")
+        raise
     entry.state.release()
     entry.state, entry.file = None, path
     entry.checkpoints = {p: {} for p in entry.checkpoints}  # positions kept for matching; the states are in the file
@@ -274,10 +279,14 @@ def _enforce_budget(keep, model, device, dtype):
         if total <= BUDGET and len(held) <= MAX_ENTRIES:
             break
         total -= e.nbytes()
-        if e.model() is model:
+        if e.model() is not model:
+            _drop(e)  # another text encoder's: nothing here can load it back
+            continue
+        try:
             _spill(e, model, device, dtype)
-        else:
-            _drop(e)  # its text encoder is gone or another one: nothing can load it back
+        except Exception as error:  # e.g. a full disk: the generation already succeeded, so just forget it
+            logging.warning("llm state cache: could not spill a conversation, dropping it: %s", error)
+            _drop(e)
         held = [h for h in held if h is not e]
     spilled = sorted((e for e in _entries if e.state is None), key=lambda e: e.used)
     while len(spilled) > MAX_ENTRIES:
@@ -320,8 +329,12 @@ def _take(model, owner, ids, need, device, dtype):
             entry.state.release()
             entry.state, entry.capacity, stats["grow"] = grown, capacity, True
     kvm = model.init_kv_cache(1, entry.capacity, device, dtype, mtp=True).load(entry.state, device)
-    if n:
-        _restore_linear(model, kvm, entry.checkpoints[n], device)
+    try:
+        if n:
+            _restore_linear(model, kvm, entry.checkpoints[n], device)
+    except BaseException:
+        _keep(entry, entry.ids, model, device, dtype)
+        raise
     _set_index(kvm, n)
     entry.checkpoints = {p: st for p, st in entry.checkpoints.items() if p <= n}
     entry.ids = list(ids[:n])
