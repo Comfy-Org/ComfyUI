@@ -643,6 +643,8 @@ function imagePromptControls(p,d){
     const count=imageRefCount(d);
     select(p,'refCount','참조 사진 수',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
     for(let i=1;i<=count;i++)media(p,imageRefKey(i),'참조 사진','image',i);
+    p.append(el('p','기존 캐릭터 시트도 여기 참조 사진으로 넣습니다(별도 시트 칸 없음). 얼굴은 클로즈업·몸은 전신 칸을 읽고 시트 배치는 버립니다.',
+    'hint'));
     p.append(el('p',count>1
       ?('지칭 예: 「1번 사진」「사진 2」「photo 1」(영문 프롬프트는 Reference photo 1). 슬롯 번호=업로드 순서. 상한 '+REF_MAX+'장.')
       :('여러 장을 쓰려면 위에서 장 수를 늘리세요. 상한 '+REF_MAX+'장.'),
@@ -655,6 +657,8 @@ function imagePromptControls(p,d){
     select(p,'imageSheetMethod','시트 생성 방식',['한 장으로 생성','세 시점 따로 생성'],true);
     select(p,'imageSheetQuality','캐릭터 시트 생성 품질',['20스텝','20+12스텝'],true);
     p.append(el('p',sheetFramingHint(d.imageSheetMethod),'hint'));
+    p.append(el('p','이 프리셋은 새 캐릭터 시트를 그립니다. 참조에 시트를 넣으면 정체성만 읽고 레이아웃은 다시 만듭니다.',
+    'hint'));
   }
   field(p,'prompt','장면 설명 · 자연스럽게 구체화','area',{placeholder:'예: 퇴근길 지하철에 앉아 있다. 지친 표정과 어깨 자세는 자연스럽게.'});
   field(p,'fixedConditions','고정 조건 · 의미 그대로 유지','area',{placeholder:'예: 흰 셔츠. 오른쪽 다리를 왼쪽 위에 꼰다. 카메라를 보지 않는다.'});
