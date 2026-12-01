@@ -157,15 +157,15 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
         plain, _ = generate(model, owner, edited, False)
         out, stats = generate(model, owner, edited, True)
         assert out == plain and len(system) < stats["prefix_len"] <= cut and not stats.get("fork"), stats
-        # spill everything to disk and come back
+        # past the entry limit the oldest conversation is forgotten, and comes back as a fresh one
         cache.MAX_ENTRIES = 1
-        generate(model, owner, edited + message(31), True)  # keeps only this conversation in memory
-        assert sum(e.state is not None for e in cache._entries) == 1 and any(e.state is None for e in cache._entries)
+        generate(model, owner, edited + message(31), True)  # keeps only this conversation
+        assert len(cache._entries) == 1
         plain, _ = generate(model, owner, b, False)
         out, stats = generate(model, owner, b, True)
-        assert out == plain and stats["restore"] == "from-disk", stats
+        assert out == plain and stats["prefix_len"] == len(system) and stats.get("fork"), stats  # from the kept one
         cache.MAX_ENTRIES = 4
-        print("LLM_CACHE_CUDA_EDIT_SPILL_PASS", graphs, flush=True)  # noqa: T201
+        print("LLM_CACHE_CUDA_EDIT_EVICT_PASS", graphs, flush=True)  # noqa: T201
     for entry in list(cache._entries):
         cache._drop(entry)
     mm.unload_model_and_clones(owner)

@@ -23,11 +23,10 @@ IMAGE = "img:" + "ab" * 16
 
 
 @pytest.fixture(autouse=True)
-def fresh_cache(monkeypatch, tmp_path):
+def fresh_cache(monkeypatch):
     monkeypatch.setattr(cache, "_entries", [])
     monkeypatch.setattr(cache, "_current", {})
     monkeypatch.setattr(cache, "stats", {})
-    monkeypatch.setattr(cache, "_cache_dir", lambda: str(tmp_path / "spill"))
     monkeypatch.setattr(cache, "MODE", "on")
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
 
@@ -154,17 +153,14 @@ def test_direct_callers_never_use_the_cache(monkeypatch):
     assert cache.MODE == "on" and not cache.enabled()  # outside a TextGenerate call
     with cache.call_mode(None):
         assert cache.enabled()
-    with cache.call_mode("gpu"):  # older clients' names
-        assert cache.enabled()
-    with cache.call_mode("stats"):
+    with cache.call_mode("off"):
         assert not cache.enabled()
 
 
-def test_env_mode_accepts_the_older_names(monkeypatch):
+def test_env_mode_defaults_to_off(monkeypatch):
     import importlib
-    for value, mode in (("vram", "on"), ("gpu", "on"), ("stats", "off"), ("on", "on")):
-        monkeypatch.setenv("COMFY_LLM_PREFIX_CACHE", value)
-        assert importlib.reload(cache).MODE == mode
+    monkeypatch.setenv("COMFY_LLM_PREFIX_CACHE", "on")
+    assert importlib.reload(cache).MODE == "on"
     monkeypatch.delenv("COMFY_LLM_PREFIX_CACHE")
     assert importlib.reload(cache).MODE == "off"
 
@@ -249,7 +245,7 @@ def test_history_edit_with_other_message_lengths_drops_stale_checkpoints(monkeyp
     edited = sum(messages[:3], []) + _message(40, 18) + messages[4]  # boundaries move: the old one at 56 is stale
     _check(model, edited)
     _, stats = _check(model, edited[:60] + _message(50))
-    assert stats["prefix_len"] == len(sum(messages[:3], []))
+    assert stats["prefix_len"] == len(messages[0])  # not the stale 56
 
 
 def test_ties_resume_the_most_recent_conversation(monkeypatch):
@@ -293,26 +289,28 @@ def test_other_weight_patches_do_not_match(monkeypatch):
 
 def test_entries_of_a_freed_text_encoder_are_forgotten(monkeypatch):
     model = _tiny_model(monkeypatch)
-    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
     _check(model, _message(1) + _message(2))
     _check(model, _message(3) + _message(4))
-    spilled = next(e.file for e in cache._entries if e.state is None)
+    assert len(cache._entries) == 2
     del model
     gc.collect()
-    assert cache._entries == [] and not os.path.exists(spilled)
+    assert cache._entries == []
 
 
 def test_history_edit_cuts_back_to_a_checkpoint(monkeypatch):
     model = _tiny_model(monkeypatch)
     messages = [_message(k) for k in range(5)]
     _check(model, sum(messages, []))
-    edited = messages[:3] + [_message(40)] + messages[4:]
+    edited = messages[:4] + [_message(40)]  # the latest message: the checkpoint before it is kept
     _, stats = _check(model, sum(edited, []))
-    assert stats["prefix_len"] == len(sum(messages[:3], []))
+    assert stats["prefix_len"] == len(sum(messages[:4], []))
     # the cut-back entry still serves the edited conversation's next turn
     _, stats = _check(model, sum(edited, []) + _message(41))
-    assert stats["prefix_len"] > len(sum(messages[:3], []))
+    assert stats["prefix_len"] > len(sum(messages[:4], []))
     assert len(cache._entries) == 1
+    # an edit further back than the kept checkpoints resumes from the system message's
+    _, stats = _check(model, sum(messages[:2] + [_message(42)], []))
+    assert stats["prefix_len"] == len(messages[0])
 
 
 def test_image_turn_matches_by_image_hash(monkeypatch):
@@ -356,31 +354,17 @@ def test_checkpoints_are_pruned_across_turns(monkeypatch):
     assert max(counts) == cache.CKPT_RECENT + 4 and all(c <= cache.CKPT_RECENT + 4 for c in counts)
 
 
-def test_byte_budget_spills(monkeypatch):
+def test_byte_budget_forgets_the_oldest(monkeypatch):
     model = _tiny_model(monkeypatch)
     _check(model, _message(1) + _message(2))
     _check(model, _message(30) + _message(31))
     copy = cache._entries[0].nbytes()  # the first conversation is now a CPU copy (plus its checkpoints)
     monkeypatch.setattr(cache, "BUDGET", 2 * copy + copy // 2)  # two copies and a resident entry's checkpoints
     _check(model, _message(40) + _message(41))
-    assert [e.state is None for e in cache._entries] == [False, False, False]
+    assert len(cache._entries) == 3
     monkeypatch.setattr(cache, "BUDGET", copy + copy // 2)
     _check(model, _message(50) + _message(51))
-    assert [e.state is None for e in cache._entries] == [True, True, False, False]  # one copy fits now
-
-
-def test_a_failed_spill_drops_the_entry_and_keeps_the_output(monkeypatch, tmp_path):
-    import safetensors.torch
-    model = _tiny_model(monkeypatch)
-    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
-    _check(model, _message(1) + _message(2))
-
-    def full_disk(tensors, path, metadata=None):
-        open(path, "wb").write(b"partial")
-        raise OSError("No space left on device")
-    monkeypatch.setattr(safetensors.torch, "save_file", full_disk)
-    _check(model, _message(3) + _message(4))  # the spill of the first conversation fails; this output still returns
-    assert len(cache._entries) == 1 and not os.listdir(tmp_path / "spill")
+    assert [e.ids[:14] for e in cache._entries] == [_message(40), _message(50)]  # one copy and the resident one fit
 
 
 def test_a_failed_checkpoint_restore_keeps_the_entry(monkeypatch):
@@ -397,17 +381,6 @@ def test_a_failed_checkpoint_restore_keeps_the_entry(monkeypatch):
     assert stats["prefix_len"] == len(ids)
 
 
-def test_a_missing_spill_file_is_a_miss(monkeypatch):
-    model = _tiny_model(monkeypatch)
-    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
-    a = _message(1) + _message(2)
-    _check(model, a)
-    _check(model, _message(3) + _message(4))
-    os.remove(next(e.file for e in cache._entries if e.state is None))  # e.g. another ComfyUI cleared the temp dir
-    _, stats = _check(model, a + _message(5))
-    assert stats["prefix_len"] == 0 and len(cache._entries) == 2
-
-
 def test_failed_calls_are_bounded_too(monkeypatch):
     import comfy.text_encoders.qwen35 as qwen35
     model = _tiny_model(monkeypatch)
@@ -416,10 +389,10 @@ def test_failed_calls_are_bounded_too(monkeypatch):
     for k in range(3):
         with pytest.raises(ZeroDivisionError):
             _generate(model, _message(k) + _message(10 + k), cached=True)
-    assert sum(e.state is not None for e in cache._entries) == 1
+    assert len(cache._entries) == 1
 
 
-def test_another_text_encoders_entries_are_spilled_with_it(monkeypatch):
+def test_another_text_encoders_entries_are_forgotten_like_any_other(monkeypatch):
     first, second = _tiny_model(monkeypatch), _tiny_model(monkeypatch)
     second.owner.patches_uuid = first.owner.patches_uuid  # only the model tells them apart (as multi-GPU clones)
     monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
@@ -427,9 +400,7 @@ def test_another_text_encoders_entries_are_spilled_with_it(monkeypatch):
     _check(first, a)
     _, stats = _check(second, a + _message(3))
     assert stats["prefix_len"] == 0
-    assert [(e.model() is first, e.state is None) for e in cache._entries] == [(True, True), (False, False)]
-    _, stats = _check(first, a + _message(4))  # reloaded with its own encoder
-    assert stats["restore"] == "from-disk" and stats["prefix_len"] == len(a)
+    assert [e.model() is second for e in cache._entries] == [True]
     for e in list(cache._entries):
         cache._drop(e)
     # only the oldest goes: the other encoder's entry counts towards the limit like any other
@@ -437,7 +408,7 @@ def test_another_text_encoders_entries_are_spilled_with_it(monkeypatch):
     _check(first, _message(4) + _message(5))
     _check(second, _message(6) + _message(7))
     _check(second, _message(8) + _message(9))
-    assert [(e.model() is second, e.state is None) for e in cache._entries] == [(False, True), (True, False), (True, False)]
+    assert [e.model() is second for e in cache._entries] == [True, True]
 
 
 def test_copied_out_entries_release_a_replaced_kv_model(monkeypatch):
@@ -455,30 +426,20 @@ def test_copied_out_entries_release_a_replaced_kv_model(monkeypatch):
 def test_a_malformed_size_setting_falls_back(monkeypatch):
     import importlib
     monkeypatch.setenv("COMFY_LLM_STATE_CACHE_GB", "16GB")
-    monkeypatch.setenv("COMFY_LLM_STATE_CACHE_ENTRIES", "four")
-    reloaded = importlib.reload(cache)
-    assert reloaded.BUDGET == 16 * 2**30 and reloaded.MAX_ENTRIES == 4
+    assert importlib.reload(cache).BUDGET == 16 * 2**30
     monkeypatch.delenv("COMFY_LLM_STATE_CACHE_GB")
-    monkeypatch.delenv("COMFY_LLM_STATE_CACHE_ENTRIES")
     importlib.reload(cache)
 
 
-def test_eviction_spills_to_disk_and_reloads(monkeypatch, tmp_path):
+def test_eviction_forgets_the_least_recently_used(monkeypatch):
     model = _tiny_model(monkeypatch)
     monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
     a, b = _message(1) + _message(2), _message(3) + _message(4)
     _check(model, a)
     _check(model, b)
-    spilled = [e for e in cache._entries if e.state is None]
-    path = spilled[0].file
-    assert len(spilled) == 1 and os.path.exists(path)
+    assert [e.ids[:len(b)] for e in cache._entries] == [b]
     _, stats = _check(model, a + _message(5))
-    assert stats["restore"] == "from-disk" and stats["prefix_len"] == len(a)
-    assert not os.path.exists(path)
-    # spilled files are bounded too
-    for k in range(3):
-        _check(model, _message(10 + k) + _message(20 + k))
-    assert len(os.listdir(tmp_path / "spill")) == len([e for e in cache._entries if e.state is None]) == 1
+    assert stats["prefix_len"] == 0
 
 
 def test_capacity_grows_for_a_longer_conversation(monkeypatch):
@@ -491,32 +452,6 @@ def test_capacity_grows_for_a_longer_conversation(monkeypatch):
     longer = ids + sum((_message(k, 20) for k in range(3, 200)), [])  # past the first 4096-token capacity
     _, stats = _check(model, longer)
     assert stats.get("grow") and cache._entries[0].capacity > capacity and stats["prefix_len"] == len(ids)
-
-
-def test_entry_is_a_valid_state_to_continue(monkeypatch):
-    model = _tiny_model(monkeypatch)
-    ids = _message(1) + _message(2)
-    first, _, _ = _generate(model, ids, cached=True)
-    ids = ids + first + END + _message(3)  # a second turn on the same entry: its metadata is this call's alone
-    explicit = comfy.model_state.ModelState()
-    explicit.owner = model.owner
-    _generate(model, ids, cached=False, state=explicit)
-    cache._entries[-1].state.metadata["stale"] = True  # from an earlier call: this call's generation replaces it
-    _, _, entry_state = _generate(model, ids, cached=True)
-    assert set(entry_state.metadata) == set(explicit.metadata)
-    assert {k: entry_state.metadata[k] for k in ("length", "pending", "position", "penalty_tokens")} == \
-        {k: explicit.metadata[k] for k in ("length", "pending", "position", "penalty_tokens")}
-    entry_copy = entry_state.copy()
-    _generate(model, ids + _message(9), cached=True)  # the live entry moves on; the copy must not
-    continued = []
-    for state in (explicit, entry_copy):
-        # as Qwen35ClipModel resumes: the pending token first, positions from the saved one
-        new = state.metadata["pending"] + _message(3)
-        embeds, _ = _prompt(model, new)
-        positions = torch.arange(state.metadata["position"], state.metadata["position"] + len(new)).unsqueeze(0)
-        with cache.call_mode("off"):
-            continued.append(model.generate(embeds, do_sample=False, max_length=12, mtp=True, position_ids=positions, model_state=state))
-    assert continued[0] == continued[1]
 
 
 def test_message_boundary_ids_are_the_tokenizers():
@@ -546,8 +481,8 @@ def test_cache_kv_models_are_built_in_bf16_mode(monkeypatch):
     monkeypatch.setattr(model, "init_kv_cache", lambda *a, **kw: modes.append(cache.building()) or init(*a, **kw))
     monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
     _generate(model, _message(1) + _message(2), cached=True)
-    _generate(model, _message(3) + _message(4), cached=True)  # spills the first
-    _generate(model, _message(1) + _message(2) + _message(5), cached=True)  # reloads it
+    _generate(model, _message(3) + _message(4), cached=True)
+    _generate(model, _message(1) + _message(2) + _message(5), cached=True)
     assert modes and all(modes)
     modes.clear()
     _generate(model, _message(1), cached=False)

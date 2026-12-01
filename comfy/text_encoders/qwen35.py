@@ -1271,9 +1271,10 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             # A resumed cache decodes as a chain until its next verify installs a tree.
             for kv in pkv:
                 (kv.ctl_tracker if isinstance(kv, LinearKV) else kv.tracker)["tree"] = None
-        self.save_generation_state(state if prefix_cache is None else llm_state_cache.generation_metadata(), cache, ids, generator, cap, pkv[0].index + rope_offset)
         if prefix_cache is not None:
             llm_state_cache.finish(prefix_cache, ids)
+            return ids
+        self.save_generation_state(state, cache, ids, generator, cap, pkv[0].index + rope_offset)
         return ids
 
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, mtp=False):

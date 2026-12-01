@@ -150,7 +150,7 @@ def test_v1_replacement_preserves_state_and_media_connections(monkeypatch):
 @pytest.mark.parametrize("consumed", [False, True])
 @pytest.mark.parametrize("continuing", [False, True])
 @pytest.mark.parametrize("env_mode", ["off", "on"])
-@pytest.mark.parametrize("mode", ["env", "on", "vram", "off", "stats"])
+@pytest.mark.parametrize("mode", ["env", "on", "off"])
 def test_prefix_cache_mode_applies_only_without_a_wired_state(monkeypatch, consumed, continuing, env_mode, mode):
     from comfy.text_encoders import llm_state_cache
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
@@ -164,7 +164,7 @@ def test_prefix_cache_mode_applies_only_without_a_wired_state(monkeypatch, consu
 
     source = ModelState(metadata={"turn": 1}) if continuing else None
     node_for(TextGenerateV2, consumed).execute(CachingClip(), "Hi", 8, {"sampling_mode": "off"}, model_state=source, prefix_cache=mode)
-    on = env_mode == "on" if mode == "env" else mode in ("on", "vram")
+    on = env_mode == "on" if mode == "env" else mode == "on"
     assert seen == [on and not consumed and not continuing]
     assert not llm_state_cache.enabled()
 
