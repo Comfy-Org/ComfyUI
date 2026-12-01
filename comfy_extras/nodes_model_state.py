@@ -29,7 +29,7 @@ class OpenModelState(io.ComfyNode):
             description="Loads a model state from models/model_states, or starts a new state. Save Model State writes the file.",
             inputs=[
                 io.String.Input("filename", default="ComfyUI"),
-                io.Combo.Input("mode", options=["load state", "create state"], default="load state", tooltip="load state continues an existing state or starts empty if missing. create state always starts empty; saving replaces the existing file."),
+                io.Combo.Input("mode", options=["load state", "create state"], default="load state", tooltip="load state continues an existing state or starts empty if missing. create state always starts empty and overwrites the existing state if any."),
             ],
             outputs=[io.ModelState.Output(display_name="model_state")],
         )
