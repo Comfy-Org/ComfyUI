@@ -106,14 +106,17 @@ def _bounded_without_upload():
     return MultiCombo.Input("files", options=["a", "b"], min=0, max=2)
 
 
-@pytest.mark.parametrize("make_input", [
-    pytest.param(lambda: Autogrow.Input("group", template=Autogrow.TemplatePrefix(_bounded_without_upload(), prefix="files", max=3)), id="autogrow"),
+@pytest.mark.parametrize("make_input,expected_id", [
+    pytest.param(lambda: Autogrow.Input("group", template=Autogrow.TemplatePrefix(_bounded_without_upload(), prefix="files", max=3)), "group.files", id="autogrow"),
     pytest.param(lambda: DynamicCombo.Input("mode", options=[
         DynamicCombo.Option("one", [_bounded_without_upload()]),
         DynamicCombo.Option("two", [_bounded_without_upload()]),
-    ]), id="dynamic-combo"),
+    ]), "mode.files", id="dynamic-combo"),
+    pytest.param(lambda: DynamicCombo.Input("outer", options=[
+        DynamicCombo.Option("one", [DynamicCombo.Input("inner", options=[DynamicCombo.Option("a", [_bounded_without_upload()])])]),
+    ]), "outer.inner.files", id="nested-dynamic-combo"),
 ])
-def test_multicombo_bounds_without_upload_warn_inside_dynamic_inputs(caplog, request, make_input):
+def test_multicombo_bounds_without_upload_warn_inside_dynamic_inputs(caplog, request, make_input, expected_id):
     node_id = f"Nested_{request.node.callspec.id}"
     schema = Schema(node_id=node_id, inputs=[make_input()])
     schema.finalize()
@@ -122,4 +125,4 @@ def test_multicombo_bounds_without_upload_warn_inside_dynamic_inputs(caplog, req
         schema.validate()
         schema.validate()
 
-    assert caplog.messages == [f"{node_id}: MultiCombo min and max are ignored without upload on ['files']"]
+    assert caplog.messages == [f"{node_id}: MultiCombo min and max are ignored without upload on ['{expected_id}']"]

@@ -1848,14 +1848,17 @@ class PriceBadge:
 _multicombo_bounds_warned: set[str] = set()
 
 
-def _multicombo_ids_with_ignored_bounds(inputs: list[Input]):
+def _multicombo_ids_with_ignored_bounds(inputs: list[Input], prefix: list[str]):
     for i in inputs:
         if isinstance(i, Autogrow.Input):
-            yield from _multicombo_ids_with_ignored_bounds([i.template.input])
+            yield from _multicombo_ids_with_ignored_bounds([i.template.input], prefix + [i.id])
+        elif isinstance(i, DynamicSlot.Input):
+            yield from _multicombo_ids_with_ignored_bounds([i.slot], prefix)
+            yield from _multicombo_ids_with_ignored_bounds(i.inputs, prefix + [i.id])
         elif isinstance(i, DynamicInput):
-            yield from _multicombo_ids_with_ignored_bounds([x for x in i.get_all() if x is not i])
+            yield from _multicombo_ids_with_ignored_bounds(i.get_all()[1:], prefix + [i.id])
         elif isinstance(i, MultiCombo.Input) and i.upload is None and (i.min is not None or i.max is not None):
-            yield i.id
+            yield finalize_prefix(prefix, i.id)
 
 
 @dataclass
@@ -1949,7 +1952,7 @@ class Schema:
         if len(issues) > 0:
             raise ValueError("\n".join(issues))
         if self.node_id not in _multicombo_bounds_warned:
-            ignored = list(dict.fromkeys(_multicombo_ids_with_ignored_bounds(self.inputs)))
+            ignored = list(dict.fromkeys(_multicombo_ids_with_ignored_bounds(self.inputs, [])))
             if ignored:
                 _multicombo_bounds_warned.add(self.node_id)
                 logging.warning(f"{self.node_id}: MultiCombo min and max are ignored without upload on {ignored}")
