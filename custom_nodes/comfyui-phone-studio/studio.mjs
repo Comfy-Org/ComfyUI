@@ -144,7 +144,7 @@ function defaults(k){
     negative:n(5).text,rebalance:String(n(28).index),upscale:n(26).mode,qualityTier:n(45).mode,
     seed:n(7).seed,unet:n(1).unet_name,imageSheetMethod:n(64).sheet_method||'한 장으로 생성',imageSheetQuality:n(7).sheet_quality||'20스텝',...imageSamplingDefaults()};
   if(k==='image_h3')return {prompt:H3_SHEET_PROMPT,sheet:'',refCount:'1',image:'',canvasRatio:'9:16 (Portrait)',megapixels:1.5,
-    queueWriter:false,seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
+    queueWriter:false,writingStyle:'faithful',seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
     unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,useVaeRef:true};
   if(k==='edit'){
     const patch=n(7),pos=n(10),sampler=n(12);
@@ -620,17 +620,15 @@ function imageH3Controls(p,d){
   select(p,'refCount','참조 장 수 · 시트 포함',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
   for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'추가 참조 · Picture '+i,'image',i);
   if(count>1)p.append(el('p','프롬프트에서 <Picture 2>부터 순서대로 지칭합니다.','hint'));
-  field(p,'prompt','장면 설명','area',{required:true,placeholder:'누가 무엇을 하는지. Writer를 켜면 영문으로 작성합니다.'});
+  field(p,'prompt','장면 설명','area',{required:true,placeholder:'누가 무엇을 하는지. 프롬프트 작성을 켜면 Gemma4가 정지 이미지용 영문으로 정리합니다.'});
   canvasControls(p,d,{grid:32});
   const writer=el('label',undefined,'writer-option'),writerOn=el('input');
   writerOn.type='checkbox';writerOn.name='queueWriter';writerOn.checked=!!d.queueWriter;
-  writer.append(writerOn,el('span','현재 Writer 설정으로 프롬프트 작성 후 생성'));p.append(writer);
+  writer.append(writerOn,el('span','Gemma4로 이미지 프롬프트 작성 후 생성'));p.append(writer);
   writerOn.onchange=()=>{setDraft('queueWriter',writerOn.checked,'image_h3');draw();p.querySelector('[name=queueWriter]')?.focus({preventScroll:true})};
   if(writerOn.checked){
-    const w=drafts.writer||defaults('writer');
-    const source=w.wmode==='T2VA'?'텍스트':w.image?'Writer 이미지 · '+(w.imageSelectedFile?.label||w.image.split('/').pop()):
-      (d.sheet?'캐릭터 시트 · I2VA':'Writer 이미지 또는 시트 필요');
-    p.append(el('p','예약 순서가 되면 Writer가 작성합니다. '+source+' · Thinking '+(w.thinking==='on'?'켬':'끔'),'hint'));
+    segment(p,'writingStyle',[['faithful','담백'],['enriched','풍성 보충']]);
+    p.append(el('p','영상용 H3 Writer가 아니라 설치된 Gemma4 이미지 작성입니다. 담백은 원문만, 풍성 보충은 실사 질감·빛·표정을 구체화합니다. 작성 후 VRAM을 비우고 H3를 실행합니다.','hint'));
   }
   const a=adv(p);
   const label=el('label',undefined,'writer-option'),check=el('input');
@@ -1066,20 +1064,6 @@ async function attachQueuedWriter(graph,k,d){
   }
   if(!w.model)throw Error('사용 가능한 Writer 모델이 없습니다.');
   const id=String(Math.max(...Object.keys(graph).map(Number))+1);
-  if(k==='image_h3'){
-    const ratio=String(d.canvasRatio||'9:16').split(' ')[0];
-    const inputs={brief:need((d.prompt||'').trim(),'장면 설명'),model_id:w.model,mode:w.wmode,thinking:w.thinking==='on',
-      auto_vram:w.autoVram!=='off',aspect_ratio:ratio,duration_seconds:5,...filmingInputs(d)};
-    if(w.wmode!=='T2VA'){
-      const image=w.image||d.sheet;
-      if(!image)throw Error('Writer 탭 이미지 또는 캐릭터 시트를 선택하세요.');
-      const imageId=String(Number(id)+1);
-      graph[imageId]={class_type:'LoadImage',inputs:{image}};inputs.image=[imageId,0];
-    }
-    graph[id]={class_type:'H3QueuedPromptWriter',inputs,_meta:{title:'H3 Writer · 예약 프롬프트 작성'}};
-    graph['5'].inputs.prompt=[id,0];
-    return;
-  }
   const format=await writerFormat(k,d),promptNode=k==='video'?'1':'2';
   const inputs={brief:[promptNode,0],model_id:w.model,mode:w.wmode,thinking:w.thinking==='on',
     auto_vram:w.autoVram!=='off',aspect_ratio:format.ratio,duration_seconds:format.seconds,...filmingInputs(d)};
@@ -1119,6 +1103,43 @@ async function writerResult(session){
     }
     await new Promise(resolve=>setTimeout(resolve,1800));
   }
+}
+const H3_IMAGE_WRITE={
+  faithful:'다음 장면 설명을 MiniMax H3 정지 이미지용 영문 프롬프트로만 충실히 번역·정리하세요. 사용자가 쓰지 않은 조명·질감·소품·감정·스타일을 추가하지 마세요. 영상·카메라 워크·타임라인·대사·음향 표현은 넣지 마세요. 결과 positive_prompt만 완성하세요.',
+  enriched:'다음 장면 설명을 MiniMax H3 정지 이미지용 영문 프롬프트로 번역하세요. 사용자가 준 사실·수식어·제외 조건은 모두 유지하고, 실사 사진처럼 빛·질감·표정·공간감을 구체화해 보충하세요. 새 인물·의상·소품은 만들지 마세요. 영상·카메라 워크·타임라인·대사·음향 표현은 넣지 마세요. 결과 positive_prompt에 반영하세요.',
+};
+async function writeImageH3Prompt(d){
+  await prepareEngineVram({label:'프롬프트 작성용 메모리'});
+  const models=await api('/gemma_interview/models',{cache:'no-store'});
+  const model=models.models?.find(name=>/gemma4/i.test(name))||models.models?.[0];
+  if(!model)throw Error('설치된 Gemma4 모델이 없습니다. models/llm에 Gemma4 GGUF를 넣으세요.');
+  const style=d.writingStyle==='enriched'?'enriched':'faithful';
+  const session='phone-h3-'+uuid();
+  const sheetNote=d.sheet?'\n캐릭터 시트는 <Picture 1> 정체성(얼굴·의상)만 유지하고, 시트 배치·회색 배경·포즈 전시는 버린 완성 장면으로 쓰세요.':'';
+  const instruction=(H3_IMAGE_WRITE[style]||H3_IMAGE_WRITE.faithful)+sheetNote+'\n\n장면:\n'+need((d.prompt||'').trim(),'장면 설명');
+  const payload={model,target:'일반 이미지',media_type:'image',session_id:session,release_after:true,n_cpu_moe:12,
+    history:[{role:'user',content:instruction}],
+    draft:{interview_mode:'edit',writing_style:style,positive_prompt:(d.prompt||'').trim(),negative_prompt:'',prompt_preset:'none'}};
+  let response;
+  try{response=await fetch('/gemma_interview/turn',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
+  catch(err){throw Object.assign(offlineError(err),{cause:err,offline:true})}
+  const textBody=await response.text();
+  if(!response.ok){
+    let detail='';try{detail=JSON.parse(textBody)?.error||''}catch{}
+    throw Object.assign(Error(detail||('프롬프트 작성 실패 ('+response.status+')')),{status:response.status});
+  }
+  let result=null;
+  for(const line of textBody.split('\n')){
+    if(!line.trim())continue;
+    let event;try{event=JSON.parse(line)}catch{continue}
+    if(event.type==='error')throw Error(event.message||'프롬프트 작성 중 오류가 났습니다.');
+    if(event.type==='result')result=event.result;
+  }
+  try{await api('/gemma_interview/release',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:session})})}catch{}
+  const prompt=(result?.positive_prompt||'').trim();
+  if(!prompt)throw Error('Gemma4가 이미지 프롬프트를 반환하지 않았습니다.');
+  await prepareEngineVram({label:'H3용 메모리'});
+  return prompt;
 }
 async function writePrompt(d,{aspectRatio,durationSeconds,imageFile,brief}={}){
   if(d.pendingWriter)return writerResult(d.pendingWriter);
@@ -1171,17 +1192,16 @@ async function submitStudio(preview=false){
       selectedWriterResult=null;setDraft('written',text,k);if(k===mode)message('프롬프트를 작성했습니다.')}
     else{
       if(k==='image_h3'){
-        // Writer inside the same H3 prompt re-triggers TE+UNET load and OOMs on 16GB; write first, free, then generate.
+        // Video H3 Writer guides are unsuitable for stills; use Gemma4 image edit (담백/풍성) then free VRAM before H3.
         if(d.queueWriter){
-          if(mode===k)message('Writer로 프롬프트를 작성한 뒤 H3를 실행합니다…');
-          const w={...defaults('writer'),...drafts.writer};
-          const written=await writePrompt(w,{
-            aspectRatio:d.canvasRatio||'9:16',durationSeconds:5,brief:d.prompt,
-            imageFile:w.wmode==='T2VA'?undefined:(w.image||d.sheet)});
-          d.prompt=written;setDraft('prompt',written,'image_h3');d.queueWriter=false;
+          if(mode===k)message((d.writingStyle==='enriched'?'풍성 보충':'담백')+' 모드로 이미지 프롬프트를 작성합니다…');
+          const written=await writeImageH3Prompt(d);
+          d.prompt=written;setDraft('prompt',written,'image_h3');
+          d.queueWriter=false;setDraft('queueWriter',false,'image_h3');
+        }else{
+          if(mode===k)message('H3 실행 전 VRAM을 비우는 중…');
+          await prepareEngineVram({label:'H3용 메모리'});
         }
-        if(mode===k)message('H3 실행 전 VRAM을 비우는 중…');
-        await prepareEngineVram({label:'H3용 메모리'});
         if(mode===k)message('PC에 작업을 보내고 있습니다…');
       }
       if(k==='edit'&&!loras.length){
