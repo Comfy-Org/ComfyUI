@@ -145,3 +145,39 @@ def test_v1_replacement_preserves_state_and_media_connections(monkeypatch):
     assert migrated == {"clip": ["clip", 0], "model_state": ["open", 0], "images.image1": ["image", 0],
                         "videos.video1": ["video", 0], "audios.audio1": ["audio", 0], "prompt": "Continue"}
     assert replacement.output_mapping is None
+
+
+@pytest.mark.parametrize("consumed", [False, True])
+@pytest.mark.parametrize("mode", ["env", "on", "vram", "off", "stats"])
+def test_prefix_cache_mode_and_a_consumed_output_copies_the_cache_entry(monkeypatch, consumed, mode):
+    from comfy.text_encoders import llm_state_cache
+    monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
+    monkeypatch.setattr(llm_state_cache, "MODE", "off")
+    entry = ModelState(metadata={"length": 40})
+    seen = []
+
+    class CachingClip(Clip):
+        def generate(self, tokens, state, **kwargs):
+            seen.append(llm_state_cache.enabled())
+            if llm_state_cache.enabled():
+                llm_state_cache._call[1]["state"] = entry  # the cache generated into its own entry
+            return super().generate(tokens, state, **kwargs)
+
+    output = node_for(TextGenerateV2, consumed).execute(CachingClip(), "Hi", 8, {"sampling_mode": "off"}, prefix_cache=mode)
+    on = mode in ("on", "vram")
+    assert seen == [on] and not llm_state_cache.enabled()
+    state = output.args[2]
+    if consumed and on:
+        assert state is not entry and state.metadata == entry.metadata
+    else:
+        assert state is not entry and comfy.model_management.EPHEMERAL_MODELS == ([] if consumed else [state])
+
+
+def test_prefix_cache_stats_report_the_last_call(monkeypatch):
+    from comfy.text_encoders import llm_state_cache
+    from comfy_extras.nodes_textgen import LLMPrefixCacheStats
+    import json
+    monkeypatch.setattr(llm_state_cache, "stats", {"prompt_len": 50, "prefix_len": 42})
+    stats = json.loads(LLMPrefixCacheStats.execute("text").args[0])
+    assert stats == {"prompt_len": 50, "prefix_len": 42, "hit": True}
+    assert "prefix_cache" not in {i.id for i in TextGenerateLTX2Prompt.GET_SCHEMA().inputs}
