@@ -7,9 +7,10 @@ import copy
 import comfy.utils
 import comfy.model_management
 from server import PromptServer
-from comfy_extras.mesh3d.postprocess.qem_decimate import QEMConfig, qem_decimate_simplify, qem_cluster_decimate, _compute_vertex_normals
+from comfy_extras.mesh3d.postprocess.qem_decimate import QEMConfig, qem_simplify, qem_cluster_decimate, _compute_vertex_normals, _connected_labels, _kitchen_op
 from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc, _point_tri_closest
 from comfy_extras.nodes_save_3d import get_mesh_batch_item, pack_variable_mesh_batch
+from comfy_extras.nodes_camera import camera_list, _xyz
 from comfy_extras.mesh3d.uv_unwrap import mesh as _uv_mesh
 from comfy_extras.mesh3d.uv_unwrap import segment as _uv_seg
 from comfy_extras.mesh3d.uv_unwrap import parameterize as _uv_param
@@ -21,6 +22,21 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 import scipy.ndimage as ndi
+
+
+def _mesh_face_count(mesh):
+    if mesh.face_counts is not None:
+        return sum(int(count) for count in mesh.face_counts)
+    if isinstance(mesh.faces, list):
+        return sum(int(faces.shape[0]) for faces in mesh.faces)
+    return int(mesh.faces.numel() // 3)
+
+
+def _prepare_gpu_mesh_processing(device, memory_required):
+    comfy.model_management.free_memory(
+        int(memory_required) + comfy.model_management.minimum_inference_memory(),
+        device,
+    )
 
 
 def paint_mesh_with_voxels(mesh, voxel_coords, voxel_colors, resolution):
@@ -215,6 +231,7 @@ def _bake_position_map(verts_np, faces_np, uvs_np, texture_size):
     verts = torch.from_numpy(np.ascontiguousarray(verts_np, dtype=np.float32)).to(dev)
     faces = torch.from_numpy(np.ascontiguousarray(faces_np).astype(np.int64)).to(dev)
     attr = _interp_vertex_attr(verts, faces, face_idx, bary, mask)
+    del face_idx, bary, verts, faces
     return attr.cpu().numpy(), mask.cpu().numpy()
 
 
@@ -270,14 +287,15 @@ def _trilinear_sample_sparse_gpu(positions, voxel_coords_np, color_np, resolutio
     R = int(resolution)
     origin = -0.5
     voxel_size = 1.0 / R
+    index_dtype = torch.int32 if R ** 3 <= torch.iinfo(torch.int32).max else torch.int64
     P = torch.from_numpy(np.ascontiguousarray(positions)).to(dev).float()
-    VC = torch.from_numpy(np.ascontiguousarray(voxel_coords_np)).to(dev).long()
+    VC = torch.from_numpy(np.ascontiguousarray(voxel_coords_np)).to(device=dev, dtype=index_dtype)
     col = torch.from_numpy(np.ascontiguousarray(color_np)).to(dev).float()
     K, C = P.shape[0], col.shape[1]
     M = VC.shape[0]
     # Cell-CENTER convention (see NumPy path): -0.5 to bracket the query.
     gc = (P - origin) / voxel_size - 0.5
-    base = torch.floor(gc).long()
+    base = torch.floor(gc).to(index_dtype)
     frac = gc - base.float()
     key = (VC[:, 0] * R + VC[:, 1]) * R + VC[:, 2]
     skey, order = key.sort()
@@ -298,7 +316,9 @@ def _trilinear_sample_sparse_gpu(positions, voxel_coords_np, color_np, resolutio
                 matched = inb & (skey[ins] == qk)
                 idx = order[ins]                              # garbage where !matched
                 w = torch.where(matched, wx * wy * wz, torch.zeros_like(wx))[:, None]
-                acc += w * col[idx]                           # w=0 cancels garbage rows
+                weighted = col[idx]
+                weighted.mul_(w)                              # w=0 cancels garbage rows
+                acc.add_(weighted)
                 wsum += w
     ok = wsum[:, 0] > 1e-8
     vals = torch.zeros((K, C), device=dev)
@@ -316,8 +336,9 @@ def _nearest_voxel_sample_gpu(positions, voxel_coords_np, color_np, resolution):
     float32, found [K] bool); `found` is False for stragglers left to the caller's cKDTree."""
     dev = comfy.model_management.get_torch_device()
     R = int(resolution)
+    index_dtype = torch.int32 if R ** 3 <= torch.iinfo(torch.int32).max else torch.int64
     P = torch.from_numpy(np.ascontiguousarray(positions)).to(dev).float()
-    VC = torch.from_numpy(np.ascontiguousarray(voxel_coords_np)).to(dev).long()
+    VC = torch.from_numpy(np.ascontiguousarray(voxel_coords_np)).to(device=dev, dtype=index_dtype)
     col = torch.from_numpy(np.ascontiguousarray(color_np)).to(dev).float()
     M, K = VC.shape[0], P.shape[0]
     key = (VC[:, 0] * R + VC[:, 1]) * R + VC[:, 2]
@@ -327,7 +348,7 @@ def _nearest_voxel_sample_gpu(positions, voxel_coords_np, color_np, resolution):
         """Nearest occupied voxel within ±radius cells, for query subset P[idx]."""
         Ps = P[idx]
         # Cell-CENTER convention: nearest coord = round((p+0.5)*R-0.5) (matches official).
-        rc = ((Ps + 0.5) * R - 0.5).round().long()
+        rc = ((Ps + 0.5) * R - 0.5).round().to(index_dtype)
         n = idx.shape[0]
         bd = torch.full((n,), 1e30, device=dev)
         bi = torch.zeros(n, dtype=torch.long, device=dev)
@@ -336,7 +357,7 @@ def _nearest_voxel_sample_gpu(positions, voxel_coords_np, color_np, resolution):
         for dx in rng:
             for dy in rng:
                 for dz in rng:
-                    cc = rc + torch.tensor([dx, dy, dz], device=dev)
+                    cc = rc + torch.tensor([dx, dy, dz], dtype=index_dtype, device=dev)
                     inb = ((cc >= 0) & (cc < R)).all(1)
                     qk = (cc[:, 0] * R + cc[:, 1]) * R + cc[:, 2]
                     ins = torch.searchsorted(skey, qk).clamp(max=M - 1)
@@ -401,12 +422,7 @@ def _sample_voxel_attrs_per_texel(position_map, mask, voxel_coords, voxel_colors
     if not mask.any():
         return out
 
-    origin = np.array([-0.5, -0.5, -0.5], dtype=np.float32)
-    voxel_size = 1.0 / float(resolution)
     coords_np = voxel_coords.detach().cpu().numpy()
-    # Cell-CENTER convention (+0.5 voxel) — same world mapping as the sampling paths; these
-    # voxel centres serve the rare cKDTree nearest fallback below.
-    voxel_pos = (coords_np.astype(np.float32) + 0.5) * voxel_size + origin
     valid_positions = position_map[mask]
 
     def _nearest(query):
@@ -415,6 +431,9 @@ def _sample_voxel_attrs_per_texel(position_map, mask, voxel_coords, voxel_colors
         # those with one cKDTree, since GPU brute force is O(N·M) and blows up at large N.
         vals, found = _nearest_voxel_sample_gpu(query, coords_np, color_np, resolution)
         if not found.all():
+            origin = np.array([-0.5, -0.5, -0.5], dtype=np.float32)
+            voxel_size = 1.0 / float(resolution)
+            voxel_pos = (coords_np.astype(np.float32) + 0.5) * voxel_size + origin
             tree = cKDTree(voxel_pos)
             _, nearest_idx = tree.query(query[~found], k=1, workers=-1)
             vals[~found] = color_np[nearest_idx]
@@ -428,7 +447,8 @@ def _sample_voxel_attrs_per_texel(position_map, mask, voxel_coords, voxel_colors
         vals, ok = _trilinear_sample_sparse(valid_positions, coords_np, color_np, resolution)
     if not ok.all():
         vals[~ok] = _nearest(valid_positions[~ok])  # no occupied neighbour
-    out[mask] = np.clip(vals, 0.0, 1.0).astype(np.float32)
+    np.clip(vals, 0.0, 1.0, out=vals)
+    out[mask] = vals
     return out
 
 
@@ -456,6 +476,15 @@ def _morton_expand21(v):
 
 
 def _build_triangle_bvh(tri):
+    """BVH over `tri` [F,3,3] for the *_bvh queries: comfy-kitchen's ("ck", with its query ops) when its CUDA
+    backend runs on `tri`, else pure torch."""
+    ops = [_kitchen_op(name, tri) for name in ("mesh_bvh", "closest_point_on_mesh", "closest_hit_on_mesh")]
+    if None not in ops:
+        return {"ck": ops[0](tri.contiguous()), "closest_point": ops[1], "closest_hit": ops[2]}
+    return _torch_triangle_bvh(tri)
+
+
+def _torch_triangle_bvh(tri):
     """Linear BVH (Karras 2012) over triangle AABBs, pure torch, no external deps
     (the cuMesh approach, in torch). Internal nodes 0..T-2; leaves encoded LEAF+i,
     leaf i holds triangle order[i]. Returns dict(LEAF, left, right, nmin, nmax over
@@ -470,8 +499,9 @@ def _build_triangle_bvh(tri):
     span = (hi - lo).clamp_min(1e-12)
     q = (((cent - lo) / span).clamp(0, 1) * float((1 << 21) - 1)).long()
     morton = (_morton_expand21(q[:, 0]) << 2 | _morton_expand21(q[:, 1]) << 1 | _morton_expand21(q[:, 2])).long()
-    order = torch.argsort(morton)
-    msort = morton[order]
+    order_long = torch.argsort(morton)
+    msort = morton[order_long]
+    order = order_long.to(torch.int32)
 
     # delta(i,j): common-prefix length of (morton, index) keys of leaves i,j (index
     # breaks ties so duplicate codes still split); -1 if OOB.
@@ -485,7 +515,7 @@ def _build_triangle_bvh(tri):
         cpi = torch.where(xi == 0, torch.full_like(x, 32), 31 - _msb_int64(xi.clamp_min(1)))
         return torch.where(ok, cp + torch.where(same, cpi, torch.zeros_like(cp)), torch.full_like(x, -1))
 
-    I = torch.arange(T - 1, device=dev)
+    I = torch.arange(T - 1, dtype=torch.int32, device=dev)
     dplus = delta(I, I + 1)
     dminus = delta(I, I - 1)
     direction = torch.where(dplus >= dminus, torch.ones_like(I), -torch.ones_like(I))
@@ -529,11 +559,18 @@ def _build_triangle_bvh(tri):
     left = torch.where(gamma == first, LEAF + gamma, gamma)
     right = torch.where(gamma + 1 == last, LEAF + gamma + 1, gamma + 1)
 
+    del cent, lo, hi, span, q, morton, order_long
+    del I, dplus, dminus, direction, dmin, lmax, cond, l, t, j
+    del first, last, dnode, s, div, rng, step, cond1, gamma
+    delta = None
+    msort = None
+
     # node AABBs: leaves seeded, internal unioned bottom-up (~log2(T) passes; cap is a backstop).
     nmin = torch.empty((2 * T, 3), device=dev)
     nmax = torch.empty((2 * T, 3), device=dev)
     nmin[LEAF:] = amin[order]
     nmax[LEAF:] = amax[order]
+    del amin, amax
     setm = torch.zeros(2 * T, dtype=torch.bool, device=dev)
     setm[LEAF:] = True
     for _ in range(128):
@@ -551,10 +588,13 @@ def _build_triangle_bvh(tri):
 
 
 def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
-    """Exact closest surface point per query via per-query BVH stack traversal
-    (nearest-child-first), pure torch. Returns [N,3], or (points [N,3], face_idx [N])
-    when return_face=True (face_idx indexes `tri`). `max_stack` bounds the stack
+    """Exact closest surface point per query: comfy-kitchen's, else per-query BVH stack traversal
+    (nearest-child-first) in pure torch. Returns [N,3], or (points [N,3], face_idx [N])
+    when return_face=True (face_idx indexes `tri`). `max_stack` bounds the torch stack
     (= tree height); overflow is counted+warned, not silently wrong."""
+    if "ck" in bvh:
+        _, bestp, bestf = bvh["closest_point"](bvh["ck"], Q.contiguous())
+        return (bestp, bestf) if return_face else bestp
     dev = Q.device
     N = Q.shape[0]
     LEAF = bvh['LEAF']
@@ -563,7 +603,7 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
     left = bvh['left']
     right = bvh['right']
     order = bvh['order']
-    stack = torch.full((N, max_stack), -1, dtype=torch.long, device=dev)
+    stack = torch.full((N, max_stack), -1, dtype=torch.int32, device=dev)
     sp = torch.ones(N, dtype=torch.long, device=dev)
     stack[:, 0] = 0
     best = torch.full((N,), 1e30, device=dev)
@@ -593,7 +633,7 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
             gu = ga[upd]
             best[gu] = d2[upd]
             bestp[gu] = cp[upd]
-            bestf[gu] = fidx[upd]
+            bestf[gu] = fidx[upd].long()
         iv = within & ~isleaf
         if bool(iv.any()):
             gi = a[iv]
@@ -622,29 +662,28 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
 
 
 def _back_project_positions(position_map, mask, ref_v, ref_f, max_query_res=1024):
-    """Snap covered texels onto the reference mesh's true surface (pure-torch BVH, no
-    cumesh/scipy/trimesh) so the voxel field is sampled at full detail, not along flat
-    triangle chords. Returns a new position_map.
+    """Snap covered texels onto the reference mesh's true surface (no cumesh/scipy/trimesh) so
+    the voxel field is sampled at full detail, not along flat triangle chords. Returns a new
+    position_map.
 """
     if not mask.any():
         return position_map
 
     dev = comfy.model_management.get_torch_device()
     rv = ref_v.detach().to(dev).float()
-    rf = ref_f.detach().to(dev).long()
+    rf = ref_f.detach().to(device=dev, dtype=torch.int32)
     tri = rv[rf]
     bvh = _build_triangle_bvh(tri)
-
-    def _closest(pts_np):
-        return _closest_points_on_mesh_bvh(
-            torch.from_numpy(np.ascontiguousarray(pts_np.astype(np.float32))).to(dev), tri, bvh
-        ).detach().cpu().numpy().astype(np.float32)
+    del rv, rf
 
     H, W, _ = position_map.shape
     stride = max(1, int(math.ceil(max(H, W) / float(max_query_res))))
     if stride == 1 or not mask[::stride, ::stride].any():
         out = position_map.copy()
-        out[mask] = _closest(position_map[mask]).astype(position_map.dtype)
+        query = torch.from_numpy(np.ascontiguousarray(position_map[mask], dtype=np.float32)).to(dev)
+        closest = _closest_points_on_mesh_bvh(query, tri, bvh).cpu().numpy().astype(position_map.dtype)
+        del query, tri, bvh
+        out[mask] = closest
         return out
 
     # Low-res correction, then bilinear upsample to full resolution.
@@ -652,7 +691,10 @@ def _back_project_positions(position_map, mask, ref_v, ref_f, max_query_res=1024
     mask_lo = mask[::stride, ::stride]
     Hl, Wl = mask_lo.shape
     corr_lo = np.zeros((Hl, Wl, 3), dtype=np.float32)
-    corr_lo[mask_lo] = _closest(pos_lo[mask_lo]) - pos_lo[mask_lo].astype(np.float32)
+    query = torch.from_numpy(np.ascontiguousarray(pos_lo[mask_lo], dtype=np.float32)).to(dev)
+    closest = _closest_points_on_mesh_bvh(query, tri, bvh).cpu().numpy().astype(np.float32)
+    del query, tri, bvh
+    corr_lo[mask_lo] = closest - pos_lo[mask_lo].astype(np.float32)
     inds = ndi.distance_transform_edt(~mask_lo, return_distances=False, return_indices=True)
     corr_lo = corr_lo[tuple(inds)]                                # extrapolate into gutter (nearest)
     corr = torch.nn.functional.interpolate(
@@ -680,15 +722,17 @@ def _ray_tri_hit(o, d, tri, tmin, tmax):
 
 
 def _any_hit_rays_bvh(orig, dirs, tri, bvh, tmin=0.0, tmax=1e30, max_stack=64):
-    """Any-hit ray test over the BVH (slab cull + Möller-Trumbore), pure torch. Returns bool
-    [N]: True if the ray hits any triangle in (tmin, tmax). Rays early-out once they hit."""
+    """Any-hit ray test over the BVH: comfy-kitchen's closest hit, else pure torch (slab cull + Möller-Trumbore,
+    rays stop at their first hit). Returns bool [N]: True if the ray hits any triangle in (tmin, tmax)."""
+    if "ck" in bvh:
+        return bvh["closest_hit"](bvh["ck"], orig.contiguous(), dirs.contiguous(), tmin=float(tmin), tmax=float(tmax))[1] >= 0
     dev = orig.device
     N = orig.shape[0]
     LEAF = bvh['LEAF']
     nmin, nmax = bvh['nmin'], bvh['nmax']
     left, right, order = bvh['left'], bvh['right'], bvh['order']
     inv = 1.0 / torch.where(dirs.abs() < 1e-20, torch.full_like(dirs, 1e-20), dirs)
-    tmaxN = tmax if torch.is_tensor(tmax) else torch.full((N,), float(tmax), device=dev)   # per-ray far bound
+    tmaxN = torch.full((N,), float(tmax), device=dev)
     hit = torch.zeros(N, dtype=torch.bool, device=dev)
     # int32 stack: node indices fit in 31 bits and this [N, max_stack] array dominates memory.
     stack = torch.full((N, max_stack), -1, dtype=torch.int32, device=dev)
@@ -749,8 +793,12 @@ def _ray_tri_intersect(o, d, tri, tmin, tmax, cull_backface=False):
 
 
 def _closest_hit_rays_bvh(orig, dirs, tri, bvh, tmin=0.0, tmax=1e30, max_stack=64, cull_backface=False):
-    """Nearest-hit ray cast over the BVH, pure torch. Returns (t [N], face [N] long, -1 on
-    miss; hit [N] bool) — the closest intersection in (tmin, tmax), pruning nodes past best_t."""
+    """Nearest-hit ray cast over the BVH: comfy-kitchen's, else pure torch. Returns (t [N], face [N]
+    long, -1 on miss; hit [N] bool) — the closest intersection in (tmin, tmax), pruning nodes past best_t."""
+    if "ck" in bvh:
+        t, face = bvh["closest_hit"](bvh["ck"], orig.contiguous(), dirs.contiguous(), tmin=float(tmin), tmax=float(tmax),
+                                     cull_backface=cull_backface)
+        return t, face, face >= 0
     dev = orig.device
     N = orig.shape[0]
     LEAF = bvh['LEAF']
@@ -782,7 +830,7 @@ def _closest_hit_rays_bvh(orig, dirs, tri, bvh, tmin=0.0, tmax=1e30, max_stack=6
             upd = h & (t < best_t[ga])
             gu = ga[upd]
             best_t[gu] = t[upd]
-            best_f[gu] = fidx[upd]
+            best_f[gu] = fidx[upd].long()
         iv = within & ~isleaf
         if bool(iv.any()):
             gi = a[iv]
@@ -837,7 +885,7 @@ def _bake_ambient_occlusion(high_v, high_f, low_v_np, low_f_np, low_uv_np, low_n
     Nl = torch.nn.functional.normalize((bsel[:, :, None] * low_n[vtri]).sum(1), dim=-1, eps=1e-6)
 
     hv = high_v.to(dev).float()
-    hf = high_f.to(dev).long()
+    hf = high_f.to(device=dev, dtype=torch.int32)
     tri = hv[hf]
     bvh = _build_triangle_bvh(tri)
     diag = float((hv.amax(0) - hv.amin(0)).norm().clamp_min(1e-6))
@@ -917,22 +965,31 @@ def _sample_image01(img_hwc, uv01):
     return s[0, :, 0, :].t()
 
 
-def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_chunk=1 << 22,
-                 vertex_colors=None, vertex_normals=None, render_normal=False):
-    """Ray-cast render: per pixel, nearest-hit triangle → colour it. With `render_normal`, output the
-    view-space normal (OpenGL: x=right, y=up, z=toward camera; smooth `vertex_normals` if given, else
-    the face normal). Otherwise colour source in order: `texture_hwc` (sampled via interpolated UVs),
-    else `vertex_colors` (barycentric), else neutral clay shaded by facing angle. Returns
-    (img, hit_mask, depth)."""
-    dev = tri.device
-    ys = 1.0 - (torch.arange(H, device=dev, dtype=torch.float32) + 0.5) / H * 2.0   # row 0 = +up
+def _view_rays(eye, f, r, u, fov, H, W, ortho_half=None):
+    """Per-pixel (origins, unit dirs) [H*W,3] through pixel centres, row 0 = +up. Perspective from
+    `eye` with vertical `fov`, or with `ortho_half` parallel along `f` from the image plane at `eye`."""
+    dev = eye.device
+    ys = 1.0 - (torch.arange(H, device=dev, dtype=torch.float32) + 0.5) / H * 2.0
     xs = (torch.arange(W, device=dev, dtype=torch.float32) + 0.5) / W * 2.0 - 1.0
     gy, gx = torch.meshgrid(ys, xs, indexing="ij")
-    tn = math.tan(0.5 * fov)
     aspect = W / H
+    if ortho_half is not None:
+        o = eye + r * (gx * ortho_half * aspect)[..., None] + u * (gy * ortho_half)[..., None]
+        return o.reshape(-1, 3), f[None, :].expand(H * W, 3)
+    tn = math.tan(0.5 * fov)
     d = torch.nn.functional.normalize(
         (r * (gx * tn * aspect)[..., None] + u * (gy * tn)[..., None] + f).reshape(-1, 3), dim=-1, eps=1e-6)
-    o = eye[None, :].expand(H * W, 3)
+    return eye[None, :].expand(H * W, 3), d
+
+
+def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_chunk=1 << 22,
+                 vertex_colors=None, vertex_normals=None, render_normal=None, ortho_half=None):
+    """Ray-cast render: each pixel shows its nearest-hit triangle. With `render_normal` [3,3], the normal in that
+    basis (rows = output x, y, z) encoded n * 0.5 + 0.5: smooth `vertex_normals` if given, else the face normal
+    facing the camera. Otherwise `texture_hwc` via interpolated UVs, else `vertex_colors`, else clay shaded by
+    facing angle. Returns (img, hit_mask, depth)."""
+    dev = tri.device
+    o, d = _view_rays(eye, f, r, u, fov, H, W, ortho_half)
     img = torch.zeros((H * W, 3), device=dev)
     depth = torch.full((H * W,), float("inf"), device=dev)
     hit_all = torch.zeros(H * W, dtype=torch.bool, device=dev)
@@ -944,7 +1001,7 @@ def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_
             P = o[s:e][hit] + t_hit[hit, None] * d[s:e][hit]
             bary = _barycentric(P, tri[fh])
             local = torch.zeros((e - s, 3), device=dev)
-            if render_normal:
+            if render_normal is not None:
                 if vertex_normals is not None:
                     nrm = torch.nn.functional.normalize(
                         (bary[:, :, None] * vertex_normals[faces[fh]]).sum(1), dim=-1, eps=1e-6)
@@ -953,8 +1010,7 @@ def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_
                         torch.cross(tri[fh][:, 1] - tri[fh][:, 0], tri[fh][:, 2] - tri[fh][:, 0], dim=-1),
                         dim=-1, eps=1e-6)
                     nrm = torch.where((nrm * -d[s:e][hit]).sum(-1, keepdim=True) < 0, -nrm, nrm)
-                nv = torch.stack([(nrm * r).sum(-1), (nrm * u).sum(-1), (nrm * -f).sum(-1)], dim=-1)
-                local[hit] = (nv * 0.5 + 0.5).clamp(0.0, 1.0)      # view-space OpenGL normal encode
+                local[hit] = (nrm @ render_normal.T * 0.5 + 0.5).clamp(0.0, 1.0)
             elif texture_hwc is not None and uv is not None:
                 uvh = (bary[:, :, None] * uv[faces[fh]]).sum(1)
                 local[hit] = _sample_image01(texture_hwc, uvh)
@@ -972,14 +1028,7 @@ def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_
             dloc[hit] = t_hit[hit]
             depth[s:e] = dloc
             hit_all[s:e] = hit
-    img = img.reshape(H, W, 3)
-    depth = depth.reshape(H, W)
-    hit_all = hit_all.reshape(H, W)
-    # Dilate the object color into the background so bilinear sampling near the silhouette doesn't
-    # bleed black (a cross-view seam source) — and gives the upscaler a coherent, edge-free image.
-    if bool(hit_all.any()) and not bool(hit_all.all()):
-        img = torch.from_numpy(_jfa_fill_gpu(img.cpu().numpy(), hit_all.cpu().numpy())).to(dev)
-    return img, hit_all, depth
+    return img.reshape(H, W, 3), hit_all.reshape(H, W), depth.reshape(H, W)
 
 
 def _smooth_vertex_normals(vertices_np, faces_np, weld=True):
@@ -1155,7 +1204,7 @@ def _bake_normal_map(high_v, high_f, high_n, low_v_np, low_f_np, low_uv_np, low_
     Wl = _interp(tangents[:, 3:4])[:, 0]
 
     hv = high_v.to(dev).float()
-    hf = high_f.to(dev).long()
+    hf = high_f.to(device=dev, dtype=torch.int32)
     tri = hv[hf]
     bvh = _build_triangle_bvh(tri)
 
@@ -1203,16 +1252,24 @@ def _bake_normal_map(high_v, high_f, high_n, low_v_np, low_f_np, low_uv_np, low_
 def _jfa_fill_gpu(img01, mask):
     """Fill uncovered texels with nearest covered value via GPU Jump Flooding
     (O(log n) passes; replaces cv2.inpaint). img01 [H,W,C] float, mask [H,W] bool."""
-    if not mask.any():
-        return img01
     dev = comfy.model_management.get_torch_device()
-    it = torch.from_numpy(np.ascontiguousarray(img01)).to(dev).float()
-    mm = torch.from_numpy(np.ascontiguousarray(mask)).to(dev)
+    return _jfa_fill(torch.from_numpy(np.ascontiguousarray(img01)).to(dev).float(),
+                     torch.from_numpy(np.ascontiguousarray(mask)).to(dev)).cpu().numpy()
+
+
+def _jfa_fill(it, mm):
+    """`_jfa_fill_gpu` on device tensors, returning one."""
+    if not bool(mm.any()):
+        return it
+    dev = it.device
     H, W = mm.shape
-    yy, xx = torch.meshgrid(torch.arange(H, device=dev), torch.arange(W, device=dev), indexing="ij")
+    yy, xx = torch.meshgrid(
+        torch.arange(H, dtype=torch.int32, device=dev),
+        torch.arange(W, dtype=torch.int32, device=dev),
+        indexing="ij",
+    )
     by = torch.where(mm, yy, torch.full_like(yy, -1))
     bx = torch.where(mm, xx, torch.full_like(xx, -1))
-    INF = torch.full_like(yy, 1 << 30)
     step = 1 << ((max(H, W) - 1).bit_length() - 1)
     while step >= 1:
         for dy in (-step, 0, step):
@@ -1224,14 +1281,14 @@ def _jfa_fill_gpu(img01, mask):
                 cby = by[ny, nx]
                 cbx = bx[ny, nx]
                 valid = cby >= 0
-                dc = torch.where(valid, (yy - cby) ** 2 + (xx - cbx) ** 2, INF)
-                db = torch.where(by >= 0, (yy - by) ** 2 + (xx - bx) ** 2, INF)
+                dc = torch.where(valid, (yy - cby) ** 2 + (xx - cbx) ** 2, 1 << 30)
+                db = torch.where(by >= 0, (yy - by) ** 2 + (xx - bx) ** 2, 1 << 30)
                 take = valid & (dc < db)
                 by = torch.where(take, cby, by)
                 bx = torch.where(take, cbx, bx)
         step //= 2
-    filled = it[by.clamp(0).long(), bx.clamp(0).long()]
-    return filled.cpu().numpy()
+    flat_idx = by.clamp_min_(0).long().mul_(W).add_(bx.clamp_min_(0))
+    return it.reshape(-1, it.shape[-1])[flat_idx.reshape(-1)].reshape(H, W, -1)
 
 
 def _seam_fill(img01, mask):
@@ -1309,18 +1366,22 @@ def bake_texture_from_voxel_fn(vertices, faces, voxel_coords, voxel_colors,
 
     # PBR layout (upstream pbr_attr_layout): 0:3 base_color, 3 metallic, 4 roughness, 5 alpha.
     C = attrs.shape[-1]
-    base_color = attrs[..., 0:3]
+    base_color = np.ascontiguousarray(attrs[..., 0:3])
     has_pbr = C >= 5
-    metallic = attrs[..., 3:4] if C >= 4 else None
-    roughness = attrs[..., 4:5] if C >= 5 else None
     # alpha (idx 5) ignored — meshes kept opaque (upstream OPAQUE alpha_mode).
 
-    base_color = _seam_fill(np.ascontiguousarray(base_color), mask)
     mr_image = None
     if has_pbr:
         # glTF metallicRoughness: R unused, G=roughness, B=metallic.
-        mr = np.concatenate([np.zeros_like(roughness), roughness, metallic], axis=-1)
-        mr_image = _seam_fill(np.ascontiguousarray(mr), mask)
+        mr = np.empty((*attrs.shape[:-1], 3), dtype=attrs.dtype)
+        mr[..., 0] = 0.0
+        mr[..., 1] = attrs[..., 4]
+        mr[..., 2] = attrs[..., 3]
+    del attrs
+
+    base_color = _seam_fill(base_color, mask)
+    if has_pbr:
+        mr_image = _seam_fill(mr, mask)
 
     device = vertices.device
     out_v = torch.from_numpy(new_verts).to(device=device, dtype=torch.float32)
@@ -1338,9 +1399,9 @@ def _mr_channel(packed_mr, ch, ref):
     """Pull one channel (G=roughness idx 1, B=metallic idx 2) from a packed glTF MR map
     as 3-channel grayscale [H,W,3] in [0,1]. Black sized like `ref` if no MR map."""
     if packed_mr is None:
-        return torch.zeros_like(ref.float().cpu())
-    m = packed_mr.float().clamp(0.0, 1.0).cpu()
-    return m[..., ch:ch + 1].expand(-1, -1, 3).contiguous()
+        return torch.zeros((*ref.shape[:-1], 1), dtype=torch.float32).expand(-1, -1, 3)
+    m = packed_mr[..., ch:ch + 1].float().clamp(0.0, 1.0).cpu()
+    return m.expand(-1, -1, 3)
 
 
 class BakeTextureFromVoxel(IO.ComfyNode):
@@ -1375,6 +1436,9 @@ class BakeTextureFromVoxel(IO.ComfyNode):
 
     @classmethod
     def execute(cls, mesh, voxel_colors, texture_size, reference_mesh=None):
+        reference_faces = _mesh_face_count(reference_mesh if reference_mesh is not None else mesh)
+        memory_required = max(texture_size * texture_size * 512, reference_faces * 512)
+        _prepare_gpu_mesh_processing(comfy.model_management.get_torch_device(), memory_required)
         voxels = voxel_colors
         coords = voxels.data
         colors = voxels.voxel_colors
@@ -1424,9 +1488,17 @@ class BakeTextureFromVoxel(IO.ComfyNode):
                 black = torch.zeros((1, texture_size, texture_size, 3))
                 return IO.NodeOutput(black, black, black)
             # Stack [B,H,W,3]; split packed MR (G=roughness, B=metallic) into grayscale maps.
-            base_img = torch.stack([t.float().clamp(0.0, 1.0).cpu() for t in out_tex], dim=0)
-            metallic_img = torch.stack([_mr_channel(m, 2, out_tex[0]) for m in out_mr], dim=0)
-            roughness_img = torch.stack([_mr_channel(m, 1, out_tex[0]) for m in out_mr], dim=0)
+            base_maps = [t.float().clamp(0.0, 1.0).cpu() for t in out_tex]
+            metallic_maps = [_mr_channel(m, 2, out_tex[0]) for m in out_mr]
+            roughness_maps = [_mr_channel(m, 1, out_tex[0]) for m in out_mr]
+            if len(base_maps) == 1:
+                base_img = base_maps[0].unsqueeze(0)
+                metallic_img = metallic_maps[0].unsqueeze(0)
+                roughness_img = roughness_maps[0].unsqueeze(0)
+            else:
+                base_img = torch.stack(base_maps, dim=0)
+                metallic_img = torch.stack(metallic_maps, dim=0)
+                roughness_img = torch.stack(roughness_maps, dim=0)
             return IO.NodeOutput(base_img, metallic_img, roughness_img)
 
         # Single-item path.
@@ -1586,7 +1658,7 @@ class ApplyTextureToMesh(IO.ComfyNode):
             def _chan(img, default):
                 if img is None:
                     return torch.full((B, H, W, 1), float(default))
-                t = img.float().clamp(0.0, 1.0).cpu()[..., 0:1]
+                t = img[..., 0:1].float().clamp(0.0, 1.0).cpu()
                 if int(t.shape[1]) != H or int(t.shape[2]) != W:
                     t = torch.nn.functional.interpolate(t.permute(0, 3, 1, 2), size=(H, W),
                                                         mode="bilinear", align_corners=False).permute(0, 2, 3, 1)
@@ -1759,22 +1831,56 @@ class BakeAmbientOcclusion(IO.ComfyNode):
         return IO.NodeOutput(ao_img)
 
 
+def _xyz_dict(v):
+    return {"x": float(v[0]), "y": float(v[1]), "z": float(v[2])}
+
+
+def _mesh_view_cameras(camera_info, lv):
+    """Cameras RenderMesh renders and BakeTextureFromViews projects from: every camera of camera_info (one, or a
+    list from Create Camera Orbit) with the target defaulting to the mesh centre, else an auto-framed front view."""
+    center = (lv.amax(0) + lv.amin(0)) * 0.5
+    if camera_info is None:
+        radius = float((lv - center).norm(dim=-1).amax().clamp_min(1e-6))
+        dist = radius / math.tan(math.radians(20.0)) * 1.04
+        return [{"position": _xyz_dict(center + center.new_tensor([0.0, 0.0, dist])), "target": _xyz_dict(center),
+                 "fov": 40.0, "zoom": 1.0, "cameraType": "perspective"}]
+    return [{**cam, "target": cam.get("target") or _xyz_dict(center)} for cam in camera_list(camera_info)]
+
+
+def _mesh_view_camera(camera_info, dev):
+    """(eye, f, r, u, fov_rad, ortho_half) of a camera_info with a target: look-at towards its three.js "up"
+    (default +Y), fov narrowed by zoom; ortho_half is half the visible height of orthographic cameras."""
+    eye, target = torch.tensor(_xyz(camera_info.get("position", {})), device=dev), torch.tensor(_xyz(camera_info["target"]), device=dev)
+    f, r, u = _camera_basis(eye, target, torch.tensor(_xyz(camera_info.get("up", {"y": 1.0})), device=dev))
+    zoom = max(float(camera_info.get("zoom", 1.0) or 1.0), 1e-3)  # three.js digital zoom scales focal length
+    half_tan = math.tan(math.radians(float(camera_info.get("fov", 0) or 0) or 40.0) * 0.5) / zoom
+    ortho_half = None
+    if str(camera_info.get("cameraType", "")).lower().startswith("ortho"):
+        # Viewer cameras carry their frustum; others frame like a perspective camera at the target distance.
+        frustum = camera_info.get("frustum")
+        ortho_half = ((float(frustum["top"]) - float(frustum["bottom"])) * 0.5 / zoom if frustum
+                      else float((target - eye).norm()) * half_tan)
+    return eye, f, r, u, 2.0 * math.atan(half_tan), ortho_half
+
+
 class RenderMesh(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
         return IO.Schema(
             node_id="RenderMesh",
             display_name="Render Mesh",
-            search_aliases=["mesh to image", "render mesh", "preview textured mesh"],
+            search_aliases=["mesh to image", "render mesh", "preview textured mesh", "multiview render"],
             category="3d/mesh",
             description=(
-                "Ray-casts a single view of a mesh. The camera and optional model transform can come "
-                "from a Load3D / Preview3D viewer."
+                "Renders a mesh, one image per camera. Cameras come from a Load3D / Preview3D viewer (with its "
+                "model transform), Create Camera Info or Create Camera Orbit; without one, an auto-framed front view."
             ),
             inputs=[
                 IO.Mesh.Input("mesh"),
-                IO.Combo.Input("mode", options=["auto", "texture", "vertex colors", "solid", "normal", "depth"],
-                               tooltip="What to render. auto: texture if present, else vertex colours, else shaded clay."),
+                IO.Combo.Input("mode", options=["auto", "texture", "vertex colors", "solid", "normal", "world normal", "depth"],
+                               tooltip="What to render. auto: texture if present, else vertex colours, else shaded clay. "
+                                       "normal: view-space normals. world normal: world-space normals turned with the first "
+                                       "camera's yaw, as if the mesh turned instead of the camera."),
                 IO.Int.Input("width", default=1024, min=64, max=4096, step=8),
                 IO.Int.Input("height", default=1024, min=64, max=4096, step=8),
                 IO.Color.Input("background", default="#000000"),
@@ -1782,14 +1888,17 @@ class RenderMesh(IO.ComfyNode):
                                          tooltip="Model transform from the same Load3D / Preview3D viewer. "
                                                  "Connect it with camera_info to match the viewer framing."),
                 IO.Load3DCamera.Input("camera_info", optional=True,
-                                      tooltip="Camera from a Load3D / Preview3D viewer or a Create Camera Info "
-                                              "node. If none is connected, a default front view is auto-framed."),
+                                      tooltip="One camera, or a list from Create Camera Orbit / Batch Cameras. "
+                                              "None: an auto-framed front view."),
+                IO.Image.Input("texture", optional=True,
+                               tooltip="Shown instead of the mesh's own texture, e.g. a Bake Texture From Views output "
+                                       "without Apply Texture to Mesh."),
             ],
             outputs=[IO.Image.Output(display_name="image"), IO.Mask.Output(display_name="mask")],
         )
 
     @classmethod
-    def execute(cls, mesh, mode, width, height, background, model_3d_info=None, camera_info=None):
+    def execute(cls, mesh, mode, width, height, background, model_3d_info=None, camera_info=None, texture=None):
         if int(mesh.vertices.shape[0]) > 1:
             logging.warning("RenderMesh: one item per batch only; using the first of %d.", int(mesh.vertices.shape[0]))
         dev = comfy.model_management.get_torch_device()
@@ -1808,6 +1917,8 @@ class RenderMesh(IO.ComfyNode):
             return (a[0] if (isinstance(a, list) or a.ndim == 3) else a)[:n].to(dev).float()
 
         tex, uvs = mesh.texture, mesh.uvs
+        if texture is not None:
+            tex = texture.clamp(0.0, 1.0)
         have_tex = tex is not None and uvs is not None
         have_vc = getattr(mesh, "vertex_colors", None) is not None
         resolved = mode
@@ -1815,61 +1926,397 @@ class RenderMesh(IO.ComfyNode):
             resolved = "texture" if have_tex else ("vertex colors" if have_vc else "solid")
 
         uv = texture_hwc = vcols = vnorms = None
-        render_normal = False
+        render_normal = None
         if resolved == "texture" and have_tex:
-            uv = (uvs[0, :n] if uvs.ndim == 3 else uvs[:n]).to(dev).float()
+            uv = uvs[0, :n] if uvs.ndim == 3 else uvs[:n]
+            if texture is not None:   # the UVs the bake sampled with, as Apply Texture to Mesh stores them
+                uv = torch.from_numpy(_normalize_uvs_to_unit(uv.cpu().numpy()))
+            uv = uv.to(dev).float()
             texture_hwc = tex[0].to(dev).float()
         elif resolved == "vertex colors" and have_vc:
             # glTF COLOR_0 is linear (PaintMesh stores pow(srgb, 2.2)); to sRGB so it isn't dark.
             vcols = _item("vertex_colors")[:, :3].clamp(0.0, 1.0).pow(1.0 / 2.2)
-        elif resolved == "normal":
-            render_normal = True
+        elif resolved in ("normal", "world normal"):
             vnorms = _item("normals")  # smooth if present, else face normals
             if vnorms is not None and model_transform is not None:
                 vnorms = _apply_model_transform(vnorms, model_transform, is_normal=True)
 
         tri = lv[lf]
         bvh = _build_triangle_bvh(tri)
-        center = (lv.amax(0) + lv.amin(0)) * 0.5
-        up_hint = torch.tensor([0.0, 1.0, 0.0], device=dev)
-
-        if camera_info is not None:
-            # Explicit camera from a Load3D / Preview3D viewer (three.js Y-up, same frame as the mesh).
-            def _vec(d):
-                return torch.tensor([float(d.get("x", 0.0)), float(d.get("y", 0.0)), float(d.get("z", 0.0))],
-                                    device=dev)
-            eye = _vec(camera_info.get("position", {}))
-            tgt = camera_info.get("target")
-            target = _vec(tgt) if tgt else center
-            f, r, u = _camera_basis(eye, target, up_hint)  # look-at (roll-free)
-            cam_fov = float(camera_info.get("fov", 0) or 0) or 40.0
-            cam_zoom = float(camera_info.get("zoom", 1.0) or 1.0)  # three.js digital zoom scales focal length
-            fov_rad = 2.0 * math.atan(math.tan(math.radians(cam_fov) * 0.5) / max(cam_zoom, 1e-3))
-        else:
-            # No camera connected, auto-framed default front view.
-            fov_rad = math.radians(40.0)
-            r_sphere = float((lv - center).norm(dim=-1).amax().clamp_min(1e-6))
-            radius = r_sphere / math.tan(fov_rad * 0.5) * 1.04
-            eye = center + torch.tensor([0.0, 0.0, 1.0], device=dev) * radius
-            f, r, u = _camera_basis(eye, center, up_hint)
+        # Camera from a Load3D / Preview3D viewer (three.js Y-up, same frame as the mesh), else auto-framed front view.
+        cameras = _mesh_view_cameras(camera_info, lv)
+        if resolved == "world normal":
+            # World axes turned by the first camera's yaw. Its right vector tilts when a near-vertical view falls back
+            # to +Z up, so take the horizontal right of its forward and keep the basis vector only when that is degenerate.
+            f, r = _mesh_view_camera(cameras[0], dev)[1:3]
+            y = f.new_tensor([0.0, 1.0, 0.0])
+            x = torch.cross(f, y, dim=-1)
+            x = torch.nn.functional.normalize(x, dim=-1, eps=1e-6) if float(x.norm()) > 1e-6 else r
+            render_normal = torch.stack([x, y, torch.cross(x, y, dim=-1)])
 
         H, W = int(height), int(width)
-        img, hit, depth = _render_view(tri, bvh, uv, lf, texture_hwc, eye, f, r, u, fov_rad, H, W,
-                                       vertex_colors=vcols, vertex_normals=vnorms, render_normal=render_normal)
-
-        if resolved == "depth":
-            img = torch.zeros_like(img)
-            if bool(hit.any()):
-                dh = depth[hit]
-                rng = max(float(dh.max()) - float(dh.min()), 1e-6)
-                norm = ((float(dh.max()) - depth) / rng).clamp(0.0, 1.0)  # near (small depth) = white
-                img = torch.where(hit[..., None], norm[..., None].expand(-1, -1, 3), img)
-
         bg = background.lstrip("#")
         bg_rgb = torch.tensor([int(bg[i:i + 2], 16) / 255.0 for i in (0, 2, 4)], device=dev)
-        out = torch.where(hit[..., None], img.clamp(0.0, 1.0), bg_rgb)
         idev, idtype = comfy.model_management.intermediate_device(), comfy.model_management.intermediate_dtype()
-        return IO.NodeOutput(out[None].to(idev, idtype), hit.float()[None].to(idev, idtype))
+        pbar = comfy.utils.ProgressBar(len(cameras))
+        imgs, masks = [], []
+        for cam in cameras:
+            eye, f, r, u, fov_rad, ortho_half = _mesh_view_camera(cam, dev)
+            if resolved == "normal":
+                render_normal = torch.stack([r, u, -f])
+            img, hit, depth = _render_view(tri, bvh, uv, lf, texture_hwc, eye, f, r, u, fov_rad, H, W,
+                                           vertex_colors=vcols, vertex_normals=vnorms, render_normal=render_normal,
+                                           ortho_half=ortho_half)
+
+            if resolved == "depth":
+                img = torch.zeros_like(img)
+                if bool(hit.any()):
+                    dh = depth[hit]
+                    rng = max(float(dh.max()) - float(dh.min()), 1e-6)
+                    norm = ((float(dh.max()) - depth) / rng).clamp(0.0, 1.0)  # near (small depth) = white
+                    img = torch.where(hit[..., None], norm[..., None].expand(-1, -1, 3), img)
+
+            imgs.append(torch.where(hit[..., None], img.clamp(0.0, 1.0), bg_rgb).to(idev, idtype))
+            masks.append(hit.to(idev, idtype))
+            pbar.update(1)
+        return IO.NodeOutput(torch.stack(imgs), torch.stack(masks))
+
+
+def _views_depth(tri, bvh, views, H, W, tick):
+    """[V,H,W] hit distance along each pixel ray of `views` (eye, f, r, u, fov, ortho_half), inf on background.
+    Small views are cast together, up to 1 << 22 rays: the torch BVH walk is launch-bound. Calls tick(n) after
+    each n views."""
+    per = max(1, (1 << 22) // (H * W))
+    out = []
+    for g in range(0, len(views), per):
+        rays = [_view_rays(eye, f, r, u, fov, H, W, oh) for eye, f, r, u, fov, oh in views[g:g + per]]
+        t_hit, _, hit = _closest_hit_rays_bvh(torch.cat([ray[0] for ray in rays]), torch.cat([ray[1] for ray in rays]), tri, bvh, tmin=1e-5, tmax=1e30)
+        out.append(torch.where(hit, t_hit, float("inf")).view(-1, H, W))
+        tick(len(rays))
+    return torch.cat(out)
+
+
+def _surface_sample(view, view_depth, fx, fy, dist, tol, keep):
+    """Sample view [H,W,C] at pixel coords (fx, fy), pixel centres on integers, from only the taps whose
+    `view_depth` [Hd,Wd] is within `tol` of `dist` (they show this surface), so occluders and background never
+    bleed in: bicubic where the whole 4x4 footprint does, else bilinear renormalised over those taps. `keep`
+    [H,W] bool also drops pixels. Returns (values [K,C], coverage [K]), coverage being the bilinear weight on
+    surface taps."""
+    H, W, C = view.shape
+    Hd, Wd = view_depth.shape
+    flat, dflat = view.reshape(-1, C), view_depth.reshape(-1)
+    kflat = keep.reshape(-1) if keep is not None else None
+    x0, y0 = fx.floor(), fy.floor()
+    tx, ty = fx - x0, fy - y0
+    x0, y0 = x0.long(), y0.long()
+
+    def cubic(t):                                 # torch's bicubic kernel (A = -0.75), taps -1..2
+        a = -0.75
+        w0 = ((a * (t + 1) - 5 * a) * (t + 1) + 8 * a) * (t + 1) - 4 * a
+        w1 = ((a + 2) * t - (a + 3)) * t * t + 1
+        w2 = ((a + 2) * (1 - t) - (a + 3)) * (1 - t) * (1 - t) + 1
+        return w0, w1, w2, 1 - w0 - w1 - w2
+
+    cx, cy = cubic(tx), cubic(ty)
+    bic = torch.zeros((fx.shape[0], C), device=view.device)
+    lin = torch.zeros_like(bic)
+    cov = torch.zeros_like(fx)
+    clean = torch.ones_like(fx, dtype=torch.bool)
+    cols = []
+    for ox in (-1, 0, 1, 2):
+        ix = (x0 + ox).clamp(0, W - 1)
+        cols.append((ix, ((ix + 0.5) * (Wd / W)).long().clamp_(max=Wd - 1)))
+    for j, oy in enumerate((-1, 0, 1, 2)):
+        iy = (y0 + oy).clamp(0, H - 1)
+        row, drow = iy * W, ((iy + 0.5) * (Hd / H)).long().clamp_(max=Hd - 1) * Wd
+        for k, (ix, dx) in enumerate(cols):
+            same = (dflat[drow + dx] - dist).abs() <= tol
+            if kflat is not None:
+                same &= kflat[row + ix]
+            v = flat[row + ix]
+            bic.addcmul_((cy[j] * cx[k])[:, None], v)
+            clean &= same
+            if j in (1, 2) and k in (1, 2):
+                wl = (ty if oy else 1 - ty) * (tx if k == 2 else 1 - tx) * same
+                lin.addcmul_(wl[:, None], v)
+                cov += wl
+    return torch.where(clean[:, None], bic, lin / cov.clamp_min(1e-6)[:, None]), cov
+
+
+def _depth_edges(depth, px):
+    """[V,H,W] bool: the background and both sides of depth jumps (silhouettes, occlusion edges) of `depth`
+    [V,H,W]. `px` [V,H,W] is the world size of a pixel at each depth."""
+    edge = ~torch.isfinite(depth)
+    jump_y = (depth[:, 1:] - depth[:, :-1]).abs() > 8.0 * torch.maximum(px[:, 1:], px[:, :-1])
+    jump_x = (depth[:, :, 1:] - depth[:, :, :-1]).abs() > 8.0 * torch.maximum(px[:, :, 1:], px[:, :, :-1])
+    edge[:, 1:] |= jump_y
+    edge[:, :-1] |= jump_y
+    edge[:, :, 1:] |= jump_x
+    edge[:, :, :-1] |= jump_x
+    return edge
+
+
+def _background_rim_keep(view, outside, edge, rim=0.012):
+    """[H,W] bool of `view` [H,W,3], False on background-coloured pixels within `rim` (fraction of the height) of
+    `edge` [Hd,Wd] and inside the silhouette: edit models often draw outlines a little inside the true ones and
+    leave the gap as background. The background colour is the ring just outside the silhouette (`outside`
+    [Hd,Wd]); None when that ring is not uniform or there is no silhouette."""
+    H, W, _ = view.shape
+    if not bool(outside.any()) or bool(outside.all()):
+        return None
+    k = 2 * max(1, round(rim * outside.shape[0])) + 1
+
+    def near(m):                                  # k x k dilation, separable
+        m = torch.nn.functional.max_pool2d(m[None, None].float(), (k, 1), stride=1, padding=(k // 2, 0))
+        m = torch.nn.functional.max_pool2d(m, (1, k), stride=1, padding=(0, k // 2))
+        return torch.nn.functional.interpolate(m, size=(H, W), mode="nearest")[0, 0] > 0
+
+    out = torch.nn.functional.interpolate(outside[None, None].float(), size=(H, W), mode="nearest")[0, 0] > 0
+    ring = view[near(~outside) & out]
+    bg = ring.median(0).values
+    if float(((ring - bg).abs().amax(-1) < 0.1).float().mean()) < 0.75:
+        return None
+    return ~(near(edge) & ~out & ((view - bg).abs().amax(-1) < 0.1))
+
+
+def _edge_fade(edge, width):
+    """[V,H,W] weight easing from 0 to 1 over `width` px away from `edge` [V,H,W], where edited or upscaled
+    views tend to halo or shift."""
+    e = edge[:, None].float()
+    acc = torch.zeros_like(e)
+    for _ in range(width):                        # chessboard distance to the nearest edge, capped at width
+        e = torch.nn.functional.max_pool2d(e, 3, stride=1, padding=1)
+        acc += 1.0 - e
+    w = acc[:, 0] / width
+    return w * w * (3.0 - 2.0 * w)
+
+
+def _fill_vertex_colors(lv, lf, col, known):
+    """Grow per-vertex colours [N,3] from `known` vertices across mesh edges, one ring at a time, each new
+    vertex taking the mean of its coloured neighbours. Coincident vertices (UV-seam copies) share a colour.
+    Returns (col, known); vertices in components with no known vertex stay unknown."""
+    lo = lv.amin(0)
+    q = ((lv - lo) / (float((lv.amax(0) - lo).max().clamp_min(1e-9)) * 1e-5)).round().long()
+    _, g = torch.unique(q, dim=0, return_inverse=True)
+    G = int(g.max()) + 1
+    gcnt = torch.bincount(g[known], minlength=G).float()
+    gcol = torch.zeros((G, 3), device=lv.device).index_add_(0, g[known], col[known]) / gcnt.clamp_min(1.0)[:, None]
+    gk = gcnt > 0
+    e = g[lf]
+    src = torch.cat([e[:, 0], e[:, 1], e[:, 2], e[:, 1], e[:, 2], e[:, 0]])
+    dst = torch.cat([e[:, 1], e[:, 2], e[:, 0], e[:, 0], e[:, 1], e[:, 2]])
+    while True:
+        keep = ~gk[dst]
+        src, dst = src[keep], dst[keep]
+        m = gk[src]
+        if not bool(m.any()):
+            break
+        s, d = src[m], dst[m]
+        cnt = torch.bincount(d, minlength=G).float()
+        acc = torch.zeros((G, 3), device=lv.device).index_add_(0, d, gcol[s])
+        new = cnt > 0
+        gcol = torch.where(new[:, None], acc / cnt.clamp_min(1.0)[:, None], gcol)
+        gk |= new
+    return gcol[g], gk[g]
+
+
+def _bake_texture_from_views(lv, lf, uv, normals, base_texture, base_vcol, images, masks, cameras, resolution,
+                             blend_exponent, chunk=1 << 22, depth_res=2048):
+    """Back-project views into the UV atlas. Each texel's surface point samples every view that shows it (not
+    from background-coloured gaps an edit left along edges), weighted by coverage * edge fade * cos(view angle)^blend_exponent * mask, and the blend is composited over
+    the base colour (texture, else vertex colours) by the best view's coverage. Without a base, texels no view
+    sees get colour grown over the surface from the seen vertices. Returns the [H,W,3] texture and the [H,W]
+    confidence (best view's coverage * edge fade * cos) as numpy."""
+    dev = lv.device
+    steps = 2 * len(cameras) + 2      # rasterize, visibility per view, projection per view, fill
+    tq = tqdm(total=steps, desc="Bake texture from views", leave=False)
+    pbar = comfy.utils.ProgressBar(steps)
+
+    def tick(stage, n=1):
+        tq.set_postfix_str(stage)
+        tq.update(n)
+        pbar.update(n)
+
+    uv_np = _normalize_uvs_to_unit(uv.cpu().numpy(), log_prefix="[BakeTextureFromViews]  ")
+    face_idx, bary, cov = _rasterize_uv_barycentric(lf.cpu().numpy(), uv_np, resolution)
+    tick("rasterize")
+    fv = lf[face_idx[cov]]                        # [K,3] vertex ids of each covered texel's face
+    b = bary[cov][:, :, None]
+    del face_idx, bary
+    P = (b * lv[fv]).sum(1)
+    N = torch.nn.functional.normalize((b * normals[fv]).sum(1), dim=-1, eps=1e-6)
+    Kt = P.shape[0]
+    if base_texture is not None or base_vcol is not None:
+        base = (_sample_image01(base_texture, (b * uv[fv]).sum(1)) if base_texture is not None
+                else (b * base_vcol[fv]).sum(1))
+        del fv, b
+    else:
+        base = None
+        # Project the vertices too: their colours seed the surface fill of texels no view sees.
+        P = torch.cat([P, lv])
+        N = torch.cat([N, torch.nn.functional.normalize(normals, dim=-1, eps=1e-6)])
+
+    K = P.shape[0]
+    num = torch.zeros((K, 3), device=dev)
+    den = torch.zeros(K, device=dev)
+    alpha = torch.zeros(K, device=dev)
+    conf = torch.zeros(K, device=dev)
+    tri = lv[lf]
+    bvh = _build_triangle_bvh(tri)
+    H, W = int(images.shape[1]), int(images.shape[2])
+    views = [_mesh_view_camera(cam, dev) for cam in cameras]
+    # Visibility is cast at most depth_res px: upscaled views add colour detail, not geometry.
+    ds = min(1.0, depth_res / max(H, W))
+    Hd, Wd = max(1, round(H * ds)), max(1, round(W * ds))
+    depth = _views_depth(tri, bvh, views, Hd, Wd, lambda n: tick("visibility", n))
+    # Views lose weight near their own silhouettes and occlusion edges (never to zero: a texel only one
+    # view sees keeps it), so overlapping views take over where an edit's edges may not line up.
+    px = torch.stack([d * (2.0 * math.tan(0.5 * fov) / Hd) if oh is None else torch.full_like(d, 2.0 * oh / Hd)
+                      for d, (_, _, _, _, fov, oh) in zip(depth, views)])
+    edges = _depth_edges(depth, px)
+    fades = _edge_fade(edges, 12).clamp_min_(1e-3)
+    for i, (eye, f, r, u, fov, ortho_half) in enumerate(views):
+        tn = math.tan(0.5 * fov)
+        view = images[i, ..., :3].to(dev).float()
+        keep = _background_rim_keep(view, ~torch.isfinite(depth[i]), edges[i])
+        if masks is not None:
+            m = torch.nn.functional.interpolate(masks[i][None, None].to(dev).float(), size=(H, W), mode="bilinear")
+            view = torch.cat([view, m[0, 0, :, :, None]], dim=-1)
+
+        for s in range(0, K, chunk):
+            e = min(s + chunk, K)
+            rel = P[s:e] - eye
+            z = rel @ f
+            if ortho_half is None:
+                dist = rel.norm(dim=-1)
+                gx = (rel @ r) / (z * tn * W / H)
+                gy = (rel @ u) / (z * tn)
+                cos = -(N[s:e] * rel).sum(-1) / dist
+                px_p = z * (2.0 * tn / Hd)
+            else:
+                dist = z
+                gx = (rel @ r) / (ortho_half * W / H)
+                gy = (rel @ u) / ortho_half
+                cos = -(N[s:e] @ f)
+                px_p = torch.full_like(z, 2.0 * ortho_half / Hd)
+            sel = ((z > 0) & (gx.abs() < 1.0) & (gy.abs() < 1.0) & (cos > 0)).nonzero(as_tuple=True)[0]
+            cs = cos[sel]
+            # Depth tolerance: the surface's depth change across the bicubic footprint at this view angle.
+            tan = (1.0 - cs.square()).clamp_min(0.0).sqrt() / cs.clamp_min(0.05)
+            vals, gate = _surface_sample(view, depth[i], (gx[sel] + 1.0) * (0.5 * W) - 0.5, (1.0 - gy[sel]) * (0.5 * H) - 0.5,
+                                         dist[sel], 2.5 * px_p[sel] * (1.0 + tan) + 1e-4 * dist[sel], keep)
+            if masks is not None:
+                gate = gate * vals[:, 3].clamp(0.0, 1.0)
+            faded = gate * torch.nn.functional.grid_sample(fades[i][None, None], torch.stack([gx[sel], -gy[sel]], dim=-1).view(1, 1, -1, 2),
+                                                           mode="bilinear", align_corners=False, padding_mode="border")[0, 0, 0]
+            w = faded * cs.pow(blend_exponent)
+            idx = sel + s
+            num.index_add_(0, idx, w[:, None] * vals[:, :3])
+            den.index_add_(0, idx, w)
+            ramp = ((cs - 0.1) / 0.4).clamp(0.0, 1.0)     # grazing views fade back to the base
+            alpha[idx] = torch.maximum(alpha[idx], gate * ramp * ramp * (3.0 - 2.0 * ramp))
+            conf[idx] = torch.maximum(conf[idx], faded * cs)
+        tick("project")
+
+    seen = den > 0
+    proj = num / torch.where(seen, den, 1.0)[:, None]     # cos^k weights get tiny at grazing views; no clamp
+    fill = cov
+    if base is not None:
+        out = torch.where(seen[:, None], torch.lerp(base, proj, alpha[:, None]), base)
+    else:
+        vcol, vknown = _fill_vertex_colors(lv, lf, proj[Kt:], seen[Kt:])
+        out, filled = proj[:Kt], seen[:Kt].clone()
+        un = ~filled
+        w = b[un, :, 0] * vknown[fv[un]]
+        out[un] = (w[:, :, None] * vcol[fv[un]]).sum(1) / w.sum(1, keepdim=True).clamp_min(1e-12)
+        filled[un] = w.sum(1) > 0
+        fill = cov.clone()
+        fill[cov] = filled                            # the rest (unseen components) and the gutter: nearest texel
+    tex = torch.zeros((resolution, resolution, 4), device=dev)
+    tex[cov] = torch.cat([out.clamp(0.0, 1.0), conf[:Kt, None]], dim=-1)
+    tex = _jfa_fill(tex, fill)                        # UV gutter: nearest texel, so seams don't pull in black
+    tex[..., 3][cov] = conf[:Kt]                      # the fill grows colour only: unseen islands keep confidence 0
+    tick("fill")
+    tq.close()
+    return tex[..., :3].contiguous(), tex[..., 3].contiguous()
+
+
+class BakeTextureFromViews(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="BakeTextureFromViews",
+            display_name="Bake Texture From Views",
+            search_aliases=["project texture", "reproject views", "multiview bake", "texture projection", "rebake texture"],
+            category="3d/texturing",
+            description=(
+                "Projects images back onto the mesh's UV layout: render with Render Mesh, edit or regenerate the "
+                "images, then bake them with the same mesh and cameras. Texels no view covers keep the mesh's own "
+                "texture (or vertex colours). Outputs the base_color for Apply Texture to Mesh and a confidence mask "
+                "of how well the views saw each texel. Renders made with a viewer model transform do not line up."
+            ),
+            inputs=[
+                IO.Mesh.Input("mesh", tooltip="The UV-unwrapped mesh that was rendered."),
+                IO.Image.Input("images", tooltip="One image per camera, in camera order (Batch Images). Any resolution "
+                                                 "with the render's aspect ratio; higher gives a sharper bake."),
+                IO.Load3DCamera.Input("camera_info", optional=True,
+                                      tooltip="The cameras the images were rendered with, as connected to Render Mesh. "
+                                              "Join rigs with Batch Cameras. None: Render Mesh's auto-framed front view."),
+                IO.Int.Input("resolution", default=0, min=0, max=8192, step=64,
+                             tooltip="Square texture resolution. 0 = the mesh's current texture size (2048 if it "
+                                     "has none); otherwise the current texture is resampled to it."),
+                IO.Float.Input("blend_exponent", default=4.0, min=0.0, max=32.0, step=0.5, advanced=True,
+                               tooltip="Views are weighted by cos(view angle)^exponent. Higher favours the most "
+                                       "head-on view (sharper, harder seams); lower averages more views (softer)."),
+                IO.Boolean.Input("fill_unseen", default=False,
+                                 tooltip="Texels no view sees take colour grown from the seen surface instead of the "
+                                         "mesh's own texture or vertex colours. For views that replace the whole texture."),
+                IO.Mask.Input("mask", optional=True,
+                              tooltip="Edited areas per view; only masked pixels are projected. A single mask "
+                                      "applies to every view."),
+            ],
+            outputs=[
+                IO.Image.Output(display_name="base_color"),
+                IO.Mask.Output(display_name="confidence",
+                               tooltip="Per texel, how head-on the best view saw it, 0 = unseen. Render it as the "
+                                       "texture from another rig to see what those views still need to cover."),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, mesh, images, resolution, blend_exponent, fill_unseen=False, camera_info=None, mask=None):
+        if mesh.uvs is None:
+            raise ValueError("BakeTextureFromViews: mesh has no UVs. Connect the UV-unwrapped mesh that was rendered.")
+        if int(mesh.vertices.shape[0]) > 1:
+            logging.warning("BakeTextureFromViews: one item per batch only; using the first of %d.", int(mesh.vertices.shape[0]))
+
+        if resolution == 0:
+            resolution = max(int(mesh.texture.shape[1]), int(mesh.texture.shape[2])) if mesh.texture is not None else 2048
+        v_i, f_i, colors_i, uvs_i, normals_i = get_mesh_batch_item(mesh, 0)
+        if f_i.numel() == 0:
+            raise ValueError("BakeTextureFromViews: the mesh has no faces.")
+        dev = comfy.model_management.get_torch_device()
+        _prepare_gpu_mesh_processing(dev, max(resolution * resolution * 256, int(f_i.shape[0]) * 512))  # measured 140-200 B/texel
+        lv, lf = v_i.to(dev).float(), f_i.to(dev).long()
+        views = _mesh_view_cameras(camera_info, lv)
+        if int(images.shape[0]) != len(views):
+            raise ValueError(f"BakeTextureFromViews: {int(images.shape[0])} images for {len(views)} cameras; "
+                             "connect one image per rendered view, in camera order.")
+        if mask is not None:
+            mask = mask if mask.ndim == 3 else mask[None]
+            if int(mask.shape[0]) == 1:
+                mask = mask.expand(len(views), -1, -1)
+            elif int(mask.shape[0]) != len(views):
+                raise ValueError(f"BakeTextureFromViews: {int(mask.shape[0])} masks for {len(views)} cameras.")
+        normals = normals_i.to(dev).float() if normals_i is not None else _compute_vertex_normals(lv, lf)
+        base_texture = mesh.texture[0].to(dev).float() if mesh.texture is not None and not fill_unseen else None
+        # glTF COLOR_0 is linear (PaintMesh stores pow(srgb, 2.2)); back to sRGB like RenderMesh shows it.
+        base_vcol = colors_i[:, :3].to(dev).float().clamp(0.0, 1.0).pow(1.0 / 2.2) if colors_i is not None and not fill_unseen else None
+
+        tex, conf = _bake_texture_from_views(lv, lf, uvs_i.to(dev).float(), normals, base_texture, base_vcol, images, mask,
+                                             views, int(resolution), float(blend_exponent))
+        idev = comfy.model_management.intermediate_device()
+        return IO.NodeOutput(tex[None].to(idev), conf[None].to(idev))
 
 
 def _fill_holes_v2_gpu(verts, faces, max_perimeter, colors=None, fill_chains=False, max_verts=16):
@@ -1892,19 +2339,8 @@ def _fill_holes_v2_gpu(verts, faces, max_perimeter, colors=None, fill_chains=Fal
     src = b_directed[:, 0].long()
     tgt = b_directed[:, 1].long()
 
-    # Undirected bidirectional min-prop with path compression.
-    labels = torch.arange(V, dtype=torch.long, device=device)
-    for _ in range(64):
-        edge_min = torch.minimum(labels[src], labels[tgt])
-        new_labels = labels.clone()
-        new_labels.scatter_reduce_(0, src, edge_min, reduce="amin", include_self=True)
-        new_labels.scatter_reduce_(0, tgt, edge_min, reduce="amin", include_self=True)
-        new_labels = new_labels[new_labels]  # path compression
-        if torch.equal(new_labels, labels):
-            break
-        labels = new_labels
-
-    # After bidir-prop, labels[src] == labels[tgt], so labels[src] is the edge's component.
+    labels = _connected_labels(torch.stack([src, tgt], 1), V)
+    # labels[src] == labels[tgt], so labels[src] is the edge's component
     edge_component = labels[src]
     unique_components, component_idx = torch.unique(edge_component, return_inverse=True)
     L = unique_components.shape[0]
@@ -2157,7 +2593,7 @@ def fill_holes_v2_fn(vertices, faces, max_perimeter=0.03, colors=None, weld_epsi
 
 def _process_mesh_batch(mesh, per_item_fn):
     """Dispatch list/batched/single mesh, extract colors, stack results."""
-    mesh = copy.deepcopy(mesh)
+    mesh = copy.copy(mesh)
 
     def process_single(v, f, c, bar):
         v, f, c = per_item_fn(v, f, c)
@@ -2301,7 +2737,7 @@ class DecimateMesh(IO.ComfyNode):
             counts["in"] += int(f.shape[0])
             if target_face_count > 0 and f.shape[0] > target_face_count:
                 src_device = v.device
-                rv, rf, rc, _rn, _rs = qem_decimate_simplify(
+                rv, rf, rc = qem_simplify(
                     v.to(compute_device), f.to(compute_device), int(target_face_count),
                     colors=(c.to(compute_device) if c is not None else None),
                     config=cfg)
@@ -2329,7 +2765,8 @@ class RemeshMesh(IO.ComfyNode):
         sign_mode_options = [
             IO.DynamicCombo.Option(key="udf", inputs=[
                 IO.Boolean.Input("qef", default=False, advanced=True,
-                                 tooltip="QEF (Quadratic Error Function) dual-vertex placement for sharper edges."),
+                                 tooltip="QEF (Quadratic Error Function) vertex placement: sharp edges on hard-surface input, "
+                                         "jagged creases on organic input."),
                 IO.Boolean.Input("drop_inverted_components", default=False, advanced=True,
                                  tooltip="Drop inward-normal (negative-volume) closed components — the UDF inner shell."),
                 IO.Boolean.Input("drop_enclosed_components", default=False, advanced=True,
@@ -2341,6 +2778,14 @@ class RemeshMesh(IO.ComfyNode):
                 IO.Boolean.Input("manifold", default=False,
                                  tooltip="Manifold Dual Contouring: 1-4 dual verts/voxel for multi-sheet cases. Slower."),
             ]),
+            IO.DynamicCombo.Option(key="solid", inputs=[
+                IO.Float.Input("fill", default=20.0, min=0.0, max=1000.0, step=1.0,
+                               tooltip="Cost of closing an opening relative to following the surface. Lower closes "
+                                       "larger openings (0 puts a lid on a cup); higher only closes small holes and cracks."),
+                IO.Boolean.Input("qef", default=False, advanced=True,
+                                 tooltip="QEF (Quadratic Error Function) vertex placement: sharp edges on hard-surface input, "
+                                         "jagged creases on organic input."),
+            ]),
         ]
         return IO.Schema(
             node_id="RemeshMesh",
@@ -2350,7 +2795,8 @@ class RemeshMesh(IO.ComfyNode):
                 "Re-extracts a uniformly tessellated mesh via a narrow-band distance field + Dual "
                 "Contouring, on the active compute device. Normalizes messy / non-manifold / "
                 "self-intersecting topology; run before Decimate Mesh to hit an exact face count. "
-                "Output stays welded."
+                "Output stays welded. Meshes reaching past 0.51 or spanning under 0.5 are fitted to the "
+                "[-0.5,0.5] cube first and mapped back."
             ),
             inputs=[
                 IO.Mesh.Input("mesh"),
@@ -2359,9 +2805,12 @@ class RemeshMesh(IO.ComfyNode):
                                      "For an exact face count, follow with Decimate Mesh."),
                 IO.DynamicCombo.Input("sign_mode", options=sign_mode_options, display_name="sign_mode",
                                       tooltip="udf: robust to messy/non-manifold input. sdf: clean single "
-                                              "surface with QEF (Quadratic Error Function) sharp-feature recovery, but needs consistent winding."),
+                                              "surface with QEF (Quadratic Error Function) sharp-feature recovery, but needs consistent winding. "
+                                              "solid: one watertight solid from messy input: a global inside/outside graph cut "
+                                              "(CelloCut) removes double shells and closes small holes. Slower."),
                 IO.Float.Input("band", default=1.0, min=0.5, max=4.0, step=0.1, advanced=True,
-                               tooltip="Narrow-band width in voxel units. In UDF mode also offsets the surface."),
+                               tooltip="Narrow-band width in voxel units. In udf mode also offsets the surface; in solid mode it is the "
+                                       "closing radius: creases are filleted and gaps bridged at this size, the surface sits half a voxel out."),
                 IO.Float.Input("project_back", default=0.0, min=0.0, max=1.0, step=0.05, advanced=True,
                                tooltip="Linearly interpolate vertices toward the original surface (0 = pure DC, 1 = snapped)."),
                 IO.Boolean.Input("fix_poles", default=False, advanced=True,
@@ -2383,13 +2832,16 @@ class RemeshMesh(IO.ComfyNode):
                 drop_small_components, precluster_max_verts):
         mode = sign_mode.get("sign_mode", "udf")
         # mode-specific sub-widgets (absent → defaults)
-        qef = bool(sign_mode.get("qef", True))
+        qef = bool(sign_mode.get("qef", mode == "sdf"))
         manifold = bool(sign_mode.get("manifold", False))
         drop_inverted_components = bool(sign_mode.get("drop_inverted_components", False))
         drop_enclosed_components = bool(sign_mode.get("drop_enclosed_components", False))
+        fill = float(sign_mode.get("fill", 20.0))
 
         # ComfyUI passes meshes on CPU (remesh far faster on GPU); compute on device, return on original.
         compute_device = comfy.model_management.get_torch_device()
+        memory_required = max(resolution ** 3 * 64, _mesh_face_count(mesh) * 512)
+        _prepare_gpu_mesh_processing(compute_device, memory_required)
         counts = {"in": 0, "out": 0}
 
         def _fn(v, f, c):
@@ -2399,29 +2851,58 @@ class RemeshMesh(IO.ComfyNode):
             ff = f.to(compute_device).to(torch.int64)
             cc = c.to(compute_device).float() if c is not None else None
 
+            # a NaN, inf or float-limit vertex would poison every bound and distance: its faces go, and then every vertex
+            # no face uses, so neither it nor a stray can move the precluster grid or the fit below
+            bad = ~(vv.abs() < 1e38).all(dim=1)
+            if bad.any():
+                ff = ff[~bad[ff].any(dim=1)]
+            used = torch.zeros(vv.shape[0], dtype=torch.bool, device=compute_device)
+            used[ff.reshape(-1)] = True
+            vv, ff, cc = vv[used], (used.cumsum(0) - 1)[ff], cc[used] if cc is not None else None
+
             # cluster-decimate very large inputs before field queries
             if precluster_max_verts > 0 and vv.shape[0] > precluster_max_verts:
                 vv, ff, cc = qem_cluster_decimate(
                     vv, ff, target_verts=int(precluster_max_verts), colors=cc)
 
+            if ff.numel() == 0:  # none to begin with, none finite, or the precluster collapsed them all
+                return vv[:0].to(src_device), ff[:0].to(device=src_device, dtype=torch.int32), cc[:0].to(src_device) if cc is not None else None
+
             # Fixed [-0.5,0.5] cube domain (matches cumesh/TRELLIS2); scale ≈ 1.0 any resolution.
             rs_scale = (resolution + 3.0 * band) / resolution
             rs_center = torch.zeros(3, dtype=vv.dtype, device=compute_device)
+
+            # Generated meshes fill that cube, spilling to ~0.505, and stay as they are; anything else is fitted into it and mapped back
+            lo, hi = vv.min(dim=0)[0], vv.max(dim=0)[0]
+            extent = float((hi - lo).max())
+            reach = float(torch.max(-lo, hi).max())
+            fit = extent > 0 and (reach > 0.51 or extent < 0.5)
+            if fit:
+                mesh_center = 0.5 * (lo + hi)
+                cell = rs_scale / resolution
+                margin = math.ceil(band) + 1  # cells past the extremes: the band shell and a corner beyond it
+                span = (resolution - 2 * margin) * cell
+                vv = (vv - mesh_center) / extent * span
+                # the centre and the extremes land a quarter cell past a corner plane: a flat mesh or box face on a plane has no
+                # crossings in udf and sdf, and mid-cell its symmetric shell leaves the solid cut empty
+                rs_center = rs_center + ((resolution / 2 - 0.25) % 1) * cell
 
             rv, rf, rc = remesh_narrow_band_dc(
                 vv, ff,
                 resolution=int(resolution),
                 band=float(band), project_back=float(project_back),
                 qef=qef, sign_mode=mode,
-                manifold=manifold, fix_poles=bool(fix_poles),
+                manifold=manifold, fill=fill, fix_poles=bool(fix_poles),
                 smooth_iters=int(smooth_iters),
                 drop_small_components=float(drop_small_components),
                 drop_inverted_components=drop_inverted_components,
                 drop_enclosed_components=drop_enclosed_components,
                 scale=rs_scale, center=rs_center, colors=cc)
 
+            if fit:
+                rv = rv / span * extent + mesh_center
             v = rv.to(src_device)
-            f = rf.to(src_device)
+            f = rf.to(device=src_device, dtype=torch.int32)
             c = rc.to(src_device) if rc is not None else None
             counts["out"] += int(f.shape[0])
             return v, f, c
@@ -2696,6 +3177,7 @@ class UnwrapMesh(IO.ComfyNode):
     @classmethod
     def execute(cls, mesh, segmenter, resolution, padding, weld_distance):
         compute_device = comfy.model_management.get_torch_device()
+        _prepare_gpu_mesh_processing(compute_device, _mesh_face_count(mesh) * 14 * 1024)
         seg_device = compute_device if segmenter == "pec" else torch.device("cpu")
 
         is_list = isinstance(mesh.vertices, list)
@@ -2727,7 +3209,7 @@ class UnwrapMesh(IO.ComfyNode):
             uvs[:, 1] = 1.0 - uvs[:, 1]                       # UV y flipped vs trimesh
 
             out_v.append(torch.from_numpy(vnp[vmapping]).to(src_device))
-            out_f.append(torch.from_numpy(indices).to(device=src_device, dtype=torch.long))
+            out_f.append(torch.from_numpy(indices).to(device=src_device, dtype=torch.int32))
             out_uv.append(torch.from_numpy(uvs.astype(np.float32)).to(src_device))
             if ci is not None:
                 cnp = ci.detach().cpu().numpy()
@@ -3106,6 +3588,7 @@ class PostProcessMeshExtension(ComfyExtension):
             BakeNormalMapFromMesh,
             BakeAmbientOcclusion,
             RenderMesh,
+            BakeTextureFromViews,
             MeshSmoothNormals,
         ]
 

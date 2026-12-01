@@ -7,7 +7,9 @@ import av
 import io
 import numpy as np
 from fractions import Fraction
-from comfy_api.input_impl.video_types import VideoFromFile, VideoFromComponents
+from comfy_api.input_impl.video_types import VideoFromFile, VideoFromComponents, VideoFromList
+from comfy_api.latest._input_impl.video_types import conformed_frame_indices
+from comfy_api.latest._util.video_types import normalize_crop_rect
 from comfy_api.util.video_types import VideoComponents, VideoContainer, VideoCodec
 from comfy_api.input.basic_types import AudioInput
 from av.error import InvalidDataError
@@ -132,6 +134,44 @@ def test_video_from_file_get_dimensions(simple_video_file):
     width, height = video.get_dimensions()
     assert width == 4
     assert height == 4
+
+
+@pytest.mark.parametrize("pixel_type,storage_dtype", [("half", np.float16), ("float", np.float32)])
+@pytest.mark.parametrize("channels,pixel_format", [(1, "grayf32le"), (3, "gbrpf32le"), (4, "gbrapf32le")])
+@pytest.mark.parametrize("width", [7, 32])
+@pytest.mark.parametrize("crop", [None, (2, 2, 4, 4)])
+def test_video_from_file_preserves_exr_float_pixels(tmp_path, pixel_type, storage_dtype, channels, pixel_format, width, crop):
+    values = [-3.0, -0.125, 0.0, 2 ** -24, 0.12345679, 0.5, 1.0, 2.0, 12.0, 65504.0]
+    pixels = np.resize(np.array(values), (19, width, channels))
+    if channels == 4:
+        pixels[..., 3] = np.linspace(0.0, 1.0, width)
+    pixels = pixels.astype(storage_dtype).astype(np.float32)
+
+    codec = av.CodecContext.create("exr", "w")
+    codec.width = width
+    codec.height = pixels.shape[0]
+    codec.pix_fmt = pixel_format
+    codec.time_base = Fraction(1, 1)
+    codec.options = {"format": pixel_type, "compression": "zip16"}
+    frame = av.VideoFrame.from_ndarray(pixels[..., 0] if channels == 1 else pixels, format=pixel_format)
+    frame.pts = 0
+    frame.time_base = codec.time_base
+    encoded = b"".join(bytes(packet) for packet in list(codec.encode(frame)) + list(codec.encode(None)))
+    path = tmp_path / "float.exr"
+    path.write_bytes(encoded)
+
+    components = VideoFromFile(str(path), crop=crop).get_components()
+    if crop is not None:
+        x, y, width, height = crop
+        pixels = pixels[y:y + height, x:x + width]
+    expected_rgb = np.repeat(pixels, 3, axis=-1) if channels == 1 else pixels[..., :3]
+    assert components.images.dtype == torch.float32
+    np.testing.assert_array_equal(components.images.numpy(), expected_rgb[None])
+    if channels == 4:
+        assert components.alpha.dtype == torch.float32
+        np.testing.assert_array_equal(components.alpha.numpy(), pixels[None, ..., 3:])
+    else:
+        assert components.alpha is None
 
 
 def test_video_color_space_defaults_to_srgb(simple_video_file, video_components):
@@ -1278,6 +1318,86 @@ def test_save_to_transcode_trim_survives_missing_leading_pts():
         os.unlink(file_path)
 
 
+@pytest.mark.parametrize(
+    "first_fps,second_fps,expected_frames",
+    [
+        pytest.param(25, 30, 50, id="higher-rate-clip-is-thinned-to-the-first-clip-rate"),
+        pytest.param(30, 25, 60, id="lower-rate-clip-repeats-frames-to-fill-its-duration"),
+        pytest.param(25, 50, 50, id="clip-at-twice-the-rate-stays-inside-its-duration"),
+    ],
+)
+def test_concatenation_conforms_clips_to_the_first_clip_frame_rate(first_fps, second_fps, expected_frames):
+    first = create_transcode_source(frames=first_fps, fps=first_fps)
+    second = create_transcode_source(frames=second_fps, fps=second_fps)
+    try:
+        video = VideoFromList([VideoFromFile(first), VideoFromFile(second)])
+        assert video.get_frame_count() == expected_frames
+        result = transcode_and_probe(video)
+        assert result["frames"] == expected_frames
+        assert result["video_seconds"] == pytest.approx(2.0, abs=0.05)
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+@pytest.mark.parametrize(
+    "frame_count,source_rate,target_rate,expected",
+    [
+        pytest.param(5, 25, 30, [0, 1, 2, 2, 3, 4], id="lower-rate-repeats-a-frame"),
+        pytest.param(6, 30, 25, [0, 1, 2, 3, 5], id="higher-rate-drops-a-frame"),
+        pytest.param(4, 50, 25, [0, 2], id="double-rate-keeps-every-other-frame"),
+        pytest.param(3, 24, 24, [0, 1, 2], id="same-rate-keeps-every-frame"),
+        pytest.param(6, 50, 20, [0, 2, 5], id="last-frame-starting-a-partial-slot-is-kept"),
+    ],
+)
+def test_conformed_frame_indices_pick_frames_by_time(frame_count, source_rate, target_rate, expected):
+    assert conformed_frame_indices(frame_count, Fraction(source_rate), Fraction(target_rate)) == expected
+
+
+def test_concatenation_frame_count_matches_the_saved_frames_when_a_clip_ends_in_a_partial_slot():
+    first = create_transcode_source(frames=20, fps=20)
+    second = create_transcode_source(frames=6, fps=50)
+    try:
+        video = VideoFromList([VideoFromFile(first), VideoFromFile(second)])
+        assert video.get_frame_count() == len(video.get_components().images) == transcode_and_probe(video)["frames"] == 23
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+def test_materializing_conforms_clips_to_the_first_clip():
+    first = VideoComponents(
+        images=torch.zeros((30, 16, 16, 3)),
+        audio={"waveform": torch.zeros(1, 1, 44100), "sample_rate": 44100},
+        frame_rate=Fraction(30),
+    )
+    second = VideoComponents(
+        images=torch.ones((25, 16, 16, 3)),
+        audio={"waveform": torch.zeros(1, 2, 48000), "sample_rate": 48000},
+        frame_rate=Fraction(25),
+    )
+    video = VideoFromList([VideoFromComponents(first), VideoFromComponents(second)])
+
+    components = video.get_components()
+
+    assert components.frame_rate == 30
+    assert len(components.images) == 60
+    assert components.audio["sample_rate"] == 44100
+    assert components.audio["waveform"].shape[1] == 1
+    assert components.audio["waveform"].shape[2] == pytest.approx(88200, abs=2048)
+
+
+def test_concatenation_keeps_audio_when_the_final_frame_is_dropped():
+    first = create_transcode_source(frames=25, fps=25)
+    second = create_transcode_source(frames=29, fps=30)
+    try:
+        result = transcode_and_probe(VideoFromList([VideoFromFile(first), VideoFromFile(second)]))
+        assert result["audio_seconds"] == pytest.approx(result["video_seconds"], abs=0.002)
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
 def test_save_to_transcode_bakes_rotation():
     """A 90-degree display-matrix rotation swaps the output dimensions (portrait video)"""
     file_path = create_transcode_source(width=64, height=32, rotation=True)
@@ -1469,3 +1589,107 @@ def test_save_to_transcode_skips_undecodable_audio():
         for path in (mixed, all_bad):
             if path:
                 os.unlink(path)
+
+
+def test_as_trimmed_strict_duration_gates_unavailable_length(simple_video_file):
+    video = VideoFromFile(simple_video_file)
+
+    assert video.as_trimmed(0.0, 10.0, strict_duration=True) is None
+
+    relaxed = video.as_trimmed(0.0, 10.0, strict_duration=False)
+    assert relaxed is not None
+    assert relaxed.get_duration() < 10.0
+    assert relaxed.get_duration() == pytest.approx(video.get_duration(), abs=EPSILON)
+
+
+def test_normalize_crop_rect_aligns_odd_origin_to_chroma_grid():
+    assert normalize_crop_rect(1, 1, 100, 100, 1920, 1080) == (0, 0, 100, 100)
+    assert normalize_crop_rect(3, 5, 10, 9, 64, 48) == (2, 4, 10, 8)
+    assert normalize_crop_rect(0, 0, 64, 48, 64, 48) is None
+
+
+def _create_marker_video(path, width=64, height=48, marker_x=2, frames=3, fps=8):
+    with av.open(path, mode="w") as container:
+        stream = container.add_stream("h264", rate=fps)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = "yuv420p"
+        pixels = torch.zeros(height, width, 3, dtype=torch.uint8).numpy()
+        pixels[:, marker_x:marker_x + 2, :] = 255
+        for _ in range(frames):
+            frame = av.VideoFrame.from_ndarray(pixels, format="rgb24")
+            frame = frame.reformat(format="yuv420p")
+            container.mux(stream.encode(frame))
+        container.mux(stream.encode(None))
+
+
+def _brightest_column(images):
+    return images[0].float().mean(dim=(0, 2)).argmax().item()
+
+
+def test_cropped_decode_and_save_paths_select_same_pixels(tmp_path):
+    source = str(tmp_path / "marker.mp4")
+    _create_marker_video(source, marker_x=4)
+
+    cropped = VideoFromFile(source).as_cropped(3, 1, 16, 16)
+
+    components = cropped.get_components()
+    assert tuple(components.images.shape[1:3]) == (16, 16)
+    decode_column = _brightest_column(components.images)
+    assert decode_column in (2, 3)
+
+    saved = str(tmp_path / "cropped.mp4")
+    cropped.save_to(saved)
+    saved_components = VideoFromFile(saved).get_components()
+    assert tuple(saved_components.images.shape[1:3]) == (16, 16)
+    save_column = _brightest_column(saved_components.images)
+    assert save_column in (2, 3)
+
+    assert decode_column == save_column
+
+
+def test_as_cropped_components_releases_uncropped_storage():
+    images = torch.rand(2, 8, 8, 3)
+    video = VideoFromComponents(
+        VideoComponents(images=images, frame_rate=Fraction(8))
+    )
+
+    cropped = video.as_cropped(0, 0, 4, 4)
+    cropped_images = cropped.get_components().images
+
+    assert tuple(cropped_images.shape[1:3]) == (4, 4)
+    assert (
+        cropped_images.untyped_storage().data_ptr()
+        != images.untyped_storage().data_ptr()
+    )
+
+
+def test_video_encoder_options_applies_h264_preset():
+    from comfy_api.latest._input_impl.video_types import video_encoder_options
+
+    assert video_encoder_options(VideoCodec.H264, None, "ultrafast") == {
+        "preset": "ultrafast",
+        "crf": "18",
+    }
+    assert video_encoder_options(VideoCodec.H264, 23.0, "ultrafast") == {
+        "preset": "ultrafast",
+        "crf": "23.0",
+    }
+    assert video_encoder_options(VideoCodec.H264, 23.0, None) == {"crf": "23.0"}
+    assert video_encoder_options(VideoCodec.AV1, None, "ultrafast") == {"crf": "24"}
+    assert video_encoder_options(VideoCodec.AV1, 0, "ultrafast") == {
+        "svtav1-params": "lossless=1"
+    }
+
+
+def test_save_to_preset_transcodes_playable_output(tmp_path):
+    source = create_test_video(width=32, height=32)
+    try:
+        out = str(tmp_path / "preset.mp4")
+        VideoFromFile(source).as_cropped(0, 0, 16, 16).save_to(
+            out, preset="ultrafast"
+        )
+        saved = VideoFromFile(out).get_components()
+        assert tuple(saved.images.shape[1:3]) == (16, 16)
+    finally:
+        os.unlink(source)

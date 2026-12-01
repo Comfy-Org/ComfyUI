@@ -68,6 +68,7 @@ class GeminiPart(BaseModel):
     fileData: GeminiFileData | None = Field(None)
     text: str | None = Field(None)
     thought: bool | None = Field(None)
+    mediaProcessing: str | None = Field(None)
 
 
 class GeminiTextPart(BaseModel):
@@ -316,6 +317,43 @@ class GeminiInteraction(BaseModel):
     )
     steps: list[GeminiInteractionStep] | None = Field(None)
     usage: GeminiInteractionUsage | None = Field(None)
+
+
+class GeminiDecisionNoulQuestion(BaseModel):
+    type: Literal["noul"] = "noul"
+    instructions: str = Field(...)
+
+
+class GeminiDecisionChoiceQuestion(BaseModel):
+    type: Literal["choice"] = "choice"
+    instructions: str = Field(...)
+    criteria: dict[str, str] = Field(...)
+
+
+class GeminiDecisionScoreQuestion(BaseModel):
+    type: Literal["score"] = "score"
+    instructions: str = Field(...)
+    criteria: list[str] = Field(...)
+
+
+class GeminiDecisionRequest(BaseModel):
+    model: str = Field(...)
+    input: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = Field(...)
+    questions: dict[str, GeminiDecisionNoulQuestion | GeminiDecisionChoiceQuestion | GeminiDecisionScoreQuestion] = Field(
+        ...
+    )
+
+
+class GeminiDecisionAnswer(BaseModel):
+    type: str = Field(...)
+    confidence: float = Field(...)
+    noul: float | None = Field(None)
+    choice: str | None = Field(None)
+    score: float | None = Field(None)
+
+
+class GeminiDecisionResponse(BaseModel):
+    answers: dict[str, GeminiDecisionAnswer] = Field(...)
 
 
 class GeminiFile(BaseModel):

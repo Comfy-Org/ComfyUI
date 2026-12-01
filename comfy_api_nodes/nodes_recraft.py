@@ -28,6 +28,7 @@ from comfy_api_nodes.apis.recraft import (
     RecraftIO,
     RecraftStyle,
     RecraftStyleV3,
+    RecraftVectorizeRequest,
     get_v3_substyles,
 )
 from comfy_api_nodes.util import (
@@ -66,7 +67,6 @@ async def handle_recraft_file_request(
         files=files,
         content_type="multipart/form-data",
         multipart_parser=recraft_multipart_parser,
-        max_retries=1,
     )
     all_bytesio = []
     if response.image is not None:
@@ -423,7 +423,7 @@ class RecraftCreateStyleNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd": 0.04}""",
+                expr="""{"type":"usd","usd": 0.00715}""",
             ),
         )
 
@@ -450,7 +450,6 @@ class RecraftCreateStyleNode(IO.ComfyNode):
             files=files,
             data=RecraftCreateStyleRequest(style=style),
             content_type="multipart/form-data",
-            max_retries=1,
         )
 
         return IO.NodeOutput(response.id)
@@ -469,9 +468,15 @@ class RecraftV4CreateStyleNode(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "model",
-                    options=["recraftv4_styles", "recraftv4_styles_vector"],
-                    tooltip="Output type the style is created for: recraftv4_styles for raster images, "
-                    "recraftv4_styles_vector for SVG.",
+                    options=[
+                        "recraftv4_styles",
+                        "recraftv4_styles_vector",
+                        "recraftv4_styles_pro",
+                        "recraftv4_styles_pro_vector",
+                    ],
+                    tooltip="Model the style is created for. Standard and Pro share one style pool: raster styles "
+                    "work with every Recraft V4 and V4.1 raster model, vector styles (*_vector) with every "
+                    "V4 and V4.1 vector model.",
                 ),
                 IO.Autogrow.Input(
                     "images",
@@ -495,7 +500,7 @@ class RecraftV4CreateStyleNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd": 0.005}""",
+                expr="""{"type":"usd","usd": 0.00715}""",
             ),
         )
 
@@ -519,7 +524,6 @@ class RecraftV4CreateStyleNode(IO.ComfyNode):
                 model=model,
             ),
             content_type="multipart/form-data",
-            max_retries=1,
         )
         return IO.NodeOutput(response.id)
 
@@ -581,7 +585,7 @@ class RecraftTextToImageNode(IO.ComfyNode):
             is_api_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": $round(0.04 * widgets.n, 2)}""",
+                expr="""{"type":"usd","usd": 0.0572 * widgets.n}""",
             ),
         )
 
@@ -623,7 +627,6 @@ class RecraftTextToImageNode(IO.ComfyNode):
                 style_id=recraft_style.style_id,
                 controls=controls_api,
             ),
-            max_retries=1,
         )
         images = []
         for data in response.data:
@@ -697,7 +700,7 @@ class RecraftImageToImageNode(IO.ComfyNode):
             is_api_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": $round(0.04 * widgets.n, 2)}""",
+                expr="""{"type":"usd","usd": 0.0572 * widgets.n}""",
             ),
         )
 
@@ -802,7 +805,7 @@ class RecraftImageInpaintingNode(IO.ComfyNode):
             is_api_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": $round(0.04 * widgets.n, 2)}""",
+                expr="""{"type":"usd","usd": 0.0572 * widgets.n}""",
             ),
         )
 
@@ -907,7 +910,7 @@ class RecraftTextToVectorNode(IO.ComfyNode):
             is_api_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["n"]),
-                expr="""{"type":"usd","usd": $round(0.08 * widgets.n, 2)}""",
+                expr="""{"type":"usd","usd": 0.1144 * widgets.n}""",
             ),
         )
 
@@ -947,7 +950,6 @@ class RecraftTextToVectorNode(IO.ComfyNode):
                 substyle=recraft_style.substyle,
                 controls=controls_api,
             ),
-            max_retries=1,
         )
         svg_data = []
         for data in response.data:
@@ -967,6 +969,22 @@ class RecraftVectorizeImageNode(IO.ComfyNode):
             description="Generates SVG synchronously from an input image.",
             inputs=[
                 IO.Image.Input("image"),
+                IO.Combo.Input(
+                    "version",
+                    options=["v1", "v1_pro"],
+                    default="v1",
+                    optional=True,
+                    tooltip="v1_pro (Vectorizer Pro) gives cleaner SVGs with smooth curves, straight lines and sharp "
+                    "corners, best for lettering and intricate shapes.",
+                ),
+                IO.Combo.Input(
+                    "shape_stacking",
+                    options=["hierarchical", "cut_out"],
+                    default="hierarchical",
+                    optional=True,
+                    tooltip="hierarchical layers shapes on top of each other; "
+                    "cut_out makes shapes that never overlap, for plotters, vinyl cutters and screen printing.",
+                ),
             ],
             outputs=[
                 IO.SVG.Output(),
@@ -978,13 +996,18 @@ class RecraftVectorizeImageNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(),
-                expr="""{"type":"usd","usd": 0.01}""",
+                depends_on=IO.PriceBadgeDepends(widgets=["version"]),
+                expr="""{"type":"usd","usd": widgets.version = "v1_pro" ? 0.0572 : 0.0143}""",
             ),
         )
 
     @classmethod
-    async def execute(cls, image: torch.Tensor) -> IO.NodeOutput:
+    async def execute(
+        cls,
+        image: torch.Tensor,
+        version: str = "v1",
+        shape_stacking: str = "hierarchical",
+    ) -> IO.NodeOutput:
         svgs = []
         total = image.shape[0]
         pbar = ProgressBar(total)
@@ -993,6 +1016,7 @@ class RecraftVectorizeImageNode(IO.ComfyNode):
                 cls,
                 image=image[i],
                 path="/proxy/recraft/images/vectorize",
+                request=RecraftVectorizeRequest(version=version, shape_stacking=shape_stacking),
             )
             svgs.append(SVG(sub_bytes))
             pbar.update(1)
@@ -1040,7 +1064,7 @@ class RecraftReplaceBackgroundNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.04}""",
+                expr="""{"type":"usd","usd":0.0572}""",
             ),
         )
 
@@ -1110,7 +1134,7 @@ class RecraftRemoveBackgroundNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.01}""",
+                expr="""{"type":"usd","usd":0.0143}""",
             ),
         )
 
@@ -1159,7 +1183,7 @@ class RecraftCrispUpscaleNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.004}""",
+                expr="""{"type":"usd","usd":0.00572}""",
             ),
         )
 
@@ -1205,7 +1229,7 @@ class RecraftCreativeUpscaleNode(RecraftCrispUpscaleNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.25}""",
+                expr="""{"type":"usd","usd":0.3575}""",
             ),
         )
 
@@ -1235,6 +1259,17 @@ class RecraftV4TextToImageNode(IO.ComfyNode):
                     options=[
                         IO.DynamicCombo.Option(
                             "recraftv4_1",
+                            [
+                                IO.Combo.Input(
+                                    "size",
+                                    options=RECRAFT_V4_SIZES,
+                                    default="1024x1024",
+                                    tooltip="The size of the generated image.",
+                                ),
+                            ],
+                        ),
+                        IO.DynamicCombo.Option(
+                            "recraftv4_1_flash",
                             [
                                 IO.Combo.Input(
                                     "size",
@@ -1323,7 +1358,9 @@ class RecraftV4TextToImageNode(IO.ComfyNode):
                         ),
                     ],
                     tooltip="The model to use for generation. The recraftv4_styles models are built for "
-                    "style-consistent generation and always require a style_id or style_references.",
+                    "style-consistent generation and always require a style_id or style_references; "
+                    "recraftv4_1_flash runs Recraft V4.1 Flash V2, the fastest and cheapest model, "
+                    "and supports no styles at all.",
                 ),
                 IO.Int.Input(
                     "n",
@@ -1388,17 +1425,18 @@ class RecraftV4TextToImageNode(IO.ComfyNode):
                 expr="""
                 (
                     $prices := {
-                        "recraftv4_1": 0.035,
-                        "recraftv4_1_utility": 0.035,
-                        "recraftv4_1_pro": 0.21,
-                        "recraftv4_1_utility_pro": 0.21,
-                        "recraftv4": 0.04,
-                        "recraftv4_pro": 0.25,
-                        "recraftv4_styles": 0.035,
-                        "recraftv4_styles_pro": 0.10
+                        "recraftv4_1": 0.05005,
+                        "recraftv4_1_flash": 0.01001,
+                        "recraftv4_1_utility": 0.05005,
+                        "recraftv4_1_pro": 0.3003,
+                        "recraftv4_1_utility_pro": 0.3003,
+                        "recraftv4": 0.0572,
+                        "recraftv4_pro": 0.3575,
+                        "recraftv4_styles": 0.05005,
+                        "recraftv4_styles_pro": 0.143
                     };
                     $references := $lookup(inputGroups, "style_references");
-                    $style := ($references ? $references : 0) > 0 ? 0.005 : 0;
+                    $style := ($references ? $references : 0) > 0 ? 0.00715 : 0;
                     {"type":"usd","usd": $lookup($prices, widgets.model) * widgets.n + $style}
                 )
                 """,
@@ -1426,7 +1464,7 @@ class RecraftV4TextToImageNode(IO.ComfyNode):
             response_model=RecraftImageGenerationResponse,
             data=RecraftImageGenerationRequest(
                 prompt=prompt,
-                model=model["model"],
+                model="recraftv4_1_flash_v2" if model["model"] == "recraftv4_1_flash" else model["model"],
                 size=model["size"],
                 n=n,
                 style_id=style_id,
@@ -1434,7 +1472,6 @@ class RecraftV4TextToImageNode(IO.ComfyNode):
                 style_reference_urls=style_reference_urls,
                 controls=recraft_controls.create_api_model() if recraft_controls else None,
             ),
-            max_retries=1,
         )
         images = []
         for data in response.data:
@@ -1624,17 +1661,17 @@ class RecraftV4TextToVectorNode(IO.ComfyNode):
                 expr="""
                 (
                     $prices := {
-                        "recraftv4_1_vector": 0.08,
-                        "recraftv4_1_utility_vector": 0.08,
-                        "recraftv4_1_pro_vector": 0.30,
-                        "recraftv4_1_utility_pro_vector": 0.30,
-                        "recraftv4": 0.08,
-                        "recraftv4_pro": 0.30,
-                        "recraftv4_styles_vector": 0.05,
-                        "recraftv4_styles_pro_vector": 0.12
+                        "recraftv4_1_vector": 0.1144,
+                        "recraftv4_1_utility_vector": 0.1144,
+                        "recraftv4_1_pro_vector": 0.429,
+                        "recraftv4_1_utility_pro_vector": 0.429,
+                        "recraftv4": 0.1144,
+                        "recraftv4_pro": 0.429,
+                        "recraftv4_styles_vector": 0.0715,
+                        "recraftv4_styles_pro_vector": 0.1716
                     };
                     $references := $lookup(inputGroups, "style_references");
-                    $style := ($references ? $references : 0) > 0 ? 0.005 : 0;
+                    $style := ($references ? $references : 0) > 0 ? 0.00715 : 0;
                     {"type":"usd","usd": $lookup($prices, widgets.model) * widgets.n + $style}
                 )
                 """,
@@ -1676,7 +1713,6 @@ class RecraftV4TextToVectorNode(IO.ComfyNode):
                 style_reference_urls=style_reference_urls,
                 controls=recraft_controls.create_api_model() if recraft_controls else None,
             ),
-            max_retries=1,
         )
         svg_data = []
         for data in response.data:
