@@ -634,7 +634,7 @@ function imageH3Controls(p,d){
   writerOn.onchange=()=>{setDraft('queueWriter',writerOn.checked,'image_h3');draw();p.querySelector('[name=queueWriter]')?.focus({preventScroll:true})};
   if(writerOn.checked){
     segment(p,'writingStyle',[['faithful','담백'],['enriched','풍성 보충']]);
-    p.append(el('p','영상용 H3 Writer가 아니라 설치된 Gemma4 이미지 작성입니다. 담백은 원문만, 풍성 보충은 실사 질감·빛·표정을 구체화합니다. 작성 후 VRAM을 비우고 H3를 실행합니다.','hint'));
+    p.append(el('p','영상용 H3 Writer가 아니라 설치된 Gemma4 이미지 작성입니다. 담백은 원문만, 풍성 보충은 실사 질감·빛·표정을 구체화합니다. 로컬 Gemma는 GPU OOM 방지를 위해 CPU로만 로드하고, 작성 전후 VRAM을 비운 뒤 H3를 실행합니다.','hint'));
   }
   const a=adv(p);
   const label=el('label',undefined,'writer-option'),check=el('input');

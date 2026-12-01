@@ -9,7 +9,7 @@ from aiohttp import ClientError, web
 import comfy.model_management as model_management
 from server import PromptServer
 
-WRITE_TIMEOUT_SECONDS = 360
+WRITE_TIMEOUT_SECONDS = 600
 H3_IMAGE_WRITE = {
     "faithful": (
         "다음 장면 설명을 MiniMax H3 정지 이미지용 영문 프롬프트로만 충실히 번역·정리하세요. "
@@ -30,10 +30,14 @@ def free_generation_vram():
     model_management.unload_all_models()
     model_management.soft_empty_cache()
     try:
+        import gc
         import torch
+        gc.collect()
         if torch.cuda.is_available():
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
             torch.cuda.ipc_collect()
+            torch.cuda.empty_cache()
     except Exception:
         pass
 
@@ -75,20 +79,27 @@ async def write_h3_image_prompt(request):
             status=409,
         )
 
+    interview = _interview()
+    # Kill any resident GPU Gemma worker before the CPU-only phone write.
+    try:
+        await interview.runtime.close()
+    except Exception:
+        pass
     await asyncio.to_thread(free_generation_vram)
+
     sheet_note = (
         "\n캐릭터 시트는 <Picture 1> 정체성(얼굴·의상)만 유지하고, 시트 배치·회색 배경·포즈 전시는 버린 완성 장면으로 쓰세요."
         if sheet else ""
     )
     instruction = H3_IMAGE_WRITE[style] + sheet_note + "\n\n장면:\n" + prompt.strip()
     session_id = "phone-h3-" + uuid.uuid4().hex
-    interview = None
     final = None
     try:
-        interview = _interview()
         async with asyncio.timeout(WRITE_TIMEOUT_SECONDS):
+            # Local fallback uses n_gpu_layers=0 so 26B Gemma cannot CUDA OOM beside H3 TE residue.
             async with aclosing(interview.edit_events(
                 instruction, prompt.strip(), session_id=session_id, allow_local_fallback=True,
+                n_gpu_layers=0, media_type="image", target="일반 이미지", writing_style=style,
             )) as events:
                 async for event in events:
                     if event.get("type") == "error":
@@ -109,16 +120,15 @@ async def write_h3_image_prompt(request):
             return web.json_response({"error": message}, status=status)
         return web.json_response({"error": "Gemma 연결을 확인한 뒤 다시 시도해 주세요."}, status=502)
     finally:
-        if interview is not None:
-            try:
-                await interview.runtime.close(session_id)
-            except Exception:
-                pass
+        try:
+            await interview.runtime.close(session_id)
+        except Exception:
+            pass
         await asyncio.to_thread(free_generation_vram)
 
     if not final:
         return web.json_response({"error": "Gemma4가 이미지 프롬프트를 반환하지 않았습니다."}, status=502)
-    return web.json_response({"positive_prompt": final, "writing_style": style})
+    return web.json_response({"positive_prompt": final, "writing_style": style, "n_gpu_layers": 0})
 
 
 def register(routes):
