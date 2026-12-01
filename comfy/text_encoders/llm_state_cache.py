@@ -11,8 +11,10 @@ a copy of it rather than cutting that conversation back.
 Past COMFY_LLM_STATE_CACHE_GB of CPU copies, or MAX_ENTRIES conversations, the least recently used is forgotten.
 
 COMFY_LLM_PREFIX_CACHE: off (default) | on, the default of TextGenerate's prefix_cache input. It needs the checkpoint's
-MTP head and an mtp setting other than off.
-Cached states use the bf16 FixedKVCache: Int8FixedKVCache can't continue a prefill from a prefix.
+MTP head and an mtp setting other than off, and stays off where attention decodes another way than through the bf16
+FixedKVCache (comfy-kitchen attention, e.g. --use-ck-attention, or a checkpoint's own attention method): Int8FixedKVCache
+can't continue a prefill from a prefix, and the generic decode attention gave run-to-run different output on resumed
+calls.
 """
 import contextlib
 import hashlib
@@ -44,7 +46,6 @@ stats = {}
 _entries = []  # cached conversations, most recently used last
 _tick = [0]
 _call = [None]  # the running TextGenerate node's mode; None outside one (direct callers never use the cache)
-_building = [0]  # inside the cache's own KV model construction
 _current = {}
 
 
@@ -52,18 +53,19 @@ def enabled():
     return _call[0] == "on"
 
 
-def building():
-    """Whether a KV cache model is being built for a cache entry (they all use FixedKVCache)."""
-    return _building[0] > 0
+def supported(model):
+    """Whether this model's attention decodes through the plain bf16 KV cache, the one the cache continues from."""
+    import comfy.model_management
+    attention = next(layer.self_attn for layer in model.model.layers if hasattr(layer, "self_attn"))
+    if attention.comfy_attention.method is None and not comfy.model_management.comfy_kitchen_attention_enabled():
+        return True
+    if not _warned:
+        _warned.append(True)
+        logging.warning("llm state cache: off, because attention uses comfy-kitchen or a set attention method")
+    return False
 
 
-@contextlib.contextmanager
-def _bf16():
-    _building[0] += 1
-    try:
-        yield
-    finally:
-        _building[0] -= 1
+_warned = []
 
 
 @contextlib.contextmanager
@@ -307,8 +309,7 @@ def prefill(model, owner, embeds, ids, need, position_ids=None):
     of the prompt's last segment, capacity)."""
     stats.clear()
     device, dtype = embeds.device, embeds.dtype
-    with _bf16():
-        entry, kvm, n = _take(model, owner, ids, need, device, dtype)
+    entry, kvm, n = _take(model, owner, ids, need, device, dtype)
     stats.update(prompt_len=len(ids), prefix_len=n)
     start, x = n, None
     try:
