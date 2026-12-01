@@ -210,7 +210,7 @@ async function unloadWriterIfLoaded(){
 }
 async function prepareEngineVram({label='모델 메모리',requireIdle=true}={}){
   let status;
-  try{status=await api('/h3studio/status',{cache:'no-store'})}
+  try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
   catch(err){throw Object.assign(Error('PC VRAM 상태를 확인할 수 없습니다. ComfyUI 연결을 확인하세요.'),{cause:err,offline:true})}
   if(status?.comfyui?.available!==true)throw Error('PC VRAM 상태를 확인할 수 없습니다.');
   const busy=()=>Number(status.comfyui.queue_running||0)>0||Number(status.comfyui.queue_pending||0)>0;
@@ -218,18 +218,18 @@ async function prepareEngineVram({label='모델 메모리',requireIdle=true}={})
     throw Object.assign(Error('PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'),{code:'COMFYUI_BUSY'});
   await unloadWriterIfLoaded();
   // Server-side unload catches weights /free alone can miss on DynamicVRAM, then free twice.
-  try{await api('/mobile/prepare-vram',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}
+  try{await api('/mobile/prepare-vram',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(60000)})}
   catch(err){if(err.code==='COMFYUI_BUSY'||err.status===409)throw Object.assign(Error(err.message||'PC가 생성 중입니다.'),{code:'COMFYUI_BUSY'});}
   for(let round=0;round<2;round++){
     const r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({unload_models:true,free_memory:true})});
+      body:JSON.stringify({unload_models:true,free_memory:true}),signal:AbortSignal.timeout(30000)});
     if(!r.ok)throw Error('PC의 '+label+'를 해제할 수 없습니다.');
     if(round===0)await new Promise(resolve=>setTimeout(resolve,500));
   }
   let previous=null,stable=0;
   for(let attempt=0;attempt<30;attempt++){
     await new Promise(resolve=>setTimeout(resolve,400));
-    try{status=await api('/h3studio/status',{cache:'no-store'})}catch{break}
+    try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(8000)})}catch{break}
     if(status?.comfyui?.available!==true)break;
     if(busy())throw Object.assign(Error('대기열이 다시 시작됐습니다. VRAM 정리 전에 생성이 끼어들었습니다.'),{code:'COMFYUI_BECAME_BUSY'});
     if(Number(status.comfyui.loaded_models||0)===0){
@@ -621,7 +621,7 @@ function imageEngineToggle(p){
 }
 function imageH3Controls(p,d){
   media(p,'sheet','캐릭터 시트 · Picture 1','image');
-  p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다.','hint'));
+  p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
   const count=imageRefCount(d);
   select(p,'refCount','참조 장 수 · 시트 포함',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
   for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'추가 참조 · Picture '+i,'image',i);
@@ -955,7 +955,8 @@ function graphFor(k,d){
   }
   if(k==='image_h3'){
     Object.assign(n(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
-    n(2).clip_name=d.clipName;n(3).vae_name=d.vaeName;
+    // 32B MiniMax TE is ~15GB; GPU staging via aimdo kills 16GB hosts. Encode on CPU, sample on GPU.
+    n(2).clip_name=d.clipName;n(2).device='cpu';n(3).vae_name=d.vaeName;
     n(4).image=need(d.sheet,'캐릭터 시트');
     const [width,height]=canvasSize(d.canvasRatio||'9:16 (Portrait)',d.megapixels??1.5,32);
     Object.assign(n(5),{prompt:need((d.prompt||'').trim(),'장면 설명'),width,height});
@@ -1116,7 +1117,8 @@ async function writeImageH3Prompt(d){
   await prepareEngineVram({label:'프롬프트 작성용 메모리'});
   const style=d.writingStyle==='enriched'?'enriched':'faithful';
   const body={prompt:need((d.prompt||'').trim(),'장면 설명'),writing_style:style,sheet:!!d.sheet};
-  const result=await api('/mobile/h3-image-prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const result=await api('/mobile/h3-image-prompt',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body),signal:AbortSignal.timeout(390000)});
   const prompt=(result?.positive_prompt||'').trim();
   if(!prompt)throw Error('Gemma4가 이미지 프롬프트를 반환하지 않았습니다.');
   await prepareEngineVram({label:'H3용 메모리'});
@@ -1205,9 +1207,11 @@ async function submitStudio(preview=false){
       const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?['14']:({video:['29'],extend:['14','37','39']})[k];
       const graph=graphFor(k,d);
       if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
-      const result=await post('/prompt',{prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{})},partial_execution_targets:targets});
+      const result=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
+        body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{})},partial_execution_targets:targets})});
       jobs.unshift({id:result.prompt_id,k,preview,when:Date.now(),status:'대기 중'});jobs.splice(40);save();if(k===mode)message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'접수했습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');poll()}
-  }catch(err){if(mode===k)message(err.code==='COMFYUI_BUSY'?'PC가 생성 중입니다. 대기열이 끝난 뒤 Writer를 실행하세요.':
+  }catch(err){if(mode===k)message(err.name==='TimeoutError'||err.name==='AbortError'?'PC 응답이 지연되고 있습니다. 연결을 확인한 뒤 다시 눌러 주세요.':
+    err.code==='COMFYUI_BUSY'?'PC가 생성 중입니다. 대기열이 끝난 뒤 Writer를 실행하세요.':
     err.code==='GENERATION_BUSY'?'PC의 Writer가 이미 작업 중입니다. 완료 후 다시 눌러 주세요.':
     err.offline||err instanceof TypeError?'PC에 연결할 수 없습니다. ComfyUI와 Tailscale 연결을 확인한 뒤 다시 눌러 주세요.':err.message)
   }finally{if(k==='writer')setDraft('pendingWriter',null,'writer');locked.delete(k);if(mode===k)draw()}
@@ -1870,13 +1874,25 @@ function refreshQueue(){
   return queueRequest;
 }
 let healthProbe=null;
+function releaseStuckUi(reason){
+  if(locked.size){locked.clear();draw()}
+  let changed=false;
+  for(const j of jobs){
+    if(['대기 중','생성 중'].includes(j.status)){
+      j.status='실패';j.error=reason;changed=true;
+      if(mode===j.k)showResult();
+    }
+  }
+  if(changed)save();
+}
 async function probeHealth(){
   try{
     await api('/mobile/health',{cache:'no-store',signal:AbortSignal.timeout(5000)});
     if(queueOffline){queueOffline=false;refreshQueue()}
   }catch{
     queueOffline=true;renderQueue();
-    if(!$('#notice').textContent)message('PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscale Serve를 확인하세요.');
+    releaseStuckUi('PC 연결이 끊겼거나 ComfyUI가 종료됐습니다. 다시 시작한 뒤 재시도하세요.');
+    message('PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscale을 확인하세요.');
   }
 }
 function startHealthProbe(){
@@ -1890,7 +1906,15 @@ let polling=false;
 async function poll(){
   if(polling)return;polling=true;try{
     for(const j of jobs.filter(j=>!['완료','실패','기록 없음','취소됨'].includes(j.status))){
-      const response=await fetch('/api/jobs/'+encodeURIComponent(j.id));
+      let response;
+      try{response=await fetch('/api/jobs/'+encodeURIComponent(j.id),{signal:AbortSignal.timeout(10000)})}
+      catch{
+        if(Date.now()-j.when>45000){
+          j.status='실패';j.error='PC 응답이 없습니다. ComfyUI가 종료됐거나 과부하일 수 있습니다.';save();
+          if(mode===j.k)showResult();
+        }
+        continue;
+      }
       if(j.status==='취소됨')continue;
       if(response.status===404){if(Date.now()-j.when>20000){j.status='기록 없음';save();if(mode===j.k)showResult()}continue}
       if(!response.ok)continue;
