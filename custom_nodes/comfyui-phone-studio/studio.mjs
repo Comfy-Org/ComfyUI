@@ -8,7 +8,7 @@ function editTask(d){return d.version==='2.0'&&d.task==='general'?'general':'ide
 function editGuideDefaults(d){
   const general=editTask(d)==='general';
   return {ref_boost:general?4:d.version==='2.0'?2:4,ref_boost_a:1,grounding_px:768,fit_mode:'fit',
-    steps:d.recipe==='raw'?20:8,cfg:d.recipe==='raw'?3:1,sampler:'euler',scheduler:'simple',denoise:1,
+    steps:d.recipe==='raw'?20:10,cfg:d.recipe==='raw'?3:1,sampler:'euler',scheduler:'simple',denoise:1,
     ref_position:d.person?'beside (right of target)':'aligned (trained)',
     ref_position_a:d.person?'aligned (trained)':'aligned (trained)',loraStrength:1};
 }
@@ -511,11 +511,11 @@ function editControls(p,d){
   select(p,'version','Edit LoRA 버전',[['1.2','Identity Edit 1.2'],['2.0','Identity / General Edit 2.0']],true);
   if(d.version==='2.0')select(p,'task','2.0 작업 종류',[['identity','Identity · 인물 유지 재배치'],['general','General · 지시 편집']],true);
   else d.task='identity';
-  select(p,'recipe','샘플링 레시피',[['turbo','Turbo · 8스텝 · CFG 1'],['raw','Raw · 20스텝 · CFG 3 (삭제·대량 변경)']],true);
+  select(p,'recipe','샘플링 레시피',[['turbo','Turbo · 10스텝 · CFG 1'],['raw','Raw · 20스텝 · CFG 3 (삭제·대량 변경)']],true);
   const sample=pair(p);
   num(sample,'steps','스텝',1,40,1);
   num(sample,'cfg','CFG',0,8,.1);
-  p.append(el('p','공식 가이드: 일반 편집은 Turbo 8/CFG1, 삭제·큰 제거는 Raw 20/CFG3. 레시피를 고르면 스텝·CFG가 맞춰지고, 아래에서 직접 바꿔도 됩니다.','hint'));
+  p.append(el('p','이미지 탭 Turbo와 맞춰 기본 10스텝/CFG1. 삭제·큰 제거는 Raw 20/CFG3. 레시피를 고르면 스텝·CFG가 맞춰지고, 아래에서 직접 바꿔도 됩니다.','hint'));
   field(p,'prompt','편집 지시 · 영어로 구체적으로','area',{required:true,placeholder:'예: Change her outfit to a red raincoat. Preserve the exact facial identity.'});
   p.append(el('p','가이드: 전신이면 신발·자세까지 쓰고, 옷은 무엇을 입을지/벗을지 명시하세요. 빛은 “어디를 비추는지”로 적습니다. 한 번에 LoRA 하나만 씁니다(둘 다 1.0이면 깨집니다).','hint'));
   const row=pair(p);

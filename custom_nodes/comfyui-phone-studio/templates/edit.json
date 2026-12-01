@@ -174,7 +174,7 @@
       "class_type": "KSampler",
       "inputs": {
         "seed": 0,
-        "steps": 8,
+        "steps": 10,
         "cfg": 1.0,
         "sampler_name": "euler",
         "scheduler": "simple",
