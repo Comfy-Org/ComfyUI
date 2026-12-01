@@ -74,6 +74,27 @@ def get_video_url_from_task_status(response: TaskStatusResponse) -> str | None:
     return None
 
 
+def validate_prompt(prompt: str) -> None:
+    validate_string(prompt, min_length=1)
+    prompt_length = len(prompt.encode("utf-16-le", "surrogatepass")) // 2
+    if prompt_length > 1000:
+        raise ValueError(
+            f"Prompt cannot be longer than 1000 characters; was {prompt_length} characters long "
+            "(emoji and some symbols count as two)."
+        )
+
+
+def validate_unique_times(items: list, label: str) -> None:
+    seen = set()
+    for item in items:
+        key = (item.mode, item.value) if item.value else 0.0
+        if key in seen:
+            in_seconds = item.mode in (KEYFRAME_MODE_SECONDS, PROMPT_IMAGE_MODE_TIMESTAMP)
+            when = f"{item.value:g}s" if in_seconds or not item.value else f"{item.value:g} of the duration"
+            raise ValueError(f"Two {label}s are placed at the same time ({when}); each needs its own time.")
+        seen.add(key)
+
+
 def get_image_url_from_task_status(response: TaskStatusResponse) -> str | None:
     """Returns the image URL from the task status response if it exists."""
     if hasattr(response, "output") and len(response.output) > 0:
@@ -159,7 +180,7 @@ class RunwayImageToVideoNodeGen4(IO.ComfyNode):
         ratio: str,
         seed: int,
     ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1)
+        validate_prompt(prompt)
         validate_image_dimensions(start_frame, max_width=7999, max_height=7999)
         validate_image_aspect_ratio(start_frame, (1, 2), (2, 1))
 
@@ -235,7 +256,7 @@ class RunwayTextToImageNode(IO.ComfyNode):
         ratio: str,
         reference_image: Input.Image | None = None,
     ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1)
+        validate_prompt(prompt)
 
         # Prepare reference images if provided
         reference_images = None
@@ -502,7 +523,7 @@ class RunwayAleph2VideoToVideoNode(IO.ComfyNode):
         keyframes: RunwayAleph2KeyframeChain | None = None,
         prompt_images: RunwayAleph2PromptImageChain | None = None,
     ) -> IO.NodeOutput:
-        validate_string(prompt, min_length=1, max_length=1000)
+        validate_prompt(prompt)
         validate_video_duration(
             video,
             min_duration=2.0,
@@ -517,6 +538,10 @@ class RunwayAleph2VideoToVideoNode(IO.ComfyNode):
 
         if (keyframes and keyframes.items) and (prompt_images and prompt_images.items):
             raise ValueError("Aleph2 accepts either keyframes or prompt images, not both.")
+        if keyframes is not None:
+            validate_unique_times(keyframes.items, "keyframe")
+        if prompt_images is not None:
+            validate_unique_times(prompt_images.items, "prompt image")
 
         video_duration: float | None = None
         try:
