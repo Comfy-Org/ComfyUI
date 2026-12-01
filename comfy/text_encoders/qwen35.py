@@ -1421,7 +1421,8 @@ class Qwen35ClipModel(sd1_clip.SDClipModel):
         if resume:
             position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
         prefix_cache = None
-        if llm_state_cache.enabled() and not state and mtp and len(tokens_only) == 1 and llm_state_cache.supported(self.transformer):
+        if (llm_state_cache.enabled() and not state and mtp and self.transformer.mtp is not None and len(tokens_only) == 1
+                and llm_state_cache.supported(self.transformer)):
             # no state to continue: the prompt state cache finds a matching prefix itself (image positions are hashed)
             prefix_cache = llm_state_cache.prompt_ids(tokens_only[0], embeds_info, embeds.shape[1])
         return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed,

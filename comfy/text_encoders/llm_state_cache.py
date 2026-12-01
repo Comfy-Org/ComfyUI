@@ -139,10 +139,12 @@ def _cast(model, kvs, device):
         return
     storages = tuple(kv.storage for kv in kvs)
     queue = comfy.model_prefetch.make_prefetch_queue([storages], device, {"prefetch_dynamic_vbars": model.model.prefetch_dynamic_vbars})
-    with contextlib.ExitStack() as casts:
-        comfy.model_prefetch.prefetch_queue_pop(queue, device, storages, core=lambda: [casts.enter_context(kv.cast(device)) for kv in kvs])
-        yield
-    comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
+    try:
+        with contextlib.ExitStack() as casts:
+            comfy.model_prefetch.prefetch_queue_pop(queue, device, storages, core=lambda: [casts.enter_context(kv.cast(device)) for kv in kvs])
+            yield
+    finally:
+        comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
 
 
 def _linear(kvm):
