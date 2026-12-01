@@ -188,6 +188,19 @@ def _host_empty(shape: tuple[int, ...], like: np.ndarray) -> np.ndarray:
     return torch.empty(shape, dtype=torch.from_numpy(like[:0]).dtype).numpy()
 
 
+def _u8_to_float01(img: np.ndarray) -> np.ndarray:
+    """uint8 HWC → float32 [0,1] via torch's allocator.
+
+    Bare ``np.divide(..., dtype=np.float32)`` asks the OS for a fresh commit. Under aimdo HostFrames pressure on
+    Windows that can fail even for ~11 MiB stills (phone-studio LoadImage of 1344×736 PNG), while torch.empty
+    reuses the process allocator the rest of ComfyUI already holds.
+    """
+    src = np.ascontiguousarray(img)
+    out = torch.empty(src.shape, dtype=torch.float32)
+    torch.div(torch.from_numpy(src), 255.0, out=out)
+    return out.numpy()
+
+
 class FrameChunks:
     """Without aimdo: frames in blocks of up to CHUNK frames and BLOCK_BYTES, copied into one tensor at the end, each
     block freed once copied, so the frames are held about once (plus a block) without knowing how many there will be.
@@ -679,7 +692,7 @@ class VideoFromFile(VideoInput):
                                     break
                             if frame.format.name in ("yuvj420p", "yuvj422p", "yuvj444p", "rgb24", "rgba", "pal8"):
                                 if isinstance(alphas, HostFrames):  # it holds float32; blocks keep 8 bits until tensor()
-                                    process_image_format = lambda a: np.divide(a, 255.0, dtype=np.float32)
+                                    process_image_format = _u8_to_float01
                                 if alpha_channel:
                                     image_format = 'rgba'
                                 else:
@@ -1402,7 +1415,12 @@ class VideoFromComponents(VideoInput):
             output.mux(packet)
 
             if audio_stream and self.__components.audio:
-                frame = av.AudioFrame.from_ndarray(waveform.float().cpu().contiguous().numpy(), format='fltp', layout=layout)
+                waveform = waveform.float()
+                non_finite = int((~torch.isfinite(waveform)).sum().item())
+                if non_finite:
+                    logging.warning("Replacing %d non-finite audio samples before encoding.", non_finite)
+                waveform = torch.nan_to_num(waveform).clamp_(-1.0, 1.0)
+                frame = av.AudioFrame.from_ndarray(waveform.cpu().contiguous().numpy(), format='fltp', layout=layout)
                 frame.sample_rate = source_audio_sample_rate
                 frame.pts = 0
                 frames = [frame] if audio_resampler is None else audio_resampler.resample(frame)
