@@ -126,6 +126,7 @@ async function measureImageSize(name){
   if(!img.naturalWidth)throw Error('이미지 크기를 읽을 수 없습니다.');
   return {width:img.naturalWidth,height:img.naturalHeight};
 }
+function need(v,label){if(!v)throw Error(label+'을(를) 선택하세요.');return v}
 function imageSamplingDefaults(){
   const g=configs.image.graph,s=g[7].inputs;
   return {steps:s.steps,cfg:s.cfg,sampler:s.sampler_name,scheduler:s.scheduler,denoise:s.denoise,
@@ -814,7 +815,6 @@ function draw(){
 function graphFor(k,d){
   const g=JSON.parse(JSON.stringify(configs[k].graph)), n=i=>g[i].inputs;
   if(d.seedPolicy==='random')d.seed=crypto.getRandomValues(new Uint32Array(1))[0];
-  function need(v,label){if(!v)throw Error(label+'을(를) 선택하세요.');return v}
   if(k==='edit'){
     const lora=editLoraName(d);
     if(!editLoraAvailable(lora))
