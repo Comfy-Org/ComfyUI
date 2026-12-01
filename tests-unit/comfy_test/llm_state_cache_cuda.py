@@ -40,6 +40,7 @@ def message(seed, n=12):
 
 
 table = {}
+hidden = {}
 
 
 def embed(ids):
@@ -55,10 +56,22 @@ def generate(model, owner, ids, cached):
     state = model_state.ModelState()
     state.owner = owner
     mm.register_ephemeral_model(state)
-    with cache.call_mode("on" if cached else "off"):
-        out = model.generate(embed(ids), do_sample=False, max_length=16, mtp=True, model_state=state,
-                             prefix_cache=list(ids) if cached else None)
+    logits, first = model.logits, []
+    model.logits = lambda x: first.append(x[:, -1].float().cpu()) or logits(x)
+    try:
+        with cache.call_mode("on" if cached else "off"):
+            out = model.generate(embed(ids), do_sample=False, max_length=16, mtp=True, model_state=state,
+                                 prefix_cache=list(ids) if cached else None)
+    finally:
+        del model.logits
+    key = tuple(ids)
     end_node()
+    # the prompt's last position after prefill, against the plain run of the same prompt: greedy ids alone can hide a
+    # wrong state
+    if not cached:
+        hidden[key] = first[0]
+    elif key in hidden:
+        torch.testing.assert_close(first[0], hidden[key], rtol=0.05, atol=0.05)  # bf16
     return out, dict(cache.stats)
 
 
@@ -100,7 +113,8 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
 
     for graphs in (False, True):
         mm.args.disable_cuda_graphs = not graphs
-        cache._entries.clear()
+        for entry in list(cache._entries):
+            cache._drop(entry)
         system = message(0, 40)
         a, b = system + message(1), system + message(2)
         moves = [None, "vram", None, "ram"]
