@@ -51,6 +51,23 @@ def _interview():
     raise RuntimeError("Gemma 인터뷰 기능을 불러오지 못했습니다. ComfyUI를 다시 시작해 주세요.")
 
 
+async def _release_stale_phone_h3(interview):
+    """Cancel a dead phone-h3 write that still holds the shared interview lock."""
+    lock = getattr(interview, "turn_lock", None)
+    session = getattr(interview, "active_session", None)
+    turn = getattr(interview, "active_turn", None)
+    if lock is None or not lock.locked():
+        return
+    if not isinstance(session, str) or not session.startswith("phone-h3-"):
+        return
+    if turn is not None and not turn.done():
+        turn.cancel()
+    for _ in range(100):
+        if not lock.locked():
+            return
+        await asyncio.sleep(0.05)
+
+
 async def prepare_vram(request):
     if PromptServer.instance.prompt_queue.get_tasks_remaining():
         return web.json_response(
@@ -80,6 +97,7 @@ async def write_h3_image_prompt(request):
         )
 
     interview = _interview()
+    await _release_stale_phone_h3(interview)
     # Kill any resident GPU Gemma worker before the CPU-only phone write.
     try:
         await interview.runtime.close()
