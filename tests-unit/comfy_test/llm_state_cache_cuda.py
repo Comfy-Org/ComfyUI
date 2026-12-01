@@ -142,10 +142,14 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
             expected.append(generate(model, owner, turns[-1], False)[0])
             turns.append(turns[-1] + expected[-1] + END + message(40 + turn))
         generate(model, owner, b, True)  # b is the last loaded entry; a's first cached turn reloads it
+        read, reads = model_state._read_tensors, []
+        model_state._read_tensors = lambda patcher: reads.append(1) or read(patcher)
         for turn in range(2):
+            reads.clear()
             out, stats = generate(model, owner, turns[turn], True)
             assert out == expected[turn] and stats["prefix_len"] > len(system), (graphs, "back to back", turn, stats)
-        assert cache._entries[-1].state.tensors is None  # resident: the second turn never copied it out
+        model_state._read_tensors = read
+        assert not reads  # resident: the second turn never copied the KV out to the CPU
         a = turns[1]
         # editing the latest message cuts the conversation back to the checkpoint before it (older checkpoints are pruned)
         cut = len(a) - len(message(30))

@@ -122,7 +122,7 @@ def test_direct_generation_without_prompt_graph(monkeypatch, cls, prepared):
 def test_ltx_prompt_keeps_its_two_output_contract(monkeypatch):
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
     schema = TextGenerateLTX2Prompt.GET_SCHEMA()
-    assert all(i.id != "model_state" for i in schema.inputs)
+    assert all(i.id not in ("model_state", "prefix_cache") for i in schema.inputs)
     assert len(schema.outputs) == 2
     assert schema.hidden == [io.Hidden.unique_id, io.Hidden.dynprompt]
     output = node_for(TextGenerateLTX2Prompt, False).execute(Clip(), "A lighthouse", 8, {"sampling_mode": "off"})
@@ -169,11 +169,11 @@ def test_prefix_cache_mode_applies_only_without_a_wired_state(monkeypatch, consu
     assert not llm_state_cache.enabled()
 
 
-def test_prefix_cache_stats_report_the_last_call(monkeypatch):
+@pytest.mark.parametrize("last", [{"prompt_len": 50, "prefix_len": 42}, {"prompt_len": 50, "prefix_len": 0}, {}])
+def test_prefix_cache_stats_report_the_last_call(monkeypatch, last):
     from comfy.text_encoders import llm_state_cache
     from comfy_extras.nodes_textgen import LLMPrefixCacheStats
     import json
-    monkeypatch.setattr(llm_state_cache, "stats", {"prompt_len": 50, "prefix_len": 42})
+    monkeypatch.setattr(llm_state_cache, "stats", dict(last))
     stats = json.loads(LLMPrefixCacheStats.execute("text").args[0])
-    assert stats == {"prompt_len": 50, "prefix_len": 42, "hit": True}
-    assert "prefix_cache" not in {i.id for i in TextGenerateLTX2Prompt.GET_SCHEMA().inputs}
+    assert stats == {**last, "hit": last.get("prefix_len", 0) > 0}

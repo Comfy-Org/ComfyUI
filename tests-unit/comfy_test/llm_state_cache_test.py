@@ -120,12 +120,16 @@ def test_back_to_back_turns_resume_the_resident_entry(monkeypatch):
         expected.append((out, model.last_hidden))
         prompts.append(prompts[-1] + out + END + _message(3 + turn))  # the reply as generated, then the next message
     # then the agent's calls, with nothing in between: each resumes the entry still loaded in the managed KV model
+    reads = []
+    read = comfy.model_state._read_tensors
+    monkeypatch.setattr(comfy.model_state, "_read_tensors", lambda patcher: reads.append(1) or read(patcher))
     prefixes = []
     for turn in range(3):
         out, stats, state = _generate(model, prompts[turn], cached=True)
         assert out == expected[turn][0]
         torch.testing.assert_close(model.last_hidden, expected[turn][1], rtol=1e-4, atol=1e-4)
-        assert state.tensors is None  # resident, never copied out
+        assert turn == 0 or not reads  # resident: never copied out to the CPU
+        reads.clear()
         prefixes.append(stats["prefix_len"])
     # each turn resumes inside the previous reply: from the checkpoint after the generated tokens the DeltaNet state
     # has committed, not from the end of the previous prompt
@@ -156,12 +160,47 @@ def test_direct_callers_never_use_the_cache(monkeypatch):
         assert not cache.enabled()
 
 
+def test_env_mode_accepts_the_older_names(monkeypatch):
+    import importlib
+    for value, mode in (("vram", "on"), ("gpu", "on"), ("stats", "off"), ("on", "on")):
+        monkeypatch.setenv("COMFY_LLM_PREFIX_CACHE", value)
+        assert importlib.reload(cache).MODE == mode
+    monkeypatch.delenv("COMFY_LLM_PREFIX_CACHE")
+    assert importlib.reload(cache).MODE == "off"
+
+
+def test_stats_are_cleared_for_a_call_that_skips_the_cache(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    _generate(model, _message(1) + _message(2), cached=True)
+    assert cache.stats
+    _generate(model, _message(1) + _message(2), cached=False)
+    assert cache.stats == {}
+
+
+def test_the_mtp_cache_starts_empty_on_a_resumed_entry(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    ids = _message(1) + _message(2)
+    _check(model, ids)
+    take = cache._take
+    seen = []
+
+    def recording(*args):
+        entry, kvm, n = take(*args)
+        seen.append((n, kvm.caches[0].index, kvm.extra_caches[0].index))  # before the prefill moves them on
+        return entry, kvm, n
+    monkeypatch.setattr(cache, "_take", recording)
+    _generate(model, ids + _message(3), cached=True)
+    n, index, mtp_index = seen[0]
+    assert n > 0 and index == n and mtp_index == 0
+
+
 def test_entries_match_only_the_same_patches_device_and_dtype(monkeypatch):
     model = _tiny_model(monkeypatch)
     ids = _message(1) + _message(2)
     _check(model, ids)
     entry = cache._entries[0]
     patches, device, dtype = entry.key
+    assert entry.key == (model.owner.patches_uuid, "cpu", torch.float32)  # what this call ran with
     longer = ids + _message(3)
     assert cache._best(model, entry.key, longer)[0] is entry
     for other in ((patches, "cuda:0", dtype), (patches, device, torch.bfloat16), (object(), device, dtype)):
@@ -177,11 +216,49 @@ def test_interrupted_generate_keeps_its_prompt(monkeypatch):
     monkeypatch.setattr(qwen35, "report_generated_tokens", lambda generated: report(generated) if len(generated) < 3 else 1 / 0)
     with pytest.raises(ZeroDivisionError):
         _generate(model, ids + _message(3), cached=True)
+    assert not cache.enabled()  # the failed TextGenerate call doesn't leave the cache on for direct callers
     monkeypatch.setattr(qwen35, "report_generated_tokens", report)
     # the conversation is kept up to the end of the interrupted prompt; decode only wrote past it
     assert not cache._current and len(cache._entries) == 1 and cache._entries[0].ids == ids + _message(3)
     _, stats = _check(model, ids + _message(3) + _message(4))
     assert stats["prefix_len"] == len(ids + _message(3))
+
+
+def test_a_failed_finish_keeps_the_prompt(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    ids = _message(1) + _message(2)
+    snapshot = cache._snapshot
+    calls = []
+
+    def failing(*args):
+        calls.append(1)
+        if len(calls) == 3:  # the prompt's two segments, then the one after the generated tokens
+            raise RuntimeError("out of memory")
+        return snapshot(*args)
+    monkeypatch.setattr(cache, "_snapshot", failing)
+    with pytest.raises(RuntimeError):
+        _generate(model, ids, cached=True)
+    monkeypatch.setattr(cache, "_snapshot", snapshot)
+    assert not cache._current and len(cache._entries) == 1 and cache._entries[0].ids == ids
+
+
+def test_history_edit_with_other_message_lengths_drops_stale_checkpoints(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    messages = [_message(k) for k in range(5)]
+    _check(model, sum(messages, []))
+    edited = sum(messages[:3], []) + _message(40, 18) + messages[4]  # boundaries move: the old one at 56 is stale
+    _check(model, edited)
+    _, stats = _check(model, edited[:60] + _message(50))
+    assert stats["prefix_len"] == len(sum(messages[:3], []))
+
+
+def test_ties_resume_the_most_recent_conversation(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    system = _message(0, 20)
+    _check(model, system + _message(1))
+    _check(model, system + _message(2))
+    older, newer = cache._entries
+    assert cache._best(model, newer.key, system + _message(3))[0] is newer
 
 
 def test_failed_prefill_keeps_the_segments_it_finished(monkeypatch):
@@ -281,10 +358,15 @@ def test_checkpoints_are_pruned_across_turns(monkeypatch):
 
 def test_byte_budget_spills(monkeypatch):
     model = _tiny_model(monkeypatch)
-    monkeypatch.setattr(cache, "BUDGET", 1)
     _check(model, _message(1) + _message(2))
     _check(model, _message(30) + _message(31))
-    assert [e.state is None for e in cache._entries] == [True, False]  # over budget: the older one is on disk
+    copy = cache._entries[0].nbytes()  # the first conversation is now a CPU copy (plus its checkpoints)
+    monkeypatch.setattr(cache, "BUDGET", 2 * copy + copy // 2)  # two copies and a resident entry's checkpoints
+    _check(model, _message(40) + _message(41))
+    assert [e.state is None for e in cache._entries] == [False, False, False]
+    monkeypatch.setattr(cache, "BUDGET", copy + copy // 2)
+    _check(model, _message(50) + _message(51))
+    assert [e.state is None for e in cache._entries] == [True, True, False, False]  # one copy fits now
 
 
 def test_a_failed_spill_drops_the_entry_and_keeps_the_output(monkeypatch, tmp_path):
@@ -345,6 +427,14 @@ def test_entries_of_another_text_encoder_are_dropped(monkeypatch):
     _, stats = _check(second, _message(1) + _message(2) + _message(3))
     assert stats["prefix_len"] == 0
     cache._entries.clear()
+    # dropping the other encoder's entry counts towards the limit: nothing of this encoder's is spilled for it
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 2)
+    _check(first, _message(4) + _message(5))
+    _check(second, _message(6) + _message(7))
+    _check(second, _message(8) + _message(9))
+    assert [e.model() is second for e in cache._entries] == [True, True] and all(e.state is not None for e in cache._entries)
+    cache._entries.clear()
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
     _check(first, _message(1) + _message(2))
     _check(second, _message(1) + _message(2))
     assert len(cache._entries) == 1 and cache._entries[0].model() is second
