@@ -372,7 +372,10 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
             if want_requant and len(fns) == 0:
                 x = y
             elif result_dtype is not None and return_weights:
-                x = x.to(result_dtype)
+                if update_weight and not isinstance(orig, QuantizedTensor) and orig.dtype == torch.bfloat16 and result_dtype == torch.bfloat16:
+                    x = y
+                else:
+                    x = x.to(result_dtype)
             if update_weight:
                 orig.copy_(y)
         elif (return_weights and orig.dtype != dtype) or len(fns) > 0:
