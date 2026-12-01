@@ -980,14 +980,14 @@ class PromptServer():
                         status=400
                     )
 
-            running, queued = self.prompt_queue.get_current_queue_volatile()
-            history = self.prompt_queue.get_history()
-
-            running = _remove_sensitive_from_queue(running)
-            queued = _remove_sensitive_from_queue(queued)
+            running, queued, history = self.prompt_queue.get_job_list_snapshot(
+                include_history=status_filter is None or not JobStatus.TERMINAL.isdisjoint(status_filter)
+            )
 
             jobs, total = get_all_jobs(
-                running, queued, history,
+                _remove_sensitive_from_queue(running),
+                _remove_sensitive_from_queue(queued),
+                history,
                 status_filter=status_filter,
                 workflow_id=workflow_id,
                 sort_by=sort_by,
