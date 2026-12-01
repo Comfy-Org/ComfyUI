@@ -1848,6 +1848,16 @@ class PriceBadge:
 _multicombo_bounds_warned: set[str] = set()
 
 
+def _multicombo_ids_with_ignored_bounds(inputs: list[Input]):
+    for i in inputs:
+        if isinstance(i, Autogrow.Input):
+            yield from _multicombo_ids_with_ignored_bounds([i.template.input])
+        elif isinstance(i, DynamicInput):
+            yield from _multicombo_ids_with_ignored_bounds([x for x in i.get_all() if x is not i])
+        elif isinstance(i, MultiCombo.Input) and i.upload is None and (i.min is not None or i.max is not None):
+            yield i.id
+
+
 @dataclass
 class Schema:
     """Definition of V3 node properties."""
@@ -1939,7 +1949,7 @@ class Schema:
         if len(issues) > 0:
             raise ValueError("\n".join(issues))
         if self.node_id not in _multicombo_bounds_warned:
-            ignored = [i.id for i in nested_inputs if isinstance(i, MultiCombo.Input) and i.upload is None and (i.min is not None or i.max is not None)]
+            ignored = list(dict.fromkeys(_multicombo_ids_with_ignored_bounds(self.inputs)))
             if ignored:
                 _multicombo_bounds_warned.add(self.node_id)
                 logging.warning(f"{self.node_id}: MultiCombo min and max are ignored without upload on {ignored}")

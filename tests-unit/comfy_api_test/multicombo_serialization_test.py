@@ -1,4 +1,8 @@
-from comfy_api.latest._io import Combo, FolderType, MultiCombo, UploadType
+import logging
+
+import pytest
+
+from comfy_api.latest._io import Autogrow, Combo, DynamicCombo, FolderType, MultiCombo, Schema, UploadType
 
 
 def test_multicombo_serializes_multi_select_as_object():
@@ -97,3 +101,25 @@ def test_multicombo_serializes_upload_and_selection_counts():
     assert serialized["max"] == 1
     assert serialized["multi_select"] == {}
 
+
+def _bounded_without_upload():
+    return MultiCombo.Input("files", options=["a", "b"], min=0, max=2)
+
+
+@pytest.mark.parametrize("make_input", [
+    pytest.param(lambda: Autogrow.Input("group", template=Autogrow.TemplatePrefix(_bounded_without_upload(), prefix="files", max=3)), id="autogrow"),
+    pytest.param(lambda: DynamicCombo.Input("mode", options=[
+        DynamicCombo.Option("one", [_bounded_without_upload()]),
+        DynamicCombo.Option("two", [_bounded_without_upload()]),
+    ]), id="dynamic-combo"),
+])
+def test_multicombo_bounds_without_upload_warn_inside_dynamic_inputs(caplog, request, make_input):
+    node_id = f"Nested_{request.node.callspec.id}"
+    schema = Schema(node_id=node_id, inputs=[make_input()])
+    schema.finalize()
+
+    with caplog.at_level(logging.WARNING):
+        schema.validate()
+        schema.validate()
+
+    assert caplog.messages == [f"{node_id}: MultiCombo min and max are ignored without upload on ['files']"]
