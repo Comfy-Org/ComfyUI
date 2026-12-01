@@ -29,6 +29,8 @@ def fresh_cache(monkeypatch):
     monkeypatch.setattr(cache, "_current", {})
     monkeypatch.setattr(cache, "stats", {})
     monkeypatch.setattr(cache, "MODE", "on")
+    monkeypatch.setattr(cache, "BUDGET", 16 * 2**30)  # whatever the environment says
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 4)
     monkeypatch.setattr(cache, "_warned", [])
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
 
@@ -91,7 +93,7 @@ def _generate(model, ids, cached, max_length=12):
                                  model_state=state, prefix_cache=list(ids) if cached else None)
     finally:
         del model.logits
-    comfy.model_management.cleanup_ephemeral_models()
+        comfy.model_management.cleanup_ephemeral_models()  # the node's end, also after a failure
     model.last_hidden = first[0]  # the prompt's last position, after prefill
     return out, dict(cache.stats), cache._entries[-1].state if cached and cache._entries else None
 
@@ -523,13 +525,13 @@ def test_text_encoder_uses_the_cache_only_without_a_state_to_continue(caplog):
     attention = SimpleNamespace(comfy_attention=SimpleNamespace(method=None))
     layers = [SimpleNamespace(linear_attn=None), SimpleNamespace(self_attn=attention)]
 
-    def generate_with(metadata, tokens, mode, mtp=True, batch=1):
+    def generate_with(metadata, tokens, mode, mtp=True, batch=1, mtp_head=SimpleNamespace(layers=[])):
         info = [{"type": "image", "index": 2, "size": 4, "extra": torch.tensor([[1, 4, 4]])}] if len(tokens) == 4 else []
         size = len(tokens) + (3 if info else 0)
         clip = SimpleNamespace(model_state=comfy.model_state.ModelState(metadata=metadata), execution_device="cpu",
                                process_tokens=lambda toks, device: (torch.zeros(1, size, 64), None, None, info),
                                transformer=SimpleNamespace(generate=lambda *a, **kw: calls.append(kw["prefix_cache"]),
-                                                           model=SimpleNamespace(layers=layers), mtp=None))
+                                                           model=SimpleNamespace(layers=layers), mtp=mtp_head))
         with cache.call_mode(mode):
             Qwen35ClipModel.generate(clip, [[(t, 1.0) for t in tokens]] * batch, False, 8, 1.0, 50, 1.0, 0.0, 1.0, 0, mtp=mtp)
         return calls[-1]
@@ -538,6 +540,7 @@ def test_text_encoder_uses_the_cache_only_without_a_state_to_continue(caplog):
     assert generate_with({}, [1, 2, 3], "off") is None
     assert generate_with({"pending": [5], "position": 3}, [1, 2, 3], "on") is None  # an explicit state to continue
     assert generate_with({}, [1, 2, 3], "on", mtp=False) is None  # the cache runs in the MTP generate only
+    assert generate_with({}, [1, 2, 3], "on", mtp_head=None) is None  # a checkpoint without an MTP head
     assert generate_with({}, [1, 2, 3], "on", batch=2) is None  # one sequence per call
     ids = generate_with({}, [1, 2, {"type": "image", "data": image}, 3], "on")
     assert ids[:2] == [1, 2] and len(ids) == 7 and ids[2][0].startswith("img:")
