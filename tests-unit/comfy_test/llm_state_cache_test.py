@@ -1,3 +1,4 @@
+import gc
 import hashlib
 import os
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ def fresh_cache(monkeypatch, tmp_path):
     monkeypatch.setattr(cache, "_entries", [])
     monkeypatch.setattr(cache, "_current", {})
     monkeypatch.setattr(cache, "stats", {})
-    monkeypatch.setattr(cache, "CACHE_DIR", str(tmp_path / "spill"))
+    monkeypatch.setattr(cache, "_cache_dir", lambda: str(tmp_path / "spill"))
     monkeypatch.setattr(cache, "MODE", "on")
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
 
@@ -85,14 +86,14 @@ def _generate(model, ids, cached, state=None, max_length=12):
     first = []
     model.logits = lambda x: first.append(x[:, -1].clone()) or logits(x)
     try:
-        with cache.call_mode("on" if cached else "off") as call:
+        with cache.call_mode("on" if cached else "off"):
             out = model.generate(embeds, do_sample=False, max_length=max_length, mtp=True, position_ids=positions,
                                  model_state=state, prefix_cache=list(ids) if cached else None)
     finally:
         del model.logits
     comfy.model_management.cleanup_ephemeral_models()
     model.last_hidden = first[0]  # the prompt's last position, after prefill
-    return out, dict(cache.stats), call.get("state")
+    return out, dict(cache.stats), cache._entries[-1].state if cached and cache._entries else None
 
 
 def _message(seed, n=12):
@@ -149,9 +150,51 @@ def test_interrupted_generate_is_not_reused(monkeypatch):
     with pytest.raises(ZeroDivisionError):
         _generate(model, ids + _message(3), cached=True)
     monkeypatch.setattr(qwen35, "report_generated_tokens", report)
-    # the half-written entry is dropped, not matched
+    # the conversation is kept up to the end of the interrupted prompt; decode only wrote past it
+    assert not cache._current and len(cache._entries) == 1 and cache._entries[0].ids == ids + _message(3)
+    _, stats = _check(model, ids + _message(3) + _message(4))
+    assert stats["prefix_len"] == len(ids + _message(3))
+
+
+def test_failed_prefill_keeps_the_segments_it_finished(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    ids = sum((_message(k) for k in range(4)), [])
+    forward = model.model.forward
+    segments = []
+
+    def failing(*args, **kwargs):
+        segments.append(kwargs["embeds"].shape[1])
+        if len(segments) == 3:
+            raise RuntimeError("out of memory")
+        return forward(*args, **kwargs)
+    monkeypatch.setattr(model.model, "forward", failing)
+    with pytest.raises(RuntimeError):
+        _generate(model, ids, cached=True)
+    monkeypatch.setattr(model.model, "forward", forward)
+    assert len(cache._entries) == 1 and len(cache._entries[0].ids) == segments[0] + segments[1]
+    _, stats = _check(model, ids)
+    assert stats["prefix_len"] == segments[0] + segments[1]
+
+
+def test_other_weight_patches_do_not_match(monkeypatch):
+    import uuid
+    model = _tiny_model(monkeypatch)
+    ids = _message(1) + _message(2)
+    _check(model, ids)
+    model.owner.patches_uuid = uuid.uuid4()  # a LoRA added to the text encoder
     _, stats = _check(model, ids + _message(3))
-    assert stats["prefix_len"] == 0 and len(cache._entries) == 1
+    assert stats["prefix_len"] == 0
+
+
+def test_entries_of_a_freed_text_encoder_are_forgotten(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
+    _check(model, _message(1) + _message(2))
+    _check(model, _message(3) + _message(4))
+    spilled = next(e.file for e in cache._entries if e.state is None)
+    del model
+    gc.collect()
+    assert cache._entries == [] and not os.path.exists(spilled)
 
 
 def test_history_edit_cuts_back_to_a_checkpoint(monkeypatch):
@@ -317,7 +360,8 @@ def test_cache_keeps_attention_in_bf16(monkeypatch):
                                  dtype=torch.bfloat16, ops=comfy.ops.manual_cast)
     monkeypatch.setattr(qwen35, "int8_decode_is_available", lambda device: True)
     monkeypatch.setattr(cli_args, "use_ck_attention", True)
-    with cache.call_mode("off"):
-        assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is qwen35.Int8FixedKVCache
     with cache.call_mode("on"):
-        assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is FixedKVCache
+        # an explicit state keeps its usual layout with the cache on; only the cache's own KV models are bf16
+        assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is qwen35.Int8FixedKVCache
+        with cache._bf16():
+            assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is FixedKVCache

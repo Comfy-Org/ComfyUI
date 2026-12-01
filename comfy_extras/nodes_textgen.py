@@ -92,7 +92,7 @@ class TextGenerateV2(io.ComfyNode):
                 io.Combo.Input("mtp", options=["auto", "off", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], default="auto", optional=True, tooltip="Speculative decoding with the checkpoint's multi-token-prediction head. No effect without MTP weights. auto adapts the draft depth and breadth to observed token matches and execution cost; 2-5 pins a constant draft depth; tree modes pin both breadth and depth. Sampled output stays correctly distributed but differs from non-MTP output for the same seed."),
                 io.String.Input("system_prompt", force_input=True, optional=True, tooltip="Replaces the system prompt in the model's chat template. Ignored when the default template is not used."),
                 io.ModelState.Input("model_state", optional=True, tooltip="Continues the conversation held by this model state and extends it with this turn. The prompt should be a single text turn."),
-                io.Combo.Input("prefix_cache", options=["env", "off", "on"] + list(LEGACY_CACHE_MODES), default="env", optional=True, advanced=True, tooltip="Without a model_state input, reuse the state of an earlier call that shares this prompt's start (one kept per conversation). env follows COMFY_LLM_PREFIX_CACHE. vram, gpu, cpu, disk and stats are older clients' names."),
+                io.Combo.Input("prefix_cache", options=["env", "off", "on"] + list(LEGACY_CACHE_MODES), default="env", optional=True, advanced=True, tooltip="With no model_state wired in or out, reuse the state of an earlier call that shares this prompt's start (one kept per conversation). Needs the checkpoint's MTP head and mtp not off. env follows COMFY_LLM_PREFIX_CACHE. vram, gpu, cpu, disk and stats are older clients' names."),
             ],
             outputs=[
                 io.String.Output(display_name="generated_text"),
@@ -132,7 +132,9 @@ class TextGenerateV2(io.ComfyNode):
         presence_penalty = sampling_mode.get("presence_penalty", 0.0)
 
         node_id = cls.hidden.unique_id if cls.hidden else None
-        with llm_state_cache.call_mode(None if prefix_cache == "env" else LEGACY_CACHE_MODES.get(prefix_cache, prefix_cache)) as cached:
+        # the cache keeps its own states: a wired state takes the explicit path
+        mode = "off" if model_state is not None or wired else None if prefix_cache == "env" else LEGACY_CACHE_MODES.get(prefix_cache, prefix_cache)
+        with llm_state_cache.call_mode(mode):
             generated_text = _generate_text(
                 clip, tokens, node_id,
                 do_sample=do_sample,
@@ -147,8 +149,6 @@ class TextGenerateV2(io.ComfyNode):
                 mtp=mtp,
                 state=state,
             )
-        if wired and cached.get("state") is not None:
-            state = cached["state"].copy()  # the prompt state cache generated into its own state
 
         # </think> ends reasoning; without one, reasoning opened by the output or prompt was cut off by max_length
         reasoning, sep, text = generated_text.partition("</think>")

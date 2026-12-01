@@ -504,7 +504,7 @@ class GatedAttention(nn.Module):
         self.comfy_attention = ComfyAttention()
 
     def kv_cache_type(self, device, dtype):
-        if llm_state_cache.enabled():
+        if llm_state_cache.building():
             return FixedKVCache  # the prompt state cache continues prefills from a cached prefix; int8 can't
         method = self.comfy_attention.method
         if method == "comfy_kitchen_int8" or method is None and comfy.model_management.comfy_kitchen_attention_enabled():
@@ -973,9 +973,14 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         if do_sample and temperature != 0.0:
             sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
                         "seed": seed if seed is not None else 42}
-        return self._generate_mtp(embeds, max_length, stop_tokens, mtp, sampling=sampling, position_ids=kwargs.get("position_ids"),
-                                  repetition_penalty=repetition_penalty, presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
-                                  model_state=kwargs.get("model_state"), prefix_cache=prefix_cache)
+        try:
+            return self._generate_mtp(embeds, max_length, stop_tokens, mtp, sampling=sampling, position_ids=kwargs.get("position_ids"),
+                                      repetition_penalty=repetition_penalty, presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
+                                      model_state=kwargs.get("model_state"), prefix_cache=prefix_cache)
+        except BaseException:
+            if prefix_cache is not None:
+                llm_state_cache.abort()
+            raise
 
     def _generate_mtp(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None, repetition_penalty=1.0, presence_penalty=0.0, model_state=None, prefix_cache=None):
         device = embeds.device
