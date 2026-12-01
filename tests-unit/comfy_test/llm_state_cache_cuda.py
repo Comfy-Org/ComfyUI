@@ -42,9 +42,11 @@ table = {}
 
 
 def embed(ids):
+    # in-vocab tokens use the model's own embedding, as decode does for the tokens it feeds back
     for t in ids:
         if t not in table:
-            table[t] = torch.randn(64, generator=torch.Generator().manual_seed(len(table) + 1))
+            table[t] = model.model.embed_tokens.weight[t].float().cpu() if t < config["vocab_size"] else \
+                torch.randn(64, generator=torch.Generator().manual_seed(len(table) + 1))
     return torch.stack([table[t] for t in ids]).unsqueeze(0).to(device, torch.bfloat16)
 
 
@@ -100,6 +102,7 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
         system = message(0, 40)
         a, b = system + message(1), system + message(2)
         moves = [None, "vram", None, "ram"]
+        previous = previous_b = 0
         for turn in range(4):
             plain, _ = generate(model, owner, a, False)
             if moves[turn]:
@@ -107,24 +110,37 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
                 move_out(owner, moves[turn] == "ram")
             out, stats = generate(model, owner, a, True)
             assert out == plain, (graphs, turn, out, plain)
-            assert turn == 0 or stats["prefix_len"] >= len(system), stats
+            assert turn == 0 or previous < stats["prefix_len"] < len(a), stats  # inside the previous reply
             # interleave a second conversation sharing the system message
             plain_b, _ = generate(model, owner, b, False)
             out_b, stats_b = generate(model, owner, b, True)
             assert out_b == plain_b, (graphs, turn, "b")
-            assert stats_b["prefix_len"] >= len(system), stats_b
+            assert stats_b["prefix_len"] == len(system) if turn == 0 else previous_b < stats_b["prefix_len"] < len(b), stats_b
             print("LLM_CACHE_CUDA_PASS", graphs, turn, moves[turn], stats["prefix_len"], stats_b["prefix_len"], flush=True)  # noqa: T201
-            a = a + out[:5] + END + message(10 + turn)
-            b = b + out_b[:5] + END + message(20 + turn)
-        # a history edit cuts the conversation back to a checkpoint
-        edited = system + message(30) + a[len(system) + len(message(1)):]
+            previous, previous_b = len(a), len(b)
+            a = a + out + END + message(10 + turn)
+            b = b + out_b + END + message(20 + turn)
+        # back to back, nothing in between: each turn resumes the entry still resident in the managed KV model
+        turns, expected = [a], []
+        for turn in range(2):
+            expected.append(generate(model, owner, turns[-1], False)[0])
+            turns.append(turns[-1] + expected[-1] + END + message(40 + turn))
+        generate(model, owner, b, True)  # b is the last loaded entry; a's first cached turn reloads it
+        for turn in range(2):
+            out, stats = generate(model, owner, turns[turn], True)
+            assert out == expected[turn] and stats["prefix_len"] > len(system), (graphs, "back to back", turn, stats)
+        assert cache._entries[-1].state.tensors is None  # resident: the second turn never copied it out
+        a = turns[1]
+        # editing the latest message cuts the conversation back to the checkpoint before it (older checkpoints are pruned)
+        cut = len(a) - len(message(30))
+        edited = a[:cut] + message(30)
         plain, _ = generate(model, owner, edited, False)
         out, stats = generate(model, owner, edited, True)
-        assert out == plain and stats["prefix_len"] == len(system), stats
+        assert out == plain and len(system) < stats["prefix_len"] <= cut and not stats.get("fork"), stats
         # spill everything to disk and come back
         cache.MAX_ENTRIES = 1
         generate(model, owner, edited + message(31), True)  # keeps only this conversation in memory
-        assert all(e.state is None for e in cache._entries if e.ids[:len(b)] == b[:len(e.ids)] and len(e.ids) > len(system))
+        assert sum(e.state is not None for e in cache._entries) == 1 and any(e.state is None for e in cache._entries)
         plain, _ = generate(model, owner, b, False)
         out, stats = generate(model, owner, b, True)
         assert out == plain and stats["restore"] == "from-disk", stats

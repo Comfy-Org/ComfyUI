@@ -1,4 +1,6 @@
+import hashlib
 import os
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -52,7 +54,7 @@ def _vector(model, token):
     # in-vocab tokens use the model's own embedding, as decode does for the tokens it feeds back
     if isinstance(token, int) and token < model.model.embed_tokens.weight.shape[0]:
         return model.model.embed_tokens.weight[token]
-    g = torch.Generator().manual_seed(hash(("tok", token)) % 2**31)
+    g = torch.Generator().manual_seed(int(hashlib.sha1(repr(token).encode()).hexdigest()[:8], 16))
     return torch.randn(64, generator=g)
 
 
@@ -108,19 +110,48 @@ def _check(model, ids):
     return out, stats
 
 
-def test_multi_turn_chat_reuses_each_turn(monkeypatch):
+def test_back_to_back_turns_resume_the_resident_entry(monkeypatch):
     model = _tiny_model(monkeypatch)
-    ids = _message(1) + _message(2)
-    prefixes = []
-    lengths = []
+    # the conversation and its expected outputs, from fresh generates
+    prompts, expected = [_message(1) + _message(2)], []
     for turn in range(3):
-        out, stats = _check(model, ids)
+        out, _, _ = _generate(model, prompts[-1], cached=False)
+        expected.append((out, model.last_hidden))
+        prompts.append(prompts[-1] + out + END + _message(3 + turn))  # the reply as generated, then the next message
+    # then the agent's calls, with nothing in between: each resumes the entry still loaded in the managed KV model
+    prefixes = []
+    for turn in range(3):
+        out, stats, state = _generate(model, prompts[turn], cached=True)
+        assert out == expected[turn][0]
+        torch.testing.assert_close(model.last_hidden, expected[turn][1], rtol=1e-4, atol=1e-4)
+        assert state.tensors is None  # resident, never copied out
         prefixes.append(stats["prefix_len"])
-        lengths.append(len(ids))
-        ids = ids + out + END + _message(3 + turn)  # the reply as generated, then the next message
     # each turn resumes inside the previous reply: from the checkpoint after the generated tokens the DeltaNet state
     # has committed, not from the end of the previous prompt
-    assert prefixes[0] == 0 and all(lengths[t - 1] < prefixes[t] < lengths[t] for t in (1, 2))
+    assert prefixes[0] == 0 and all(len(prompts[t - 1]) < prefixes[t] < len(prompts[t]) for t in (1, 2))
+
+
+def test_repeated_prompt_keeps_a_segment_to_prefill(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    ids = _message(1) + _message(2)
+    _check(model, ids)
+    _, stats = _check(model, ids)  # a re-queue of the same prompt
+    assert 0 < stats["prefix_len"] <= len(ids) - cache.MIN_SUFFIX
+
+
+def test_interrupted_generate_is_not_reused(monkeypatch):
+    import comfy.text_encoders.qwen35 as qwen35
+    model = _tiny_model(monkeypatch)
+    ids = _message(1) + _message(2)
+    _check(model, ids)
+    report = qwen35.report_generated_tokens
+    monkeypatch.setattr(qwen35, "report_generated_tokens", lambda generated: report(generated) if len(generated) < 3 else 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        _generate(model, ids + _message(3), cached=True)
+    monkeypatch.setattr(qwen35, "report_generated_tokens", report)
+    # the half-written entry is dropped, not matched
+    _, stats = _check(model, ids + _message(3))
+    assert stats["prefix_len"] == 0 and len(cache._entries) == 1
 
 
 def test_history_edit_cuts_back_to_a_checkpoint(monkeypatch):
@@ -160,6 +191,25 @@ def test_interleaved_conversations_fork_the_shared_start(monkeypatch):
     _, stats = _check(model, b + _message(4))
     assert stats["prefix_len"] == len(b)
     assert len(cache._entries) == 2
+
+
+def test_byte_budget_spills_and_checkpoints_are_pruned(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "BUDGET", 1)
+    monkeypatch.setattr(cache, "CKPT_RECENT", 2)
+    long = sum((_message(k) for k in range(12)), [])
+    _check(model, long)
+    assert len(cache._entries[0].checkpoints) <= cache.CKPT_RECENT + 3
+    _check(model, _message(30) + _message(31))
+    assert [e.state is None for e in cache._entries] == [True, False]  # over budget: the older one is on disk
+
+
+def test_entries_of_another_text_encoder_are_dropped(monkeypatch):
+    first, second = _tiny_model(monkeypatch), _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
+    _check(first, _message(1) + _message(2))
+    _check(second, _message(1) + _message(2))
+    assert len(cache._entries) == 1 and cache._entries[0].model() is second
 
 
 def test_eviction_spills_to_disk_and_reloads(monkeypatch, tmp_path):
@@ -204,7 +254,16 @@ def test_entry_is_a_valid_state_to_continue(monkeypatch):
     assert set(entry_state.metadata) == set(explicit.metadata)
     assert {k: entry_state.metadata[k] for k in ("length", "pending", "position", "penalty_tokens")} == \
         {k: explicit.metadata[k] for k in ("length", "pending", "position", "penalty_tokens")}
-    continued = [_generate(model, _message(3), cached=False, state=s.copy())[0] for s in (explicit, entry_state)]
+    entry_copy = entry_state.copy()
+    _generate(model, ids + _message(9), cached=True)  # the live entry moves on; the copy must not
+    continued = []
+    for state in (explicit, entry_copy):
+        # as Qwen35ClipModel resumes: the pending token first, positions from the saved one
+        new = state.metadata["pending"] + _message(3)
+        embeds, _ = _prompt(model, new)
+        positions = torch.arange(state.metadata["position"], state.metadata["position"] + len(new)).unsqueeze(0)
+        with cache.call_mode("off"):
+            continued.append(model.generate(embeds, do_sample=False, max_length=12, mtp=True, position_ids=positions, model_state=state))
     assert continued[0] == continued[1]
 
 
@@ -229,12 +288,36 @@ def test_checkpoints_sit_on_message_boundaries_with_room_for_a_segment():
     assert cache._checkpoint_positions(ids, 22) == [49]
 
 
-def test_legacy_mode_names_map_onto_on_and_off():
-    from comfy_extras.nodes_textgen import LEGACY_CACHE_MODES, TextGenerateV2
-    combo = next(i for i in TextGenerateV2.define_schema().inputs if i.id == "prefix_cache")
-    assert set(LEGACY_CACHE_MODES) <= set(combo.options) and {"env", "on", "off"} <= set(combo.options)
-    assert set(LEGACY_CACHE_MODES.values()) == {"on", "off"}
+def test_text_encoder_uses_the_cache_only_without_a_state_to_continue():
+    from comfy.text_encoders.qwen35 import Qwen35ClipModel
+    image = torch.rand(1, 8, 8, 3)
+    calls = []
+
+    def generate_with(metadata, tokens, mode):
+        info = [{"type": "image", "index": 2, "size": 4, "extra": torch.tensor([[1, 4, 4]])}] if len(tokens) == 4 else []
+        size = len(tokens) + (3 if info else 0)
+        clip = SimpleNamespace(model_state=comfy.model_state.ModelState(metadata=metadata), execution_device="cpu",
+                               process_tokens=lambda toks, device: (torch.zeros(1, size, 64), None, None, info),
+                               transformer=SimpleNamespace(generate=lambda *a, **kw: calls.append(kw["prefix_cache"])))
+        with cache.call_mode(mode):
+            Qwen35ClipModel.generate(clip, [[(t, 1.0) for t in tokens]], False, 8, 1.0, 50, 1.0, 0.0, 1.0, 0, mtp=True)
+        return calls[-1]
+
+    assert generate_with({}, [1, 2, 3], "on") == [1, 2, 3]
+    assert generate_with({}, [1, 2, 3], "off") is None
+    assert generate_with({"pending": [5], "position": 3}, [1, 2, 3], "on") is None  # an explicit state to continue
+    ids = generate_with({}, [1, 2, {"type": "image", "data": image}, 3], "on")
+    assert ids[:2] == [1, 2] and len(ids) == 7 and ids[2][0].startswith("img:")
+
+
+def test_cache_keeps_attention_in_bf16(monkeypatch):
+    import comfy.text_encoders.qwen35 as qwen35
+    from comfy.text_encoders.llama import FixedKVCache
+    attn = qwen35.GatedAttention(qwen35.Qwen35Config(hidden_size=32, num_attention_heads=2, num_key_value_heads=1, head_dim=256),
+                                 dtype=torch.bfloat16, ops=comfy.ops.manual_cast)
+    monkeypatch.setattr(qwen35, "int8_decode_is_available", lambda device: True)
+    monkeypatch.setattr(cli_args, "use_ck_attention", True)
     with cache.call_mode("off"):
-        assert not cache.enabled()
-    with cache.call_mode(None):
-        assert cache.enabled()  # env: MODE is on in these tests
+        assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is qwen35.Int8FixedKVCache
+    with cache.call_mode("on"):
+        assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is FixedKVCache
