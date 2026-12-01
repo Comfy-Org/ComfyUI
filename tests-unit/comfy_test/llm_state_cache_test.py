@@ -29,6 +29,7 @@ def fresh_cache(monkeypatch):
     monkeypatch.setattr(cache, "_current", {})
     monkeypatch.setattr(cache, "stats", {})
     monkeypatch.setattr(cache, "MODE", "on")
+    monkeypatch.setattr(cache, "_warned", [])
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
 
 
@@ -488,20 +489,6 @@ def test_a_segment_of_exactly_the_minimum_takes_the_batched_path(monkeypatch):
     assert stats["prefix_len"] == len(ids) and len(tail) == cache.MIN_SUFFIX
 
 
-def test_cache_kv_models_are_built_in_bf16_mode(monkeypatch):
-    model = _tiny_model(monkeypatch)
-    init = model.init_kv_cache
-    modes = []
-    monkeypatch.setattr(model, "init_kv_cache", lambda *a, **kw: modes.append(cache.building()) or init(*a, **kw))
-    monkeypatch.setattr(cache, "HEADROOM", 0)
-    _generate(model, _message(1) + _message(2), cached=True)
-    _generate(model, _message(1) + _message(2) + sum((_message(k, 20) for k in range(3, 200)), []), cached=True)  # grows
-    assert len(modes) >= 3 and all(modes)
-    modes.clear()
-    _generate(model, _message(1), cached=False)
-    assert modes == [False]
-
-
 def test_prompt_ids_hash_image_spans():
     image = torch.rand(1, 8, 8, 3)
     tokens = [1, 2, {"type": "image", "data": image}, 3]
@@ -530,12 +517,16 @@ def test_text_encoder_uses_the_cache_only_without_a_state_to_continue():
     image = torch.rand(1, 8, 8, 3)
     calls = []
 
+    attention = SimpleNamespace(comfy_attention=SimpleNamespace(method=None))
+    layers = [SimpleNamespace(linear_attn=None), SimpleNamespace(self_attn=attention)]
+
     def generate_with(metadata, tokens, mode, mtp=True, batch=1):
         info = [{"type": "image", "index": 2, "size": 4, "extra": torch.tensor([[1, 4, 4]])}] if len(tokens) == 4 else []
         size = len(tokens) + (3 if info else 0)
         clip = SimpleNamespace(model_state=comfy.model_state.ModelState(metadata=metadata), execution_device="cpu",
                                process_tokens=lambda toks, device: (torch.zeros(1, size, 64), None, None, info),
-                               transformer=SimpleNamespace(generate=lambda *a, **kw: calls.append(kw["prefix_cache"])))
+                               transformer=SimpleNamespace(generate=lambda *a, **kw: calls.append(kw["prefix_cache"]),
+                                                           model=SimpleNamespace(layers=layers)))
         with cache.call_mode(mode):
             Qwen35ClipModel.generate(clip, [[(t, 1.0) for t in tokens]] * batch, False, 8, 1.0, 50, 1.0, 0.0, 1.0, 0, mtp=mtp)
         return calls[-1]
@@ -547,17 +538,13 @@ def test_text_encoder_uses_the_cache_only_without_a_state_to_continue():
     assert generate_with({}, [1, 2, 3], "on", batch=2) is None  # one sequence per call
     ids = generate_with({}, [1, 2, {"type": "image", "data": image}, 3], "on")
     assert ids[:2] == [1, 2] and len(ids) == 7 and ids[2][0].startswith("img:")
+    attention.comfy_attention.method = "comfy_kitchen_int8"  # a checkpoint's own attention method
+    assert generate_with({}, [1, 2, 3], "on") is None
 
 
-def test_cache_keeps_attention_in_bf16(monkeypatch):
-    import comfy.text_encoders.qwen35 as qwen35
-    from comfy.text_encoders.llama import FixedKVCache
-    attn = qwen35.GatedAttention(qwen35.Qwen35Config(hidden_size=32, num_attention_heads=2, num_key_value_heads=1, head_dim=256),
-                                 dtype=torch.bfloat16, ops=comfy.ops.manual_cast)
-    monkeypatch.setattr(qwen35, "int8_decode_is_available", lambda device: True)
-    monkeypatch.setattr(cli_args, "use_ck_attention", True)
-    with cache.call_mode("on"):
-        # an explicit state keeps its usual layout with the cache on; only the cache's own KV models are bf16
-        assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is qwen35.Int8FixedKVCache
-        with cache._bf16():
-            assert attn.kv_cache_type(torch.device("cpu"), torch.bfloat16) is FixedKVCache
+def test_cache_is_off_under_kitchen_attention(monkeypatch, caplog):
+    model = _tiny_model(monkeypatch)
+    assert cache.supported(model)
+    monkeypatch.setattr(comfy.model_management, "comfy_kitchen_attention_enabled", lambda: True)  # --use-ck-attention
+    assert not cache.supported(model) and not cache.supported(model)
+    assert caplog.text.count("llm state cache: off") == 1  # said once
