@@ -14,11 +14,18 @@ from .media_library import MOVIES, PICTURES, register
 from .phone_queue import register_queue
 from .krea_detail import register_detail
 from .h3_image_prompt import register as register_h3_image_prompt
+from .h3_queued_image_writer import H3QueuedImagePromptWriter
 from .prompt_reuse import CACHE_NODE, PromptReuse, attach_cache
 
 ROOT = Path(__file__).parent
 ROUTES = PromptServer.instance.routes
-NODE_CLASS_MAPPINGS = {CACHE_NODE: PromptReuse}
+NODE_CLASS_MAPPINGS = {
+    CACHE_NODE: PromptReuse,
+    "H3QueuedImagePromptWriter": H3QueuedImagePromptWriter,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3QueuedImagePromptWriter": "Gemma4 · 예약 이미지 프롬프트",
+}
 CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit"}
 PromptServer.instance.add_on_prompt_handler(attach_cache)
 register(ROUTES)
