@@ -357,21 +357,26 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
                 tensor = tensor.dequantize()
             return tensor
 
-        if (return_weights and orig.dtype != dtype) or len(fns) > 0:
-            x = to_dequant(x, dtype)
         if not resident and lowvram_fn is not None:
-            x = to_dequant(x, dtype if compute_dtype is None else compute_dtype)
+            result_dtype = dtype if compute_dtype is None else compute_dtype
+            patch_dtype = comfy.model_management.lora_compute_dtype(device) if result_dtype == torch.bfloat16 else result_dtype
+            x = to_dequant(x, patch_dtype)
             x = lowvram_fn(x)
             if (want_requant and len(fns) == 0 or update_weight):
-                seed = comfy.utils.string_to_seed(s.seed_key)
+                # Use the full parameter key, like ModelPatcher.patch_weight_to_device.
+                seed = comfy.utils.string_to_seed(getattr(lowvram_fn, "key", s.seed_key))
                 if isinstance(orig, QuantizedTensor):
-                    y = orig.requantize_from_float(x, scale="recalculate", stochastic_rounding=seed)
+                    y = orig.requantize_from_float(x, scale="recalculate", stochastic_rounding=seed).to(orig.dtype)
                 else:
                     y = comfy.float.stochastic_rounding(x, orig.dtype, seed=seed)
             if want_requant and len(fns) == 0:
                 x = y
+            elif result_dtype is not None and return_weights:
+                x = x.to(result_dtype)
             if update_weight:
                 orig.copy_(y)
+        elif (return_weights and orig.dtype != dtype) or len(fns) > 0:
+            x = to_dequant(x, dtype)
         for f in fns:
             x = f(x)
         return x
