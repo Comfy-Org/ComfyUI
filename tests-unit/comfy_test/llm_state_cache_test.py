@@ -138,6 +138,34 @@ def test_repeated_prompt_keeps_a_segment_to_prefill(monkeypatch):
     _check(model, ids)
     _, stats = _check(model, ids)  # a re-queue of the same prompt
     assert 0 < stats["prefix_len"] <= len(ids) - cache.MIN_SUFFIX
+    assert len(cache._entries) == 1  # the new entry replaces the old one
+    # without a system message there is no checkpoint to resume from: a fresh entry, still only one kept
+    short = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    _check(model, short)
+    _check(model, short)
+    assert len(cache._entries) == 2
+
+
+def test_direct_callers_never_use_the_cache(monkeypatch):
+    assert cache.MODE == "on" and not cache.enabled()  # outside a TextGenerate call
+    with cache.call_mode(None):
+        assert cache.enabled()
+    with cache.call_mode("gpu"):  # older clients' names
+        assert cache.enabled()
+    with cache.call_mode("stats"):
+        assert not cache.enabled()
+
+
+def test_entries_match_only_the_same_patches_device_and_dtype(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    ids = _message(1) + _message(2)
+    _check(model, ids)
+    entry = cache._entries[0]
+    patches, device, dtype = entry.key
+    longer = ids + _message(3)
+    assert cache._best(model, entry.key, longer)[0] is entry
+    for other in ((patches, "cuda:0", dtype), (patches, device, torch.bfloat16), (object(), device, dtype)):
+        assert cache._best(model, other, longer) == (None, 0)
 
 
 def test_interrupted_generate_is_not_reused(monkeypatch):
@@ -236,15 +264,49 @@ def test_interleaved_conversations_fork_the_shared_start(monkeypatch):
     assert len(cache._entries) == 2
 
 
-def test_byte_budget_spills_and_checkpoints_are_pruned(monkeypatch):
+def test_checkpoints_are_pruned_across_turns(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "CKPT_RECENT", 2)
+    ids = sum((_message(k) for k in range(3)), [])
+    counts = []
+    for turn in range(5):
+        out, _ = _check(model, ids)
+        entry = cache._entries[-1]
+        counts.append(len(entry.checkpoints))
+        assert min(entry.checkpoints) == len(_message(0))  # the system message's checkpoint survives
+        ids = ids + out + END + _message(10 + turn) + _message(20 + turn)
+    # the prune bound (CKPT_RECENT + 3) plus the one finish adds, reached once the history is long enough
+    assert max(counts) == cache.CKPT_RECENT + 4 and all(c <= cache.CKPT_RECENT + 4 for c in counts)
+
+
+def test_byte_budget_spills(monkeypatch):
     model = _tiny_model(monkeypatch)
     monkeypatch.setattr(cache, "BUDGET", 1)
-    monkeypatch.setattr(cache, "CKPT_RECENT", 2)
-    long = sum((_message(k) for k in range(12)), [])
-    _check(model, long)
-    assert len(cache._entries[0].checkpoints) <= cache.CKPT_RECENT + 3
+    _check(model, _message(1) + _message(2))
     _check(model, _message(30) + _message(31))
     assert [e.state is None for e in cache._entries] == [True, False]  # over budget: the older one is on disk
+
+
+def test_a_missing_spill_file_is_a_miss(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
+    a = _message(1) + _message(2)
+    _check(model, a)
+    _check(model, _message(3) + _message(4))
+    os.remove(next(e.file for e in cache._entries if e.state is None))  # e.g. another ComfyUI cleared the temp dir
+    _, stats = _check(model, a + _message(5))
+    assert stats["prefix_len"] == 0 and len(cache._entries) == 2
+
+
+def test_failed_calls_are_bounded_too(monkeypatch):
+    import comfy.text_encoders.qwen35 as qwen35
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
+    monkeypatch.setattr(qwen35, "report_generated_tokens", lambda generated: 1 / 0 if len(generated) > 2 else None)
+    for k in range(3):
+        with pytest.raises(ZeroDivisionError):
+            _generate(model, _message(k) + _message(10 + k), cached=True)
+    assert sum(e.state is not None for e in cache._entries) == 1
 
 
 def test_entries_of_another_text_encoder_are_dropped(monkeypatch):

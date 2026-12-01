@@ -17,6 +17,7 @@ import comfy_aimdo.model_vbar  # noqa: E402 -- binds the library aimdo.init load
 import comfy.ldm.wan.model_animate2  # noqa: F401 -- initialize the model registry before the patcher
 from comfy import memory_management, model_management as mm, model_patcher, model_prefetch, model_state, ops
 from comfy.text_encoders import llm_state_cache as cache, qwen35 as qwen
+import folder_paths  # noqa: E402
 
 memory_management.aimdo_enabled = True
 device = torch.device("cuda", 0)
@@ -84,7 +85,8 @@ def move_out(owner, ram):
 
 
 with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
-    cache.MODE, cache.CACHE_DIR = "on", tmp
+    cache.MODE = "on"
+    folder_paths.set_temp_directory(tmp)
     torch.manual_seed(37)
     memory_management.aimdo_enabled = False
     model = Probe(config, torch.bfloat16, "cpu", ops.manual_cast)

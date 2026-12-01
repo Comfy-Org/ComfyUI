@@ -12,7 +12,8 @@ metadata as a wired state, so it can be chained or saved.
 Past COMFY_LLM_STATE_CACHE_GB of CPU copies, or COMFY_LLM_STATE_CACHE_ENTRIES of them, the least recently used is
 written to a file in the temp directory and dropped; its next match loads it.
 
-COMFY_LLM_PREFIX_CACHE: off (default) | on. It needs the checkpoint's MTP head and an mtp setting other than off.
+COMFY_LLM_PREFIX_CACHE: off (default) | on, the default of TextGenerate's prefix_cache input. It needs the checkpoint's
+MTP head and an mtp setting other than off.
 Cached states use the bf16 FixedKVCache: Int8FixedKVCache can't continue a prefill from a prefix.
 """
 import contextlib
@@ -30,7 +31,9 @@ import torch
 
 import comfy.model_state
 
-MODE = os.environ.get("COMFY_LLM_PREFIX_CACHE", "off")
+# older clients' mode names
+LEGACY_CACHE_MODES = {"vram": "on", "gpu": "on", "cpu": "on", "disk": "on", "stats": "off"}
+MODE = LEGACY_CACHE_MODES.get(os.environ.get("COMFY_LLM_PREFIX_CACHE", "off"), os.environ.get("COMFY_LLM_PREFIX_CACHE", "off"))
 BUDGET = int(float(os.environ.get("COMFY_LLM_STATE_CACHE_GB", "16")) * 2**30)
 MAX_ENTRIES = int(os.environ.get("COMFY_LLM_STATE_CACHE_ENTRIES", "4"))
 HEADROOM = 8192  # capacity beyond this call, for later turns
@@ -42,13 +45,13 @@ ROUND = 4096
 stats = {}
 _entries = []  # cached conversations, most recently used last
 _tick = [0]
-_call = [None]  # the TextGenerate node's mode for this call, else MODE
+_call = [None]  # the running TextGenerate node's mode; None outside one (direct callers never use the cache)
 _building = [0]  # inside the cache's own KV model construction
 _current = {}
 
 
 def enabled():
-    return (_call[0] or MODE) == "on"
+    return _call[0] == "on"
 
 
 def building():
@@ -67,8 +70,8 @@ def _bf16():
 
 @contextlib.contextmanager
 def call_mode(mode):
-    """The cache mode for one call."""
-    _call[0] = mode
+    """The cache mode for one TextGenerate call; None follows COMFY_LLM_PREFIX_CACHE."""
+    _call[0] = LEGACY_CACHE_MODES.get(mode, mode) or MODE
     stats.clear()
     try:
         yield
@@ -80,9 +83,9 @@ class _Entry:
     """One conversation: a ModelState (None once spilled to `file`), the ids its KV holds, and DeltaNet checkpoints
     {position: {layer: (conv, recurrent)}} on the CPU."""
 
-    def __init__(self, model, patches, state, capacity):
+    def __init__(self, model, key, state, capacity):
         self.model = weakref.ref(model, _forget_dead)
-        self.patches = patches  # the text encoder's weight patches (LoRA) the KV was computed with
+        self.key = key  # the text encoder's weight patches (LoRA), device and dtype the KV was computed with
         self.state = state
         self.capacity = capacity
         self.ids = []
@@ -116,12 +119,12 @@ def _lcp(a, b):
     return n
 
 
-def _best(model, patches, ids):
-    """(entry, checkpoint position) with the most reusable tokens, or (None, 0)."""
+def _best(model, key, ids):
+    """(entry, checkpoint position) with the most reusable tokens, the most recently used on a tie, or (None, 0)."""
     best, best_pos = None, 0
     limit = len(ids) - MIN_SUFFIX
-    for e in _entries:
-        if e.model() is not model or e.patches != patches:
+    for e in reversed(_entries):
+        if e.model() is not model or e.key != key:
             continue
         lcp = _lcp(ids, e.ids)
         usable = [p for p in e.checkpoints if p <= min(lcp, limit)]
@@ -242,9 +245,9 @@ def _unspill(entry, model, owner, device, dtype):
         for name in f.keys():
             if name.startswith("ckpt."):
                 _, pos, i, kind = name.split(".")
-                cps.setdefault(int(pos), {}).setdefault(int(i), [None, None])[kind == "rec"] = f.get_tensor(name)
+                cps.setdefault(int(pos), {}).setdefault(int(i), [None, None])[kind == "rec"] = f.get_tensor(name).clone()
             else:
-                tensors[name] = f.get_tensor(name)
+                tensors[name] = f.get_tensor(name).clone()  # not the file's mapping, so it can be deleted
     os.remove(entry.file)
     entry.file = None
     kvm = model.init_kv_cache(1, entry.capacity, device, dtype, mtp=True)
@@ -283,20 +286,29 @@ def _enforce_budget(keep, model, device, dtype):
 
 def _take(model, owner, ids, need, device, dtype):
     """(entry, loaded cache model, prefix length) for this prompt."""
-    entry, n = _best(model, owner.patches_uuid, ids)
+    key = (owner.patches_uuid, str(device), dtype)
+    while True:
+        entry, n = _best(model, key, ids)
+        if entry is None or entry.state is not None:
+            break
+        try:
+            _unspill(entry, model, owner, device, dtype)
+            stats["restore"] = "from-disk"
+            break
+        except Exception as e:  # e.g. another ComfyUI on this install cleared the temp directory
+            logging.warning("llm state cache: could not reload a spilled conversation: %s", e)
+            _drop(entry)
     if entry is None:
         state = comfy.model_state.ModelState()
         state.owner = owner
-        entry = _Entry(model, owner.patches_uuid, state, _capacity(need))
+        entry = _Entry(model, key, state, _capacity(need))
     else:
         _entries.remove(entry)
-        if entry.state is None:
-            _unspill(entry, model, owner, device, dtype)
-            stats["restore"] = "from-disk"
+        entry.state.owner = owner
         if n < len(entry.ids) and n <= _shared_start(ids):
             # only another conversation's system message matches: fork a copy and leave that one whole
             _entries.append(entry)
-            fork = _Entry(model, entry.patches, entry.state.copy(), entry.capacity)
+            fork = _Entry(model, key, entry.state.copy(), entry.capacity)
             fork.checkpoints = {n: entry.checkpoints[n]}
             entry, stats["fork"] = fork, True
         if entry.capacity < need:
@@ -370,8 +382,6 @@ def _image_digest(image):
 def prefill(model, owner, embeds, ids, need, position_ids=None):
     """Prefill the whole prompt `embeds`, reusing a cached prefix of `ids`. Returns (loaded cache model, hidden state
     of the prompt's last segment, capacity)."""
-    if _current:
-        abort()  # the previous generate failed after its prefill without saying so
     stats.clear()
     device, dtype = embeds.device, embeds.dtype
     with _bf16():
@@ -387,7 +397,7 @@ def prefill(model, owner, embeds, ids, need, position_ids=None):
             entry.checkpoints[pos] = _snapshot(model, kvm, device)
             start = pos
     except BaseException:
-        _keep(entry, ids)
+        _keep(entry, ids, model, device, dtype)
         raise
     if len(entry.checkpoints) > CKPT_RECENT + 3:
         keep = sorted(entry.checkpoints)
@@ -419,17 +429,16 @@ def finish(ids, generated):
     if len(ids) < idx <= len(full):
         entry.checkpoints[idx] = _snapshot(model, kvm, device)
         entry.ids = full[:idx]
-    _keep(entry, entry.ids)
-    with _bf16():
-        _enforce_budget(entry, model, device, dtype)
+    _keep(entry, entry.ids, model, device, dtype)
     stats["entries"] = len(_entries)
     stats["in_memory"] = sum(1 for e in _entries if e.state is not None)
     stats["cpu_gb"] = round(sum(e.nbytes() for e in _entries) / 1e9, 3)
     logging.info("LLM_PREFIX_CACHE %s", json.dumps(stats))
 
 
-def _keep(entry, ids):
-    """Put an entry back as the most recently used, holding ids up to its last checkpoint inside them."""
+def _keep(entry, ids, model, device, dtype):
+    """Put an entry back as the most recently used, holding ids up to its last checkpoint inside them; drop entries it
+    makes redundant and spill others past the budget."""
     n = max((p for p in entry.checkpoints if p <= len(ids)), default=0)
     if entry.state.patcher is not None and entry.state.patcher.is_dynamic():
         entry.state.patcher.set_in_use_by_current_prompt(False)
@@ -440,12 +449,16 @@ def _keep(entry, ids):
     entry.checkpoints = {p: st for p, st in entry.checkpoints.items() if p <= n}
     _tick[0] += 1
     entry.used = _tick[0]
+    for e in [e for e in _entries if e.model() is entry.model() and e.key == entry.key and e.ids == entry.ids[:len(e.ids)]]:
+        _drop(e)  # a re-queued prompt: the new entry holds everything the old one did
     _entries.append(entry)
+    with _bf16():
+        _enforce_budget(entry, model, device, dtype)
 
 
 def abort():
     """A generate failed after prefill: keep the conversation up to the end of its prompt (decode only wrote past it)."""
-    entry = _current.get("entry")
+    entry, device, dtype, model = (_current.get(k) for k in ("entry", "device", "dtype", "model"))
     _current.clear()
     if entry is not None:
-        _keep(entry, entry.ids)
+        _keep(entry, entry.ids, model, device, dtype)

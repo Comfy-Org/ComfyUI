@@ -149,11 +149,12 @@ def test_v1_replacement_preserves_state_and_media_connections(monkeypatch):
 
 @pytest.mark.parametrize("consumed", [False, True])
 @pytest.mark.parametrize("continuing", [False, True])
+@pytest.mark.parametrize("env_mode", ["off", "on"])
 @pytest.mark.parametrize("mode", ["env", "on", "vram", "off", "stats"])
-def test_prefix_cache_mode_applies_only_without_a_wired_state(monkeypatch, consumed, continuing, mode):
+def test_prefix_cache_mode_applies_only_without_a_wired_state(monkeypatch, consumed, continuing, env_mode, mode):
     from comfy.text_encoders import llm_state_cache
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
-    monkeypatch.setattr(llm_state_cache, "MODE", "on" if mode == "env" else "off")
+    monkeypatch.setattr(llm_state_cache, "MODE", env_mode)
     seen = []
 
     class CachingClip(Clip):
@@ -163,8 +164,9 @@ def test_prefix_cache_mode_applies_only_without_a_wired_state(monkeypatch, consu
 
     source = ModelState(metadata={"turn": 1}) if continuing else None
     node_for(TextGenerateV2, consumed).execute(CachingClip(), "Hi", 8, {"sampling_mode": "off"}, model_state=source, prefix_cache=mode)
-    assert seen == [mode in ("env", "on", "vram") and not consumed and not continuing]
-    assert llm_state_cache._call[0] is None
+    on = env_mode == "on" if mode == "env" else mode in ("on", "vram")
+    assert seen == [on and not consumed and not continuing]
+    assert not llm_state_cache.enabled()
 
 
 def test_prefix_cache_stats_report_the_last_call(monkeypatch):
