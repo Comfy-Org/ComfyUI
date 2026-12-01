@@ -511,7 +511,11 @@ function editControls(p,d){
   select(p,'version','Edit LoRA 버전',[['1.2','Identity Edit 1.2'],['2.0','Identity / General Edit 2.0']],true);
   if(d.version==='2.0')select(p,'task','2.0 작업 종류',[['identity','Identity · 인물 유지 재배치'],['general','General · 지시 편집']],true);
   else d.task='identity';
-  select(p,'recipe','샘플링 레시피',[['turbo','Turbo · 8스텝 CFG 1'],['raw','Raw 스타일 · 20스텝 CFG 3 (삭제/대량 변경)']],true);
+  select(p,'recipe','샘플링 레시피',[['turbo','Turbo · 8스텝 · CFG 1'],['raw','Raw · 20스텝 · CFG 3 (삭제·대량 변경)']],true);
+  const sample=pair(p);
+  num(sample,'steps','스텝',1,40,1);
+  num(sample,'cfg','CFG',0,8,.1);
+  p.append(el('p','공식 가이드: 일반 편집은 Turbo 8/CFG1, 삭제·큰 제거는 Raw 20/CFG3. 레시피를 고르면 스텝·CFG가 맞춰지고, 아래에서 직접 바꿔도 됩니다.','hint'));
   field(p,'prompt','편집 지시 · 영어로 구체적으로','area',{required:true,placeholder:'예: Change her outfit to a red raincoat. Preserve the exact facial identity.'});
   p.append(el('p','가이드: 전신이면 신발·자세까지 쓰고, 옷은 무엇을 입을지/벗을지 명시하세요. 빛은 “어디를 비추는지”로 적습니다. 한 번에 LoRA 하나만 씁니다(둘 다 1.0이면 깨집니다).','hint'));
   const row=pair(p);
@@ -526,7 +530,6 @@ function editControls(p,d){
   select(a,'ref_position','ref_position · 마지막 참조',editPositions);
   select(a,'ref_position_a','ref_position_a · 첫 참조',editPositions);
   num(a,'loraStrength','Edit LoRA 강도',0,1.5,.05);
-  num(a,'steps','스텝',1,40,1);num(a,'cfg','CFG',0,8,.1);
   select(a,'sampler','샘플러',['euler','euler_ancestral','dpmpp_2m']);
   select(a,'scheduler','스케줄러',['simple','normal','sgm_uniform','karras']);
   seedControls(a);
@@ -641,7 +644,7 @@ function imagePromptControls(p,d){
     select(p,'refCount','참조 사진 수',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
     for(let i=1;i<=count;i++)media(p,imageRefKey(i),'참조 사진','image',i);
     p.append(el('p',count>1
-      ?('프롬프트에서 「'+Array.from({length:count},(_,i)=>(i+1)+'번').join(' · ')+'」처럼 번호를 쓰면 해당 슬롯을 가리킵니다. 상한 '+REF_MAX+'장(Krea 2 Style Reference 공식 문서와 동일).')
+      ?('지칭 예: 「1번 사진」「사진 2」「photo 1」(영문 프롬프트는 Reference photo 1). 슬롯 번호=업로드 순서. 상한 '+REF_MAX+'장.')
       :('여러 장을 쓰려면 위에서 장 수를 늘리세요. 상한 '+REF_MAX+'장.'),
     'hint'));
   }
