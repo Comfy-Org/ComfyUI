@@ -19,10 +19,12 @@ def describe(item):
         title = "H3 영상 이어가기"
     elif "H3DirectPOVConditioning" in types:
         title = "H3 영상 생성"
-    elif "MiniMaxH3ImageConditioning" in types or "PH3ImageConditioning" in types:
-        title = "H3 이미지 생성"
     elif "Krea2EditModelPatch" in types:
         title = "Krea 2 이미지 편집"
+    elif "TextEncodeQwenImage21" in types:
+        title = "Qwen 이미지 편집"
+    elif "MiniMaxH3ImageConditioning" in types or "PH3ImageConditioning" in types:
+        title = "H3 이미지 편집" if str(extra.get("phone_studio_edit_engine") or "") == "h3" else "H3 이미지 생성"
     elif "ConditioningKrea2Rebalance" in types:
         title = "Krea 2 이미지 생성"
     else:

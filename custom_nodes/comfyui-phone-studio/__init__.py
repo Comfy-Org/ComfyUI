@@ -26,7 +26,7 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3QueuedImagePromptWriter": "Gemma4 · 예약 이미지 프롬프트",
 }
-CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit"}
+CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit", "edit_qwen", "edit_h3"}
 PromptServer.instance.add_on_prompt_handler(attach_cache)
 register(ROUTES)
 register_queue(ROUTES, PromptServer.instance)
@@ -55,7 +55,7 @@ async def asset(request):
     return web.FileResponse(ROOT / request.match_info["asset"], headers={"Cache-Control":"no-cache"})
 
 
-@ROUTES.get("/mobile/config/{key:image|image_h3|video|extend|edit}")
+@ROUTES.get("/mobile/config/{key:image|image_h3|video|extend|edit|edit_qwen|edit_h3}")
 async def template(request):
     key = request.match_info["key"]
     if key not in CONFIG_KEYS:
@@ -63,7 +63,9 @@ async def template(request):
     data = json.loads((ROOT/"templates"/(key+".json")).read_text(encoding="utf8"))
     path = Path(folder_paths.get_user_directory())/"default/workflows"/(data["name"]+".json")
     # Apply subsequent desktop widget edits by name. Topology is compiled by the desktop UI.
-    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() != data["sha256"]:
+    # Phone-only templates use non-hex placeholders and skip this merge.
+    digest = data.get("sha256") or ""
+    if path.is_file() and len(digest) == 64 and hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         wf = json.loads(path.read_text(encoding="utf-8-sig"))
         for n in wf["nodes"]:
             target = data["graph"].get(str(n["id"]))
