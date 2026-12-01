@@ -196,8 +196,49 @@ function refreshMedia(owner,name){
   if(old){const fragment=document.createDocumentFragment();media(fragment,name,old.dataset.title,old.dataset.kind);old.replaceWith(fragment)}
   $('#run').disabled=locked.has(owner)||Array.from(filesPending).some(key=>key.startsWith(owner+':'));
 }
+async function unloadWriterIfLoaded(){
+  let status;
+  try{status=await api('/h3studio/status',{cache:'no-store'})}catch{return null}
+  const resident=status?.prompt_residency?.direct?.loaded||status?.loaded;
+  if(!resident)return status;
+  try{
+    await api('/h3studio/unload',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({family:status.selected_model_family||'gguf',
+        model_id:status.prompt_residency?.direct?.model_id||status.loaded_model_id||undefined})});
+  }catch{/* Best-effort: H3 still needs Comfy unload below. */}
+  return status;
+}
+async function prepareEngineVram({label='모델 메모리',requireIdle=true}={}){
+  let status;
+  try{status=await api('/h3studio/status',{cache:'no-store'})}
+  catch(err){throw Object.assign(Error('PC VRAM 상태를 확인할 수 없습니다. ComfyUI 연결을 확인하세요.'),{cause:err,offline:true})}
+  if(status?.comfyui?.available!==true)throw Error('PC VRAM 상태를 확인할 수 없습니다.');
+  const busy=()=>Number(status.comfyui.queue_running||0)>0||Number(status.comfyui.queue_pending||0)>0;
+  if(requireIdle&&busy())
+    throw Object.assign(Error('PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'),{code:'COMFYUI_BUSY'});
+  await unloadWriterIfLoaded();
+  const r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({unload_models:true,free_memory:true})});
+  if(!r.ok)throw Error('PC의 '+label+'를 해제할 수 없습니다.');
+  let previous=null,stable=0;
+  for(let attempt=0;attempt<25;attempt++){
+    await new Promise(resolve=>setTimeout(resolve,400));
+    try{status=await api('/h3studio/status',{cache:'no-store'})}catch{break}
+    if(status?.comfyui?.available!==true)break;
+    if(busy())throw Object.assign(Error('대기열이 다시 시작됐습니다. VRAM 정리 전에 생성이 끼어들었습니다.'),{code:'COMFYUI_BECAME_BUSY'});
+    if(Number(status.comfyui.loaded_models||0)===0){
+      const free=Number(status.gpu_memory?.free_mb);
+      const flat=!Number.isFinite(free)||(previous!=null&&Math.abs(free-previous)<=96);
+      stable=flat?stable+1:1;
+      previous=Number.isFinite(free)?free:null;
+      if(stable>=2)return status;
+    }else{stable=0;previous=null}
+  }
+  return status||null;
+}
 async function openMode(k){
   if(k==='image'&&stored.imageEngine==='h3')k='image_h3';
+  const previousEngine=stored.imageEngine||(mode==='image_h3'?'h3':'krea2');
   if(k==='image_h3')stored.imageEngine='h3';
   if(k==='image')stored.imageEngine='krea2';
   mode=k;save();$('#fields').replaceChildren();$('#result').replaceChildren();message('');$('#run').disabled=true;
@@ -211,6 +252,15 @@ async function openMode(k){
     if(b.dataset.mode===imageNavMode(k))b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
   }
   try{
+    if(isImageMode(k)&&previousEngine!==stored.imageEngine){
+      message(stored.imageEngine==='h3'?'H3용 VRAM을 비우는 중…':'Krea 2용 VRAM을 비우는 중…');
+      try{await prepareEngineVram({label:stored.imageEngine==='h3'?'H3용 메모리':'Krea 2용 메모리'})}
+      catch(err){
+        if(err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY')message(err.message+' 생성 버튼에서 다시 정리합니다.');
+        else throw err;
+      }
+      if(mode!==k)return;
+    }
     if(k!=='writer'&&!configs[k])configs[k]=await api('/mobile/config/'+k);
     if(isImageMode(k)&&!imageRatios){
       const spec=(await api('/object_info/Resolution')).Resolution.input.required.aspect_ratio;
@@ -1070,28 +1120,39 @@ async function writerResult(session){
     await new Promise(resolve=>setTimeout(resolve,1800));
   }
 }
-async function writePrompt(d){
+async function writePrompt(d,{aspectRatio,durationSeconds,imageFile,brief}={}){
   if(d.pendingWriter)return writerResult(d.pendingWriter);
+  if(!d.model){
+    const available=(modelList.length?modelList:(await api('/h3studio/models')).models.filter(m=>m.runtime_ready&&m.family==='gguf'));
+    d.model=(available.find(m=>/gemma4/i.test(m.id))||available[0])?.id;
+  }
   if(!d.model)throw Error('사용 가능한 Writer 모델이 없습니다.');
   const state=await api('/h3studio/status',{cache:'no-store'});
   if(state.active_request_id)throw Error('PC의 Writer가 다른 프롬프트를 작성 중입니다. 완료 후 다시 눌러 주세요.');
-  const format=await writerFormat(d.target);
-  if(d.autoVram==='on'){
-    const {releaseComfyVramWhenIdle}=await import('/extensions/ComfyUI-MiniMaxH3-Prompt-Writer/vram_handoff.js');
-    await releaseComfyVramWhenIdle({getStatus:()=>api('/h3studio/status'),freeComfyVram:async()=>{
-      const r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({unload_models:true,free_memory:false})});if(!r.ok)throw Error('PC의 모델 메모리를 해제할 수 없습니다.')
-    }});
+  const format=aspectRatio?{ratio:String(aspectRatio).split(' ')[0],seconds:durationSeconds??5}:await writerFormat(d.target);
+  if(d.autoVram!=='off'){
+    try{
+      const {releaseComfyVramWhenIdle}=await import('/extensions/ComfyUI-MiniMaxH3-Prompt-Writer/vram_handoff.js');
+      await releaseComfyVramWhenIdle({getStatus:()=>api('/h3studio/status'),freeComfyVram:async()=>{
+        const r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({unload_models:true,free_memory:true})});if(!r.ok)throw Error('PC의 모델 메모리를 해제할 수 없습니다.')
+      }});
+    }catch(err){
+      if(err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY')throw err;
+      await prepareEngineVram({label:'Writer용 메모리'});
+    }
   }
   const session=uuid();
+  const creative=brief??d.prompt;
   if(d.wmode!=='T2VA'){
-    if(!d.image)throw Error('Writer에 사용할 이미지를 선택하세요.');
-    const r=await fetch(view(d.image));if(!r.ok)throw Error('참조 이미지를 열 수 없습니다.');
-    const form=new FormData();form.append('session_id',session);form.append('mode',d.wmode);form.append('file',await r.blob(),d.image.split('/').pop());await api('/h3studio/media/upload',{method:'POST',body:form});
+    const file=imageFile||d.image;
+    if(!file)throw Error('Writer에 사용할 이미지를 선택하세요.');
+    const r=await fetch(view(file));if(!r.ok)throw Error('참조 이미지를 열 수 없습니다.');
+    const form=new FormData();form.append('session_id',session);form.append('mode',d.wmode);form.append('file',await r.blob(),file.split('/').pop());await api('/h3studio/media/upload',{method:'POST',body:form});
   }
   setDraft('pendingWriter',session,'writer');
   try{
     const value=await api('/h3studio/generate',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(12000),
-      body:JSON.stringify({mobile_background:true,session_id:session,mode:d.wmode,creative_brief:d.prompt,model_id:d.model,
+      body:JSON.stringify({mobile_background:true,session_id:session,mode:d.wmode,creative_brief:creative,model_id:d.model,
         format_source:'workflow',aspect_ratio:format.ratio,duration_seconds:format.seconds,thinking:d.thinking==='on',unload_after:true,...filmingInputs(d)})});
     if(typeof value?.prompt==='string')return value.prompt;
   }catch(error){if(error.code||error.status&&error.status<500)throw error}
@@ -1109,6 +1170,20 @@ async function submitStudio(preview=false){
     if(k==='writer'){const text=await writePrompt(d);drafts.writer.pcAtLastWrite=drafts.writer.pcResult?.completed_at??0;
       selectedWriterResult=null;setDraft('written',text,k);if(k===mode)message('프롬프트를 작성했습니다.')}
     else{
+      if(k==='image_h3'){
+        // Writer inside the same H3 prompt re-triggers TE+UNET load and OOMs on 16GB; write first, free, then generate.
+        if(d.queueWriter){
+          if(mode===k)message('Writer로 프롬프트를 작성한 뒤 H3를 실행합니다…');
+          const w={...defaults('writer'),...drafts.writer};
+          const written=await writePrompt(w,{
+            aspectRatio:d.canvasRatio||'9:16',durationSeconds:5,brief:d.prompt,
+            imageFile:w.wmode==='T2VA'?undefined:(w.image||d.sheet)});
+          d.prompt=written;setDraft('prompt',written,'image_h3');d.queueWriter=false;
+        }
+        if(mode===k)message('H3 실행 전 VRAM을 비우는 중…');
+        await prepareEngineVram({label:'H3용 메모리'});
+        if(mode===k)message('PC에 작업을 보내고 있습니다…');
+      }
       if(k==='edit'&&!loras.length){
         const inputs=(await api('/object_info/LoraLoaderModelOnly')).LoraLoaderModelOnly.input.required;
         loras=Array.isArray(inputs.lora_name[0])?inputs.lora_name[0]:inputs.lora_name[1].options;
@@ -1128,7 +1203,7 @@ async function submitStudio(preview=false){
       const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
       const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?['14']:({video:['29'],extend:['14','37','39']})[k];
       const graph=graphFor(k,d);
-      if((k==='video'||k==='extend'||k==='image_h3')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
+      if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
       const result=await post('/prompt',{prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{})},partial_execution_targets:targets});
       jobs.unshift({id:result.prompt_id,k,preview,when:Date.now(),status:'대기 중'});jobs.splice(40);save();if(k===mode)message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'접수했습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');poll()}
   }catch(err){if(mode===k)message(err.code==='COMFYUI_BUSY'?'PC가 생성 중입니다. 대기열이 끝난 뒤 Writer를 실행하세요.':
