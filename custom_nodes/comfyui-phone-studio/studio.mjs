@@ -217,11 +217,17 @@ async function prepareEngineVram({label='모델 메모리',requireIdle=true}={})
   if(requireIdle&&busy())
     throw Object.assign(Error('PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'),{code:'COMFYUI_BUSY'});
   await unloadWriterIfLoaded();
-  const r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({unload_models:true,free_memory:true})});
-  if(!r.ok)throw Error('PC의 '+label+'를 해제할 수 없습니다.');
+  // Server-side unload catches weights /free alone can miss on DynamicVRAM, then free twice.
+  try{await api('/mobile/prepare-vram',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'})}
+  catch(err){if(err.code==='COMFYUI_BUSY'||err.status===409)throw Object.assign(Error(err.message||'PC가 생성 중입니다.'),{code:'COMFYUI_BUSY'});}
+  for(let round=0;round<2;round++){
+    const r=await fetch('/free',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({unload_models:true,free_memory:true})});
+    if(!r.ok)throw Error('PC의 '+label+'를 해제할 수 없습니다.');
+    if(round===0)await new Promise(resolve=>setTimeout(resolve,500));
+  }
   let previous=null,stable=0;
-  for(let attempt=0;attempt<25;attempt++){
+  for(let attempt=0;attempt<30;attempt++){
     await new Promise(resolve=>setTimeout(resolve,400));
     try{status=await api('/h3studio/status',{cache:'no-store'})}catch{break}
     if(status?.comfyui?.available!==true)break;
@@ -1104,38 +1110,13 @@ async function writerResult(session){
     await new Promise(resolve=>setTimeout(resolve,1800));
   }
 }
-const H3_IMAGE_WRITE={
-  faithful:'다음 장면 설명을 MiniMax H3 정지 이미지용 영문 프롬프트로만 충실히 번역·정리하세요. 사용자가 쓰지 않은 조명·질감·소품·감정·스타일을 추가하지 마세요. 영상·카메라 워크·타임라인·대사·음향 표현은 넣지 마세요. 결과 positive_prompt만 완성하세요.',
-  enriched:'다음 장면 설명을 MiniMax H3 정지 이미지용 영문 프롬프트로 번역하세요. 사용자가 준 사실·수식어·제외 조건은 모두 유지하고, 실사 사진처럼 빛·질감·표정·공간감을 구체화해 보충하세요. 새 인물·의상·소품은 만들지 마세요. 영상·카메라 워크·타임라인·대사·음향 표현은 넣지 마세요. 결과 positive_prompt에 반영하세요.',
-};
 async function writeImageH3Prompt(d){
+  // Avoid /gemma_interview/turn: Comfy Origin middleware + require_same_origin return 403 when
+  // the phone opens via Tailscale IP/Serve while Host stays 127.0.0.1 (empty-body 403).
   await prepareEngineVram({label:'프롬프트 작성용 메모리'});
-  const models=await api('/gemma_interview/models',{cache:'no-store'});
-  const model=models.models?.find(name=>/gemma4/i.test(name))||models.models?.[0];
-  if(!model)throw Error('설치된 Gemma4 모델이 없습니다. models/llm에 Gemma4 GGUF를 넣으세요.');
   const style=d.writingStyle==='enriched'?'enriched':'faithful';
-  const session='phone-h3-'+uuid();
-  const sheetNote=d.sheet?'\n캐릭터 시트는 <Picture 1> 정체성(얼굴·의상)만 유지하고, 시트 배치·회색 배경·포즈 전시는 버린 완성 장면으로 쓰세요.':'';
-  const instruction=(H3_IMAGE_WRITE[style]||H3_IMAGE_WRITE.faithful)+sheetNote+'\n\n장면:\n'+need((d.prompt||'').trim(),'장면 설명');
-  const payload={model,target:'일반 이미지',media_type:'image',session_id:session,release_after:true,n_cpu_moe:12,
-    history:[{role:'user',content:instruction}],
-    draft:{interview_mode:'edit',writing_style:style,positive_prompt:(d.prompt||'').trim(),negative_prompt:'',prompt_preset:'none'}};
-  let response;
-  try{response=await fetch('/gemma_interview/turn',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)})}
-  catch(err){throw Object.assign(offlineError(err),{cause:err,offline:true})}
-  const textBody=await response.text();
-  if(!response.ok){
-    let detail='';try{detail=JSON.parse(textBody)?.error||''}catch{}
-    throw Object.assign(Error(detail||('프롬프트 작성 실패 ('+response.status+')')),{status:response.status});
-  }
-  let result=null;
-  for(const line of textBody.split('\n')){
-    if(!line.trim())continue;
-    let event;try{event=JSON.parse(line)}catch{continue}
-    if(event.type==='error')throw Error(event.message||'프롬프트 작성 중 오류가 났습니다.');
-    if(event.type==='result')result=event.result;
-  }
-  try{await api('/gemma_interview/release',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({session_id:session})})}catch{}
+  const body={prompt:need((d.prompt||'').trim(),'장면 설명'),writing_style:style,sheet:!!d.sheet};
+  const result=await api('/mobile/h3-image-prompt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const prompt=(result?.positive_prompt||'').trim();
   if(!prompt)throw Error('Gemma4가 이미지 프롬프트를 반환하지 않았습니다.');
   await prepareEngineVram({label:'H3용 메모리'});

@@ -13,6 +13,7 @@ from server import PromptServer
 from .media_library import MOVIES, PICTURES, register
 from .phone_queue import register_queue
 from .krea_detail import register_detail
+from .h3_image_prompt import register as register_h3_image_prompt
 from .prompt_reuse import CACHE_NODE, PromptReuse, attach_cache
 
 ROOT = Path(__file__).parent
@@ -23,6 +24,7 @@ PromptServer.instance.add_on_prompt_handler(attach_cache)
 register(ROUTES)
 register_queue(ROUTES, PromptServer.instance)
 register_detail(ROUTES, PromptServer.instance)
+register_h3_image_prompt(ROUTES)
 
 
 @ROUTES.get("/mobile")
