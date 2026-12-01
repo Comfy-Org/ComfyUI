@@ -1875,6 +1875,16 @@ def get_free_memory(dev=None, torch_free_too=False):
             mem_free_xpu = torch.xpu.get_device_properties(dev).total_memory - mem_reserved
             mem_free_torch = mem_reserved - mem_active
             mem_free_total = mem_free_xpu + mem_free_torch
+            if os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1":
+                # The high-resolution LTX Stage 2 upscale/refinement exposed that
+                # Iris Xe's shared-RAM XPU estimate can exceed host/cgroup RAM.
+                # Bound new allocations by host availability but retain inactive
+                # allocator blocks that PyTorch can reuse. This is only an estimate,
+                # not a fallback or guarantee that a large XPU operation will fit.
+                mem_free_total = min(
+                    mem_free_xpu,
+                    comfy.system_memory.virtual_memory_available(),
+                ) + mem_free_torch
         elif is_ascend_npu():
             stats = torch.npu.memory_stats(dev)
             mem_active = stats['active_bytes.all.current']
