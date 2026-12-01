@@ -297,6 +297,16 @@ def test_other_weight_patches_do_not_match(monkeypatch):
     assert stats["prefix_len"] == 0
 
 
+def test_the_kept_entry_survives_its_own_budget(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "BUDGET", 1)  # smaller than any one conversation
+    ids = _message(1) + _message(2)
+    _check(model, ids)
+    assert len(cache._entries) == 1
+    _, stats = _check(model, ids + _message(3))
+    assert stats["prefix_len"] > 0 and len(cache._entries) == 1
+
+
 def test_entries_of_a_freed_text_encoder_are_forgotten(monkeypatch):
     model = _tiny_model(monkeypatch)
     _check(model, _message(1) + _message(2))
