@@ -65,9 +65,9 @@ def _fused_norm_pad(x, norm, spatial_pad, front):
 
 
 def _fp16_accum_conv(conv, x, weight, bias, residual):
-    # kitchen fp16-accumulate conv, same opt-in as the fp16 GEMMs; the ROCm one accumulates in fp32 and needs none
+    # kitchen conv, same eligibility as the fp16 GEMMs
     ck = comfy.quant_ops.ck
-    if not hasattr(ck, "fp16_conv3d") or not (comfy.ops._fp16_linear_wanted(x) or (torch.version.hip and x.dtype == torch.float16)):
+    if not hasattr(ck, "fp16_conv3d") or not comfy.ops._fp16_linear_wanted(x):
         return None
     return ck.fp16_conv3d(x, weight, bias, residual, conv.stride)
 
