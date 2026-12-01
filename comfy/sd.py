@@ -485,6 +485,7 @@ class CLIP:
 
     def generate(self, tokens, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.95, min_p=0.0, repetition_penalty=1.0, seed=None, presence_penalty=0.0, mtp=True):
         self.cond_stage_model.reset_clip_options()
+        self.cond_stage_model.set_clip_options({"mtp": mtp})
 
         self.load_model(tokens)
         device = self.patcher.load_device

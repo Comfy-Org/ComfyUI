@@ -969,9 +969,11 @@ class ModelPatcher:
         for key in list(self.pinned):
             self.unpin_weight(key)
 
-    def _load_list(self, for_dynamic=False, default_device=None):
+    def _load_list(self, for_dynamic=False, default_device=None, modules=None):
         loading = []
         for n, m in self.model.named_modules():
+            if modules is not None and m not in modules:
+                continue
             default = False
             params = { name: param for name, param in m.named_parameters(recurse=False) }
             for name, param in m.named_parameters(recurse=True):
@@ -1833,6 +1835,7 @@ class ModelPatcherDynamic(ModelPatcher):
                 "failed": False,
                 "active": False,
                 "current_prompt": False,
+                "load_modules": None,
             }
 
     def is_dynamic(self):
@@ -1967,8 +1970,21 @@ class ModelPatcherDynamic(ModelPatcher):
         with self.use_ejected():
             self.unpatch_hooks()
 
-            vbar = self._vbar_get(create=True)
             pin_state = self.model.dynamic_pins[self.load_device]
+            get_modules = getattr(self.model, "get_dynamic_vram__modules", None)
+            modules = None if get_modules is None else frozenset(m for root in get_modules() for m in root.modules())
+            if modules != pin_state["load_modules"] and self._vbar_get() is not None:
+                comfy.model_management.synchronize()
+                comfy.model_prefetch.cleanup_prefetch_queues()
+                for m in self.model.modules():
+                    for name in ("_v", "_v_block", "_v_signature", "_v_weight", "_v_bias"):
+                        m.__dict__.pop(name, None)
+                    group = getattr(m, "_combined_linear", None)
+                    if group is not None:
+                        group._v = group._v_weight = None
+                self.model.dynamic_vbars.pop(self.load_device).close()
+            pin_state["load_modules"] = modules
+            vbar = self._vbar_get(create=True)
             if not pin_state["hostbufs_initialized"]:
                 hostbuf_size = comfy.model_management.pinned_hostbuf_size(self.model_size())
                 pin_state["weights"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
@@ -1983,7 +1999,7 @@ class ModelPatcherDynamic(ModelPatcher):
             if vbar is not None:
                 vbar.prioritize()
 
-            loading = self._load_list(for_dynamic=True, default_device=device_to)
+            loading = self._load_list(for_dynamic=True, default_device=device_to, modules=modules)
             loading.sort()
 
             get_units = getattr(self.model, "get_dynamic_vram__units", None)
@@ -2118,6 +2134,8 @@ class ModelPatcherDynamic(ModelPatcher):
 
             for key, buf in self.model.named_buffers(recurse=True):
                 module, buf_name = comfy.utils.resolve_attr(self.model, key)
+                if modules is not None and module not in modules:
+                    continue
                 if key not in self.backup_buffers:
                     self.backup_buffers[key] = (module, buf)
                 model_dtype = getattr(module, buf_name + "_comfy_model_dtype", None)

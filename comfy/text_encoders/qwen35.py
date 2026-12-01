@@ -874,6 +874,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         if config.mtp:
             self.mtp = MTPHead(config, device=device, dtype=dtype, ops=operations)
         self.dflash = None
+        self.generation_mode = False
         if dflash_config is not None:
             if dflash_config["hidden_size"] != config.hidden_size or dflash_config["num_target_layers"] != config.num_hidden_layers or dflash_config["vocab_size"] != config.vocab_size:
                 raise ValueError("DFlash configuration does not match the target's hidden size, layers, and vocabulary")
@@ -897,13 +898,23 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # a separate embedding goes last: evicted, its rows are gathered from the host copy instead.
         # a tied table is the head, so it stays first.
         head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
-        hot = [head] if self.mtp is None else [head, self.mtp]
-        if self.dflash is not None:
+        dflash = self.generation_mode in ("dflash8", "dflash16", "dflash auto")
+        hot = [head]
+        if self.generation_mode and not dflash and self.mtp is not None:
+            hot.append(self.mtp)
+        if dflash and self.dflash is not None:
             hot.extend((self.dflash.norm, self.dflash.candidate_selector))
             units = [[self.dflash.fc, self.dflash.hidden_norm], *self.dflash.layers, *units]
         if hasattr(self.model, "lm_head"):
             return [hot, *units], [*last_units, self.model.embed_tokens]
         return [hot, *units], last_units
+
+    def get_dynamic_vram__modules(self):
+        modules = [self.model, self.visual]
+        drafter = self.dflash if self.generation_mode in ("dflash8", "dflash16", "dflash auto") else self.mtp
+        if self.generation_mode and drafter is not None:
+            modules.append(drafter)
+        return modules
 
     def preprocess_embed(self, embed, device):
         if embed["type"] == "image":
@@ -922,10 +933,10 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
 
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
-        drafter = self.dflash if mtp is True or mtp in ("dflash m8", "dflash m16") else None
-        if mtp in ("dflash m8", "dflash m16") and drafter is None:
+        drafter = self.dflash if mtp in ("dflash8", "dflash16", "dflash auto") else None
+        if mtp in ("dflash8", "dflash16", "dflash auto") and drafter is None:
             raise ValueError("This checkpoint has no DFlash drafter; use auto or a native MTP mode")
-        if mtp == "dflash m16" and SPEC_ROWS < 16:
+        if mtp == "dflash16" and SPEC_ROWS < 16:
             raise ValueError("DFlash M16 requires a backend with sixteen-row verification support")
         if (self.mtp is None and drafter is None) or not mtp or kwargs.get("initial_input_ids") is not None:
             return super().generate(embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
@@ -952,9 +963,9 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         if drafter is None:
             capacity, spec = MTP_MODES["auto" if mtp is True else mtp]
         else:
-            capacity = 16 if mtp == "dflash m16" else 8
+            capacity = 16 if mtp == "dflash16" else 8
             spec = tree_spec((1,) * (capacity - 1))
-        depth_adaptive = drafter is not None and mtp is True and SPEC_ROWS >= 16
+        depth_adaptive = drafter is not None and mtp == "dflash auto" and SPEC_ROWS >= 16
         verify_widths = (8, 16) if depth_adaptive else (capacity,)
         max_rows = 16 if depth_adaptive else max(8, capacity)
         cap = embeds.shape[1] + max_length + max_rows - 1
@@ -1400,6 +1411,14 @@ class Qwen35ClipModel(sd1_clip.SDClipModel):
             model_class=Qwen35_, enable_attention_masks=attention_mask, return_attention_masks=attention_mask, model_options=model_options)
         self.special_tokens = {"pad": self.transformer.model.config.stop_tokens[0]}
 
+    def set_clip_options(self, options):
+        super().set_clip_options(options)
+        self.transformer.generation_mode = options.get("mtp", self.transformer.generation_mode)
+
+    def reset_clip_options(self):
+        super().reset_clip_options()
+        self.transformer.generation_mode = False
+
     def generate(self, tokens, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed, presence_penalty=0.0, mtp=True):
         if isinstance(tokens, dict):
             tokens = next(iter(tokens.values()))
@@ -1414,6 +1433,9 @@ class Qwen35TEModel(sd1_clip.SD1ClipModel):
     def __init__(self, device="cpu", dtype=None, model_options={}, model_type="qwen35_2b", mtp=False):
         clip_model = lambda **kw: Qwen35ClipModel(**kw, model_type=model_type, mtp=mtp)
         super().__init__(device=device, dtype=dtype, name=model_type, clip_model=clip_model, model_options=model_options)
+
+    def get_dynamic_vram__modules(self):
+        return getattr(self, self.clip).transformer.get_dynamic_vram__modules()
 
 
 def tokenizer(model_type="qwen35_2b"):
