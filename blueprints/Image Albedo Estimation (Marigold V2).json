@@ -1,7 +1,8 @@
 {
+  "id": "98d1d884-fc5c-4e25-acf5-8bfdce805f9c",
   "revision": 0,
   "last_node_id": "105",
-  "last_link_id": 0,
+  "last_link_id": 110,
   "nodes": [
     {
       "id": 105,
@@ -15,84 +16,25 @@
         350
       ],
       "flags": {},
-      "order": 2,
+      "order": 0,
       "mode": 0,
+      "properties": {
+        "previewExposures": []
+      },
       "inputs": [
         {
-          "localized_name": "pixels",
           "name": "pixels",
           "type": "IMAGE",
-          "link": null
-        },
-        {
-          "name": "sampler_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "sampler_name"
-          },
-          "link": null
-        },
-        {
-          "name": "sigmas",
-          "type": "STRING",
-          "widget": {
-            "name": "sigmas"
-          },
-          "link": null
-        },
-        {
-          "name": "prediction",
-          "type": "COMBO",
-          "widget": {
-            "name": "prediction"
-          },
-          "link": null
-        },
-        {
-          "name": "unet_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "unet_name"
-          },
-          "link": null
-        },
-        {
-          "name": "lora_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "lora_name"
-          },
-          "link": null
-        },
-        {
-          "name": "vae_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "vae_name"
-          },
-          "link": null
-        },
-        {
-          "name": "conditioning_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "conditioning_name"
-          },
           "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "IMAGE",
           "name": "IMAGE",
           "type": "IMAGE",
           "links": []
         }
       ],
-      "title": "Image Albedo Estimation (Marigold V2)",
-      "properties": {
-        "previewExposures": []
-      },
       "widgets_values": [
         "euler",
         "0.5, 0",
@@ -114,7 +56,7 @@
     }
   ],
   "links": [],
-  "version": 0.4,
+  "groups": [],
   "definitions": {
     "subgraphs": [
       {
@@ -122,13 +64,14 @@
         "version": 1,
         "state": {
           "lastGroupId": 4,
-          "lastNodeId": 105,
+          "lastNodeId": "105",
           "lastLinkId": 110,
           "lastRerouteId": 0
         },
         "revision": 0,
         "config": {},
         "name": "Image Albedo Estimation (Marigold V2)",
+        "description": "Estimates albedo from an input image using Marigold V2, separating surface color from lighting and shading for relighting and 3D asset work.",
         "inputNode": {
           "id": -10,
           "bounding": [
@@ -157,8 +100,8 @@
             ],
             "localized_name": "pixels",
             "pos": [
-              -1978.919921875,
-              4574
+              -1954.9199144913648,
+              4582.000013712465
             ]
           },
           {
@@ -169,8 +112,8 @@
               35
             ],
             "pos": [
-              -1978.919921875,
-              4594
+              -1954.9199144913648,
+              4609.99999156156
             ]
           },
           {
@@ -181,8 +124,8 @@
               36
             ],
             "pos": [
-              -1978.919921875,
-              4614
+              -1954.9199144913648,
+              4642.000005274025
             ]
           },
           {
@@ -193,8 +136,8 @@
               37
             ],
             "pos": [
-              -1978.919921875,
-              4634
+              -1954.9199144913648,
+              4673.999979958704
             ]
           },
           {
@@ -205,8 +148,8 @@
               38
             ],
             "pos": [
-              -1978.919921875,
-              4654
+              -1954.9199144913648,
+              4701.999996835584
             ]
           },
           {
@@ -217,8 +160,8 @@
               39
             ],
             "pos": [
-              -1978.919921875,
-              4674
+              -1954.9199144913648,
+              4730.000013712465
             ]
           },
           {
@@ -229,8 +172,8 @@
               40
             ],
             "pos": [
-              -1978.919921875,
-              4694
+              -1954.9199144913648,
+              4758.000030589345
             ]
           },
           {
@@ -241,8 +184,8 @@
               41
             ],
             "pos": [
-              -1978.919921875,
-              4714
+              -1954.9199144913648,
+              4786.00000843844
             ]
           }
         ],
@@ -256,8 +199,8 @@
             ],
             "localized_name": "IMAGE",
             "pos": [
-              484,
-              4505
+              460,
+              4513.000025452913
             ]
           }
         ],
@@ -277,6 +220,16 @@
             "flags": {},
             "order": 1,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "UNETLoader",
+              "models": [
+                {
+                  "name": "qwen_image_edit_2509_int8_convrot.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/diffusion_models/qwen_image_edit_2509_int8_convrot.safetensors",
+                  "directory": "diffusion_models"
+                }
+              ]
+            },
             "inputs": [
               {
                 "localized_name": "unet_name",
@@ -286,15 +239,6 @@
                   "name": "unet_name"
                 },
                 "link": 38
-              },
-              {
-                "localized_name": "weight_dtype",
-                "name": "weight_dtype",
-                "type": "COMBO",
-                "widget": {
-                  "name": "weight_dtype"
-                },
-                "link": null
               }
             ],
             "outputs": [
@@ -307,16 +251,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "UNETLoader",
-              "models": [
-                {
-                  "name": "qwen_image_edit_2509_int8_convrot.safetensors",
-                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/diffusion_models/qwen_image_edit_2509_int8_convrot.safetensors",
-                  "directory": "diffusion_models"
-                }
-              ]
-            },
             "widgets_values": [
               "qwen_image_edit_2509_int8_convrot.safetensors",
               "default"
@@ -342,6 +276,16 @@
             "flags": {},
             "order": 2,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "LoraLoaderModelOnly",
+              "models": [
+                {
+                  "name": "marigold_v2_albedo.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/loras/marigold_v2_albedo.safetensors",
+                  "directory": "loras"
+                }
+              ]
+            },
             "inputs": [
               {
                 "localized_name": "model",
@@ -357,15 +301,6 @@
                   "name": "lora_name"
                 },
                 "link": 39
-              },
-              {
-                "localized_name": "strength_model",
-                "name": "strength_model",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "strength_model"
-                },
-                "link": null
               }
             ],
             "outputs": [
@@ -378,16 +313,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "LoraLoaderModelOnly",
-              "models": [
-                {
-                  "name": "marigold_v2_albedo.safetensors",
-                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/loras/marigold_v2_albedo.safetensors",
-                  "directory": "loras"
-                }
-              ]
-            },
             "widgets_values": [
               "marigold_v2_albedo.safetensors",
               1
@@ -413,31 +338,16 @@
             "flags": {},
             "order": 3,
             "mode": 0,
+            "showAdvanced": true,
+            "properties": {
+              "Node name for S&R": "ModelSamplingAuraFlow"
+            },
             "inputs": [
               {
                 "localized_name": "model",
                 "name": "model",
                 "type": "MODEL",
                 "link": 8
-              },
-              {
-                "localized_name": "shift",
-                "name": "shift",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "shift"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "sampling",
-                "name": "sampling",
-                "shape": 7,
-                "type": "COMBO",
-                "widget": {
-                  "name": "sampling"
-                },
-                "link": null
               }
             ],
             "outputs": [
@@ -450,16 +360,13 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "ModelSamplingAuraFlow"
-            },
             "widgets_values": [
               1.73,
-              "flow"
+              "img_to_img_velocity"
             ],
             "widgets_values_named": {
               "shift": 1.73,
-              "sampling": "flow"
+              "sampling": "img_to_img_velocity"
             },
             "color": "#223",
             "bgcolor": "#335"
@@ -478,6 +385,16 @@
             "flags": {},
             "order": 4,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "ConditioningLoader",
+              "models": [
+                {
+                  "name": "marigold_v2_albedo_conditioning.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/embeddings/marigold_v2_albedo_conditioning.safetensors",
+                  "directory": "embeddings"
+                }
+              ]
+            },
             "inputs": [
               {
                 "localized_name": "conditioning_name",
@@ -499,16 +416,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "ConditioningLoader",
-              "models": [
-                {
-                  "name": "marigold_v2_albedo_conditioning.safetensors",
-                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/embeddings/marigold_v2_albedo_conditioning.safetensors",
-                  "directory": "embeddings"
-                }
-              ]
-            },
             "widgets_values": [
               "marigold_v2_albedo_conditioning.safetensors"
             ],
@@ -532,6 +439,16 @@
             "flags": {},
             "order": 5,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "VAELoader",
+              "models": [
+                {
+                  "name": "marigold_v2_albedo_vae.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/vae/marigold_v2_albedo_vae.safetensors",
+                  "directory": "vae"
+                }
+              ]
+            },
             "inputs": [
               {
                 "localized_name": "vae_name",
@@ -554,16 +471,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "VAELoader",
-              "models": [
-                {
-                  "name": "marigold_v2_albedo_vae.safetensors",
-                  "url": "https://huggingface.co/Comfy-Org/marigold-v2-0/resolve/main/vae/marigold_v2_albedo_vae.safetensors",
-                  "directory": "vae"
-                }
-              ]
-            },
             "widgets_values": [
               "marigold_v2_albedo_vae.safetensors"
             ],
@@ -587,6 +494,9 @@
             "flags": {},
             "order": 0,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "DisableNoise"
+            },
             "inputs": [],
             "outputs": [
               {
@@ -597,10 +507,7 @@
                   26
                 ]
               }
-            ],
-            "properties": {
-              "Node name for S&R": "DisableNoise"
-            }
+            ]
           },
           {
             "id": 98,
@@ -616,6 +523,9 @@
             "flags": {},
             "order": 6,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "KSamplerSelect"
+            },
             "inputs": [
               {
                 "localized_name": "sampler_name",
@@ -637,9 +547,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "KSamplerSelect"
-            },
             "widgets_values": [
               "euler"
             ],
@@ -661,6 +568,9 @@
             "flags": {},
             "order": 7,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "BasicGuider"
+            },
             "inputs": [
               {
                 "localized_name": "model",
@@ -684,10 +594,7 @@
                   14
                 ]
               }
-            ],
-            "properties": {
-              "Node name for S&R": "BasicGuider"
-            }
+            ]
           },
           {
             "id": 100,
@@ -703,6 +610,9 @@
             "flags": {},
             "order": 8,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "ManualSigmas"
+            },
             "inputs": [
               {
                 "localized_name": "sigmas",
@@ -724,9 +634,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "ManualSigmas"
-            },
             "widgets_values": [
               "0.5, 0"
             ],
@@ -748,6 +655,9 @@
             "flags": {},
             "order": 9,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "SamplerCustomAdvanced"
+            },
             "inputs": [
               {
                 "localized_name": "noise",
@@ -795,10 +705,7 @@
                 "type": "LATENT",
                 "links": null
               }
-            ],
-            "properties": {
-              "Node name for S&R": "SamplerCustomAdvanced"
-            }
+            ]
           },
           {
             "id": 102,
@@ -814,6 +721,9 @@
             "flags": {},
             "order": 10,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "VAEEncode"
+            },
             "inputs": [
               {
                 "localized_name": "pixels",
@@ -838,9 +748,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "VAEEncode"
-            },
             "color": "#322",
             "bgcolor": "#533"
           },
@@ -858,6 +765,9 @@
             "flags": {},
             "order": 11,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "MarigoldV2PostProcess"
+            },
             "inputs": [
               {
                 "localized_name": "image",
@@ -885,9 +795,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "MarigoldV2PostProcess"
-            },
             "widgets_values": [
               "depth"
             ],
@@ -909,6 +816,9 @@
             "flags": {},
             "order": 12,
             "mode": 0,
+            "properties": {
+              "Node name for S&R": "VAEDecode"
+            },
             "inputs": [
               {
                 "localized_name": "samples",
@@ -933,9 +843,6 @@
                 ]
               }
             ],
-            "properties": {
-              "Node name for S&R": "VAEDecode"
-            },
             "color": "#322",
             "bgcolor": "#533"
           }
@@ -1168,11 +1075,20 @@
             "type": "COMBO"
           }
         ],
-        "extra": {},
-        "category": "Preprocessors/Albedo",
-        "description": "Estimates albedo from an input image using Marigold V2, separating surface color from lighting and shading for relighting and 3D asset work."
+        "extra": {}
       }
     ]
   },
-  "extra": {}
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 2.536875,
+      "offset": [
+        2221.70115792067,
+        -4023.3333333333335
+      ]
+    },
+    "frontendVersion": "1.61.11"
+  },
+  "version": 0.4
 }
