@@ -32,6 +32,11 @@ async def mobile(request):
     return web.FileResponse(ROOT / "index.html", headers={"Cache-Control":"no-cache"})
 
 
+@ROUTES.get("/mobile/")
+async def mobile_slash(_request):
+    raise web.HTTPFound("/mobile")
+
+
 @ROUTES.get("/mobile/health")
 async def health(_request):
     # Lightweight probe for the phone UI. Avoids mistaking Tailscale 502 HTML for a vague connection error.

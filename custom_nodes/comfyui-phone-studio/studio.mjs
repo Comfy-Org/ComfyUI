@@ -45,6 +45,10 @@ const drafts={...stored.drafts,image:stored.drafts?.sceneImage}, jobs=stored.job
 let mode=modes[stored.mode]?stored.mode:'image', libRequest=0, modelList=[], loras=[];
 const save=()=>{try{localStorage.setItem(key,JSON.stringify({mode,imageEngine:stored.imageEngine||(mode==='image_h3'?'h3':'krea2'),drafts:{...drafts,image:priorImage,sceneImage:drafts.image},jobs:jobs.slice(0,40)}))}catch{}};
 const message=t=>{$('#notice').textContent=t||''};
+const DISCONNECT_NOTICE='PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscale을 확인하세요.';
+function isMemoryFailure(text){
+  return /cuda|out of memory|\boom\b|cudamalloc|할당.*(실패|불가)|memory\s*error/i.test(String(text||''));
+}
 const REF_MAX=10;
 function imageRefCount(d){return Math.min(REF_MAX,Math.max(1,Number(d?.refCount)||1))}
 function imageRefKey(i){return i===1?'image':('image'+i)}
@@ -1471,13 +1475,17 @@ function showResult(){
       selectedWriterResult=usePC?'local':'pc';showResult();
     }));
     for(const [k,label] of [['video','영상 생성에 사용'],['extend','이어가기에 사용']])r.append(button(label,async()=>{await openMode(k);setDraft('prompt',text);draw()}));return}
-  const recent=jobs.find(j=>j.k===mode);
-  const j=jobs.find(j=>j.k===mode&&!j.preview);
+  const recent=jobs.find(j=>j.k===mode&&j.preview);
+  const owned=jobs.filter(j=>j.k===mode&&!j.preview);
+  // Prefer completed/active work so a stale CUDA OOM failure does not sticky-dominate after refresh.
+  const j=owned.find(j=>j.status==='완료')
+    ||owned.find(j=>['대기 중','생성 중'].includes(j.status))
+    ||owned.find(j=>j.status==='실패'&&j.error&&Date.now()-j.when<120000);
   if(j){
     r.append(el('h2',j.status==='완료'?'최근 결과':j.status));if(j.error)r.append(el('p',j.error));
     for(const i of j.items||[])resultItem(r,i,j.id);resultDetails(r,j.settings,j.english);restoreResultSettings(j);
   }
-  if(recent?.preview){
+  if(recent){
     r.append(el('h2','영문 프롬프트 미리보기'));
     if(recent.status!=='완료')r.append(el('p',recent.error||recent.status,'hint'));
     resultDetails(r,recent.settings,recent.english);
@@ -1885,14 +1893,52 @@ function releaseStuckUi(reason){
   }
   if(changed)save();
 }
+async function reconcileStoredJobs(){
+  // localStorage keeps failed CUDA OOM rows after refresh even when PC history no longer has them.
+  let changed=false;
+  for(const j of jobs){
+    if(!['실패','대기 중','생성 중','기록 없음'].includes(j.status))continue;
+    let response;
+    try{response=await fetch('/api/jobs/'+encodeURIComponent(j.id),{cache:'no-store',signal:AbortSignal.timeout(8000)})}
+    catch{continue}
+    if(response.status===404){
+      if(j.status!=='기록 없음'||j.error){j.status='기록 없음';j.error='';changed=true}
+      continue;
+    }
+    if(!response.ok)continue;
+    const h=await response.json();
+    if(h.status==='completed'){
+      j.status='완료';j.error='';j.items=jobMedia(h.outputs,j.k);j.settings=jobSettings(h);
+      if(j.k==='image'&&Array.isArray(h.outputs?.['65']?.text))j.english=h.outputs['65'].text.join('\n');
+      changed=true;
+    }else if(h.status==='cancelled'){
+      if(j.status!=='취소됨'||j.error){j.status='취소됨';j.error='';changed=true}
+    }else if(h.status==='pending'||h.status==='in_progress'){
+      const next=h.status==='in_progress'?'생성 중':'대기 중';
+      if(j.status!==next||j.error){j.status=next;j.error='';changed=true}
+    }else if(h.status==='failed'){
+      const msg=h.execution_error?.exception_message||'';
+      if(isMemoryFailure(msg)&&Date.now()-j.when>120000){
+        // Keep the row for history, but drop sticky OOM text from the live result surface.
+        if(j.error){j.error='';changed=true}
+      }else if(msg&&j.error!==msg){j.error=msg;j.status='실패';changed=true}
+    }
+  }
+  for(const j of jobs){
+    if(j.status==='기록 없음'&&j.error){j.error='';changed=true}
+  }
+  if(changed){save();if($('#result'))showResult()}
+}
 async function probeHealth(){
   try{
     await api('/mobile/health',{cache:'no-store',signal:AbortSignal.timeout(5000)});
     if(queueOffline){queueOffline=false;refreshQueue()}
+    if($('#notice')?.textContent===DISCONNECT_NOTICE)message('');
+    await reconcileStoredJobs();
   }catch{
     queueOffline=true;renderQueue();
     releaseStuckUi('PC 연결이 끊겼거나 ComfyUI가 종료됐습니다. 다시 시작한 뒤 재시도하세요.');
-    message('PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscale을 확인하세요.');
+    message(DISCONNECT_NOTICE);
   }
 }
 function startHealthProbe(){
@@ -1916,16 +1962,16 @@ async function poll(){
         continue;
       }
       if(j.status==='취소됨')continue;
-      if(response.status===404){if(Date.now()-j.when>20000){j.status='기록 없음';save();if(mode===j.k)showResult()}continue}
+      if(response.status===404){if(Date.now()-j.when>20000){j.status='기록 없음';j.error='';save();if(mode===j.k)showResult()}continue}
       if(!response.ok)continue;
       const h=await response.json();if(j.status==='취소됨')continue;let status;
       if(h.status==='pending'||h.status==='in_progress')status=h.status==='in_progress'?'생성 중':'대기 중';
       else if(h.status==='completed'){
-        status='완료';j.items=jobMedia(h.outputs,j.k);
+        status='완료';j.error='';j.items=jobMedia(h.outputs,j.k);
         if(j.k==='extend')refreshSheetLibrary();
         j.settings=jobSettings(h);
         if(j.k==='image'&&Array.isArray(h.outputs?.['65']?.text))j.english=h.outputs['65'].text.join('\n');
-      }else if(h.status==='cancelled'){status='취소됨'}else{status='실패';j.error=h.execution_error?.exception_message||'PC에서 작업이 중단됐습니다.'}
+      }else if(h.status==='cancelled'){status='취소됨';j.error=''}else{status='실패';j.error=h.execution_error?.exception_message||'PC에서 작업이 중단됐습니다.'}
       if(j.status!==status){j.status=status;save();if(mode===j.k)showResult()}
     }
   }catch{/* Jobs stay available for retry when the phone reconnects. */}finally{
