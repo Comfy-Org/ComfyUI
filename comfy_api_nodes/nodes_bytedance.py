@@ -4,6 +4,7 @@ import hashlib
 import logging
 import math
 import re
+import uuid
 from io import BytesIO
 
 import torch
@@ -20,6 +21,7 @@ from comfy_api_nodes.apis.bytedance import (
     RECOMMENDED_PRESETS_SEEDREAM_5_LITE,
     RECOMMENDED_PRESETS_SEEDREAM_5_PRO,
     SEEDANCE2_REF_VIDEO_PIXEL_LIMITS,
+    SEEDREAM_AUTO_SIZES,
     VIDEO_TASKS_EXECUTION_TIME,
     GetAssetResponse,
     Image2VideoTaskCreationRequest,
@@ -31,6 +33,15 @@ from comfy_api_nodes.apis.bytedance import (
     SeedAudioReference,
     SeedAudioRequest,
     SeedAudioResponse,
+    SeedAudio15AudioConfig,
+    SeedAudio15Content,
+    SeedAudio15CustomSubtitle,
+    SeedAudio15DubbingConfig,
+    SeedAudio15Glossary,
+    SeedAudio15MediaUrl,
+    SeedAudio15Request,
+    SeedAudio15Response,
+    SeedAudio15Subtitle,
     Seedance2TaskCreationRequest,
     SeedanceCreateAssetRequest,
     SeedanceCreateAssetResponse,
@@ -70,9 +81,11 @@ from comfy_api_nodes.util import (
     get_number_of_images,
     image_tensor_pair_to_batch,
     poll_op,
+    router_op,
     sync_op,
     tensor_to_base64_string,
     upload_audio_to_comfyapi,
+    upload_file_to_comfyapi,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
@@ -120,6 +133,7 @@ BYTEPLUS_SEEDANCE2_TASK_STATUS_ENDPOINT = "/proxy/byteplus-seedance2/api/v3/cont
 SEEDANCE_MODELS = {
     "Seedance 2.5": "dreamina-seedance-2-5-260628",
     "Seedance 2.5 Draft": "dreamina-seedance-2-5-260628",
+    "Seedance 2.5 Flash": "dreamina-seedance-2-5-flash-261115",
     "Seedance 2.0": "dreamina-seedance-2-0-260128",
     "Seedance 2.0 Fast": "dreamina-seedance-2-0-fast-260128",
     "Seedance 2.0 Mini": "dreamina-seedance-2-0-mini",
@@ -129,6 +143,7 @@ SEEDANCE_MODEL_TOOLTIP = (
     "Seedance 2.5 for the newest model, videos up to 30 seconds, 4k and mp4/mov output; "
     "Seedance 2.5 Draft for a quick 480p preview whose draft_task_id renders the 1080p or 4k final "
     "in the Seedance 2.5 Draft to Final Video node; "
+    "Seedance 2.5 Flash for 480p and 720p videos up to 30 seconds; "
     "Seedance 2.0 for maximum quality and 4k; Fast for speed optimization; "
     "Mini for the fastest, lowest-cost generation."
 )
@@ -637,6 +652,7 @@ def _seedream_model_inputs(
     *,
     max_ref_images: int,
     presets: list,
+    auto_sizes: list[str],
     default_preset: str,
     min_size: int,
     supports_background: bool,
@@ -650,9 +666,15 @@ def _seedream_model_inputs(
     inputs = [
         IO.Combo.Input(
             "size_preset",
-            options=[label for label, _, _ in presets],
+            options=auto_sizes + [label for label, _, _ in presets],
             default=default_preset,
-            tooltip="Pick a recommended size. Select Custom to use the width and height below.",
+            tooltip="Pick a recommended size. Select Custom to use the width and height below."
+            + (
+                " Auto lets the model choose the aspect ratio: it usually keeps the shape of a single reference image, "
+                "otherwise it picks one that fits the prompt."
+                if auto_sizes
+                else ""
+            ),
         ),
         IO.Int.Input(
             "width",
@@ -789,7 +811,8 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_5_5,
-                                default_preset="(2K) 2048x2048 (1:1)",
+                                auto_sizes=["(1K) Auto", "(1.5K) Auto", "(2K) Auto"],
+                                default_preset="(2K) Auto",
                                 min_size=240,
                                 supports_background=True,
                                 max_width=8594,
@@ -804,7 +827,8 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_5_PRO,
-                                default_preset="(1K) 1024x1024 (1:1)",
+                                auto_sizes=["(1K) Auto", "(2K) Auto"],
+                                default_preset="(1K) Auto",
                                 min_size=1024,
                                 supports_background=False,
                                 max_width=4514,
@@ -819,7 +843,8 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_5_FLASH,
-                                default_preset="(1K) 1024x1024 (1:1)",
+                                auto_sizes=["(1K) Auto", "(1.5K) Auto", "(2K) Auto"],
+                                default_preset="(1K) Auto",
                                 min_size=1024,
                                 supports_background=False,
                                 max_width=4514,
@@ -834,6 +859,7 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                             _seedream_model_inputs(
                                 max_ref_images=14,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_5_LITE,
+                                auto_sizes=[],
                                 default_preset="(2K) 2048x2048 (1:1)",
                                 min_size=1024,
                                 supports_background=False,
@@ -845,6 +871,7 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_4_5,
+                                auto_sizes=[],
                                 default_preset="(2K) 2048x2048 (1:1)",
                                 min_size=1024,
                                 supports_background=False,
@@ -856,6 +883,7 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_4_0,
+                                auto_sizes=[],
                                 default_preset="(1K) 1024x1024 (1:1)",
                                 min_size=1024,
                                 supports_background=False,
@@ -973,9 +1001,12 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
         if w is None or h is None:
             w, h = width, height
 
+        size = f"{w}x{h}"
         out_num_pixels = w * h
         mp_provided = out_num_pixels / 1_000_000.0
-        if is_5_5:
+        if size_preset in SEEDREAM_AUTO_SIZES:
+            size = SEEDREAM_AUTO_SIZES[size_preset]
+        elif is_5_5:
             if out_num_pixels < 921_600:
                 raise ValueError(
                     f"Minimum image resolution for the selected model is 0.92MP, but {mp_provided:.2f}MP provided."
@@ -1051,7 +1082,7 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                 model=model_id,
                 prompt=prompt,
                 image=reference_images_urls,
-                size=f"{w}x{h}",
+                size=size,
                 seed=seed,
                 sequential_image_generation=None if is_pro_or_flash or is_5_5 else sequential_image_generation,
                 sequential_image_generation_options=(
@@ -1095,6 +1126,7 @@ class ByteDanceSeedreamNodeV2(ByteDanceSeedreamNodeV3):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_5_PRO,
+                                auto_sizes=[],
                                 default_preset="(1K) 1024x1024 (1:1)",
                                 min_size=1024,
                                 supports_background=False,
@@ -1108,6 +1140,7 @@ class ByteDanceSeedreamNodeV2(ByteDanceSeedreamNodeV3):
                             _seedream_model_inputs(
                                 max_ref_images=14,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_5_LITE,
+                                auto_sizes=[],
                                 default_preset="(2K) 2048x2048 (1:1)",
                                 min_size=1024,
                                 supports_background=False,
@@ -1118,6 +1151,7 @@ class ByteDanceSeedreamNodeV2(ByteDanceSeedreamNodeV3):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_4_5,
+                                auto_sizes=[],
                                 default_preset="(2K) 2048x2048 (1:1)",
                                 min_size=1024,
                                 supports_background=False,
@@ -1128,6 +1162,7 @@ class ByteDanceSeedreamNodeV2(ByteDanceSeedreamNodeV3):
                             _seedream_model_inputs(
                                 max_ref_images=10,
                                 presets=RECOMMENDED_PRESETS_SEEDREAM_4_0,
+                                auto_sizes=[],
                                 default_preset="(1K) 1024x1024 (1:1)",
                                 min_size=1024,
                                 supports_background=False,
@@ -2282,7 +2317,7 @@ def _seedance2_text_inputs(resolutions: list[str], default_ratio: str = "16:9"):
 
 
 def _seedance25_text_inputs(
-    with_ratio: bool = True, with_video_editing: bool = False, with_task_type: bool = False, draft: bool = False
+    resolutions: list[str], with_ratio: bool = True, with_video_editing: bool = False, with_task_type: bool = False
 ):
     return [
         IO.String.Input(
@@ -2294,8 +2329,8 @@ def _seedance25_text_inputs(
         ),
         IO.Combo.Input(
             "resolution",
-            options=["480p"] if draft else ["480p", "720p", "1080p", "4k"],
-            default="480p" if draft else "720p",
+            options=resolutions,
+            default="720p" if "720p" in resolutions else "480p",
             tooltip="Resolution of the output video.",
         ),
         *(
@@ -2370,14 +2405,17 @@ def _seedance25_text_inputs(
     ]
 
 
-def _seedance25_reference_inputs(with_video_editing: bool = False, with_task_type: bool = False, draft: bool = False):
+def _seedance25_reference_inputs(
+    resolutions: list[str], model_id: str, with_video_editing: bool = False, with_task_type: bool = False
+):
+    limits = seedance2_reference_limits(model_id)
     return [
-        *_seedance25_text_inputs(with_video_editing=with_video_editing, with_task_type=with_task_type, draft=draft),
+        *_seedance25_text_inputs(resolutions, with_video_editing=with_video_editing, with_task_type=with_task_type),
         IO.Autogrow.Input(
             "reference_images",
             template=IO.Autogrow.TemplateNames(
                 IO.Image.Input("reference_image"),
-                names=[f"image_{i}" for i in range(1, 31)],
+                names=[f"image_{i}" for i in range(1, limits["max_images"] + 1)],
                 min=0,
             ),
         ),
@@ -2385,7 +2423,7 @@ def _seedance25_reference_inputs(with_video_editing: bool = False, with_task_typ
             "reference_videos",
             template=IO.Autogrow.TemplateNames(
                 IO.Video.Input("reference_video"),
-                names=[f"video_{i}" for i in range(1, 11)],
+                names=[f"video_{i}" for i in range(1, limits["max_videos"] + 1)],
                 min=0,
             ),
         ),
@@ -2393,7 +2431,7 @@ def _seedance25_reference_inputs(with_video_editing: bool = False, with_task_typ
             "reference_audios",
             template=IO.Autogrow.TemplateNames(
                 IO.Audio.Input("reference_audio"),
-                names=[f"audio_{i}" for i in range(1, 11)],
+                names=[f"audio_{i}" for i in range(1, limits["max_audios"] + 1)],
                 min=0,
             ),
         ),
@@ -2418,7 +2456,7 @@ def _seedance25_reference_inputs(with_video_editing: bool = False, with_task_typ
             "reference_assets",
             template=IO.Autogrow.TemplateNames(
                 IO.String.Input("reference_asset"),
-                names=[f"asset_{i}" for i in range(1, 31)],
+                names=[f"asset_{i}" for i in range(1, limits["max_images"] + 1)],
                 min=0,
             ),
         ),
@@ -2483,7 +2521,8 @@ _SEEDANCE2_PRICE_EXPR_TEMPLATE = """
                    $ratio = "3:4"  ? ($is480 ? 411.25   : $is1080 ? 2028      : $is4k ? 8100.6289 : 905.6719) :
                    $ratio = "21:9" ? ($is480 ? 418.5    : $is1080 ? 2037.9648 : $is4k ? 8100.2227 : 904.3945) :
                                      ($is480 ? 400.3125 : $is1080 ? 2025      : $is4k ? 8100      : 900);
-      $price := $is4k   ? ($hasVideo ? 0.004147 : 0.006721) :
+      $price := $contains($m, "flash") ? ($hasVideo ? 0.006149 : 0.01001) :
+                $is4k   ? ($hasVideo ? 0.004147 : 0.006721) :
                 $is1080 ? ($hasVideo ? 0.01001 : 0.016731) :
                           ($hasVideo ? 0.009152 : 0.015301);
       $costFor := function($d) { $floor($perFrame * (24 * $d + 1)) / 1000 * $price };
@@ -2612,8 +2651,9 @@ class ByteDance2TextToVideoNode(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
-                        IO.DynamicCombo.Option("Seedance 2.5", _seedance25_text_inputs()),
-                        IO.DynamicCombo.Option("Seedance 2.5 Draft", _seedance25_text_inputs(draft=True)),
+                        IO.DynamicCombo.Option("Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"])),
+                        IO.DynamicCombo.Option("Seedance 2.5 Draft", _seedance25_text_inputs(["480p"])),
+                        IO.DynamicCombo.Option("Seedance 2.5 Flash", _seedance25_text_inputs(["480p", "720p"])),
                         IO.DynamicCombo.Option("Seedance 2.0", _seedance2_text_inputs(["480p", "720p", "1080p", "4k"])),
                         IO.DynamicCombo.Option("Seedance 2.0 Fast", _seedance2_text_inputs(["480p", "720p"])),
                         IO.DynamicCombo.Option("Seedance 2.0 Mini", _seedance2_text_inputs(["480p", "720p"])),
@@ -2697,9 +2737,14 @@ class ByteDance2FirstLastFrameNode(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
-                        IO.DynamicCombo.Option("Seedance 2.5", _seedance25_text_inputs(with_ratio=False)),
                         IO.DynamicCombo.Option(
-                            "Seedance 2.5 Draft", _seedance25_text_inputs(with_ratio=False, draft=True)
+                            "Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"], with_ratio=False)
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.5 Draft", _seedance25_text_inputs(["480p"], with_ratio=False)
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.5 Flash", _seedance25_text_inputs(["480p", "720p"], with_ratio=False)
                         ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.0",
@@ -2801,7 +2846,7 @@ class ByteDance2FirstLastFrameNode(IO.ComfyNode):
         if last_frame is not None and last_frame_asset_id:
             raise ValueError("Provide only one of last_frame or last_frame_asset_id, not both.")
 
-        if model_id == "dreamina-seedance-2-5-260628":
+        if model_id in ("dreamina-seedance-2-5-260628", "dreamina-seedance-2-5-flash-261115"):
             # 2.5 accepts ratio="adaptive" only here and keeps the first frame's own aspect
             # (a 1920x1088 frame yields 850x482, not a grid ratio), so pre-sizing the frames to a
             # supported pixel pair would crop framing the model would otherwise have preserved.
@@ -2973,9 +3018,23 @@ class ByteDance2ReferenceNodeV2(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
-                        IO.DynamicCombo.Option("Seedance 2.5", _seedance25_reference_inputs(with_task_type=True)),
                         IO.DynamicCombo.Option(
-                            "Seedance 2.5 Draft", _seedance25_reference_inputs(with_task_type=True, draft=True)
+                            "Seedance 2.5",
+                            _seedance25_reference_inputs(
+                                ["480p", "720p", "1080p", "4k"], SEEDANCE_MODELS["Seedance 2.5"], with_task_type=True
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.5 Draft",
+                            _seedance25_reference_inputs(
+                                ["480p"], SEEDANCE_MODELS["Seedance 2.5 Draft"], with_task_type=True
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.5 Flash",
+                            _seedance25_reference_inputs(
+                                ["480p", "720p"], SEEDANCE_MODELS["Seedance 2.5 Flash"], with_task_type=True
+                            ),
                         ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.0",
@@ -3051,7 +3110,9 @@ class ByteDance2ReferenceNodeV2(IO.ComfyNode):
         limits = seedance2_reference_limits(model_id)
 
         if not reference_images and not reference_videos and not reference_image_assets and not reference_video_assets:
-            if model_id != "dreamina-seedance-2-5-260628" or not (reference_audios or reference_audio_assets):
+            if model_id not in ("dreamina-seedance-2-5-260628", "dreamina-seedance-2-5-flash-261115") or not (
+                reference_audios or reference_audio_assets
+            ):
                 raise ValueError("At least one reference image or video or asset is required.")
 
         total_images = len(reference_images) + len(reference_image_assets)
@@ -3226,7 +3287,12 @@ class ByteDance2ReferenceNode(ByteDance2ReferenceNodeV2):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
-                        IO.DynamicCombo.Option("Seedance 2.5", _seedance25_reference_inputs(with_video_editing=True)),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.5",
+                            _seedance25_reference_inputs(
+                                ["480p", "720p", "1080p", "4k"], SEEDANCE_MODELS["Seedance 2.5"], with_video_editing=True
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.0",
                             _seedance2_reference_inputs(["480p", "720p", "1080p", "4k"], default_ratio="adaptive"),
@@ -3843,6 +3909,562 @@ class ByteDanceSeedAudioNode(IO.ComfyNode):
         return IO.NodeOutput(audio_bytes_to_audio_input(audio_bytes))
 
 
+SEED_AUDIO_15_MODEL = "byteplus/seed-audio-1-5-261128"
+SEED_AUDIO_15_VOICE_OPTIONS = [
+    label for speaker_id, label in SEED_AUDIO_PRESET_VOICES if speaker_id != "zh_female_kiwi_uranus_bigtts"
+]
+SEED_AUDIO_15_MAX_VIDEO_PIXELS = 2_086_876
+SEED_AUDIO_15_MIN_VIDEO_PIXELS = 172_800
+SEED_AUDIO_15_NO_SPEECH = "speech content to be synthesized is not fully specified"
+SEED_AUDIO_15_NO_SPEECH_ERROR = "Seed Audio did not find the words to speak in the prompt. Put them in quotes."
+SEED_AUDIO_15_NO_SPEECH_VIDEO_ERROR = (
+    "Seed Audio did not find the words to speak in the prompt. "
+    "Put them in quotes; on a video where someone talks, write what that person says."
+)
+SEED_AUDIO_15_DEFAULT_PROMPT = (
+    "A warm, friendly female voice at a relaxed pace, soft acoustic guitar underneath: "
+    "\"Welcome to ComfyUI. Let's make something amazing today.\""
+)
+SEED_AUDIO_15_PROMPT_TOOLTIP = (
+    "Write the exact words to speak or sing in quotes; the model refuses prompts without spoken words, "
+    "so prompts with only sound effects or music fail. Describe voices, emotion and sounds outside the quotes. "
+    "Refer to voice clips as @Audio1, @Audio2, ... in socket order."
+)
+SEED_AUDIO_15_SEPARATION_PROMPT = (
+    "Split this audio into separate tracks for vocals, sound effects, and background music, "
+    "and provide the name and content description for each track."
+)
+SEED_AUDIO_15_LANGUAGES = {
+    "Arabic": "ar",
+    "Chinese": "zh",
+    "Czech": "cs",
+    "Danish": "da",
+    "Dutch": "nl",
+    "English": "en",
+    "Filipino": "fil",
+    "Finnish": "fi",
+    "French": "fr",
+    "German": "de",
+    "Greek": "el",
+    "Hindi": "hi",
+    "Hungarian": "hu",
+    "Indonesian": "id",
+    "Italian": "it",
+    "Japanese": "ja",
+    "Korean": "ko",
+    "Malay": "ms",
+    "Norwegian": "no",
+    "Polish": "pl",
+    "Portuguese (Brazil)": "pt-BR",
+    "Portuguese (Portugal)": "pt-PT",
+    "Romanian": "ro",
+    "Russian": "ru",
+    "Spanish (Mexico)": "es-MX",
+    "Spanish (Spain)": "es-ES",
+    "Swedish": "sv",
+    "Thai": "th",
+    "Turkish": "tr",
+    "Vietnamese": "vi",
+}
+
+
+def _seed_audio_15_seed_input() -> IO.Int.Input:
+    return IO.Int.Input(
+        "seed",
+        default=42,
+        min=0,
+        max=2147483647,
+        control_after_generate=True,
+        tooltip="Seed controls whether the node should re-run; results are non-deterministic regardless of seed.",
+    )
+
+
+def _seed_audio_15_voice_options() -> list[IO.DynamicCombo.Option]:
+    return [
+        IO.DynamicCombo.Option("text only", []),
+        IO.DynamicCombo.Option(
+            "voice clips",
+            [
+                IO.Autogrow.Input(
+                    "voices",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Audio.Input("voice"),
+                        names=[f"voice_{i}" for i in range(1, 7)],
+                        min=1,
+                    ),
+                    tooltip="Voices to clone, referred to as @Audio1, @Audio2, ... in the prompt, in socket order. "
+                    "The first 30 seconds of each clip are used.",
+                ),
+            ],
+        ),
+        IO.DynamicCombo.Option(
+            "preset voice",
+            [
+                IO.Combo.Input(
+                    "preset_voice",
+                    options=SEED_AUDIO_15_VOICE_OPTIONS,
+                    default=SEED_AUDIO_15_VOICE_OPTIONS[0],
+                ),
+            ],
+        ),
+    ]
+
+
+def _seed_audio_15_fit_clip(clip: Input.Audio) -> Input.Audio:
+    sample_rate = int(clip["sample_rate"])
+    waveform = clip["waveform"][:1, :, : 30 * sample_rate]
+    if waveform.shape[-1] < 2 * sample_rate:
+        waveform = torch.nn.functional.pad(waveform, (0, 2 * sample_rate - waveform.shape[-1]))
+    return {"waveform": waveform, "sample_rate": sample_rate}
+
+
+def _seed_audio_15_fit_image(image: Input.Image) -> Input.Image:
+    image = image[:1]
+    height, width = image.shape[1], image.shape[2]
+    if width > 2.4 * height:
+        crop = int(2.4 * height)
+        image = image[:, :, (width - crop) // 2 : (width - crop) // 2 + crop]
+    elif height > 2.4 * width:
+        crop = int(2.4 * width)
+        image = image[:, (height - crop) // 2 : (height - crop) // 2 + crop]
+    return upscale_image_tensor_to_min_pixels(image, 225_000)
+
+
+async def _seed_audio_15_voice_refs(
+    cls: type[IO.ComfyNode], reference_mode: dict, prompt: str
+) -> list[SeedAudio15Content]:
+    mode = reference_mode["reference_mode"]
+    if mode == "preset voice":
+        speaker = SEED_AUDIO_VOICE_MAP[reference_mode["preset_voice"]]
+        return [
+            SeedAudio15Content(
+                type="audio_url", audio_url=SeedAudio15MediaUrl(url=f"speaker://{speaker}"), role="reference_audio"
+            )
+        ]
+    if mode != "voice clips":
+        return []
+    clips = [clip for clip in reference_mode["voices"].values() if clip is not None]
+    if len(clips) > 1 and not _AUDIO_TAG_RE.search(prompt):
+        raise ValueError("Refer to each voice clip in the prompt as @Audio1, @Audio2, ... (in socket order).")
+    refs = []
+    for clip in clips:
+        url = await upload_file_to_comfyapi(
+            cls, audio_input_to_mp3(_seed_audio_15_fit_clip(clip)), f"{uuid.uuid4()}.mp3", "audio/mpeg", "Uploading voice"
+        )
+        refs.append(SeedAudio15Content(type="audio_url", audio_url=SeedAudio15MediaUrl(url=url), role="reference_audio"))
+    return refs
+
+
+async def _seed_audio_15_upload_video(cls: type[IO.ComfyNode], video: Input.Video) -> str:
+    video = downscale_video_to_max_pixels(video, SEED_AUDIO_15_MAX_VIDEO_PIXELS)
+    video = upscale_video_to_min_pixels(video, SEED_AUDIO_15_MIN_VIDEO_PIXELS)
+    return await upload_video_to_comfyapi(cls, video, wait_label="Uploading video")
+
+
+async def _seed_audio_15_generate(
+    cls: type[IO.ComfyNode], request: SeedAudio15Request, prompt: str, no_speech_error: str
+) -> SeedAudio15Response:
+    quoted = any(quote in prompt for quote in "\"“”「«")
+    for attempt in range(2):
+        try:
+            return await router_op(cls, SEED_AUDIO_15_MODEL, response_model=SeedAudio15Response, data=request)
+        except Exception as e:
+            if SEED_AUDIO_15_NO_SPEECH not in str(e):
+                raise
+            if attempt or not quoted:
+                raise ValueError(no_speech_error) from e
+
+
+async def _seed_audio_15_audio(cls: type[IO.ComfyNode], response: SeedAudio15Response) -> Input.Audio:
+    if not response.content.audios:
+        raise ValueError("Seed Audio returned no audio.")
+    return audio_bytes_to_audio_input(
+        (await download_url_as_bytesio(response.content.audios[0].url, cls=cls)).getvalue()
+    )
+
+
+async def _seed_audio_15_video(cls: type[IO.ComfyNode], response: SeedAudio15Response) -> Input.Video:
+    if not response.content.video_url:
+        raise ValueError("Seed Audio returned no video.")
+    return await download_url_to_video_output(response.content.video_url, cls=cls)
+
+
+async def _seed_audio_15_subtitles(cls: type[IO.ComfyNode], items: list[SeedAudio15Subtitle]) -> str:
+    srt = next((item for item in items if item.format == "srt"), None)
+    if srt is None:
+        return ""
+    return (await download_url_as_bytesio(srt.url, cls=cls)).getvalue().decode("utf-8")
+
+
+class ByteDanceSeedAudio15Node(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="ByteDanceSeedAudio15",
+            display_name="ByteDance Seed Audio 1.5",
+            category="partner/audio/ByteDance",
+            description=(
+                "Generate speech, multi-speaker dialogue and songs with lyrics, with ambience, sound effects and "
+                "music around them, from one prompt with ByteDance Seed Audio 1.5. Clone up to 6 voices from clips, "
+                "use a preset voice, or let a character image pick the voice. Up to 6 minutes of audio."
+            ),
+            inputs=[
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default=SEED_AUDIO_15_DEFAULT_PROMPT,
+                    tooltip=SEED_AUDIO_15_PROMPT_TOOLTIP
+                    + " For a set length use timestamps like [0.0s:5.0s] or say what fills the rest "
+                    "(for example 'music continues to the end'), otherwise the model may babble. Up to 6 minutes.",
+                ),
+                IO.DynamicCombo.Input(
+                    "reference_mode",
+                    options=[
+                        *_seed_audio_15_voice_options(),
+                        IO.DynamicCombo.Option(
+                            "character image",
+                            [
+                                IO.Image.Input(
+                                    "image",
+                                    tooltip="One character image; the model picks a voice that fits it.",
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                IO.Int.Input(
+                    "speech_rate",
+                    default=0,
+                    min=-50,
+                    max=100,
+                    tooltip="Speeds up (positive) or slows down (negative) the finished speech.",
+                ),
+                IO.Int.Input("pitch_rate", default=0, min=-12, max=12, tooltip="Pitch shift in semitones."),
+                _seed_audio_15_seed_input(),
+            ],
+            outputs=[
+                IO.Audio.Output(),
+                IO.String.Output(display_name="subtitles"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"usd","usd":0.2145,"format":{"suffix":"/minute","approximate":true}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        reference_mode: dict,
+        speech_rate: int,
+        pitch_rate: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_string(prompt, min_length=1)
+        if reference_mode["reference_mode"] == "character image":
+            url = await upload_image_to_comfyapi(
+                cls, _seed_audio_15_fit_image(reference_mode["image"]), wait_label="Uploading image"
+            )
+            refs = [SeedAudio15Content(type="image_url", image_url=SeedAudio15MediaUrl(url=url), role="reference_image")]
+        else:
+            refs = await _seed_audio_15_voice_refs(cls, reference_mode, prompt)
+        response = await _seed_audio_15_generate(
+            cls,
+            SeedAudio15Request(
+                content=[SeedAudio15Content(type="text", text=prompt), *refs],
+                include=["subtitles.srt"],
+                audio_config=SeedAudio15AudioConfig(speech_rate=speech_rate, pitch_rate=pitch_rate),
+            ),
+            prompt,
+            SEED_AUDIO_15_NO_SPEECH_ERROR,
+        )
+        return IO.NodeOutput(
+            await _seed_audio_15_audio(cls, response),
+            await _seed_audio_15_subtitles(cls, response.content.subtitles),
+        )
+
+
+class ByteDanceSeedAudio15VideoToAudioNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="ByteDanceSeedAudio15VideoToAudio",
+            display_name="ByteDance Seed Audio 1.5 Video to Audio",
+            category="partner/audio/ByteDance",
+            description=(
+                "Voice a video with ByteDance Seed Audio 1.5: speech timed to the picture, with matching ambience, "
+                "sound effects and music. Clone up to 6 voices from clips or use a preset voice. "
+                "Returns the video with its new soundtrack, the soundtrack alone, and subtitles."
+            ),
+            inputs=[
+                IO.Video.Input(
+                    "video",
+                    tooltip="4 seconds to 6 minutes. Videos larger than 1920x1080 are scaled down, "
+                    "and the output video keeps that size.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default=SEED_AUDIO_15_DEFAULT_PROMPT,
+                    tooltip=SEED_AUDIO_15_PROMPT_TOOLTIP
+                    + " On a video where someone talks, write what that person says; that person keeps their own "
+                    "voice. The audio is as long as the video.",
+                ),
+                IO.DynamicCombo.Input("reference_mode", options=_seed_audio_15_voice_options()),
+                IO.Int.Input("pitch_rate", default=0, min=-12, max=12, tooltip="Pitch shift in semitones."),
+                _seed_audio_15_seed_input(),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                IO.Audio.Output(),
+                IO.String.Output(display_name="subtitles"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"usd","usd":1.287,"format":{"suffix":"/minute"}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        video: Input.Video,
+        prompt: str,
+        reference_mode: dict,
+        pitch_rate: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_string(prompt, min_length=1)
+        validate_video_duration(video, min_duration=4, max_duration=360)
+        refs = await _seed_audio_15_voice_refs(cls, reference_mode, prompt)
+        video_url = await _seed_audio_15_upload_video(cls, video)
+        request = SeedAudio15Request(
+            content=[
+                SeedAudio15Content(type="text", text=prompt),
+                *refs,
+                SeedAudio15Content(
+                    type="video_url", video_url=SeedAudio15MediaUrl(url=video_url), role="reference_video"
+                ),
+            ],
+            include=["subtitles.srt", "video_url"],
+            audio_config=SeedAudio15AudioConfig(pitch_rate=pitch_rate),
+        )
+        response = await _seed_audio_15_generate(cls, request, prompt, SEED_AUDIO_15_NO_SPEECH_VIDEO_ERROR)
+        return IO.NodeOutput(
+            await _seed_audio_15_video(cls, response),
+            await _seed_audio_15_audio(cls, response),
+            await _seed_audio_15_subtitles(cls, response.content.subtitles),
+        )
+
+
+class ByteDanceSeedAudio15VideoTranslationNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="ByteDanceSeedAudio15VideoTranslation",
+            display_name="ByteDance Seed Audio 1.5 Video Translation",
+            category="partner/audio/ByteDance",
+            description=(
+                "Translate the speech in a video into another language with ByteDance Seed Audio 1.5, keeping the "
+                "speakers' voices, the background music and sound effects. Returns the dubbed video, its new "
+                "soundtrack, and subtitles in the target and original languages."
+            ),
+            inputs=[
+                IO.Video.Input(
+                    "video",
+                    tooltip="4 seconds to 6 minutes, with audible speech. Videos larger than 1920x1080 are scaled "
+                    "down, and the output video keeps that size.",
+                ),
+                IO.Combo.Input("target_language", options=list(SEED_AUDIO_15_LANGUAGES), default="English"),
+                IO.DynamicCombo.Input(
+                    "translation",
+                    options=[
+                        IO.DynamicCombo.Option("auto", []),
+                        IO.DynamicCombo.Option(
+                            "glossary",
+                            [
+                                IO.String.Input(
+                                    "glossary",
+                                    multiline=True,
+                                    default="ComfyUI = ComfyUI",
+                                    tooltip="Fixed translations, one per line as 'source = target', up to 20 lines.",
+                                ),
+                            ],
+                        ),
+                        IO.DynamicCombo.Option(
+                            "custom subtitles",
+                            [
+                                IO.String.Input(
+                                    "subtitles",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="SRT subtitles in the target language, spoken word for word instead of "
+                                    "a machine translation. Each cue can be up to 15 seconds long.",
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                IO.Combo.Input(
+                    "dialogue_enhancement",
+                    options=["off", "low", "medium", "high"],
+                    default="off",
+                    tooltip="Raises the dubbed voice over the background music.",
+                ),
+                _seed_audio_15_seed_input(),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                IO.Audio.Output(),
+                IO.String.Output(display_name="subtitles"),
+                IO.String.Output(display_name="source_subtitles"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"usd","usd":0.858,"format":{"suffix":"/minute"}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        video: Input.Video,
+        target_language: str,
+        translation: dict,
+        dialogue_enhancement: str,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_video_duration(video, min_duration=4, max_duration=360)
+        glossaries = None
+        custom_subtitle = None
+        if translation["translation"] == "glossary":
+            glossaries = []
+            for line in translation["glossary"].splitlines():
+                if not line.strip():
+                    continue
+                source, _, target = (part.strip() for part in line.partition("="))
+                if not source or not target:
+                    raise ValueError(f"Glossary line '{line.strip()}' must look like 'source = target'.")
+                glossaries.append(SeedAudio15Glossary(source=source, target=target))
+            if len(glossaries) > 20:
+                raise ValueError("The glossary takes up to 20 lines.")
+        elif translation["translation"] == "custom subtitles":
+            validate_string(translation["subtitles"], field_name="subtitles", min_length=1)
+            custom_subtitle = SeedAudio15CustomSubtitle(
+                format="srt",
+                url=await upload_file_to_comfyapi(
+                    cls,
+                    BytesIO(translation["subtitles"].encode("utf-8")),
+                    f"{uuid.uuid4()}.srt",
+                    "application/x-subrip",
+                    "Uploading subtitles",
+                ),
+            )
+        video_url = await _seed_audio_15_upload_video(cls, video)
+        response = await router_op(
+            cls,
+            SEED_AUDIO_15_MODEL,
+            response_model=SeedAudio15Response,
+            data=SeedAudio15Request(
+                content=[
+                    SeedAudio15Content(
+                        type="video_url", video_url=SeedAudio15MediaUrl(url=video_url), role="dubbing_video"
+                    ),
+                ],
+                include=["subtitles.srt", "subtitles_source.srt", "video_url"],
+                dubbing_config=SeedAudio15DubbingConfig(
+                    target_language=SEED_AUDIO_15_LANGUAGES[target_language],
+                    glossaries=glossaries or None,
+                    custom_subtitle=custom_subtitle,
+                    dialogue_enhancement=dialogue_enhancement,
+                ),
+            ),
+        )
+        return IO.NodeOutput(
+            await _seed_audio_15_video(cls, response),
+            await _seed_audio_15_audio(cls, response),
+            await _seed_audio_15_subtitles(cls, response.content.subtitles),
+            await _seed_audio_15_subtitles(cls, response.content.subtitles_source),
+        )
+
+
+class ByteDanceSeedAudio15StemSeparationNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="ByteDanceSeedAudio15StemSeparation",
+            display_name="ByteDance Seed Audio 1.5 Stem Separation",
+            category="partner/audio/ByteDance",
+            description=(
+                "Splits audio (2 s - 6 min) into vocals, sound effects and music with ByteDance Seed Audio 1.5. "
+                "Works best on dialogue, films and videos; songs are often refused by ByteDance's "
+                "content filter."
+            ),
+            inputs=[
+                IO.Audio.Input("audio"),
+                _seed_audio_15_seed_input(),
+            ],
+            outputs=[
+                IO.Audio.Output(display_name="vocals"),
+                IO.Audio.Output(display_name="effects"),
+                IO.Audio.Output(display_name="music"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"usd","usd":0.2145,"format":{"suffix":"/minute"}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, audio: Input.Audio, seed: int) -> IO.NodeOutput:
+        validate_audio_duration(audio, min_duration=2, max_duration=360)
+        audio = {"waveform": audio["waveform"][:1], "sample_rate": audio["sample_rate"]}
+        url = await upload_file_to_comfyapi(cls, audio_input_to_mp3(audio), f"{uuid.uuid4()}.mp3", "audio/mpeg", "Uploading audio")
+        response = await router_op(
+            cls,
+            SEED_AUDIO_15_MODEL,
+            response_model=SeedAudio15Response,
+            data=SeedAudio15Request(
+                content=[
+                    SeedAudio15Content(type="text", text=SEED_AUDIO_15_SEPARATION_PROMPT),
+                    SeedAudio15Content(type="audio_url", audio_url=SeedAudio15MediaUrl(url=url), role="separate_audio"),
+                ],
+            ),
+        )
+        tracks = {track.type: track.url for track in response.content.audios}
+        stems = {"speaker": "vocals", "sfx": "sound effects", "bgm": "music"}
+        for track_type, name in stems.items():
+            if track_type not in tracks:
+                raise ValueError(f"Seed Audio returned no {name} track.")
+        downloads = await asyncio.gather(*(download_url_as_bytesio(tracks[track_type], cls=cls) for track_type in stems))
+        return IO.NodeOutput(*(audio_bytes_to_audio_input(data.getvalue()) for data in downloads))
+
+
 _VCUBE_ENHANCE_VIDEO_ENDPOINT = ApiEndpoint(path="/proxy/byteplusmediakit/api/v1/tools/enhance-video", method="POST")
 _VCUBE_TASK_ENDPOINT_PREFIX = "/proxy/byteplusmediakit/api/v1/tasks/"
 
@@ -4073,6 +4695,10 @@ class ByteDanceExtension(ComfyExtension):
             ByteDanceCreateImageAsset,
             ByteDanceCreateVideoAsset,
             ByteDanceSeedAudioNode,
+            ByteDanceSeedAudio15Node,
+            ByteDanceSeedAudio15VideoToAudioNode,
+            ByteDanceSeedAudio15VideoTranslationNode,
+            ByteDanceSeedAudio15StemSeparationNode,
             ByteDanceVideoEnhanceNode,
         ]
 

@@ -256,6 +256,12 @@ _PRESETS_SEEDREAM_4K = [
 
 _CUSTOM_PRESET = [("Custom", None, None)]
 
+SEEDREAM_AUTO_SIZES = {
+    "(1K) Auto": "1K",
+    "(1.5K) Auto": "1.5K",
+    "(2K) Auto": "2K",
+}
+
 RECOMMENDED_PRESETS_SEEDREAM_5_PRO = (
     _PRESETS_SEEDREAM_1K + _PRESETS_SEEDREAM_2K + _CUSTOM_PRESET
 )
@@ -342,6 +348,10 @@ SEEDANCE2_REF_VIDEO_PIXEL_LIMITS = {
         "1080p": {"min": 409_600, "max": 8_295_044},
         "4k": {"min": 409_600, "max": 8_295_044},
     },
+    "dreamina-seedance-2-5-flash-261115": {
+        "480p": {"min": 407_696, "max": 8_295_044},
+        "720p": {"min": 407_696, "max": 8_295_044},
+    },
 }
 
 SEEDANCE2_REFERENCE_LIMITS_DEFAULT = {
@@ -355,6 +365,12 @@ SEEDANCE2_REFERENCE_LIMITS = {
         "max_images": 30,
         "max_videos": 10,
         "max_audios": 10,
+        "max_total_seconds": 30.1,
+    },
+    "dreamina-seedance-2-5-flash-261115": {
+        "max_images": 10,
+        "max_videos": 5,
+        "max_audios": 5,
         "max_total_seconds": 30.1,
     },
 }
@@ -414,6 +430,69 @@ class SeedAudioResponse(BaseModel):
     original_duration: float | None = Field(default=None)
     code: int | None = Field(default=None)
     message: str | None = Field(default=None)
+
+
+class SeedAudio15MediaUrl(BaseModel):
+    url: str = Field(...)
+
+
+class SeedAudio15Content(BaseModel):
+    type: str = Field(...)
+    text: str | None = Field(default=None)
+    audio_url: SeedAudio15MediaUrl | None = Field(default=None)
+    image_url: SeedAudio15MediaUrl | None = Field(default=None)
+    video_url: SeedAudio15MediaUrl | None = Field(default=None)
+    role: str | None = Field(default=None)
+
+
+class SeedAudio15AudioConfig(BaseModel):
+    speech_rate: int | None = Field(default=None)
+    pitch_rate: int = Field(...)
+
+
+class SeedAudio15Glossary(BaseModel):
+    source: str = Field(...)
+    target: str = Field(...)
+
+
+class SeedAudio15CustomSubtitle(BaseModel):
+    format: str = Field(...)
+    url: str = Field(...)
+
+
+class SeedAudio15DubbingConfig(BaseModel):
+    target_language: str = Field(...)
+    glossaries: list[SeedAudio15Glossary] | None = Field(default=None)
+    custom_subtitle: SeedAudio15CustomSubtitle | None = Field(default=None)
+    dialogue_enhancement: str = Field(...)
+
+
+class SeedAudio15Request(BaseModel):
+    content: list[SeedAudio15Content] = Field(...)
+    include: list[str] | None = Field(default=None)
+    audio_config: SeedAudio15AudioConfig | None = Field(default=None)
+    dubbing_config: SeedAudio15DubbingConfig | None = Field(default=None)
+
+
+class SeedAudio15Audio(BaseModel):
+    url: str = Field(...)
+    type: str | None = Field(default=None)
+
+
+class SeedAudio15Subtitle(BaseModel):
+    format: str | None = Field(default=None)
+    url: str = Field(...)
+
+
+class SeedAudio15Output(BaseModel):
+    audios: list[SeedAudio15Audio] = Field(default_factory=list)
+    video_url: str | None = Field(default=None)
+    subtitles: list[SeedAudio15Subtitle] = Field(default_factory=list)
+    subtitles_source: list[SeedAudio15Subtitle] = Field(default_factory=list)
+
+
+class SeedAudio15Response(BaseModel):
+    content: SeedAudio15Output = Field(...)
 
 
 class MediaKitVideoEnhanceRequest(BaseModel):
