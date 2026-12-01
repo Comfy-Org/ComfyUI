@@ -419,25 +419,48 @@ def test_failed_calls_are_bounded_too(monkeypatch):
     assert sum(e.state is not None for e in cache._entries) == 1
 
 
-def test_entries_of_another_text_encoder_are_dropped(monkeypatch):
+def test_another_text_encoders_entries_are_spilled_with_it(monkeypatch):
     first, second = _tiny_model(monkeypatch), _tiny_model(monkeypatch)
     second.owner.patches_uuid = first.owner.patches_uuid  # only the model tells them apart (as multi-GPU clones)
     monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
-    _check(first, _message(1) + _message(2))
-    _, stats = _check(second, _message(1) + _message(2) + _message(3))
+    a = _message(1) + _message(2)
+    _check(first, a)
+    _, stats = _check(second, a + _message(3))
     assert stats["prefix_len"] == 0
-    cache._entries.clear()
-    # dropping the other encoder's entry counts towards the limit: nothing of this encoder's is spilled for it
+    assert [(e.model() is first, e.state is None) for e in cache._entries] == [(True, True), (False, False)]
+    _, stats = _check(first, a + _message(4))  # reloaded with its own encoder
+    assert stats["restore"] == "from-disk" and stats["prefix_len"] == len(a)
+    for e in list(cache._entries):
+        cache._drop(e)
+    # only the oldest goes: the other encoder's entry counts towards the limit like any other
     monkeypatch.setattr(cache, "MAX_ENTRIES", 2)
     _check(first, _message(4) + _message(5))
     _check(second, _message(6) + _message(7))
     _check(second, _message(8) + _message(9))
-    assert [e.model() is second for e in cache._entries] == [True, True] and all(e.state is not None for e in cache._entries)
-    cache._entries.clear()
-    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
-    _check(first, _message(1) + _message(2))
-    _check(second, _message(1) + _message(2))
-    assert len(cache._entries) == 1 and cache._entries[0].model() is second
+    assert [(e.model() is second, e.state is None) for e in cache._entries] == [(False, True), (True, False), (True, False)]
+
+
+def test_copied_out_entries_release_a_replaced_kv_model(monkeypatch):
+    model = _tiny_model(monkeypatch)
+    monkeypatch.setattr(cache, "HEADROOM", 0)
+    a = _message(1) + _message(2)
+    _check(model, a)
+    _check(model, sum((_message(k, 20) for k in range(3, 200)), []))  # another capacity: a new KV model
+    first = cache._entries[0]
+    assert first.state.tensors is not None and first.state.patcher is None  # a CPU copy, holding no KV model
+    _, stats = _check(model, a + _message(5))
+    assert stats["prefix_len"] == len(a)
+
+
+def test_a_malformed_size_setting_falls_back(monkeypatch):
+    import importlib
+    monkeypatch.setenv("COMFY_LLM_STATE_CACHE_GB", "16GB")
+    monkeypatch.setenv("COMFY_LLM_STATE_CACHE_ENTRIES", "four")
+    reloaded = importlib.reload(cache)
+    assert reloaded.BUDGET == 16 * 2**30 and reloaded.MAX_ENTRIES == 4
+    monkeypatch.delenv("COMFY_LLM_STATE_CACHE_GB")
+    monkeypatch.delenv("COMFY_LLM_STATE_CACHE_ENTRIES")
+    importlib.reload(cache)
 
 
 def test_eviction_spills_to_disk_and_reloads(monkeypatch, tmp_path):
