@@ -168,7 +168,7 @@ def test_entries_match_only_the_same_patches_device_and_dtype(monkeypatch):
         assert cache._best(model, other, longer) == (None, 0)
 
 
-def test_interrupted_generate_is_not_reused(monkeypatch):
+def test_interrupted_generate_keeps_its_prompt(monkeypatch):
     import comfy.text_encoders.qwen35 as qwen35
     model = _tiny_model(monkeypatch)
     ids = _message(1) + _message(2)
