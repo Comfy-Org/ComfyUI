@@ -26,20 +26,16 @@ import torch
 import comfy.model_state
 
 MODE = os.environ.get("COMFY_LLM_PREFIX_CACHE", "off")
-
-
-def _env_number(name, default):
-    try:
-        return float(os.environ.get(name, default))
-    except ValueError:
-        logging.warning("llm state cache: ignoring %s=%r", name, os.environ[name])
-        return default
-
-
-BUDGET = int(_env_number("COMFY_LLM_STATE_CACHE_GB", 16) * 2**30)
+if MODE not in ("on", "off"):
+    logging.warning("llm state cache: unknown COMFY_LLM_PREFIX_CACHE=%r, treating it as off", MODE)
+try:
+    BUDGET = int(float(os.environ.get("COMFY_LLM_STATE_CACHE_GB", "16")) * 2**30)
+except (ValueError, OverflowError):
+    logging.warning("llm state cache: ignoring COMFY_LLM_STATE_CACHE_GB=%r", os.environ["COMFY_LLM_STATE_CACHE_GB"])
+    BUDGET = 16 * 2**30
 MAX_ENTRIES = 4
 HEADROOM = 8192  # capacity beyond this call, for later turns
-CKPT_RECENT = 2  # message-boundary checkpoints kept besides the system message's
+CKPT_RECENT = 3  # checkpoints kept besides the system message's: typically the last message boundary, the prompt's end and the reply's
 MSG_END = (248046, 198)  # "<|im_end|>\n" in the Qwen3.5 vocab: a checkpoint may sit after it
 MIN_SUFFIX = 9  # segments of llama.SPEC_ROWS (8) or fewer tokens would take the decode/verify paths
 ROUND = 4096
@@ -241,7 +237,7 @@ def _take(model, owner, ids, need, device, dtype):
             entry.state, entry.capacity, stats["grow"] = grown, capacity, True
     kvm = model.init_kv_cache(1, entry.capacity, device, dtype, mtp=True).load(entry.state, device)
     for e in _entries:
-        if e.state.tensors is not None and e.state.patcher is not None and e.state.patcher is not entry.state.patcher:
+        if e.state.tensors is not None:
             e.state.release()  # a copied-out entry would otherwise keep a replaced KV model alive
     try:
         if n:
@@ -326,10 +322,6 @@ def prefill(model, owner, embeds, ids, need, position_ids=None):
     except BaseException:
         _keep(entry, ids)
         raise
-    if len(entry.checkpoints) > CKPT_RECENT + 3:
-        keep = sorted(entry.checkpoints)
-        keep = keep[:1] + keep[-(CKPT_RECENT + 2):]
-        entry.checkpoints = {p: entry.checkpoints[p] for p in keep}
     entry.ids = list(ids)
     _current.update(entry=entry, kvm=kvm, device=device, model=model)
     return kvm, x, entry.capacity
@@ -339,6 +331,7 @@ def finish(ids, generated):
     """Checkpoint the prompt plus the generated tokens the DeltaNet state has committed, keep the entry, and forget
     others past the budget."""
     entry, kvm, device, model = (_current.get(k) for k in ("entry", "kvm", "device", "model"))
+    _current.clear()
     stats["gen_tokens"] = len(generated)
     full = list(ids) + list(generated)
     lin = next(iter(_linear(kvm).values()))
@@ -346,9 +339,11 @@ def finish(ids, generated):
     # index by the last step's still-uncommitted tokens
     idx = lin.index - lin.uncommitted
     if len(ids) < idx <= len(full):
-        entry.checkpoints[idx] = _snapshot(model, kvm, device)  # if this fails, abort() keeps the prompt
-        entry.ids = full[:idx]
-    _current.clear()
+        try:
+            entry.checkpoints[idx] = _snapshot(model, kvm, device)
+            entry.ids = full[:idx]
+        except Exception as error:  # the generation succeeded: resume the next turn from the prompt's end instead
+            logging.warning("llm state cache: could not checkpoint the reply: %s", error)
     _keep(entry, entry.ids)
     stats["entries"] = len(_entries)
     stats["cpu_gb"] = round(sum(e.nbytes() for e in _entries) / 1e9, 3)
@@ -365,7 +360,8 @@ def _keep(entry, ids):
         entry.state.release()
         return
     entry.ids = list(ids[:n])
-    entry.checkpoints = {p: st for p, st in entry.checkpoints.items() if p <= n}
+    keep = sorted(p for p in entry.checkpoints if p <= n)
+    entry.checkpoints = {p: entry.checkpoints[p] for p in keep[:1] + keep[1:][-CKPT_RECENT:]}
     _tick[0] += 1
     entry.used = _tick[0]
     for e in [e for e in _entries if e.model() is entry.model() and e.key == entry.key and e.ids == entry.ids[:len(e.ids)]]:
