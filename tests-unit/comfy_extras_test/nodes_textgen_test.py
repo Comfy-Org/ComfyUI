@@ -46,6 +46,7 @@ def node_for(cls, consumed):
 def test_text_generation_schemas_preserve_state_and_hidden_inputs(cls):
     schema = cls.GET_SCHEMA()
     assert next(i for i in schema.inputs if i.id == "model_state").optional
+    assert next(i for i in schema.inputs if i.id == "prefix_cache").options == ["env", "off", "on"]
     assert [o.io_type for o in schema.outputs] == ["STRING", "STRING", "MODEL_STATE"]
     assert schema.hidden == [io.Hidden.unique_id, io.Hidden.dynprompt]
     media_ids = {i.id for i in schema.inputs}

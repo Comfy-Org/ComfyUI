@@ -4,7 +4,6 @@ host."""
 import os
 from pathlib import Path
 import sys
-import tempfile
 
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "backend:cudaMallocAsync")
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -17,7 +16,7 @@ import comfy_aimdo.model_vbar  # noqa: E402 -- binds the library aimdo.init load
 import comfy.ldm.wan.model_animate2  # noqa: F401 -- initialize the model registry before the patcher
 from comfy import memory_management, model_management as mm, model_patcher, model_prefetch, model_state, ops
 from comfy.text_encoders import llm_state_cache as cache, qwen35 as qwen
-import folder_paths  # noqa: E402
+import folder_paths  # noqa: E402,F401 -- imported at startup in ComfyUI; without it this script crashes at exit
 
 memory_management.aimdo_enabled = True
 device = torch.device("cuda", 0)
@@ -97,9 +96,8 @@ def move_out(owner, ram):
         assert patcher.loaded_ram_size() == 0
 
 
-with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
+with torch.inference_mode():
     cache.MODE = "on"
-    folder_paths.set_temp_directory(tmp)
     torch.manual_seed(37)
     memory_management.aimdo_enabled = False
     model = Probe(config, torch.bfloat16, "cpu", ops.manual_cast)
@@ -157,7 +155,7 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
         plain, _ = generate(model, owner, edited, False)
         out, stats = generate(model, owner, edited, True)
         assert out == plain and len(system) < stats["prefix_len"] <= cut and not stats.get("fork"), stats
-        # past the entry limit the oldest conversation is forgotten, and comes back as a fresh one
+        # past the entry limit the oldest conversation is forgotten; it comes back from the kept one's system message
         cache.MAX_ENTRIES = 1
         generate(model, owner, edited + message(31), True)  # keeps only this conversation
         assert len(cache._entries) == 1

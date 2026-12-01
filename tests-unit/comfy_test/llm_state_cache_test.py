@@ -1,5 +1,6 @@
 import gc
 import hashlib
+import weakref
 import os
 from types import SimpleNamespace
 
@@ -75,11 +76,10 @@ def _prompt(model, ids):
     return embeds, positions
 
 
-def _generate(model, ids, cached, state=None, max_length=12):
+def _generate(model, ids, cached, max_length=12):
     embeds, positions = _prompt(model, ids)
-    if state is None:
-        state = comfy.model_state.ModelState()
-        comfy.model_management.register_ephemeral_model(state)
+    state = comfy.model_state.ModelState()
+    comfy.model_management.register_ephemeral_model(state)
     state.owner = model.owner
     logits = model.logits
     first = []
@@ -157,10 +157,15 @@ def test_direct_callers_never_use_the_cache(monkeypatch):
         assert not cache.enabled()
 
 
-def test_env_mode_defaults_to_off(monkeypatch):
+def test_env_mode_defaults_to_off(monkeypatch, caplog):
     import importlib
+    monkeypatch.setattr(cache, "BUDGET", cache.BUDGET)  # restored after the reloads
     monkeypatch.setenv("COMFY_LLM_PREFIX_CACHE", "on")
     assert importlib.reload(cache).MODE == "on"
+    monkeypatch.setenv("COMFY_LLM_PREFIX_CACHE", "vram")  # an older client's name: off, and said so
+    assert importlib.reload(cache).MODE == "vram" and "unknown COMFY_LLM_PREFIX_CACHE" in caplog.text
+    with cache.call_mode(None):
+        assert not cache.enabled()
     monkeypatch.delenv("COMFY_LLM_PREFIX_CACHE")
     assert importlib.reload(cache).MODE == "off"
 
@@ -220,9 +225,10 @@ def test_interrupted_generate_keeps_its_prompt(monkeypatch):
     assert stats["prefix_len"] == len(ids + _message(3))
 
 
-def test_a_failed_finish_keeps_the_prompt(monkeypatch):
+def test_a_failed_reply_checkpoint_keeps_the_output_and_the_prompt(monkeypatch):
     model = _tiny_model(monkeypatch)
     ids = _message(1) + _message(2)
+    plain, _, _ = _generate(model, ids, cached=False)
     snapshot = cache._snapshot
     calls = []
 
@@ -232,20 +238,21 @@ def test_a_failed_finish_keeps_the_prompt(monkeypatch):
             raise RuntimeError("out of memory")
         return snapshot(*args)
     monkeypatch.setattr(cache, "_snapshot", failing)
-    with pytest.raises(RuntimeError):
-        _generate(model, ids, cached=True)
+    out, _, _ = _generate(model, ids, cached=True)  # the generation itself succeeded
     monkeypatch.setattr(cache, "_snapshot", snapshot)
+    assert out == plain
     assert not cache._current and len(cache._entries) == 1 and cache._entries[0].ids == ids
 
 
 def test_history_edit_with_other_message_lengths_drops_stale_checkpoints(monkeypatch):
     model = _tiny_model(monkeypatch)
-    messages = [_message(k) for k in range(5)]
-    _check(model, sum(messages, []))
-    edited = sum(messages[:3], []) + _message(40, 18) + messages[4]  # boundaries move: the old one at 56 is stale
-    _check(model, edited)
-    _, stats = _check(model, edited[:60] + _message(50))
-    assert stats["prefix_len"] == len(messages[0])  # not the stale 56
+    messages = [_message(k) for k in range(6)]
+    _check(model, sum(messages, []))  # checkpoints at 14 and the last boundaries: 70 and 84 among them
+    edited = sum(messages[:5], []) + _message(40, 18)  # the latest message, longer: 84 is now stale
+    _, stats = _check(model, edited)
+    assert stats["prefix_len"] == 70 and not stats.get("fork")
+    _, stats = _check(model, edited[:86] + _message(50))  # shares 86 tokens: the stale 84 would be inside them
+    assert stats["prefix_len"] == 70
 
 
 def test_ties_resume_the_most_recent_conversation(monkeypatch):
@@ -350,8 +357,8 @@ def test_checkpoints_are_pruned_across_turns(monkeypatch):
         counts.append(len(entry.checkpoints))
         assert min(entry.checkpoints) == len(_message(0))  # the system message's checkpoint survives
         ids = ids + out + END + _message(10 + turn) + _message(20 + turn)
-    # the prune bound (CKPT_RECENT + 3) plus the one finish adds, reached once the history is long enough
-    assert max(counts) == cache.CKPT_RECENT + 4 and all(c <= cache.CKPT_RECENT + 4 for c in counts)
+    # the system message's checkpoint and the CKPT_RECENT latest, reached once the history is long enough
+    assert max(counts) == cache.CKPT_RECENT + 1 and all(c <= cache.CKPT_RECENT + 1 for c in counts)
 
 
 def test_byte_budget_forgets_the_oldest(monkeypatch):
@@ -403,12 +410,12 @@ def test_another_text_encoders_entries_are_forgotten_like_any_other(monkeypatch)
     assert [e.model() is second for e in cache._entries] == [True]
     for e in list(cache._entries):
         cache._drop(e)
-    # only the oldest goes: the other encoder's entry counts towards the limit like any other
+    # only the oldest goes, whichever encoder's: the other encoder's entry counts towards the limit like any other
     monkeypatch.setattr(cache, "MAX_ENTRIES", 2)
-    _check(first, _message(4) + _message(5))
     _check(second, _message(6) + _message(7))
+    _check(first, _message(4) + _message(5))
     _check(second, _message(8) + _message(9))
-    assert [e.model() is second for e in cache._entries] == [True, True]
+    assert [e.model() is second for e in cache._entries] == [False, True]
 
 
 def test_copied_out_entries_release_a_replaced_kv_model(monkeypatch):
@@ -416,17 +423,24 @@ def test_copied_out_entries_release_a_replaced_kv_model(monkeypatch):
     monkeypatch.setattr(cache, "HEADROOM", 0)
     a = _message(1) + _message(2)
     _check(model, a)
+    old_kv_model = weakref.ref(cache._entries[0].state.patcher)
     _check(model, sum((_message(k, 20) for k in range(3, 200)), []))  # another capacity: a new KV model
     first = cache._entries[0]
     assert first.state.tensors is not None and first.state.patcher is None  # a CPU copy, holding no KV model
+    gc.collect()
+    assert old_kv_model() is None
     _, stats = _check(model, a + _message(5))
     assert stats["prefix_len"] == len(a)
 
 
-def test_a_malformed_size_setting_falls_back(monkeypatch):
+def test_the_size_setting_is_read_and_a_malformed_one_falls_back(monkeypatch):
     import importlib
-    monkeypatch.setenv("COMFY_LLM_STATE_CACHE_GB", "16GB")
-    assert importlib.reload(cache).BUDGET == 16 * 2**30
+    monkeypatch.setattr(cache, "BUDGET", cache.BUDGET)  # restored after the reloads
+    monkeypatch.setenv("COMFY_LLM_STATE_CACHE_GB", "0.5")
+    assert importlib.reload(cache).BUDGET == 2**29
+    for value in ("16GB", "inf", "nan"):
+        monkeypatch.setenv("COMFY_LLM_STATE_CACHE_GB", value)
+        assert importlib.reload(cache).BUDGET == 16 * 2**30
     monkeypatch.delenv("COMFY_LLM_STATE_CACHE_GB")
     importlib.reload(cache)
 
@@ -479,11 +493,10 @@ def test_cache_kv_models_are_built_in_bf16_mode(monkeypatch):
     init = model.init_kv_cache
     modes = []
     monkeypatch.setattr(model, "init_kv_cache", lambda *a, **kw: modes.append(cache.building()) or init(*a, **kw))
-    monkeypatch.setattr(cache, "MAX_ENTRIES", 1)
+    monkeypatch.setattr(cache, "HEADROOM", 0)
     _generate(model, _message(1) + _message(2), cached=True)
-    _generate(model, _message(3) + _message(4), cached=True)
-    _generate(model, _message(1) + _message(2) + _message(5), cached=True)
-    assert modes and all(modes)
+    _generate(model, _message(1) + _message(2) + sum((_message(k, 20) for k in range(3, 200)), []), cached=True)  # grows
+    assert len(modes) >= 3 and all(modes)
     modes.clear()
     _generate(model, _message(1), cached=False)
     assert modes == [False]
