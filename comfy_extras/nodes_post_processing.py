@@ -10,6 +10,7 @@ import kornia
 
 import comfy.utils
 import comfy.model_management
+from comfy.ldm.seedvr.color_fix import wavelet_reconstruction
 from comfy_extras.nodes_latent import reshape_latent_to
 import node_helpers
 from comfy_api.latest import ComfyExtension, io
@@ -682,7 +683,9 @@ class ColorTransfer(io.ComfyNode):
             inputs=[
                 io.Image.Input("image_target", tooltip="Image(s) to apply the color transform to."),
                 io.Image.Input("image_ref", tooltip="Reference image(s) to match colors to."),
-                io.Combo.Input("method", options=['reinhard_lab', 'mkl_lab', 'histogram'],),
+                io.Combo.Input("method", options=['reinhard_lab', 'mkl_lab', 'histogram', 'wavelet'],
+                    tooltip="reinhard_lab: match Lab mean and spread. mkl_lab: match Lab covariance. histogram: match RGB histograms. "
+                            "wavelet: take low frequencies from the reference, keeping fine detail. Needs the same picture as reference (e.g. the input before upscaling) and ignores source_stats."),
                 io.DynamicCombo.Input("source_stats",
                     tooltip="per_frame: each frame matched to image_ref individually. uniform: pool stats across all source frames as baseline, match to image_ref. target_frame: use one chosen frame as the baseline for the transform to image_ref, applied uniformly to all frames (preserves relative differences)",
                     options=[
@@ -854,12 +857,26 @@ class ColorTransfer(io.ComfyNode):
         intermediate_device = comfy.model_management.intermediate_device()
         intermediate_dtype = comfy.model_management.intermediate_dtype()
 
+        out = torch.empty(image_target.shape, device=intermediate_device, dtype=intermediate_dtype)
+        # the methods work on RGB, alpha passes through
+        out[..., 3:] = image_target[..., 3:]
+        image_target = image_target[..., :3]
+        image_ref = image_ref[..., :3]
+
         B, H, W, C = image_target.shape
         B_ref = image_ref.shape[0]
         pbar = comfy.utils.ProgressBar(B)
-        out = torch.empty(B, H, W, C, device=intermediate_device, dtype=intermediate_dtype)
 
-        if method == 'histogram':
+        if method == 'wavelet':
+            for i in range(B):
+                src = image_target[i:i + 1].to(device, dtype=torch.float32).movedim(-1, 1)
+                ri = min(i, B_ref - 1)
+                ref = image_ref[ri:ri + 1].to(device, dtype=torch.float32).movedim(-1, 1)
+                matched = wavelet_reconstruction(src, ref)
+                result = matched if strength == 1.0 else torch.lerp(src, matched, strength)
+                out[i, ..., :3] = result[0].movedim(0, -1).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
+                pbar.update(1)
+        elif method == 'histogram':
             uniform_lut = cls._build_histogram_transform(
                 image_target, image_ref, device, stats_mode, target_index, B)
 
@@ -875,7 +892,7 @@ class ColorTransfer(io.ComfyNode):
                 bin_idx = (src_flat * 255).long().clamp(0, 255)
                 matched = lut.gather(1, bin_idx).view(C, H, W)
                 result = matched if strength == 1.0 else torch.lerp(src, matched, strength)
-                out[i] = result.permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
+                out[i, ..., :3] = result.permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
                 pbar.update(1)
         else:
             transform = cls._build_lab_transform(image_target, image_ref, device, stats_mode, target_index, is_reinhard=method == "reinhard_lab")
@@ -887,7 +904,7 @@ class ColorTransfer(io.ComfyNode):
                     result = kornia.color.lab_to_rgb(corrected.view(1, C, H, W))
                 else:
                     result = kornia.color.lab_to_rgb(torch.lerp(src_frame, corrected.view(1, C, H, W), strength))
-                out[i] = result.squeeze(0).permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
+                out[i, ..., :3] = result.squeeze(0).permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
                 pbar.update(1)
 
         return io.NodeOutput(out)
