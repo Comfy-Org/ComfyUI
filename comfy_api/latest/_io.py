@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import logging
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterable
@@ -411,6 +412,10 @@ class MultiCombo(ComfyTypeI):
             self.min = min
             self.max = max
             self.default: list[str]
+
+        def validate(self):
+            if (self.min is not None or self.max is not None) and self.upload is None:
+                logging.warning(f"MultiCombo '{self.id}': min and max are ignored without upload")
 
         def as_dict(self):
             # Frontend expects `multi_select` to be an object config (not a boolean).
