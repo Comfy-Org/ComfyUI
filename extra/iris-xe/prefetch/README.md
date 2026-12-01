@@ -44,7 +44,7 @@ COMFY_PYTHON=/absolute/path/to/xpu-venv/bin/python3 \
 LTX25_IRIS_PREFETCH=1 bash extra/iris-xe/prefetch/run-ui.sh
 ```
 
-Both launches wait 60 seconds and use FP32 XPU UNet, CPU FP32 VideoVAE, native/mixed
+Both launches start immediately and use FP32 XPU UNet, CPU FP32 VideoVAE, native/mixed
 unpack, 8 CPU threads, quad attention, disabled dynamic VRAM and LRU 5. The isolated
 `ui/` directory links existing models, inputs and custom nodes. User workflows and
 outputs use the original repository folders. The template is copied into
@@ -178,26 +178,46 @@ keep the feature OFF for routine use and use the stable launcher.
 
 ## Worker thread-count experiment — pending
 
-The latest 8-thread run did not improve timing: 9:37 sampling, 14:27 total,
-69.359 s cumulative future wait across 3360 hits. This is foreground time waiting
+An earlier 8-thread run (2026-11-28) did not improve timing: 9:37 sampling,
+14:27 total, 69.359 s cumulative future wait across 3360 hits. This is foreground time waiting
 for CPU decode futures, not necessarily total CPU decode time or recoverable wall
 time. Read-only `top -H` sampling showed native-decoder worker threads active. The
 run host reports an i3-1125G4 with 4 physical / 8 logical CPUs, so do not
 oversubscribe it with 12 threads. The override remains useful for the other host.
 
-The measured host has 4 physical / 8 logical CPUs. The user's next comparison is
-prefetch ON at 4 → 8 → 4 with a fresh process per run:
+The measured host has 4 physical / 8 logical CPUs. To test whether CPU decode
+workers contend with XPU GEMM, compare 8 worker threads (A, current baseline) with
+4 worker threads (B). Keep global `LTX_CPU_THREADS=8`, async D2H, model, workflow,
+resolution, steps and prompts unchanged. Start a fresh server for each setting;
+run twice in that server with different seeds so the second request is not a cached
+graph result. Use the same idle pause between the two requests on both sides. The
+server launcher has no automatic cooldown now.
 
 ```bash
-LTX25_IRIS_PREFETCH=1 LTX25_IRIS_PREFETCH_THREADS=4 bash ./run-xpu-prefetch-local.sh
-LTX25_IRIS_PREFETCH=1 LTX25_IRIS_PREFETCH_THREADS=8 bash ./run-xpu-prefetch-local.sh
-LTX25_IRIS_PREFETCH=1 LTX25_IRIS_PREFETCH_THREADS=4 bash ./run-xpu-prefetch-local.sh
+LTX_CPU_THREADS=8 LTX25_IRIS_PREFETCH=1 LTX25_IRIS_PREFETCH_THREADS=8 LTX25_IRIS_PREFETCH_ASYNC_D2H=1 bash ./run-xpu-prefetch-local.sh
+LTX_CPU_THREADS=8 LTX25_IRIS_PREFETCH=1 LTX25_IRIS_PREFETCH_THREADS=4 LTX25_IRIS_PREFETCH_ASYNC_D2H=1 bash ./run-xpu-prefetch-local.sh
 ```
 
-Do not change global `OMP_NUM_THREADS=8` or workflow inputs. The wrapper's 60-second
-pause applies to each run. Record sampling and full request durations, first-step
+Do not change global `OMP_NUM_THREADS=8` or workflow inputs. Record sampling and full request durations, first-step
 duration, future wait, process RSS, available RAM and GPU frequency/utilization.
 Compare repeated 4-thread runs to estimate variation. A lower wait is useful only
 if sampler wall time improves without a material memory or output-quality cost.
 Thread scaling is untested. On the other host, choose its logical CPU count
 directly (such as 20); do not reuse the 4/8 recommendation there.
+
+### Latest user run — 2026-12-01
+
+With `LTX_CPU_THREADS=8`, `LTX25_IRIS_PREFETCH=1`,
+`LTX25_IRIS_PREFETCH_THREADS=8`, and `LTX25_IRIS_PREFETCH_ASYNC_D2H=1`, the
+user reported 8/8 sampling in 9:12 (69.07 s/step) and a full prompt time of
+16:15. The log showed 3360 prefetched-weight hits, 286.472 s cumulative
+foreground future wait, 318.054 s D2H worker wait, 24.732 s CPU decode,
+5.788 s D2H submit, 5.620 s H2D enqueue, and zero async-D2H or pinned-output
+fallbacks. This confirms the async prefetch path ran. Future-wait/stage counters
+are accumulated across weights and overlap; they are not wall-clock savings.
+
+The pasted excerpt does not identify the host, model/workflow, seed, or a paired
+control run. Treat this as a successful execution record only; it does not
+establish a speedup or a regression against other hosts/runs. For an A/B claim,
+repeat the same workflow and seed with prefetch OFF and ON under the same host,
+server-start conditions, and thread settings.

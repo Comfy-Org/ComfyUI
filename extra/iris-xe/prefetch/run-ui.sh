@@ -23,8 +23,6 @@ esac
 mkdir -p "$here/logs"
 log="$here/logs/prefetch-${LTX25_IRIS_PREFETCH}-$(date +%Y%m%d-%H%M%S)-$$.log"
 echo "Prefetch=$LTX25_IRIS_PREFETCH; log=$log"
-echo '60 секунд на охлаждение перед запуском сервера'
-sleep 60
 cd "$app"
 "$python" -u main.py \
   --listen "${COMFY_LISTEN:-0.0.0.0}" --port "${COMFY_PORT:-8188}" \
