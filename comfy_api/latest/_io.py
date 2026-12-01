@@ -413,10 +413,6 @@ class MultiCombo(ComfyTypeI):
             self.max = max
             self.default: list[str]
 
-        def validate(self):
-            if (self.min is not None or self.max is not None) and self.upload is None:
-                logging.warning(f"MultiCombo '{self.id}': min and max are ignored without upload")
-
         def as_dict(self):
             # Frontend expects `multi_select` to be an object config (not a boolean).
             # Keep top-level `multiselect` from Combo.Input for backwards compatibility.
@@ -1849,6 +1845,9 @@ class PriceBadge:
         }
 
 
+_multicombo_bounds_warned: set[str] = set()
+
+
 @dataclass
 class Schema:
     """Definition of V3 node properties."""
@@ -1939,6 +1938,11 @@ class Schema:
             issues.append(f"Output ids must be unique, but {[item for item, count in Counter(output_ids).items() if count > 1]} are not.")
         if len(issues) > 0:
             raise ValueError("\n".join(issues))
+        if self.node_id not in _multicombo_bounds_warned:
+            ignored = [i.id for i in nested_inputs if isinstance(i, MultiCombo.Input) and i.upload is None and (i.min is not None or i.max is not None)]
+            if ignored:
+                _multicombo_bounds_warned.add(self.node_id)
+                logging.warning(f"{self.node_id}: MultiCombo min and max are ignored without upload on {ignored}")
         # validate inputs and outputs
         for input in self.inputs:
             input.validate()

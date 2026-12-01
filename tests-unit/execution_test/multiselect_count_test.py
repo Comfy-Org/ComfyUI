@@ -101,10 +101,11 @@ async def test_bounded_combo_without_upload_flag_still_rejects_a_list(monkeypatc
 
 async def test_multicombo_bounds_without_upload_are_ignored(monkeypatch, caplog):
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "Picker", v3_picker(upload=None, min=2, max=3))
-    prompt = {"probe": {"class_type": "Picker", "inputs": {"image": {"__value__": ["a.png"]}}}}
 
-    valid, _, _, errors = await execution.validate_prompt("count", prompt, None)
+    for _ in range(2):
+        prompt = {"probe": {"class_type": "Picker", "inputs": {"image": {"__value__": ["a.png"]}}}}
+        valid, _, _, errors = await execution.validate_prompt("count", prompt, None)
+        assert valid is True
+        assert errors == {}
 
-    assert valid is True
-    assert errors == {}
-    assert "MultiCombo 'image': min and max are ignored without upload" in caplog.messages
+    assert caplog.messages.count("Picker: MultiCombo min and max are ignored without upload on ['image']") == 1
