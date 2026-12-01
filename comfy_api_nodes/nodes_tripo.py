@@ -343,7 +343,7 @@ def generation_price_badge(untextured: int, textured: int) -> IO.PriceBadge:
                     + ($h35 ? 0 : (widgets.quad ? 5 : 0) + (widgets.smart_low_poly ? 10 : 0))
                     + $textureAddon
                     + $geometryAddon;
-                  {{"type":"usd","usd": $credits * 0.01, "format": {{"approximate": true}}}}
+                  {{"type":"usd","usd": $credits * 0.0143, "format": {{"approximate": true}}}}
                 )
                 """,
     )
@@ -852,7 +852,7 @@ class TripoImageToMultiviewNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.1, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.143, "format": {"approximate": true}}""",
             ),
         )
 
@@ -903,7 +903,7 @@ class TripoEditMultiviewNode(IO.ComfyNode):
                 (
                   $prompts := [widgets.front_prompt, widgets.left_prompt, widgets.back_prompt, widgets.right_prompt];
                   $edited := $count($filter($prompts, function($p) { $length($trim($p)) > 0 }));
-                  {"type":"usd","usd": $edited * 0.05, "format": {"approximate": true}}
+                  {"type":"usd","usd": $edited * 0.0715, "format": {"approximate": true}}
                 )
                 """,
             ),
@@ -1020,7 +1020,7 @@ def texture_price_badge() -> IO.PriceBadge:
         expr="""
                 (
                   $tq := widgets.texture_quality;
-                  {"type":"usd","usd": ($tq = "extreme" ? 0.3 : ($tq = "detailed" ? 0.2 : 0.1)), "format": {"approximate": true}}
+                  {"type":"usd","usd": ($tq = "extreme" ? 0.429 : ($tq = "detailed" ? 0.286 : 0.143)), "format": {"approximate": true}}
                 )
                 """,
     )
@@ -1240,7 +1240,7 @@ class TripoRigNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.25, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.3575, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1327,7 +1327,7 @@ class TripoRetargetNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.1, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.143, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1429,7 +1429,7 @@ class TripoSegmentNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.4, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.572, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1476,7 +1476,7 @@ class TripoMeshCompleteNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.5, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.715, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1547,7 +1547,7 @@ class TripoRetopologyNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.3, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.429, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1608,7 +1608,7 @@ class TripoSmartUVNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.2, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.286, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1691,7 +1691,7 @@ class TripoSmartSegmentNode(IO.ComfyNode):
             is_output_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["source"]),
-                expr="""{"type":"usd","usd": (widgets.source = "image" ? 0.85 : 0.55), "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd": (widgets.source = "image" ? 1.2155 : 0.7865), "format": {"approximate": true}}""",
             ),
         )
 
@@ -1882,7 +1882,7 @@ class TripoConversionNode(IO.ComfyNode):
                       ($texSize != 4096) or
                       ($scale != 1) or
                       ($texFmt != "jpeg");
-                    {"type":"usd","usd": ($advanced ? 0.1 : 0.05), "format": {"approximate": true}}
+                    {"type":"usd","usd": ($advanced ? 0.143 : 0.0715), "format": {"approximate": true}}
                 )
                 """,
             ),
@@ -2038,7 +2038,7 @@ def _p1_price_expr(*, geometry_credits: int, textured_credits: int, detailed_cre
         '  $tq := $lookup(widgets, "output_mode.texture_quality");'
         f'  $textured := $tq = "extreme" ? {extreme_credits} : ($tq = "detailed" ? {detailed_credits} : {textured_credits});'
         f'  $credits := $mode = "geometry only" ? {geometry_credits} : $textured;'
-        '  {"type":"usd","usd": $credits * 0.01, "format": {"approximate": true}}'
+        '  {"type":"usd","usd": $credits * 0.0143, "format": {"approximate": true}}'
         ")"
     )
 
@@ -2535,7 +2535,7 @@ def p_series_price_badge() -> IO.PriceBadge:
         (
           $texture := $lookup(widgets, "model.texture");
           $credits := $texture = "none" ? 100 : ($texture = "extreme" ? 130 : ($texture = "detailed" ? 120 : 110));
-          {"type":"usd","usd": $credits * 0.01, "format": {"approximate": true}}
+          {"type":"usd","usd": $credits * 0.0143, "format": {"approximate": true}}
         )
         """,
     )
