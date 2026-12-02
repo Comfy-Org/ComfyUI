@@ -8,6 +8,7 @@ from comfy_api_nodes.util import (
     download_url_to_video_output,
     get_number_of_images,
     poll_op,
+    router_op,
     sync_op,
     upload_audio_to_comfyapi,
     upload_images_to_comfyapi,
@@ -78,6 +79,11 @@ class VideoReframeRequest(BaseModel):
     video_uri: str = Field(...)
     resolution: str = Field(...)
     placement: ReframeAnchor | ReframeRectangle | None = Field(None)
+
+
+class VideoCompositingRequest(BaseModel):
+    video_uri: str = Field(...)
+    prompt: str | None = Field(None)
 
 
 async def _v25_submit_and_poll(cls: type[IO.ComfyNode], route: str, data: BaseModel, result_key: str) -> IO.NodeOutput:
@@ -704,6 +710,83 @@ class LtxVideoUpscaleNode(IO.ComfyNode):
         )
 
 
+class LtxVideoCompositingNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="LtxApiVideoCompositing",
+            display_name="LTX Video Compositing",
+            category="partner/video/LTXV",
+            description="Blend an element pasted over footage into the shot: LTX matches its light and color, "
+            "softens the edges and adds contact shadows and reflections. "
+            "Keeps the size, frame rate, frame count and audio.",
+            inputs=[
+                IO.Video.Input(
+                    "video",
+                    tooltip="The rough composite: the element already placed over the footage. "
+                    "20 to 60 fps, up to 20 seconds, at least 448x256 and at most 3840x2176 in either orientation. "
+                    "Up to 761 frames at 1080p, 417 frames at 1440p and 185 frames at 4K.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="Optional. Describe the finished shot: the pasted element and where it sits, "
+                    "where the light comes from, and the shadows or reflections you want. "
+                    "Naming another object or position makes LTX add one.",
+                ),
+                _v25_seed_input(),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"range_usd","min_usd":0.286,"max_usd":2.288,"format":{"approximate":true,"suffix":"/second"}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, video: Input.Video, prompt: str, seed: int = 42) -> IO.NodeOutput:
+        validate_string(prompt, max_length=5000)
+        width, height = _validate_video_fits(video, 3840, 2176)
+        if max(width, height) < 448 or min(width, height) < 256:
+            raise ValueError(f"Video must be at least 448x256 in either orientation, got {width}x{height}.")
+        frame_rate = video.get_frame_rate()
+        if not 20 <= frame_rate <= 60:
+            raise ValueError(
+                f"LTX Video Compositing accepts 20 to 60 frames per second, but the video runs at "
+                f"{float(frame_rate):.3f}. Re-time it with Get Video Components and Create Video first."
+            )
+        validate_video_duration(video, max_duration=20)
+        if width * height <= 1280 * 720:
+            max_frames = 1689
+        elif width * height <= 1920 * 1080:
+            max_frames = 761
+        elif width * height <= 2560 * 1440:
+            max_frames = 417
+        else:
+            max_frames = 185
+        validate_video_frame_count(video, max_frame_count=max_frames)
+        job = await router_op(
+            cls,
+            "ltx/ltx-video-compositing",
+            response_model=Ltx25JobStatusResponse,
+            data=VideoCompositingRequest(
+                video_uri=await upload_video_to_comfyapi(cls, video),
+                prompt=prompt.strip() or None,
+            ),
+        )
+        if not job.result or not job.result.get("video_url"):
+            raise RuntimeError(f"LTX job {job.id} completed without a video_url.")
+        return IO.NodeOutput(await download_url_to_video_output(job.result["video_url"], cls=cls))
+
+
 class LtxvApiExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -715,6 +798,7 @@ class LtxvApiExtension(ComfyExtension):
             LtxVideoSdrToHdrNode,
             LtxVideoReframeNode,
             LtxVideoUpscaleNode,
+            LtxVideoCompositingNode,
         ]
 
 
