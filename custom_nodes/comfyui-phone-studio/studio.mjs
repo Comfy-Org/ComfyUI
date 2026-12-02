@@ -381,12 +381,77 @@ function appendStageProgress(host,stages,{empty='실행 중 · 단계 정보 대
   }
 }
 function progressForJob(jobId){
+  const own=jobs.find(j=>j.id===jobId);
+  if(own?.prep){
+    const prepIndex=prepQueue.findIndex(item=>item.id===jobId);
+    const label=({queued:'접수됨 · 준비 대기',vram:'모델 메모리 정리',writer:'프롬프트 작성',prompt:'생성 대기열 접수',
+      enrich:'프롬프트 작성'})[own.prep]||'처리 중';
+    if(prepActive?.id===jobId)return {phase:'running',stages:[{name:label,value:0,max:0}],pendingIndex:-1};
+    if(prepIndex>=0)return {phase:'pending',stages:[],pendingIndex:prepIndex};
+  }
   if(!liveQueue||!jobId)return null;
   const running=liveQueue.running?.find(j=>j.id===jobId);
   if(running)return {phase:'running',stages:running.stages||[],pendingIndex:-1};
   const pendingIndex=liveQueue.pending?.findIndex(j=>j.id===jobId)??-1;
   if(pendingIndex>=0)return {phase:'pending',stages:[],pendingIndex};
   return null;
+}
+const prepQueue=[];
+let prepActive=null,prepPumping=false;
+function studioJobTitle(k,d){
+  if(k==='image')return 'Krea 2 이미지 생성';
+  if(k==='image_h3')return 'H3 이미지 생성';
+  if(k==='edit')return ({krea2:'Krea 2 이미지 편집',qwen:'Qwen 이미지 편집',h3:'H3 이미지 편집'})[d?.editEngine||editEngine()]||'이미지 편집';
+  if(k==='video')return 'H3 영상 생성';
+  if(k==='extend')return 'H3 영상 이어가기';
+  return modes[k]?.[1]||k;
+}
+function needsClientEnrich(k,d){
+  if(k==='edit')return true;
+  if(k==='image'&&normalizeWriterBackend(d)==='gemma4')return true;
+  if(k==='image_h3'&&d.queueWriter)return true;
+  return false;
+}
+function engineKeyFor(k,d){
+  if(k==='image')return 'image:krea2';
+  if(k==='image_h3')return 'image:h3';
+  if(k==='edit')return 'edit:'+(d.editEngine||editEngine());
+  return k;
+}
+async function prepareQueuedStudioJob(k,d,{label}){
+  const engineKey=engineKeyFor(k,d);
+  if(needsClientEnrich(k,d)){
+    await prepareWhenJobStarts(label,engineKey);
+    return;
+  }
+  // Enrich가 없으면 Comfy 대기열에 바로 쌓는다. 엔진 전환만 대기열이 비었을 때 VRAM 정리.
+  let status=null;
+  try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
+  catch(err){if(err.offline)throw err}
+  if(lastStartedEngineKey!==engineKey&&!(comfyQueueBusy(status)||liveQueueBusy())){
+    await prepareEngineVram({label:label+'용 메모리'});
+  }
+  lastStartedEngineKey=engineKey;
+  if(engineKey.startsWith('edit:'))lastEditEngine=engineKey.slice(5);
+}
+function setPrepStatus(job,prep,text){
+  if(!job)return;
+  job.prep=prep;job.status='처리 중';
+  if(text&&mode===job.k)message(text);
+  save();renderQueue();refreshActiveJobProgress();
+  if(mode===job.k)$('#result')&&showResult();
+}
+function cancelPrepJob(id){
+  const idx=prepQueue.findIndex(item=>item.id===id);
+  if(idx>=0){
+    const [item]=prepQueue.splice(idx,1);
+    const own=jobs.find(j=>j.id===item.id);
+    if(own){own.status='취소됨';own.prep=null;own.error='대기 중 준비를 취소했습니다.';save()}
+    renderQueue();if(mode===item.k)showResult();
+    return true;
+  }
+  if(prepActive?.id===id){prepActive.cancel=true;return true}
+  return false;
 }
 async function waitComfyQueueIdle({label='작업',timeoutMs=1800000}={}){
   // Hold until this client can start at the front — menu toggles must not free VRAM early.
@@ -1728,94 +1793,156 @@ function editPromptField(p,d){
   if(d.english)p.append(el('p','최근 영문 정리 · '+d.english,'written'));
 }
 $('#form').onsubmit=e=>{e.preventDefault();return submitStudio()};
+function studioSubmitError(err){
+  if(err.name==='TimeoutError'||err.name==='AbortError')return 'PC 응답이 지연되고 있습니다. 연결을 확인한 뒤 다시 눌러 주세요.';
+  if(err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY')return err.message||'PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.';
+  if(err.code==='GENERATION_BUSY')return 'PC의 Writer가 이미 작업 중입니다. 완료 후 다시 눌러 주세요.';
+  if(err.offline||err instanceof TypeError)return err.message||'PC에 연결할 수 없습니다. ComfyUI와 Tailscale 연결을 확인한 뒤 다시 눌러 주세요.';
+  return err.message||String(err);
+}
+async function runStudioQueuedJob(item){
+  const {k,preview}=item;
+  const d=item.d;
+  const job=jobs.find(j=>j.id===item.id);
+  const label=({image:'Krea 2',image_h3:'H3',edit:EDIT_ENGINES[d.editEngine||editEngine()]?.vram||'편집'})[k]||modes[k][1];
+  prepActive=item;
+  try{
+    if(item.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});
+    setPrepStatus(job,'vram',label+' · 준비·작성을 대기열에서 처리합니다…');
+    await prepareQueuedStudioJob(k,d,{label});
+    if(item.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});
+    if(k==='image'){
+      if(normalizeWriterBackend(d)==='gemma4'){
+        setPrepStatus(job,'writer','Gemma4로 영문 프롬프트를 작성하는 중…');
+        const english=await writeGemmaImageFromWriter(d,{owner:'image',freeVram:false});
+        d.english=english;
+        if(preview){
+          setDraft('english',english,'image');
+          if(job){job.status='완료';job.prep=null;job.english=english;job.preview=true;save()}
+          if(mode===k){message('영문 프롬프트를 정리했습니다.');showResult()}
+          return;
+        }
+      }
+    }else if(k==='image_h3'){
+      if(d.queueWriter){
+        syncH3PhotoPreset(d);
+        setPrepStatus(job,'writer',normalizeWriterBackend(d)==='qwen'?'QwenVL로 영문 프롬프트를 작성하는 중…':'Gemma4로 영문 프롬프트를 작성하는 중…');
+        const english=normalizeWriterBackend(d)==='qwen'
+          ?await writeQwenImageInstruction(d,{owner:'image_h3'})
+          :await writeGemmaImageFromWriter(d,{owner:'image_h3',freeVram:false});
+        d.english=english;d.prompt=english;
+      }else syncH3PhotoPreset(d);
+    }else if(k==='edit'){
+      const eng=d.editEngine||editEngine();
+      if(eng==='krea2'&&!loras.length){
+        const inputs=(await api('/object_info/LoraLoaderModelOnly')).LoraLoaderModelOnly.input.required;
+        loras=Array.isArray(inputs.lora_name[0])?inputs.lora_name[0]:inputs.lora_name[1].options;
+      }
+      if(eng==='krea2'){
+        if(!editRatios){
+          const spec=(await api('/object_info/ResolutionSelector')).ResolutionSelector.input.required.aspect_ratio;
+          editRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
+        }
+        if((d.ratioMode||'auto')==='auto'){
+          const source=need(d.image,'편집할 이미지');
+          const size=await measureImageSize(source);
+          d.canvasRatio=closestEditRatio(size.width,size.height,editRatios);
+        }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
+      }
+      setPrepStatus(job,'writer',normalizeWriterBackend(d)==='gemma4'
+        ?'Gemma4로 편집 지시를 영문화하는 중…'
+        :(d.writingStyle==='faithful'?'편집 지시를 담백히 영문으로 옮기는 중…':'편집 지시를 영문으로 구체화하는 중…'));
+      const english=await enrichEditInstruction(d);
+      d.english=english;
+      if(preview){
+        setDraft('english',english,'edit');
+        if(job){job.status='완료';job.prep=null;job.english=english;job.preview=true;save()}
+        if(mode===k){message('영문 지시를 정리했습니다.');showResult()}
+        return;
+      }
+    }
+    if(item.cancel)throw Object.assign(Error('준비를 취소했습니다.'),{cancelled:true});
+    setPrepStatus(job,'prompt','생성 대기열에 넣는 중…');
+    const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
+    const eng=d.editEngine||editEngine();
+    const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[eng].save]:({video:['29'],extend:['14','37','39']})[k];
+    const graph=graphFor(k,k==='edit'?{...d,prompt:d.english||d.prompt}:d);
+    if(k==='image'&&d.english&&normalizeWriterBackend(d)==='gemma4')injectPrewrittenImagePrompt(graph,d,d.english);
+    if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
+    const extra={phone_studio_brief:String(brief||'').trim().slice(0,100),
+      ...(k==='image'?{phone_studio_prompt_reuse:true}:{}),
+      ...(k==='edit'?{phone_studio_edit_engine:eng,phone_studio_edit_english:(d.english||'').slice(0,200)}:{})};
+    const result=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
+      body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:extra,partial_execution_targets:targets})});
+    if(job){
+      job.id=result.prompt_id;job.status='대기 중';job.prep=null;job.english=k==='edit'?d.english:job.english;
+      job.brief=String(brief||'').trim().slice(0,100);job.title=studioJobTitle(k,d);
+    }
+    save();
+    if(mode===k)message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'생성 대기열에 넣었습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');
+    poll();refreshQueue();
+  }finally{
+    if(prepActive===item)prepActive=null;
+  }
+}
+async function pumpPrepQueue(){
+  if(prepPumping)return;
+  prepPumping=true;
+  try{
+    while(prepQueue.length){
+      const item=prepQueue.shift();
+      const job=jobs.find(j=>j.id===item.id);
+      try{
+        await runStudioQueuedJob(item);
+      }catch(err){
+        if(job){
+          job.status=err.cancelled?'취소됨':'실패';
+          job.prep=null;
+          job.error=err.cancelled?(err.message||'준비를 취소했습니다.'):studioSubmitError(err);
+          save();
+        }
+        if(mode===item.k){message(job?.error||studioSubmitError(err));showResult()}
+        renderQueue();
+      }
+    }
+  }finally{prepPumping=false;renderQueue()}
+}
+function enqueueStudioJob(k,d,preview=false){
+  const id='prep-'+uuid();
+  const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
+  const job={id,k,preview,when:Date.now(),status:'처리 중',prep:'queued',title:studioJobTitle(k,d),
+    brief:String(brief||'').trim().slice(0,100)};
+  const snap=JSON.parse(JSON.stringify(d));
+  if(k==='edit')snap.editEngine=editEngine();
+  prepQueue.push({id,k,d:snap,preview,cancel:false});
+  jobs.unshift(job);jobs.splice(40);save();
+  message('접수했습니다. 작성·준비·생성은 대기열에서 순서대로 처리합니다. 바로 다음 작업을 넣을 수 있습니다.');
+  draw();showResult();renderQueue();
+  void pumpPrepQueue();
+  return id;
+}
 async function submitStudio(preview=false){
   const k=mode,d={...drafts[k]},photo=k==='image'&&d.branch==='1';
-  if(locked.has(k)||Array.from(filesPending).some(key=>key.startsWith(k+':')))return;
-  if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
-  if(k==='image_h3'&&d.branch!=='text'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
-  if(k==='image_h3'&&d.branch==='text'&&!d.prompt.trim()){message('장면 설명을 입력하세요.');return}
-  if(!(k==='writer'&&d.pendingWriter)&&!photo&&!d.prompt.trim()&&!(k==='image'&&d.fixedConditions.trim())){message(k==='edit'?'편집 지시를 입력하세요.':'장면 설명이나 고정 조건을 입력하세요.');return}
-  locked.add(k);draw();message(k==='writer'?'PC에서 프롬프트를 작성하고 있습니다…':'PC에 작업을 보내고 있습니다…');
-  try{
-    if(k==='writer'){
+  if(k==='writer'){
+    if(locked.has(k)||Array.from(filesPending).some(key=>key.startsWith(k+':')))return;
+    locked.add(k);draw();message('PC에서 프롬프트를 작성하고 있습니다…');
+    try{
       const text=d.engine==='qwen_image'?await writeQwenImageInstruction(d,{owner:'writer'})
         :d.engine==='gemma4_image'?await writeGemmaImageFromWriter(d,{owner:'writer'})
         :await writePrompt(d);
       drafts.writer.pcAtLastWrite=drafts.writer.pcResult?.completed_at??0;
-      selectedWriterResult=null;setDraft('written',text,k);if(k===mode)message('프롬프트를 작성했습니다.')}
-    else{
-      if(k==='image'){
-        if(mode===k)message('Krea 2 실행 순서가 되면 필요 시 VRAM을 비웁니다…');
-        await prepareWhenJobStarts('Krea 2','image:krea2');
-        if(normalizeWriterBackend(d)==='gemma4'){
-          if(mode===k)message('Gemma4로 영문 프롬프트를 작성하는 중…');
-          const english=await writeGemmaImageFromWriter(d,{owner:'image',freeVram:false});
-          setDraft('english',english,'image');d.english=english;
-          if(preview){if(mode===k){message('영문 프롬프트를 정리했습니다.');showResult()}return}
-        }
-        if(mode===k)message('PC에 작업을 보내고 있습니다…');
-      }
-      if(k==='image_h3'){
-        if(mode===k)message(d.queueWriter
-          ?'대기열 앞자리가 되면 필요 시 메모리를 비운 뒤 Writer가 작성합니다…'
-          :'H3 실행 순서가 되면 필요 시 VRAM을 비웁니다…');
-        await prepareWhenJobStarts('H3','image:h3');
-        if(d.queueWriter){
-          syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3');
-          if(mode===k)message(normalizeWriterBackend(d)==='qwen'?'QwenVL로 영문 프롬프트를 작성하는 중…':'Gemma4로 영문 프롬프트를 작성하는 중…');
-          const english=normalizeWriterBackend(d)==='qwen'
-            ?await writeQwenImageInstruction(d,{owner:'image_h3'})
-            :await writeGemmaImageFromWriter(d,{owner:'image_h3',freeVram:false});
-          setDraft('english',english,'image_h3');d.english=english;d.prompt=english;
-        }else syncH3PhotoPreset(d);
-        if(mode===k)message('PC에 작업을 보내고 있습니다…');
-      }
-      if(k==='edit'&&editEngine()==='krea2'&&!loras.length){
-        const inputs=(await api('/object_info/LoraLoaderModelOnly')).LoraLoaderModelOnly.input.required;
-        loras=Array.isArray(inputs.lora_name[0])?inputs.lora_name[0]:inputs.lora_name[1].options;
-      }
-      if(k==='edit'){
-        const eng=editEngine();
-        if(mode===k)message(EDIT_ENGINES[eng].vram+' 실행 순서가 되면 필요 시 VRAM을 비웁니다…');
-        await prepareWhenJobStarts(EDIT_ENGINES[eng].vram,'edit:'+eng);
-        if(eng==='krea2'){
-          if(!editRatios){
-            const spec=(await api('/object_info/ResolutionSelector')).ResolutionSelector.input.required.aspect_ratio;
-            editRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
-          }
-          if((d.ratioMode||'auto')==='auto'){
-            const source=need(d.image,'편집할 이미지');
-            const size=await measureImageSize(source);
-            d.canvasRatio=closestEditRatio(size.width,size.height,editRatios);
-            setDraft('canvasRatio',d.canvasRatio,'edit');
-          }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
-        }
-        if(mode===k)message(normalizeWriterBackend(d)==='gemma4'
-          ?'Gemma4로 편집 지시를 영문화하는 중…'
-          :(d.writingStyle==='faithful'?'편집 지시를 담백히 영문으로 옮기는 중…':'편집 지시를 영문으로 구체화하는 중…'));
-        const english=await enrichEditInstruction(d);
-        setDraft('english',english,'edit');d.english=english;
-        if(preview){
-          if(mode===k){message('영문 지시를 정리했습니다.');showResult()}
-          return;
-        }
-        if(mode===k)message('PC에 작업을 보내고 있습니다…');
-      }
-      const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
-      const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[editEngine()].save]:({video:['29'],extend:['14','37','39']})[k];
-      const graph=graphFor(k,k==='edit'?{...d,prompt:d.english||d.prompt}:d);
-      if(k==='image'&&d.english&&normalizeWriterBackend(d)==='gemma4')injectPrewrittenImagePrompt(graph,d,d.english);
-      if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
-      // H3 image Writer now pre-writes on the client when the job can start (Gemma4 or QwenVL).
-      const extra={phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{}),...(k==='edit'?{phone_studio_edit_engine:editEngine(),phone_studio_edit_english:(d.english||'').slice(0,200)}:{})};
-      const result=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-        body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:extra,partial_execution_targets:targets})});
-      jobs.unshift({id:result.prompt_id,k,preview,when:Date.now(),status:'대기 중',english:k==='edit'?d.english:undefined});jobs.splice(40);save();if(k===mode)message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'접수했습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');poll()}
-  }catch(err){if(mode===k)message(err.name==='TimeoutError'||err.name==='AbortError'?'PC 응답이 지연되고 있습니다. 연결을 확인한 뒤 다시 눌러 주세요.':
-    err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY'?(err.message||'PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'):
-    err.code==='GENERATION_BUSY'?'PC의 Writer가 이미 작업 중입니다. 완료 후 다시 눌러 주세요.':
-    err.offline||err instanceof TypeError?(err.message||'PC에 연결할 수 없습니다. ComfyUI와 Tailscale 연결을 확인한 뒤 다시 눌러 주세요.'):err.message)
-  }finally{if(k==='writer')setDraft('pendingWriter',null,'writer');locked.delete(k);if(mode===k)draw()}
+      selectedWriterResult=null;setDraft('written',text,k);if(k===mode)message('프롬프트를 작성했습니다.');
+    }catch(err){if(mode===k)message(studioSubmitError(err))}
+    finally{setDraft('pendingWriter',null,'writer');locked.delete(k);if(mode===k)draw()}
+    return;
+  }
+  if(Array.from(filesPending).some(key=>key.startsWith(k+':')))return;
+  if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
+  if(k==='image_h3'&&d.branch!=='text'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
+  if(k==='image_h3'&&d.branch==='text'&&!d.prompt.trim()){message('장면 설명을 입력하세요.');return}
+  if(!photo&&!d.prompt.trim()&&!(k==='image'&&d.fixedConditions.trim())){message(k==='edit'?'편집 지시를 입력하세요.':'장면 설명이나 고정 조건을 입력하세요.');return}
+  // Preview still needs the written English on this screen — run through the same queue so submit stays free.
+  enqueueStudioJob(k,d,preview);
 }
 async function sendMedia(item,k,target){
   const data=await post('/mobile/use-output',{name:item.name});await openMode(k);selectMedia(k,target,data.name,item.name.split('/').pop());
@@ -2085,7 +2212,7 @@ function showResult(){
   const done=owned.filter(job=>job.status==='완료'&&(job.items||[]).length);
   // Prefer completed/active work so a stale CUDA OOM failure does not sticky-dominate after refresh.
   let j=owned.find(job=>job.status==='완료')
-    ||owned.find(job=>['대기 중','생성 중'].includes(job.status))
+    ||owned.find(job=>['대기 중','생성 중','처리 중'].includes(job.status))
     ||owned.find(job=>job.status==='실패'&&job.error&&Date.now()-job.when<120000);
   if(j?.status==='완료'&&done.length){
     j=done.find(job=>job.id===resultBrowseId)||j;
@@ -2106,11 +2233,11 @@ function showResult(){
       r.append(row);
     }else r.append(el('h2',j.status));
     if(j.error)r.append(el('p',j.error));
-    if(['대기 중','생성 중'].includes(j.status)){
+    if(['대기 중','생성 중','처리 중'].includes(j.status)){
       const box=el('div',undefined,'job-progress');box.id='job-progress';
       const progress=progressForJob(j.id);
-      if(!progress)box.append(el('p',j.status==='생성 중'?'실행 중 · 단계 정보를 불러오는 중…':'대기열 위치를 확인하는 중…','hint'));
-      else if(progress.phase==='pending')box.append(el('p','대기 순서 · '+(progress.pendingIndex+1)+'번째','hint'));
+      if(!progress)box.append(el('p',j.status==='생성 중'?'실행 중 · 단계 정보를 불러오는 중…':j.status==='처리 중'?'작성·준비 대기열에 있습니다…':'대기열 위치를 확인하는 중…','hint'));
+      else if(progress.phase==='pending')box.append(el('p',(j.prep?'준비 대기 · ':'대기 순서 · ')+(progress.pendingIndex+1)+'번째','hint'));
       else appendStageProgress(box,progress.stages);
       r.append(box);
     }
@@ -2437,12 +2564,30 @@ async function cancelJob(j,active=false){
 }
 function renderQueue(){
   const header=$('#jobs'),running=$('#queue-running'),q=liveQueue;
-  header.textContent=queueOffline?'작업 현황 · 연결 확인':q&&(q.running.length||q.pending.length)?'진행 '+q.running.length+' · 대기 '+q.pending.length:'작업 현황';
+  const prepPending=prepQueue.map(item=>{
+    const own=jobs.find(j=>j.id===item.id);
+    return {id:item.id,title:own?.title||studioJobTitle(item.k,item.d),brief:own?.brief||'',submitted:own?.when,prep:true,
+      phase:own?.prep||'queued'};
+  });
+  const prepRunning=prepActive?[{
+    id:prepActive.id,
+    title:(jobs.find(j=>j.id===prepActive.id)?.title)||studioJobTitle(prepActive.k,prepActive.d),
+    brief:jobs.find(j=>j.id===prepActive.id)?.brief||'',
+    submitted:jobs.find(j=>j.id===prepActive.id)?.when,
+    stages:[{name:({vram:'모델 메모리 정리',writer:'프롬프트 작성',prompt:'생성 대기열 접수',queued:'준비 중'})[jobs.find(j=>j.id===prepActive.id)?.prep]||'처리 중',value:0,max:0}],
+    prep:true,
+  }]:[];
+  const runCount=(q?.running?.length||0)+prepRunning.length;
+  const pendCount=(q?.pending?.length||0)+prepPending.length;
+  header.textContent=queueOffline?'작업 현황 · 연결 확인':(runCount||pendCount)?'진행 '+runCount+' · 대기 '+pendCount:'작업 현황';
   header.setAttribute('aria-label','작업 현황 열기 · '+header.textContent);
   if(!running)return;
   const stopped=$('#queue-stopped');
-  if(queueOffline||!q){stopped.replaceChildren();delete stopped.dataset.snapshot;running.textContent=queueOffline?'PC 연결을 확인하는 중입니다.':'불러오는 중…';delete running.dataset.snapshot;
+  if(queueOffline&&!prepRunning.length&&!prepPending.length){stopped.replaceChildren();delete stopped.dataset.snapshot;running.textContent='PC 연결을 확인하는 중입니다.';delete running.dataset.snapshot;
     $('#queue-title').textContent='대기 순서';$('#queue-pending').replaceChildren();delete $('#queue-pending').dataset.snapshot;return}
+  if(!q&&!prepRunning.length&&!prepPending.length){stopped.replaceChildren();delete stopped.dataset.snapshot;running.textContent='불러오는 중…';delete running.dataset.snapshot;
+    $('#queue-title').textContent='대기 순서';$('#queue-pending').replaceChildren();delete $('#queue-pending').dataset.snapshot;return}
+  const live=q||{running:[],pending:[]};
   const stopKey=JSON.stringify([retryUnavailable,...retryRows.map(j=>[j.id,j.waiting,j.phase])]);
   if(stopped.dataset.snapshot!==stopKey){
     stopped.dataset.snapshot=stopKey;stopped.replaceChildren();
@@ -2453,11 +2598,17 @@ function renderQueue(){
       again.disabled=j.waiting;box.append(el('strong',j.title),el('small',jobCaption(j)),again);stopped.append(box);
     }
   }
-  const runKey=JSON.stringify([q.running,stopKey,...cancelling]);
+  const runKey=JSON.stringify([live.running,prepRunning,stopKey,...cancelling]);
   if(running.dataset.snapshot!==runKey){
     running.dataset.snapshot=runKey;running.replaceChildren();
-    if(!q.running.length)running.append(el('p','진행 중인 생성 작업이 없습니다.','hint'));
-    for(const j of q.running){
+    if(!live.running.length&&!prepRunning.length)running.append(el('p','진행 중인 생성 작업이 없습니다.','hint'));
+    for(const j of prepRunning){
+      const box=el('div',undefined,'queue-current');box.append(el('strong',j.title+' · 처리 중'),el('small',jobCaption(j)));
+      appendStageProgress(box,j.stages,{empty:'작성·준비 처리 중'});
+      const cancel=button('준비 취소',()=>{cancelPrepJob(j.id);renderQueue()});
+      box.append(cancel);running.append(box);
+    }
+    for(const j of live.running){
       const box=el('div',undefined,'queue-current');box.append(el('strong',j.title),el('small',jobCaption(j)));
       appendStageProgress(box,j.stages);
       const stopping=cancelling.has(j.id)||retryRows.some(row=>row.id===j.id);
@@ -2465,14 +2616,19 @@ function renderQueue(){
       cancel.disabled=stopping||retryUnavailable;box.append(cancel);running.append(box);
     }
   }
-  const list=$('#queue-pending'),key=JSON.stringify([q.pending,retryUnavailable,...cancelling]);
+  const list=$('#queue-pending'),merged=[...prepPending,...live.pending];
+  const key=JSON.stringify([live.pending,prepPending,retryUnavailable,...cancelling]);
   if(list.dataset.snapshot===key)return;
-  list.dataset.snapshot=key;list.replaceChildren();$('#queue-title').textContent='대기 순서 · '+q.pending.length+'건';
-  if(!q.pending.length){list.append(el('li','대기 중인 작업이 없습니다.','hint'));return}
-  q.pending.forEach((j,i)=>{
-    const li=el('li',undefined,'queue-row'),info=el('div'),cancel=button(cancelling.has(j.id)?'취소 중…':'취소',()=>cancelJob(j));
-    cancel.disabled=cancelling.has(j.id)||retryUnavailable;cancel.setAttribute('aria-label',(i+1)+'번째 '+j.title+' 취소');
-    info.append(el('strong',j.title),el('small',jobCaption(j)));
+  list.dataset.snapshot=key;list.replaceChildren();$('#queue-title').textContent='대기 순서 · '+merged.length+'건';
+  if(!merged.length){list.append(el('li','대기 중인 작업이 없습니다.','hint'));return}
+  merged.forEach((j,i)=>{
+    const li=el('li',undefined,'queue-row'),info=el('div');
+    const cancel=j.prep
+      ?button('취소',()=>{cancelPrepJob(j.id);renderQueue()})
+      :button(cancelling.has(j.id)?'취소 중…':'취소',()=>cancelJob(j));
+    if(!j.prep){cancel.disabled=cancelling.has(j.id)||retryUnavailable}
+    cancel.setAttribute('aria-label',(i+1)+'번째 '+j.title+' 취소');
+    info.append(el('strong',j.title+(j.prep?' · 준비':'')),el('small',jobCaption(j)));
     li.append(el('b',String(i+1),'queue-position'),info,cancel);list.append(li);
   });
 }
@@ -2513,22 +2669,23 @@ async function refreshRecentResults(){
   finally{delete section.dataset.loading;if(older)older.disabled=false}
 }
 function refreshActiveJobProgress(){
-  const active=jobs.find(j=>j.k===mode&&['대기 중','생성 중'].includes(j.status)&&!j.preview);
+  const active=jobs.find(j=>j.k===mode&&['대기 중','생성 중','처리 중'].includes(j.status)&&!j.preview);
   if(!active)return;
   const progress=progressForJob(active.id);
   const box=$('#job-progress');
   if(box){
     box.replaceChildren();
-    if(!progress)box.append(el('p',active.status==='생성 중'?'실행 중 · 단계 정보를 불러오는 중…':'대기열 위치를 확인하는 중…','hint'));
-    else if(progress.phase==='pending')box.append(el('p','대기 순서 · '+(progress.pendingIndex+1)+'번째','hint'));
+    if(!progress)box.append(el('p',active.status==='생성 중'?'실행 중 · 단계 정보를 불러오는 중…':active.status==='처리 중'?'작성·준비 대기열에 있습니다…':'대기열 위치를 확인하는 중…','hint'));
+    else if(progress.phase==='pending')box.append(el('p',(active.prep?'준비 대기 · ':'대기 순서 · ')+(progress.pendingIndex+1)+'번째','hint'));
     else appendStageProgress(box,progress.stages);
   }else if($('#result'))showResult();
   const notice=$('#notice');
   if(!notice||notice.textContent===DISCONNECT_NOTICE)return;
-  const soft=/^(접수|대기열|생성 중|PC에 작업|H3 실행|실행 중)/.test(notice.textContent||'');
+  const soft=/^(접수|대기열|생성 중|처리 중|PC에 작업|H3 실행|실행 중|작성|준비|Gemma|Qwen|모델)/.test(notice.textContent||'');
   if(!soft&&notice.textContent)return;
   if(progress?.phase==='running'){
     const step=(progress.stages||[]).find(s=>s.max>1)||progress.stages?.[0];
+    if(active.prep){notice.textContent=step?.name||'처리 중…';return}
     if(!step||!(step.max>0)){notice.textContent='생성 중…';return}
     const value=Math.min(step.max,Math.max(0,step.value));
     const pct=Math.round(100*Math.min(1,value/step.max));
@@ -2536,7 +2693,7 @@ function refreshActiveJobProgress(){
       ?('생성 중 · '+step.name+' '+value+' / '+step.max+' 스텝 ('+pct+'%)')
       :('생성 중 · '+step.name+(step.value>0?(' · '+pct+'%'):' 처리 중'));
   }else if(progress?.phase==='pending')
-    notice.textContent='대기열 '+(progress.pendingIndex+1)+'번째 · 앞 작업이 끝나면 시작합니다.';
+    notice.textContent=(active.prep?'준비 대기열 ':'대기열 ')+(progress.pendingIndex+1)+'번째 · 앞 작업이 끝나면 시작합니다.';
 }
 function refreshQueue(){
   refreshRecentResults();
@@ -2554,11 +2711,12 @@ function releaseStuckUi(reason){
   if(locked.size){locked.clear();draw()}
   let changed=false;
   for(const j of jobs){
-    if(['대기 중','생성 중'].includes(j.status)){
-      j.status='실패';j.error=reason;changed=true;
+    if(['대기 중','생성 중','처리 중'].includes(j.status)){
+      j.status='실패';j.error=reason;j.prep=null;changed=true;
       if(mode===j.k)showResult();
     }
   }
+  prepQueue.length=0;prepActive=null;
   if(changed)save();
 }
 async function reconcileStoredJobs(){
@@ -2566,6 +2724,7 @@ async function reconcileStoredJobs(){
   let changed=false;
   for(const j of jobs){
     if(!['실패','대기 중','생성 중','기록 없음'].includes(j.status))continue;
+    if(String(j.id).startsWith('prep-')||j.prep)continue;
     let response;
     try{response=await fetch('/api/jobs/'+encodeURIComponent(j.id),{cache:'no-store',signal:AbortSignal.timeout(8000)})}
     catch{continue}
@@ -2620,6 +2779,7 @@ let polling=false;
 async function poll(){
   if(polling)return;polling=true;try{
     for(const j of jobs.filter(j=>!['완료','실패','기록 없음','취소됨'].includes(j.status))){
+      if(String(j.id).startsWith('prep-')||j.prep)continue;
       let response;
       try{response=await fetch('/api/jobs/'+encodeURIComponent(j.id),{signal:AbortSignal.timeout(10000)})}
       catch{
@@ -2655,7 +2815,7 @@ function updateJobs(){if(!document.hidden){poll();refreshQueue();refreshWriterSt
 let jobsTimer=null;
 function scheduleJobsTimer(){
   if(jobsTimer)clearInterval(jobsTimer);
-  const active=liveQueueBusy()||jobs.some(j=>['대기 중','생성 중'].includes(j.status));
+  const active=liveQueueBusy()||prepQueue.length||prepActive||jobs.some(j=>['대기 중','생성 중','처리 중'].includes(j.status));
   jobsTimer=setInterval(updateJobs,active?1000:4000);
 }
 desktopLayout.addEventListener('change',fitWorkspace);
