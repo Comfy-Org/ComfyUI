@@ -7,7 +7,6 @@ from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.pruna import (
     PrunaAvatarInput,
     PrunaPredictionRequest,
-    PrunaPredictionResponse,
     PrunaPredictionStatusResponse,
     PrunaReferenceVideoInput,
     PrunaUpscaleInput,
@@ -15,11 +14,9 @@ from comfy_api_nodes.apis.pruna import (
     PrunaVideoInput,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     download_url_to_video_output,
     downscale_video_to_max_pixels,
-    poll_op,
-    sync_op,
+    router_op,
     upload_audio_to_comfyapi,
     upload_file_to_comfyapi,
     upload_image_to_comfyapi,
@@ -29,7 +26,6 @@ from comfy_api_nodes.util import (
     validate_string,
 )
 
-PREDICTIONS_PATH = "/proxy/pruna/v1/predictions"
 VIDEO_MODELS = ["p-video-2"]
 REFERENCE_VIDEO_MODELS = ["p-video-2-pro-reference"]
 ASPECT_RATIOS = ["16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "1:1"]
@@ -374,21 +370,7 @@ def _video_input(model: dict, **media: str | None) -> PrunaVideoInput:
 async def _generate_video(
     cls: type[IO.ComfyNode], model_id: str, request: PrunaPredictionRequest | PrunaUpscaleRequest
 ) -> IO.NodeOutput:
-    submitted = await sync_op(
-        cls,
-        ApiEndpoint(path=f"{PREDICTIONS_PATH}/{model_id}", method="POST"),
-        response_model=PrunaPredictionResponse,
-        data=request,
-    )
-    result = await poll_op(
-        cls,
-        ApiEndpoint(path=f"{PREDICTIONS_PATH}/status/{submitted.id}"),
-        response_model=PrunaPredictionStatusResponse,
-        status_extractor=lambda r: r.status,
-        completed_statuses=["succeeded"],
-        failed_statuses=["failed", "canceled"],
-        queued_statuses=["starting"],
-    )
+    result = await router_op(cls, f"pruna/{model_id}", response_model=PrunaPredictionStatusResponse, data=request)
     if not result.generation_url:
         raise Exception("The prediction succeeded but returned no video.")
     return IO.NodeOutput(await download_url_to_video_output(result.generation_url))
