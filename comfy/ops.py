@@ -1411,6 +1411,16 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
                 scales["convrot_groupsize"] = int(
                     layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
                 )
+        elif module.quant_format == "int8_blockwise":
+            scale = pop_scale("weight_scale")
+            group_size = layout_cls.GROUP_SIZE
+            if (weight.dtype != torch.int8 or tuple(weight.shape) != module._orig_shape
+                    or weight.shape[1] % group_size or scale is None
+                    or scale.shape != (weight.shape[0], weight.shape[1] // group_size)
+                    or scale.dtype not in (torch.float16, torch.float32)):
+                raise ValueError(f"Invalid blockwise INT8 weight or scales for layer {layer_name}")
+            scales = {"scale": scale}
+            module._full_precision_mm = module._full_precision_mm_config = True
         elif module.quant_format == "convrot_w4a4":
             scale = pop_scale("weight_scale")
             if scale is None:
@@ -1952,7 +1962,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
     return MixedPrecisionOps
 
 def get_disabled_quant_formats(device=None):
-    disabled = set()
+    disabled = {"int8_blockwise"}
     if not comfy.model_management.supports_nvfp4_compute(device):
         disabled.add("nvfp4")
     if not comfy.model_management.supports_mxfp8_compute(device):

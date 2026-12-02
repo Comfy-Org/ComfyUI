@@ -1,3 +1,5 @@
+import json
+
 import torch
 
 import comfy.model_detection
@@ -34,3 +36,20 @@ def test_imagesr_uses_the_same_table_row_for_explicit_and_inferred_timesteps():
     detected = model(latent, step)
     assert result.shape == latent.shape
     torch.testing.assert_close(result, detected)
+
+
+def test_repacked_q8_0_linear_preserves_block_scales():
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32)
+    layer = ops.Linear(64, 2, bias=False)
+    codes = torch.arange(-64, 64, dtype=torch.int8).reshape(2, 64)
+    scales = torch.tensor([[0.5, 0.125], [0.0625, 0.25]], dtype=torch.float16)
+    layer.load_state_dict({
+        "weight": codes,
+        "weight_scale": scales,
+        "comfy_quant": torch.tensor(list(json.dumps({"format": "int8_blockwise"}).encode()), dtype=torch.uint8),
+    })
+    x = torch.linspace(-1, 1, 64).unsqueeze(0)
+    expected_weight = (codes.reshape(2, 2, 32).float() * scales.unsqueeze(-1)).reshape(2, 64)
+    torch.testing.assert_close(layer(x), torch.nn.functional.linear(x, expected_weight), rtol=0, atol=0)
+    torch.testing.assert_close(layer.state_dict()["weight"], codes)
+    torch.testing.assert_close(layer.state_dict()["weight_scale"], scales)
