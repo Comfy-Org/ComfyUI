@@ -60,7 +60,7 @@ if dependencies_available():
     from app.asset_export import AssetExportManager
 
 from app import agent_host
-from app.user_manager import UserManager
+from app.user_manager import UserManager, user_css_file_response
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
@@ -1326,6 +1326,10 @@ class PromptServer():
         # router freezes in start_multi_address().
         if args.enable_agent:
             agent_host.register(self.app)
+            agent_host.check_frontend(
+                FrontendManager.served_version(self.web_root), args.front_end_version, args.front_end_root,
+                bundled=FrontendManager.serves_bundled(self.web_root),
+            )
         self.user_manager.add_routes(self.routes)
         self.model_file_manager.add_routes(self.routes)
         self.custom_node_manager.add_routes(self.routes, self.app, nodes.LOADED_MODULE_DIRS.items())
@@ -1386,6 +1390,9 @@ class PromptServer():
                 web.static('/docs', embedded_docs_path)
             ])
 
+        async def get_user_css(request):
+            return user_css_file_response(os.path.join(self.web_root, "user.css"))
+        self.app.router.add_get("/user.css", get_user_css)
         self.app.add_routes([
             web.static('/', self.web_root),
         ])
