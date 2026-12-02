@@ -11,7 +11,6 @@ const EDIT_ENGINES={
 };
 const editEngine=()=>EDIT_ENGINES[stored.editEngine]?stored.editEngine:'krea2';
 const editConfigKey=()=>EDIT_ENGINES[editEngine()].config;
-let lastEditEngine=stored.editEngine||'krea2';
 const H3_SHEET_PROMPT='A single finished photograph of the person shown in <Picture 1> in a real location. Preserve facial identity from the face close-up on the sheet and clothing from the full-body views. Discard the character-sheet layout, grey studio backdrop and demonstration poses. One camera view, natural light.';
 const editLoras={'1.2':{identity:'krea2_identity_edit_v1_2_r128.safetensors'},'2.0':{identity:'krea2_identity_edit_v2.safetensors',general:'krea2_general_edit_v2.safetensors'}};
 const editPositions=[['aligned (trained)','aligned · 출력에 고정'],['beside (right of target)','beside · 옆에 배치'],['bag of features','bag of features · 실험']];
@@ -48,6 +47,7 @@ const key='frame-phone-v1';
 const clipKey='frame-phone-krea-clip';
 function savedClip(){try{return localStorage.getItem(clipKey)}catch{return null}}
 let stored={};try{stored=JSON.parse(localStorage.getItem(key)||'{}')}catch{}
+let lastEditEngine=stored.editEngine||'krea2';
 const priorImage=stored.drafts?.image;
 const drafts={...stored.drafts,image:stored.drafts?.sceneImage}, jobs=stored.jobs||[], configs={}, locked=new Set(), filesPending=new Set();
 let mode=modes[stored.mode]?stored.mode:'image', libRequest=0, modelList=[], loras=[];
@@ -394,7 +394,16 @@ async function openMode(k){
     }
     draw();window.scrollTo(0,0);
     if(k==='writer'&&drafts.writer.pendingWriter&&!locked.has(k))void submitStudio();
-  }catch(e){if(mode===k)message(e.message)}
+  }catch(e){
+    if(mode===k){
+      message(e?.message||String(e));
+      // Keep the generate button usable even when config/VRAM prep fails mid-open.
+      try{draw()}catch{
+        $('#run').disabled=locked.has(k)||Array.from(filesPending).some(x=>x.startsWith(k+':'));
+        $('#run').textContent=modes[k]?.[3]||'다시 시도';
+      }
+    }
+  }
 }
 function field(parent,name,label,type,opts={}){
   const wrap=el('label',undefined,'field'), d=drafts[mode];wrap.append(el('span',label));let input;
