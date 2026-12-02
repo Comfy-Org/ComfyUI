@@ -368,8 +368,9 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
         kv_chunk_size = min(max(1, k_tokens), tile_elements)
         query_chunk_size = min(4096, tile_elements // kv_chunk_size)
         # Experimental, opt-in override for very long unmasked XPU self-attention.
-        # The default planner remains unchanged unless the dedicated A/B launcher
-        # sets this flag. The q64 -> q96 candidate was microbenchmarked at 16,320 tokens.
+        # Only grow the source planner's query tile; never shrink it (batch-1
+        # shapes can already have a source tile larger than 96).
+        # The default planner remains unchanged unless the A/B launcher sets this flag.
         if os.environ.get("LTX25_IRIS_ATTENTION_Q96") == "1":
             candidate_score_bytes = batch_x_heads * min(96, q_tokens) * k_tokens * bytes_per_token
             apply_q96 = (
@@ -377,6 +378,7 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
                 and q_tokens >= 12000
                 and kv_chunk_size == k_tokens
                 and mask is None
+                and query_chunk_size < 96
                 and candidate_score_bytes <= safe_score_budget
             )
             source_query_chunk_size = query_chunk_size
