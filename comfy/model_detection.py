@@ -1111,12 +1111,17 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
                     or config.get("baked_timesteps") != list(BAKED_TIMESTEPS)):
                 raise ValueError("Kandinsky ImageSR checkpoint uses unsupported baked modulation metadata.")
 
+        block_prefix = key_prefix + "visual_transformer_blocks."
+        block_indices = {key[len(block_prefix):].split(".", 1)[0] for key in state_dict_keys if key.startswith(block_prefix)}
+        if block_indices != {str(index) for index in range(len(block_indices))}:
+            raise ValueError("Kandinsky ImageSR checkpoint has non-contiguous transformer block indices.")
+
         return {
             "image_model": "kandinsky_imagesr",
             "model_dim": bias_table.shape[1],
             "time_dim": time_table.shape[1],
             "ff_dim": ff_weight.shape[0],
-            "num_visual_blocks": count_blocks(state_dict_keys, key_prefix + "visual_transformer_blocks.{}."),
+            "num_visual_blocks": len(block_indices),
         }
 
     if '{}visual_transformer_blocks.0.cross_attention.key_norm.weight'.format(key_prefix) in state_dict_keys: # Kandinsky 5

@@ -38,6 +38,15 @@ def test_imagesr_rejects_malformed_baked_tables_and_grid():
         comfy.model_detection.detect_unet_config(weights, "")
 
 
+def test_imagesr_rejects_checkpoint_with_an_entire_missing_block():
+    model = KandinskyImageSR(128, 256, 32, 3, operations=comfy.ops.disable_weight_init, device="meta")
+    weights = model.state_dict()
+    assert comfy.model_detection.detect_unet_config(weights, "")["num_visual_blocks"] == 3
+    with_gap = {key: value for key, value in weights.items() if not key.startswith("visual_transformer_blocks.1.")}
+    with pytest.raises(ValueError, match="non-contiguous transformer block indices"):
+        comfy.model_detection.detect_unet_config(with_gap, "")
+
+
 @pytest.mark.parametrize("key", [
     "visual_transformer_blocks.1.xattn_bias_table",
     "visual_transformer_blocks.1.feed_forward.in_layer.weight",
@@ -99,6 +108,18 @@ def test_repacked_q8_0_linear_preserves_block_scales():
         layer.to(device="cpu")
         assert layer.weight is weight
         torch.testing.assert_close(layer(x), torch.nn.functional.linear(x, expected_weight), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("scale", [float("nan"), float("inf"), float("-inf")])
+def test_repacked_q8_0_rejects_non_finite_scales(scale):
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32)
+    layer = ops.Linear(32, 1, bias=False)
+    with pytest.raises(ValueError, match="Non-finite blockwise INT8 scales"):
+        layer.load_state_dict({
+            "weight": torch.zeros((1, 32), dtype=torch.int8),
+            "weight_scale": torch.tensor([[scale]], dtype=torch.float16),
+            "comfy_quant": torch.tensor(list(json.dumps({"format": "int8_blockwise"}).encode()), dtype=torch.uint8),
+        })
 
 
 @pytest.mark.parametrize("scale", ["x1", "x2", "x4"])

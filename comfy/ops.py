@@ -1415,14 +1415,16 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
                     layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
                 )
         elif module.quant_format == "int8_blockwise":
-            scale = pop_scale("weight_scale")
+            scale = state_dict.get(f"{prefix}weight_scale")
             group_size = layout_cls.GROUP_SIZE
             if (weight.dtype != torch.int8 or tuple(weight.shape) != module._orig_shape
                     or weight.shape[1] % group_size or scale is None
                     or scale.shape != (weight.shape[0], weight.shape[1] // group_size)
                     or scale.dtype not in (torch.float16, torch.float32)):
                 raise ValueError(f"Invalid blockwise INT8 weight or scales for layer {layer_name}")
-            scales = {"scale": scale}
+            if not scale.is_meta and not torch.isfinite(scale).all():
+                raise ValueError(f"Non-finite blockwise INT8 scales for layer {layer_name}")
+            scales = {"scale": pop_scale("weight_scale")}
             module._full_precision_mm = module._full_precision_mm_config = True
         elif module.quant_format == "convrot_w4a4":
             scale = pop_scale("weight_scale")
