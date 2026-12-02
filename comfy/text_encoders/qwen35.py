@@ -612,6 +612,10 @@ class Qwen35VisionPatchEmbed(nn.Module):
 
     def forward(self, x):
         x = x.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size)
+        if not torch.backends.cudnn.enabled:
+            # Without cudnn (the AMD default) Conv3d is slow_conv_dilated3d, a fill_ per output channel and an sgemm per patch. Kernel == stride, so it is one GEMM.
+            with comfy.ops.CastBiasWeightContext(self.proj, x, offloadable=True) as (weight, bias):
+                return torch.addmm(bias, x.reshape(x.shape[0], -1), weight.reshape(self.embed_dim, -1).t())
         return self.proj(x).view(-1, self.embed_dim)
 
 
