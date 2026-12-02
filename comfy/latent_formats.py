@@ -194,6 +194,14 @@ class Flux(SD3):
     def process_out(self, latent):
         return (latent / self.scale_factor) + self.shift_factor
 
+
+class KandinskyImageSR(Flux):
+    def __init__(self):
+        super().__init__()
+        # ImageSR was trained with the FLUX VAE scale and no latent shift.
+        self.shift_factor = 0.0
+
+
 class Flux2(LatentFormat):
     latent_channels = 128
     spacial_downscale_ratio = 16

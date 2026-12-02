@@ -1,5 +1,6 @@
 import json
 import comfy.memory_management
+from comfy.ldm.kandinsky5.imagesr import BAKED_TIMESTEPS
 import comfy.supported_models
 import comfy.supported_models_base
 import comfy.utils
@@ -1088,6 +1089,25 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["txtlayers"] = state_dict['{}txtfusion.projector.weight'.format(key_prefix)].shape[1]
         dit_config["txtdim"] = state_dict['{}txtfusion.layerwise_blocks.0.prenorm.scale'.format(key_prefix)].shape[0]
         return dit_config
+
+    imagesr_keys = (
+        "time_embed_table",
+        "visual_transformer_blocks.0.xattn_bias_table",
+        "visual_transformer_blocks.0.visual_modulation_table",
+        "visual_transformer_blocks.0.feed_forward.in_layer.weight",
+    )
+    if all(key_prefix + name in state_dict_keys for name in imagesr_keys):
+        time_table, bias_table, modulation_table, ff_weight = (state_dict[key_prefix + name] for name in imagesr_keys)
+        timesteps = len(BAKED_TIMESTEPS)
+        model_dim = bias_table.shape[-1]
+        if time_table.shape[0] == timesteps and modulation_table.shape == (timesteps, 6 * model_dim):
+            return {
+                "image_model": "kandinsky_imagesr",
+                "model_dim": model_dim,
+                "time_dim": time_table.shape[-1],
+                "ff_dim": ff_weight.shape[0],
+                "num_visual_blocks": count_blocks(state_dict_keys, key_prefix + "visual_transformer_blocks.{}."),
+            }
 
     if '{}visual_transformer_blocks.0.cross_attention.key_norm.weight'.format(key_prefix) in state_dict_keys: # Kandinsky 5
         dit_config = {}
