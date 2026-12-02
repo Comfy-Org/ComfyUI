@@ -56,7 +56,6 @@ from comfy_api_nodes.util import (
     tensor_to_bytesio,
     upload_3d_model_to_comfyapi,
     upload_images_to_comfyapi,
-    validate_output_unlinked,
     validate_string,
 )
 
@@ -70,6 +69,7 @@ FACE_LIMIT_TOOLTIP = (
     "Maximum face count. -1 lets Tripo pick adaptively (about 1.4M faces on v3.1, 1.9M on v3.5; "
     "with detailed geometry 2M and 4.7M). Tripo clamps quad meshes silently at 150,000."
 )
+QUAD_OUTPUT_TOOLTIP = "The model as Tripo returned it: FBX when quad is enabled, GLB otherwise. GLB and FBX carry the same file."
 
 
 def get_model_url_from_response(response: TripoTaskResponse) -> str:
@@ -188,10 +188,10 @@ def check_smart_low_poly_face_limit(smart_low_poly: bool | None, face_limit: int
         )
 
 
-def glb_or_fbx_pair(model: Types.File3D) -> tuple[Types.File3D | None, Types.File3D | None]:
+def glb_or_fbx_pair(model: Types.File3D) -> tuple[Types.File3D, Types.File3D]:
     if model.format not in ("glb", "fbx"):
         raise RuntimeError(f"Tripo returned a file of type {model.format.upper() or 'unknown'} where GLB or FBX was expected")
-    return model if model.format == "glb" else None, model if model.format == "fbx" else None
+    return model, model
 
 
 def glb_or_fbx_output(task_id: str, model: Types.File3D, legacy: bool = True) -> IO.NodeOutput:
@@ -199,15 +199,11 @@ def glb_or_fbx_output(task_id: str, model: Types.File3D, legacy: bool = True) ->
     return IO.NodeOutput(f"{task_id}.{model.format}", *outputs) if legacy else IO.NodeOutput(*outputs)
 
 
-def model_outputs(
-    legacy: bool,
-    glb_tooltip: str = "Empty when quad is enabled.",
-    fbx_tooltip: str = "Only populated when quad is enabled.",
-) -> list:
+def model_outputs(legacy: bool, tooltip: str = QUAD_OUTPUT_TOOLTIP) -> list:
     outputs = [
         IO.Custom("MODEL_TASK_ID").Output(display_name="model task_id"),
-        IO.File3DGLB.Output(display_name="GLB", tooltip=glb_tooltip),
-        IO.File3DFBX.Output(display_name="FBX", tooltip=fbx_tooltip),
+        IO.File3DGLB.Output(display_name="GLB", tooltip=tooltip),
+        IO.File3DFBX.Output(display_name="FBX", tooltip=tooltip),
     ]
     return [IO.String.Output(display_name="model_file"), *outputs] if legacy else outputs
 
@@ -292,8 +288,7 @@ def geometry_inputs(auto_size: bool) -> list:
             default=False,
             optional=True,
             advanced=True,
-            tooltip="Quad mesh output. Tripo delivers quad meshes as FBX, so the result "
-            "arrives on the FBX output and the GLB output stays empty.",
+            tooltip="Quad mesh output. Tripo delivers quad meshes as FBX.",
         ),
         IO.Combo.Input(
             "geometry_quality",
@@ -1009,8 +1004,8 @@ def texture_model_inputs(legacy: bool) -> list:
 def texture_model_outputs(legacy: bool) -> list:
     return model_outputs(
         legacy,
-        glb_tooltip="Empty when the source is a quad mesh or an FBX import.",
-        fbx_tooltip="Tripo returns FBX for quad meshes and FBX imports; empty otherwise.",
+        tooltip="The model as Tripo returned it: FBX for quad meshes and FBX imports, GLB otherwise. "
+        "GLB and FBX carry the same file.",
     )
 
 
@@ -1229,8 +1224,8 @@ class TripoRigNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
                 IO.Custom("RIG_TASK_ID").Output(display_name="rig task_id"),
-                IO.File3DGLB.Output(display_name="GLB", tooltip="Populated when out_format is glb."),
-                IO.File3DFBX.Output(display_name="FBX", tooltip="Populated when out_format is fbx."),
+                IO.File3DGLB.Output(display_name="GLB", tooltip="The model in out_format. GLB and FBX carry the same file."),
+                IO.File3DFBX.Output(display_name="FBX", tooltip="The model in out_format. GLB and FBX carry the same file."),
             ],
             hidden=[
                 IO.Hidden.auth_token_comfy_org,
@@ -1316,8 +1311,8 @@ class TripoRetargetNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
                 IO.Custom("RETARGET_TASK_ID").Output(display_name="retarget task_id"),
-                IO.File3DGLB.Output(display_name="GLB", tooltip="Populated when out_format is glb."),
-                IO.File3DFBX.Output(display_name="FBX", tooltip="Populated when out_format is fbx."),
+                IO.File3DGLB.Output(display_name="GLB", tooltip="The model in out_format. GLB and FBX carry the same file."),
+                IO.File3DFBX.Output(display_name="FBX", tooltip="The model in out_format. GLB and FBX carry the same file."),
             ],
             hidden=[
                 IO.Hidden.auth_token_comfy_org,
@@ -1515,8 +1510,7 @@ class TripoRetopologyNode(IO.ComfyNode):
                 IO.Boolean.Input(
                     "quad",
                     default=False,
-                    tooltip="Quad mesh output. Tripo delivers quad meshes as FBX, so the result "
-                    "arrives on the FBX output and the GLB output stays empty.",
+                    tooltip="Quad mesh output. Tripo delivers quad meshes as FBX.",
                 ),
                 IO.Boolean.Input(
                     "bake",
@@ -1536,8 +1530,8 @@ class TripoRetopologyNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
                 IO.Custom("MODEL_TASK_ID").Output(display_name="model task_id"),
-                IO.File3DGLB.Output(display_name="GLB", tooltip="Empty when quad is enabled."),
-                IO.File3DFBX.Output(display_name="FBX", tooltip="Only populated when quad is enabled."),
+                IO.File3DGLB.Output(display_name="GLB", tooltip=QUAD_OUTPUT_TOOLTIP),
+                IO.File3DFBX.Output(display_name="FBX", tooltip=QUAD_OUTPUT_TOOLTIP),
             ],
             hidden=[
                 IO.Hidden.auth_token_comfy_org,
@@ -1599,8 +1593,8 @@ class TripoSmartUVNode(IO.ComfyNode):
             outputs=[
                 *model_outputs(
                     False,
-                    glb_tooltip="Empty when the source model is FBX.",
-                    fbx_tooltip="Only populated when the source model is FBX, e.g. a quad mesh.",
+                    tooltip="The model in the source model's format: FBX for an FBX source such as a quad mesh, "
+                    "GLB otherwise. GLB and FBX carry the same file.",
                 ),
                 IO.Image.Output(display_name="UV atlas"),
             ],
@@ -2420,8 +2414,7 @@ def p_series_model_input(source: str) -> IO.DynamicCombo.Input:
         IO.Boolean.Input(
             "quad",
             default=False,
-            tooltip="Quad-dominant mesh, returned as FBX on the FBX output. "
-            "Off returns a triangle mesh as GLB on the GLB output.",
+            tooltip="Quad-dominant mesh, returned as FBX. Off returns a triangle mesh as GLB.",
         ),
         IO.Int.Input(
             "face_limit",
@@ -2570,16 +2563,6 @@ def p_series_request_fields(model: dict) -> dict:
     return fields
 
 
-def p_series_check_outputs(cls: type[IO.ComfyNode], quad: bool) -> None:
-    empty_name, filled_name = ("GLB", "FBX") if quad else ("FBX", "GLB")
-    validate_output_unlinked(
-        cls,
-        1 if quad else 2,
-        f"quad is {'enabled' if quad else 'disabled'}, so this node delivers {filled_name} only "
-        f"and its {empty_name} output is empty. Connect the {filled_name} output instead",
-    )
-
-
 async def p_series_generate(cls: type[IO.ComfyNode], path: str, request: TripoPSeriesRequest) -> IO.NodeOutput:
     response = await sync_op(
         cls,
@@ -2607,14 +2590,13 @@ class TripoPSeriesTextToModelNode(IO.ComfyNode):
             search_aliases=["tripo p2", "quad mesh", "low poly"],
             inputs=[p_series_model_input("text")],
             outputs=model_outputs(legacy=False),
-            hidden=[*hidden_inputs(), IO.Hidden.dynprompt],
+            hidden=hidden_inputs(),
             is_api_node=True,
             price_badge=p_series_price_badge(),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        p_series_check_outputs(cls, model["quad"])
         prompt = model["prompt"].strip()
         negative_prompt = (model.get("negative_prompt") or "").strip()
         validate_string(prompt, min_length=1, max_length=1024)
@@ -2641,14 +2623,13 @@ class TripoPSeriesImageToModelNode(IO.ComfyNode):
             search_aliases=["tripo p2", "quad mesh", "low poly"],
             inputs=[p_series_model_input("image")],
             outputs=model_outputs(legacy=False),
-            hidden=[*hidden_inputs(), IO.Hidden.dynprompt],
+            hidden=hidden_inputs(),
             is_api_node=True,
             price_badge=p_series_price_badge(),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        p_series_check_outputs(cls, model["quad"])
         fields = p_series_request_fields(model)
         request = TripoPSeriesImageToModelRequest(
             input=(await upload_images_to_comfyapi(cls, model["image"], max_images=1))[0],
@@ -2671,14 +2652,13 @@ class TripoPSeriesMultiviewToModelNode(IO.ComfyNode):
             search_aliases=["tripo p2", "quad mesh", "low poly"],
             inputs=[p_series_model_input("multiview")],
             outputs=model_outputs(legacy=False),
-            hidden=[*hidden_inputs(), IO.Hidden.dynprompt],
+            hidden=hidden_inputs(),
             is_api_node=True,
             price_badge=p_series_price_badge(),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        p_series_check_outputs(cls, model["quad"])
         views = {
             "front": model["image"],
             "left": model.get("image_left"),
