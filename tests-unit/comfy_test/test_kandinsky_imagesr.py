@@ -122,6 +122,17 @@ def test_repacked_q8_0_rejects_non_finite_scales(scale):
         })
 
 
+def test_repacked_q8_0_rejects_expert_weight_banks():
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32)
+    experts = ops.MoEExperts(num_experts=2, in_features=64, out_features=32, bias=False)
+    with pytest.raises(ValueError, match="Invalid blockwise INT8 weight or scales"):
+        experts.load_state_dict({
+            "weight": torch.zeros((2, 32, 64), dtype=torch.int8),
+            "weight_scale": torch.ones((2, 1), dtype=torch.float16),
+            "comfy_quant": torch.tensor(list(json.dumps({"format": "int8_blockwise"}).encode()), dtype=torch.uint8),
+        })
+
+
 @pytest.mark.parametrize("scale", ["x1", "x2", "x4"])
 def test_imagesr_node_stitches_odd_rgba_batches(monkeypatch, scale):
     monkeypatch.setattr(nodes_kandinsky_imagesr, "TILE_SIZE", 32)

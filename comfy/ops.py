@@ -1417,7 +1417,7 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
         elif module.quant_format == "int8_blockwise":
             scale = state_dict.get(f"{prefix}weight_scale")
             group_size = layout_cls.GROUP_SIZE
-            if (weight.dtype != torch.int8 or tuple(weight.shape) != module._orig_shape
+            if (weight.ndim != 2 or weight.dtype != torch.int8 or tuple(weight.shape) != module._orig_shape
                     or weight.shape[1] % group_size or scale is None
                     or scale.shape != (weight.shape[0], weight.shape[1] // group_size)
                     or scale.dtype not in (torch.float16, torch.float32)):
