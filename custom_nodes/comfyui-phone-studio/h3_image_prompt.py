@@ -29,10 +29,6 @@ H3_IMAGE_PRESETS = {
         "1인칭 POV 정지 사진으로 쓰세요. 촬영자 눈높이에서 보이는 손·팔·전방 장면만 묘사하고, "
         "관찰자 시점이나 촬영자 얼굴/전신은 넣지 마세요."
     ),
-    "sheet": (
-        "캐릭터 시트(<Picture 1>)는 얼굴·의상 정체성만 유지하고, 시트 배치·회색 배경·포즈 전시는 버린 "
-        "한 장의 완성 장면으로 쓰세요."
-    ),
     "scene": (
         "캐릭터 시트는 얼굴·의상 정체성만 쓰고, 사용자가 적은 새 장면·행동으로 한 장의 완성 사진을 만드세요. "
         "시트 배치·회색 스튜디오 배경·포즈 전시는 버리세요."
@@ -72,13 +68,16 @@ def _interview():
 
 def build_image_instruction(prompt, writing_style="faithful", preset="none", sheet=False):
     style = writing_style if writing_style in H3_IMAGE_WRITE else "faithful"
+    # Legacy writer preset `sheet` (캐릭터 시트 · 정체성 유지) → scene.
+    if preset == "sheet":
+        preset = "scene"
     preset_key = preset if preset in H3_IMAGE_PRESETS else "none"
     parts = [H3_IMAGE_WRITE[style]]
     note = H3_IMAGE_PRESETS[preset_key]
     if note:
         parts.append(note)
     elif sheet:
-        parts.append(H3_IMAGE_PRESETS["sheet"])
+        parts.append(H3_IMAGE_PRESETS["scene"])
     parts.append("장면:\n" + prompt.strip())
     return "\n".join(parts), style, preset_key
 
@@ -166,7 +165,10 @@ async def write_h3_image_prompt(request):
     if not isinstance(prompt, str) or not prompt.strip():
         return web.json_response({"error": "장면 설명을 입력하세요."}, status=400)
     style = data.get("writing_style") if data.get("writing_style") in H3_IMAGE_WRITE else "faithful"
-    preset = data.get("preset") if data.get("preset") in H3_IMAGE_PRESETS else "none"
+    preset = data.get("preset")
+    if preset == "sheet":
+        preset = "scene"
+    preset = preset if preset in H3_IMAGE_PRESETS else "none"
     sheet = bool(data.get("sheet"))
     busy = _queue_busy()
     try:

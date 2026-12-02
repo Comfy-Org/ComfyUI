@@ -15,7 +15,7 @@ class H3QueuedImagePromptWriter:
         return {"required": {
             "brief": ("STRING", {"multiline": True}),
             "writing_style": (["faithful", "enriched"],),
-            "preset": (["none", "pov", "sheet", "iphone_flash"],),
+            "preset": (["none", "scene", "pov", "iphone_flash"],),
             "sheet": ("BOOLEAN", {"default": True}),
             "auto_vram": ("BOOLEAN", {"default": True}),
         }}

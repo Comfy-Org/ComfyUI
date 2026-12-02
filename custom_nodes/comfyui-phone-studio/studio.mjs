@@ -61,14 +61,12 @@ function isMemoryFailure(text){
 const REF_MAX={image:10,image_h3:10,edit_krea2:2,edit_qwen:10,edit_h3:10,writer:10};
 const IMAGE_WRITER_PRESETS=[
   ['none','프리셋 없음'],
-  ['sheet','캐릭터 시트 · 정체성 유지'],
   ['scene','시트→장면'],
   ['pov','1인칭 POV'],
   ['iphone_flash','아이폰 플래시 스냅'],
 ];
 const IMAGE_WRITER_PRESET_NOTES={
   none:'',
-  sheet:'Preserve facial identity and clothing from the character sheet. Discard the sheet layout, grey backdrop and demonstration poses. Write one finished photograph.',
   scene:'Use the character sheet only for facial identity and clothing. Place the person in the user\'s new scene and action. Discard the sheet layout, grey studio backdrop and demonstration poses.',
   pov:'Write a first-person POV still. Only what the photographer sees ahead and their own hands/arms if visible. Do not describe the photographer\'s face or full body.',
   iphone_flash:'Write like an iPhone snapshot with on-camera flash on the subject, hard shadow behind, slight overexposure and handheld framing. Do not convert it into cinematic lighting.',
@@ -82,7 +80,9 @@ function refMaxFor(k=mode){
 }
 function normalizeWriterBackend(d){return d?.writerBackend==='gemma4'?'gemma4':'qwen'}
 function normalizeImageWriterPreset(d){
-  return IMAGE_WRITER_PRESETS.some(([v])=>v===d?.imagePreset)?d.imagePreset:(d?.sheet?'sheet':'none');
+  // Legacy writer/photo preset `sheet` (캐릭터 시트 · 정체성 유지) → scene.
+  const raw=d?.imagePreset==='sheet'?'scene':d?.imagePreset;
+  return IMAGE_WRITER_PRESETS.some(([v])=>v===raw)?raw:(d?.sheet?'scene':'none');
 }
 function imageRefCount(d,max=refMaxFor()){return Math.min(max,Math.max(1,Number(d?.refCount)||1))}
 function imageRefKey(i){return i===1?'image':('image'+i)}
@@ -176,15 +176,20 @@ const post=(p,b)=>api(p,{method:'POST',headers:{'Content-Type':'application/json
 const view=(name,type='input')=>{const parts=name.replaceAll('\\','/').split('/');const filename=parts.pop();return '/view?'+new URLSearchParams({filename,subfolder:parts.join('/'),type})};
 const presets=['캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤','시트 참조 · 다른 장면/행동','1인칭 POV · 촬영자 눈높이','아이폰 핸드헬드 · 일상 사진','없음 · 원작 방식'];
 const presetShort=['캐릭터 시트','시트→장면','1인칭 POV','아이폰 핸드헬드','없음'];
+// H3 photo presets omit Krea's sheet-*generation* option (presets[0]); that label was previously
+// reused as identity-keep (`sheet`) which is removed — keep 시트→장면 and later options only.
+const h3PhotoPresets=presets.slice(1);
+const h3PhotoShort=presetShort.slice(1);
 const H3_PHOTO_PRESET_WRITER={
-  [presets[0]]:'sheet',
   [presets[1]]:'scene',
   [presets[2]]:'pov',
   [presets[3]]:'iphone_flash',
   [presets[4]]:'none',
 };
 function normalizeH3PhotoPreset(d){
-  return presets.includes(d?.preset)?d.preset:presets[1];
+  // Stored identity-keep photo preset (old presets[0]) → 시트→장면.
+  if(d?.preset===presets[0])return presets[1];
+  return h3PhotoPresets.includes(d?.preset)?d.preset:presets[1];
 }
 function syncH3PhotoPreset(d){
   d.preset=normalizeH3PhotoPreset(d);
@@ -260,7 +265,7 @@ const uuid=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toStri
 function defaults(k){
   const g=configs[k]?.graph, n=i=>g[i].inputs;
   if(k==='writer')return {prompt:'',engine:'h3_video',wmode:'T2VA',target:'video',thinking:'off',model:'',written:'',
-    writerBackend:'qwen',writingStyle:'faithful',imagePreset:'sheet',refCount:'1',autoVram:'on'};
+    writerBackend:'qwen',writingStyle:'faithful',imagePreset:'scene',refCount:'1',autoVram:'on'};
   if(k==='image')return {prompt:n(67).value,fixedConditions:n(68).value,branch:String(n(19).index),preset:n(64).preset,canvasRatio:n(21).aspect_ratio,megapixels:n(21).megapixels,image:'',refCount:'1',
     writerBackend:'qwen',writingStyle:'enriched',imagePreset:'none',
     instructionMode:String(n(29).value),rule32:n(32).value,rule33:n(33).value,rule34:n(34).value,rule35:n(35).value,
@@ -494,6 +499,8 @@ async function openMode(k,{imageEngine}={}){
       const switched=saved?.engine&&saved.engine!==editEngine();
       drafts.edit={...defaults('edit'),...(switched?{}:saved),...keep,engine:editEngine()};
     }else drafts[k]={...defaults(k),...saved};
+    if(drafts[k]?.imagePreset!==undefined)drafts[k].imagePreset=normalizeImageWriterPreset(drafts[k]);
+    if(k==='image_h3')syncH3PhotoPreset(drafts[k]);
     if(k==='extend'&&saved&&!saved.seedvrContinuation){
       drafts.extend.restore='1';drafts.extend.seedvrContinuation=true;save();
     }
@@ -941,8 +948,8 @@ function imageH3Controls(p,d){
   segment(p,'branch',[['text','글로 장면 묘사'],['ref','시트·참조로 생성']]);
   if(d.branch==='text'){
     p.append(el('p','참조 이미지 없이 텍스트만으로 H3 이미지를 생성합니다(Krea 「글로 장면 묘사」와 같은 경로). 해상도는 아래 비율·메가픽셀을 씁니다.','hint'));
-    // Sheet-centric photo presets need a sheet; nudge text mode toward none/pov/iphone.
-    if(d.preset===presets[0]||d.preset===presets[1]){d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3')}
+    // Sheet→scene needs a sheet; nudge text mode toward none/pov/iphone.
+    if(d.preset===presets[1]){d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3')}
   }else{
     media(p,'sheet','캐릭터 시트 · Picture 1','image');
     p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
@@ -951,12 +958,11 @@ function imageH3Controls(p,d){
     for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+' · Picture 후보','image',i);
     p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
   }
-  select(p,'preset','사진 프리셋',presets.map((v,i)=>[v,presetShort[i]]),true);
-  if(d.branch==='ref'&&d.preset===presets[0])p.append(el('p','이미 있는 캐릭터 시트 정체성을 유지한 완성 사진입니다. 시트를 새로 그리는 프리셋이 아닙니다.','hint'));
+  select(p,'preset','사진 프리셋',h3PhotoPresets.map((v,i)=>[v,h3PhotoShort[i]]),true);
   if(d.branch==='ref'&&d.preset===presets[1])p.append(el('p','시트 PNG를 Picture 1에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
   if(d.preset===presets[2])p.append(el('p','촬영자 눈높이 1인칭. 손·팔·전방만 묘사하고 촬영자 얼굴/전신은 넣지 마세요.','hint'));
   if(d.preset===presets[3])p.append(el('p','아이폰 핸드헬드 일상 스냅. 온카메라 플래시·딱딱한 그림자·살짝 과노출을 허용합니다.','hint'));
-  if(d.branch==='text'&&(d.preset===presets[0]||d.preset===presets[1]))
+  if(d.branch==='text'&&d.preset===presets[1])
     p.append(el('p','텍스트 전용에서는 시트 프리셋 대신 「없음」·POV·아이폰을 쓰세요.','hint'));
   field(p,'prompt','장면 설명','area',{required:true,placeholder:d.branch==='text'
     ?'누가 무엇을 하는지 글로만 적으세요.'
@@ -1556,7 +1562,7 @@ function attachQueuedImageWriter(graph,d){
   const guided=notes.length?brief+'\n첨부 참조:\n'+notes.join('\n'):brief;
   const id=String(Math.max(...Object.keys(graph).map(Number))+1);
   const briefId=String(Number(id)+1);
-  const preset=['pov','sheet','iphone_flash','none'].includes(d.imagePreset)?d.imagePreset:(d.sheet?'sheet':'none');
+  const preset=normalizeImageWriterPreset(d);
   graph[briefId]={class_type:'PrimitiveStringMultiline',inputs:{value:guided},_meta:{title:'장면 설명'}};
   graph[id]={class_type:'H3QueuedImagePromptWriter',inputs:{
     brief:[briefId,0],
@@ -1588,8 +1594,8 @@ async function writeGemmaImageFromWriter(d,{owner='writer',freeVram=true}={}){
   const preset=normalizeImageWriterPreset(d);
   const textOnly=owner==='image_h3'&&d.branch==='text';
   const body={prompt:guidedWriterBrief(d,owner),writing_style:d.writingStyle==='enriched'?'enriched':'faithful',
-    preset:textOnly&&(preset==='sheet'||preset==='scene')?'none':preset,
-    sheet:!textOnly&&(preset==='sheet'||!!d.sheet)};
+    preset:textOnly&&preset==='scene'?'none':preset,
+    sheet:!textOnly&&!!d.sheet};
   let status=null;
   try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
   catch(err){if(err.offline||err.code==='COMFYUI_BUSY')throw err;throw Object.assign(Error('PC 상태를 확인할 수 없습니다.'),{cause:err,offline:true})}
