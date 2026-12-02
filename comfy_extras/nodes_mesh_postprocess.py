@@ -2339,7 +2339,7 @@ def _best_view_samples(mesh, dev):
     cross = torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     area = cross.norm(dim=-1)
     generator = torch.Generator(device=dev).manual_seed(0)
-    picked = torch.multinomial(area, min(BEST_VIEW_SAMPLES, int((area > 0).sum())), replacement=False, generator=generator)
+    picked = torch.multinomial(area, BEST_VIEW_SAMPLES, replacement=True, generator=generator)
     center = (vertices.amin(0) + vertices.amax(0)) * 0.5
     size = max(2.0 * float((vertices - center).norm(dim=-1).amax()), 1e-6)
     return {"tri": tri, "bvh": _build_triangle_bvh(tri), "face": picked, "point": tri[picked].mean(1),
@@ -2347,14 +2347,15 @@ def _best_view_samples(mesh, dev):
 
 
 def _best_view_quality(samples, directions):
-    """(K, S) how head-on each camera direction sees each sample (|cos| of the view angle), 0 where it is hidden."""
+    """(K, S) how head-on each camera direction sees each sample (cos of the view angle), 0 where it is hidden or
+    back-facing, as Bake Texture From Views skips those."""
     point, center = samples["point"], samples["center"]
     out = torch.zeros((len(directions), point.shape[0]), dtype=torch.float16, device=point.device)
     for k, direction in enumerate(directions):
         eye = center + direction * samples["distance"]
         rays = torch.nn.functional.normalize(point - eye, dim=-1)
         face = _closest_hit_rays_bvh(eye.expand_as(point), rays, samples["tri"], samples["bvh"])[1]
-        cos = (rays * samples["normal"]).sum(-1).abs()
+        cos = -(rays * samples["normal"]).sum(-1).clamp_max(0.0)
         out[k] = torch.where(face == samples["face"], cos, torch.zeros_like(cos))
     return out
 
