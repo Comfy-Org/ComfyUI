@@ -1,3 +1,4 @@
+import json
 import math
 
 import torch
@@ -191,6 +192,8 @@ class BriaImageEditNode(IO.ComfyNode):
             raise ValueError("One of prompt or structured_prompt is required to be non-empty.")
         if prompt and structured_prompt:
             raise ValueError("Use either prompt or structured_prompt, not both.")
+        if structured_prompt:
+            _validate_structured_prompt(structured_prompt)
         mask_url = None
         if mask is not None:
             if mask.shape[-2:] != image.shape[1:3]:
@@ -309,6 +312,23 @@ def _mask_to_binary_image(mask: Input.Image, action: str) -> torch.Tensor:
     return convert_mask_to_image(binary)
 
 
+def _validate_mask_not_full(mask: Input.Image, action: str) -> None:
+    if (mask > 0.5).all():
+        raise ValueError(
+            f"The mask covers the whole image, so Bria has no surroundings to {action} from. "
+            "Leave part of the image unmasked."
+        )
+
+
+def _validate_structured_prompt(structured_prompt: str) -> None:
+    try:
+        parsed = json.loads(structured_prompt)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"structured_prompt is not valid JSON: {e}. Use the JSON a Bria FIBO node outputs.") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("structured_prompt must be a JSON object, like the one a Bria FIBO node outputs.")
+
+
 def _validate_mask_aspect_ratio(mask: Input.Image, width: int, height: int, subject: str = "image") -> None:
     mh, mw = mask.shape[-2], mask.shape[-1]
     if abs(width * mh - height * mw) > 0.01 * height * mw:
@@ -398,6 +418,7 @@ class BriaGenFill(IO.ComfyNode):
     ) -> IO.NodeOutput:
         validate_string(prompt, min_length=1)
         _validate_mask_aspect_ratio(mask, image.shape[2], image.shape[1])
+        _validate_mask_not_full(mask, "fill")
         mask_image = _mask_to_binary_image(mask, "fill")
         response = await router_op(
             cls,
@@ -479,6 +500,7 @@ class BriaEraser(IO.ComfyNode):
         moderation: dict,
     ) -> IO.NodeOutput:
         _validate_mask_aspect_ratio(mask, image.shape[2], image.shape[1])
+        _validate_mask_not_full(mask, "erase")
         mask_image = _mask_to_binary_image(mask, "erase")
         response = await router_op(
             cls,
@@ -643,6 +665,8 @@ class BriaExpandImage(IO.ComfyNode):
             x, y = original_image_location
             if x <= 0 and y <= 0 and x + original_image_size[0] >= canvas_size[0] and y + original_image_size[1] >= canvas_size[1]:
                 raise ValueError("The image covers the whole canvas, so there is nothing to expand.")
+            if x >= canvas_size[0] or y >= canvas_size[1] or x + original_image_size[0] <= 0 or y + original_image_size[1] <= 0:
+                raise ValueError("The image is placed entirely outside the canvas. Move it so at least part of it is on the canvas.")
         else:
             if mode == "custom_ratio":
                 ratio_width, ratio_height = expand_mode["ratio_width"], expand_mode["ratio_height"]
@@ -1336,6 +1360,8 @@ class BriaImageGenerate(IO.ComfyNode):
             raise ValueError("Use either a reference image or a structured_prompt, not both.")
         if aspect_ratio in BRIA_FIBO_2_ASPECT_RATIOS and (resolution == "4MP" or bool(prompt) == bool(structured_prompt)):
             raise ValueError(f"Aspect ratio {aspect_ratio} needs 1MP and exactly one of prompt or structured_prompt.")
+        if structured_prompt:
+            _validate_structured_prompt(structured_prompt)
         images = None
         if image is not None:
             images = [await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image")]
