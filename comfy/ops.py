@@ -1326,7 +1326,10 @@ def _quantized_apply(module, fn, recurse=True):
         p = fn(param)
         if (not torch.is_inference_mode_enabled()) and p.is_inference():
             p = p.clone()
-        module.register_parameter(key, torch.nn.Parameter(p, requires_grad=False))
+        # A no-op move can return a regular QuantizedTensor during inference.
+        # Rewrapping would detach it and try to share its version counter.
+        if p is not param or param.requires_grad:
+            module.register_parameter(key, torch.nn.Parameter(p, requires_grad=False))
     for key, buf in module._buffers.items():
         if buf is not None:
             module._buffers[key] = fn(buf)

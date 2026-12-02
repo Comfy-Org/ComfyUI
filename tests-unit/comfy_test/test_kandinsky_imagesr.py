@@ -93,6 +93,13 @@ def test_repacked_q8_0_linear_preserves_block_scales():
     assert not layer.weight.layout_cls.supports_fast_matmul()
     assert layer.weight.layout_cls.linear_input_act(layer.weight, x) is NotImplemented
 
+    # Offloading the whole model also visits layers that are already on CPU.
+    weight = layer.weight
+    with torch.inference_mode():
+        layer.to(device="cpu")
+        assert layer.weight is weight
+        torch.testing.assert_close(layer(x), torch.nn.functional.linear(x, expected_weight), rtol=0, atol=0)
+
 
 @pytest.mark.parametrize("scale", ["x1", "x2", "x4"])
 def test_imagesr_node_stitches_odd_rgba_batches(monkeypatch, scale):
