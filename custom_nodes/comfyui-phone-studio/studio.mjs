@@ -266,7 +266,7 @@ function defaults(k){
     instructionMode:String(n(29).value),rule32:n(32).value,rule33:n(33).value,rule34:n(34).value,rule35:n(35).value,
     negative:n(5).text,rebalance:String(n(28).index),upscale:n(26).mode,qualityTier:n(45).mode,
     seed:n(7).seed,unet:n(1).unet_name,imageSheetMethod:n(64).sheet_method||'한 장으로 생성',imageSheetQuality:n(7).sheet_quality||'20스텝',...imageSamplingDefaults()};
-  if(k==='image_h3')return {prompt:H3_SHEET_PROMPT,sheet:'',refCount:'1',image:'',canvasRatio:'9:16 (Portrait)',megapixels:1.5,
+  if(k==='image_h3')return {prompt:'',sheet:'',refCount:'1',image:'',branch:'ref',canvasRatio:'9:16 (Portrait)',megapixels:1.5,
     preset:presets[1],queueWriter:false,writerBackend:'gemma4',writingStyle:'faithful',imagePreset:'scene',autoVram:'on',
     seed:n(7).seed,seedPolicy:'random',steps:n(7).steps,cfg:n(7).cfg,sampler:n(7).sampler_name,scheduler:n(7).scheduler,denoise:n(7).denoise,
     unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,useVaeRef:true};
@@ -897,7 +897,7 @@ function guidedWriterBrief(d,owner){
   let notes=[];
   if(owner==='image_h3'){
     syncH3PhotoPreset(d);
-    notes=imageH3PictureNotes(d);
+    if(d.branch!=='text')notes=imageH3PictureNotes(d);
   }else if(owner==='edit'){
     if(d.image)notes.push('Edit target · '+(d.imageSelectedFile?.label||d.image.split('/').pop()));
     filledEditExtraRefs(d).forEach((ref,idx)=>{
@@ -936,21 +936,33 @@ function imageH3PictureNotes(d){
   return notes;
 }
 function imageH3Controls(p,d){
+  d.branch=d.branch==='text'?'text':'ref';
   syncH3PhotoPreset(d);
-  media(p,'sheet','캐릭터 시트 · Picture 1','image');
-  p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
-  const max=refMaxFor('image_h3'),count=imageRefCount(d,max);
-  refSlotBar(p,'image_h3',{min:1,max,label:'참조 칸'});
-  for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+' · Picture 후보','image',i);
-  p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
+  segment(p,'branch',[['text','글로 장면 묘사'],['ref','시트·참조로 생성']]);
+  if(d.branch==='text'){
+    p.append(el('p','참조 이미지 없이 텍스트만으로 H3 이미지를 생성합니다(Krea 「글로 장면 묘사」와 같은 경로). 해상도는 아래 비율·메가픽셀을 씁니다.','hint'));
+    // Sheet-centric photo presets need a sheet; nudge text mode toward none/pov/iphone.
+    if(d.preset===presets[0]||d.preset===presets[1]){d.preset=presets[4];syncH3PhotoPreset(d);setDraft('preset',d.preset,'image_h3');setDraft('imagePreset',d.imagePreset,'image_h3')}
+  }else{
+    media(p,'sheet','캐릭터 시트 · Picture 1','image');
+    p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
+    const max=refMaxFor('image_h3'),count=imageRefCount(d,max);
+    refSlotBar(p,'image_h3',{min:1,max,label:'참조 칸'});
+    for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+' · Picture 후보','image',i);
+    p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
+  }
   select(p,'preset','사진 프리셋',presets.map((v,i)=>[v,presetShort[i]]),true);
-  if(d.preset===presets[0])p.append(el('p','시트 정체성으로 한 장의 완성 사진을 만듭니다. 시트 배치·회색 배경·포즈 전시는 버립니다.','hint'));
-  if(d.preset===presets[1])p.append(el('p','시트 PNG를 Picture 1에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
+  if(d.branch==='ref'&&d.preset===presets[0])p.append(el('p','이미 있는 캐릭터 시트 정체성을 유지한 완성 사진입니다. 시트를 새로 그리는 프리셋이 아닙니다.','hint'));
+  if(d.branch==='ref'&&d.preset===presets[1])p.append(el('p','시트 PNG를 Picture 1에 넣고, 장면 설명에 새 행동·배경을 적으세요. 시트 배치는 버리고 한 장짜리 장면으로 그립니다.','hint'));
   if(d.preset===presets[2])p.append(el('p','촬영자 눈높이 1인칭. 손·팔·전방만 묘사하고 촬영자 얼굴/전신은 넣지 마세요.','hint'));
   if(d.preset===presets[3])p.append(el('p','아이폰 핸드헬드 일상 스냅. 온카메라 플래시·딱딱한 그림자·살짝 과노출을 허용합니다.','hint'));
-  field(p,'prompt','장면 설명','area',{required:true,placeholder:d.preset===presets[2]
-    ?'앞에서 보이는 장면과 손·동작을 적으세요.'
-    :'누가 무엇을 하는지. 작성기를 켜면 사진 프리셋·첨부 참조를 반영해 영문으로 정리합니다.'});
+  if(d.branch==='text'&&(d.preset===presets[0]||d.preset===presets[1]))
+    p.append(el('p','텍스트 전용에서는 시트 프리셋 대신 「없음」·POV·아이폰을 쓰세요.','hint'));
+  field(p,'prompt','장면 설명','area',{required:true,placeholder:d.branch==='text'
+    ?'누가 무엇을 하는지 글로만 적으세요.'
+    :(d.preset===presets[2]?'앞에서 보이는 장면과 손·동작을 적으세요.':'누가 무엇을 하는지. 작성기를 켜면 사진 프리셋·첨부 참조를 반영해 영문으로 정리합니다.')});
+  if(d.branch==='ref'&&!d.prompt)d.prompt=H3_SHEET_PROMPT;
+  if(d.branch==='text'&&d.prompt===H3_SHEET_PROMPT){d.prompt='';setDraft('prompt','','image_h3')}
   canvasControls(p,d,{grid:32});
   const writer=el('label',undefined,'writer-option'),writerOn=el('input');
   writerOn.type='checkbox';writerOn.name='queueWriter';writerOn.checked=!!d.queueWriter;
@@ -961,10 +973,12 @@ function imageH3Controls(p,d){
     syncH3PhotoPreset(d);
     // Photo preset is the UX source of truth — hide duplicate writer preset picker.
     writerBackendControls(p,d,{showPresets:false,hint:normalizeWriterBackend(d)==='gemma4'
-      ?'시작 순서가 되면 사진 프리셋·첨부 시트로 Gemma4가 작성합니다.'
-      :'시작 순서가 되면 사진 프리셋·첨부 시트로 QwenVL이 작성합니다.'});
-    const notes=imageH3PictureNotes(d);
-    if(notes.length)p.append(el('p',notes.join(' · '),'hint'));
+      ?(d.branch==='text'?'시작 순서가 되면 Gemma4가 텍스트만으로 영문 프롬프트를 작성합니다.':'시작 순서가 되면 사진 프리셋·첨부 시트로 Gemma4가 작성합니다.')
+      :(d.branch==='text'?'시작 순서가 되면 QwenVL이 텍스트만으로 영문 프롬프트를 작성합니다.':'시작 순서가 되면 사진 프리셋·첨부 시트로 QwenVL이 작성합니다.')});
+    if(d.branch==='ref'){
+      const notes=imageH3PictureNotes(d);
+      if(notes.length)p.append(el('p',notes.join(' · '),'hint'));
+    }
   }
   const a=adv(p);
   if(writerOn.checked)select(a,'autoVram','작성 직전 VRAM 비우기',[['on','켬'],['off','끔']]);
@@ -1385,7 +1399,7 @@ function graphFor(k,d){
     Object.assign(n(1),{unet_name:d.unet,weight_dtype:d.weightDtype||'default'});
     // 32B MiniMax TE is ~15GB; GPU staging via aimdo kills 16GB hosts. Encode on CPU, sample on GPU.
     n(2).clip_name=d.clipName;n(2).device='cpu';n(3).vae_name=d.vaeName;
-    n(4).image=need(d.sheet,'캐릭터 시트');
+    const textOnly=d.branch==='text';
     const [width,height]=canvasSize(d.canvasRatio||'9:16 (Portrait)',d.megapixels??1.5,32);
     let h3Prompt=need((d.prompt||'').trim(),'장면 설명');
     // Writer prewrite already embeds the photo-preset note; raw submits append it here.
@@ -1395,13 +1409,20 @@ function graphFor(k,d){
     }
     Object.assign(n(5),{prompt:h3Prompt,width,height});
     for(const key of Object.keys(n(5)))if(key.startsWith('images.'))delete n(5)[key];
-    n(5)['images.image_1']=['4',0];
-    if(d.useVaeRef===false)delete n(5).vae;else n(5).vae=['3',0];
-    filledH3ExtraRefs(d).forEach((ref,idx)=>{
-      const picture=idx+2,loadId=String(100+picture);
-      g[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'Picture '+picture}};
-      n(5)['images.image_'+picture]=[loadId,0];
-    });
+    if(textOnly){
+      // Text-to-image: no Picture refs. Keep explicit canvas size (0,0 would fall back to 2048²).
+      delete n(5).vae;
+      delete g['4'];
+    }else{
+      n(4).image=need(d.sheet,'캐릭터 시트');
+      n(5)['images.image_1']=['4',0];
+      if(d.useVaeRef===false)delete n(5).vae;else n(5).vae=['3',0];
+      filledH3ExtraRefs(d).forEach((ref,idx)=>{
+        const picture=idx+2,loadId=String(100+picture);
+        g[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'Picture '+picture}};
+        n(5)['images.image_'+picture]=[loadId,0];
+      });
+    }
     Object.assign(n(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
     for(const id of loraSlots(k)){
       if(d['lora'+id])n(id).lora_name=d['lora'+id];
@@ -1565,8 +1586,10 @@ async function writerResult(session){
 }
 async function writeGemmaImageFromWriter(d,{owner='writer',freeVram=true}={}){
   const preset=normalizeImageWriterPreset(d);
+  const textOnly=owner==='image_h3'&&d.branch==='text';
   const body={prompt:guidedWriterBrief(d,owner),writing_style:d.writingStyle==='enriched'?'enriched':'faithful',
-    preset,sheet:preset==='sheet'||!!d.sheet};
+    preset:textOnly&&(preset==='sheet'||preset==='scene')?'none':preset,
+    sheet:!textOnly&&(preset==='sheet'||!!d.sheet)};
   let status=null;
   try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
   catch(err){if(err.offline||err.code==='COMFYUI_BUSY')throw err;throw Object.assign(Error('PC 상태를 확인할 수 없습니다.'),{cause:err,offline:true})}
@@ -1703,7 +1726,8 @@ async function submitStudio(preview=false){
   const k=mode,d={...drafts[k]},photo=k==='image'&&d.branch==='1';
   if(locked.has(k)||Array.from(filesPending).some(key=>key.startsWith(k+':')))return;
   if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
-  if(k==='image_h3'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
+  if(k==='image_h3'&&d.branch!=='text'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
+  if(k==='image_h3'&&d.branch==='text'&&!d.prompt.trim()){message('장면 설명을 입력하세요.');return}
   if(!(k==='writer'&&d.pendingWriter)&&!photo&&!d.prompt.trim()&&!(k==='image'&&d.fixedConditions.trim())){message(k==='edit'?'편집 지시를 입력하세요.':'장면 설명이나 고정 조건을 입력하세요.');return}
   locked.add(k);draw();message(k==='writer'?'PC에서 프롬프트를 작성하고 있습니다…':'PC에 작업을 보내고 있습니다…');
   try{
