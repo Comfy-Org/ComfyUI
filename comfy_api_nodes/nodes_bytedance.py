@@ -3847,7 +3847,7 @@ class ByteDanceSeedAudioNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd": 0.2145, "format":{"suffix":"/minute","approximate":true}}""",
+                expr="""{"type":"usd","usd": 0.2145, "format":{"suffix":"/minute"}}""",
             ),
         )
 
@@ -4156,7 +4156,7 @@ class ByteDanceSeedAudio15Node(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.2145,"format":{"suffix":"/minute","approximate":true}}""",
+                expr="""{"type":"usd","usd":0.2145,"format":{"suffix":"/minute"}}""",
             ),
         )
 
