@@ -1,5 +1,7 @@
 # SAM3 video tracker: memory encoder, memory attention, SAM mask decoder/prompt encoder.
 
+from functools import cache
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -202,6 +204,12 @@ def unpack_masks(packed):
     """Unpack bit-packed [*, H, W//8] uint8 to bool [*, H, W*8]."""
     bits = torch.tensor([1, 2, 4, 8, 16, 32, 64, 128], dtype=torch.uint8, device=packed.device)
     return (packed.unsqueeze(-1) & bits).bool().view(*packed.shape[:-1], -1)
+
+
+@cache
+def _backbone_stream(device):
+    # Reuse the prefetch stream so cuBLAS does not retain a workspace for each run.
+    return torch.cuda.Stream(device=device)
 
 
 def _prep_frame(images, idx, device, dt, size):
@@ -1669,7 +1677,7 @@ class SAM31Tracker(nn.Module):
         backbone_stream = None
         if comfy.model_management.is_device_cuda(device):
             try:
-                backbone_stream = torch.cuda.Stream(device=device)
+                backbone_stream = _backbone_stream(torch.cuda.current_stream(device).device)
                 prefetch = True
             except RuntimeError:
                 pass
