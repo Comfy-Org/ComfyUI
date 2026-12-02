@@ -177,25 +177,6 @@ def _view_weights(sdf, coords, resolution, directions):
     return (directions @ normal).clamp(min=0) ** VIEW_SHARPNESS
 
 
-def _paint_darkness(vertices, faces, colors, coords):
-    """How dark the paint is (1 - mean RGB) at the surface point closest to each patch centre (vertices in sample units)."""
-    tri = vertices[faces]
-    centre = coords.float() * PATCH + (PATCH - 1) / 2
-    p, f = _closest_points_on_mesh_bvh(centre, tri, _build_triangle_bvh(tri), return_face=True)
-    f = f.long()
-    return (1 - (colors[faces[f], :3] * _barycentric(p, tri[f]).unsqueeze(2)).sum(1).mean(1)).clamp(0, 1)
-
-
-def _fade(values, coords, resolution):
-    """Per-patch values averaged with the patch's existing 26 neighbours, so a regenerated area fades in over a patch."""
-    grid = resolution // PATCH
-    dense = torch.zeros(2, grid, grid, grid, device=values.device)
-    index = tuple(coords.long().T)
-    dense[(slice(None),) + index] = torch.stack([values, torch.ones_like(values)])
-    pooled = F.avg_pool3d(dense[None], 3, stride=1, padding=1)[0][(slice(None),) + index]
-    return pooled[0] / pooled[1]
-
-
 def _sparse_surface_nets(sdf, coords, resolution):
     """Surface Nets over the cells whose 8 corner samples all exist: a vertex per surface cell at the mean of its edge
     crossings, a quad per crossed edge. sdf [N, 512] holds each patch's samples, already offset by the surface level.
@@ -260,39 +241,20 @@ def _encode_views(clip_vision, views, resolutions):
     return contexts
 
 
-def _stage(images, meshes, keep, resolution):
+def _stage(images, meshes, resolution):
     """positive, negative and latent of one stage: the meshes [(vertices, faces)] voxelized at `resolution`, with that
-    resolution's features of the views in `images`, and with a kept mesh [(vertices, faces, colors)] its SDF outside the paint."""
+    resolution's features of the views in `images`."""
     if resolution not in images["contexts"]:
         raise ValueError(f"Direct3D-V3: the conditioning holds no image features for a {resolution} stage, as its first stage ran at a higher resolution.")
     device = comfy.model_management.get_torch_device()
     contexts = images["contexts"][resolution]
     directions = torch.tensor([(0.0, 0.0, 1.0)] + [VIEWS[side][1] for side in images["views"]], device=device)
-    coords, frames, sdfs, regenerate, view_weights = [], [], [], [], []
-    for i, (vertices, faces) in enumerate(meshes):
+    coords, frames, sdfs, view_weights = [], [], [], []
+    for vertices, faces in meshes:
         c, center, scale = _mesh_patches(vertices, faces, resolution)
         faces = faces[vertices.isfinite().all(1)[faces].all(1)]
-        sdf_vertices, sdf_faces = ((vertices - center) * (scale / 2) + 0.5) * (resolution - 1), faces
-        if keep is not None:
-            kept_vertices, kept_faces, colors = (t.to(device) for t in keep[i % len(keep)])
-            kept_vertices = ((kept_vertices - center) * (scale / 2) + 0.5) * (resolution - 1)
-            # only faces inside the grid can be kept, which also drops non-finite and far-off vertices
-            kept_faces = kept_faces[((kept_vertices >= 0) & (kept_vertices <= resolution - 1)).all(1)[kept_faces].all(1)]
-            if kept_faces.shape[0] == 0:  # nothing to keep: the whole stage regenerates
-                regenerate.append(torch.ones(c.shape[0]))
-            else:
-                sdf_vertices, sdf_faces = kept_vertices, kept_faces
-                # painted patches take their shape from the mesh, the rest from the kept mesh, which gives the latent everywhere
-                grid = resolution // PATCH
-                union = torch.cat([c, _surface_patches(sdf_vertices[sdf_faces], resolution)]).unique(dim=0)
-                key = (union[:, 0].long() * grid + union[:, 1]) * grid + union[:, 2]
-                # creases the brush missed rise to their surroundings' darkness, and the paint fades out over the next patch
-                darkness = _paint_darkness(sdf_vertices, sdf_faces, colors, union)
-                darkness = torch.maximum(darkness, _fade(darkness, union, resolution))
-                own = torch.isin(key, (c[:, 0].long() * grid + c[:, 1]) * grid + c[:, 2]) | (darkness < 0.5)
-                c = union[own]
-                regenerate.append(darkness[own].cpu())
-        sdf = _mesh_sdf(sdf_vertices, sdf_faces, c, resolution) if c.shape[0] else torch.zeros(0, PATCH ** 3, device=device)
+        vertices = ((vertices - center) * (scale / 2) + 0.5) * (resolution - 1)
+        sdf = _mesh_sdf(vertices, faces, c, resolution) if c.shape[0] else torch.zeros(0, PATCH ** 3, device=device)
         if images["views"]:
             weights = _view_weights(sdf, c, resolution, directions)
             weights[0] += FRONT_FLOOR
@@ -309,12 +271,6 @@ def _stage(images, meshes, keep, resolution):
     for i, sdf in enumerate(sdfs):
         samples[i, :, :counts[i], 0] = sdf.T
     latent = {"samples": samples, "direct3d_frames": frames, **extras}
-    if keep is not None:
-        latent["direct3d_keep"] = keep
-        noise_mask = torch.zeros(len(counts), 1, max(counts), 1)
-        for i, w in enumerate(regenerate):
-            noise_mask[i, 0, :counts[i], 0] = w
-        latent["noise_mask"] = noise_mask
     positive = node_helpers.conditioning_set_values([[contexts[:, 0], {}]], {**extras, "direct3d_images": images})
     if images["views"]:
         positive = node_helpers.conditioning_set_values(positive, {"direct3d_view_context": contexts[:, 1:]})
@@ -354,16 +310,12 @@ class Direct3DV3Conditioning(IO.ComfyNode):
                         "sets up the later ones.",
             inputs=[
                 IO.ClipVision.Input("clip_vision", tooltip="DINOv3 ViT-H/16+."),
-                IO.Image.Input("image", tooltip="The front image, aligned with the mesh. Clay renders or normal-map images give the most surface detail; detail that is "
-                                              "only painted in a colour photo is mostly lost."),
                 IO.Combo.Input("resolution", options=[str(r) for r in STAGES], default="512",
                                tooltip="SDF grid of this stage; use the model of the same resolution. The images are also encoded for the later stages."),
-                IO.Mesh.Input("mesh", optional=True, tooltip="The coarse mesh in the orientation of the front image. Without it the cascade starts from inpaint_mesh."),
-                IO.Mask.Input("mask", optional=True, tooltip="Foreground mask, e.g. from Remove Background. Without one the whole image is the subject."),
-                IO.Mesh.Input("inpaint_mesh", optional=True,
-                              tooltip="The mesh to keep, in the frame of the mesh, with the area to regenerate painted dark in its vertex colours "
-                                      "(white keeps, grey partly). Every stage keeps it outside the paint; inside, the shape comes from the previous "
-                                      "stage, so the 512 stage can reshape it. Use Differential Diffusion on each stage's model."),
+                IO.Mesh.Input("mesh", tooltip="The coarse mesh in the orientation of the front image."),
+                IO.Image.Input("front_image", tooltip="The front image, aligned with the mesh. Clay renders or normal-map images give the most surface detail; detail "
+                                                    "that is only painted in a colour photo is mostly lost."),
+                IO.Mask.Input("front_mask", optional=True, tooltip="Foreground mask, e.g. from Remove Background. Without one the whole image is the subject."),
                 *[input for side in VIEWS for input in (
                     IO.Image.Input(f"{side}_image", optional=True,
                                    tooltip=f"The character's {side} side, seen square on, framed (same scale and height) and lit like the front image. "
@@ -378,10 +330,8 @@ class Direct3DV3Conditioning(IO.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, clip_vision, image, resolution, mesh=None, mask=None, inpaint_mesh=None, **sides) -> IO.NodeOutput:
+    def execute(cls, clip_vision, resolution, mesh, front_image, front_mask=None, **sides) -> IO.NodeOutput:
         resolution = int(resolution)
-        if mesh is None and inpaint_mesh is None:
-            raise ValueError("Direct3D-V3: connect a mesh or an inpaint_mesh to refine.")
 
         def fit_mask(m, images):
             if m is None:
@@ -389,24 +339,15 @@ class Direct3DV3Conditioning(IO.ComfyNode):
             return F.interpolate(m.unsqueeze(1), size=images.shape[1:3], mode="bilinear").squeeze(1) if m.shape[1:] != images.shape[1:3] else m
 
         views = [side for side in VIEWS if sides.get(f"{side}_image") is not None]
-        contexts = _encode_views(clip_vision, [(image, fit_mask(mask, image))] + [(sides[f"{side}_image"], fit_mask(sides.get(f"{side}_mask"), sides[f"{side}_image"]))
-                                                                                  for side in views],
+        contexts = _encode_views(clip_vision, [(front_image, fit_mask(front_mask, front_image))] + [(sides[f"{side}_image"], fit_mask(sides.get(f"{side}_mask"), sides[f"{side}_image"]))
+                                                                                                    for side in views],
                                  [r for r in STAGES if r >= resolution])
         device = comfy.model_management.get_torch_device()
-        keep = None
-        if inpaint_mesh is not None:
-            keep = []
-            for i in range(inpaint_mesh.vertices.shape[0]):
-                vertices, faces, colors = get_mesh_batch_item(inpaint_mesh, i)[:3]
-                if colors is None:
-                    raise ValueError("Direct3D-V3: inpaint_mesh has no vertex colours to read the painted area from.")
-                keep.append((vertices.float(), faces.long(), colors.float()))
-        source = mesh if mesh is not None else inpaint_mesh
         meshes = []
-        for i in range(source.vertices.shape[0]):
-            vertices, faces = get_mesh_batch_item(source, i)[:2]
+        for i in range(mesh.vertices.shape[0]):
+            vertices, faces = get_mesh_batch_item(mesh, i)[:2]
             meshes.append((vertices.to(device, torch.float32), faces.to(device).long()))
-        return _stage({"contexts": contexts, "views": views}, meshes, keep, resolution)
+        return _stage({"contexts": contexts, "views": views}, meshes, resolution)
 
 
 class Direct3DV3UpsampleStage(IO.ComfyNode):
@@ -417,7 +358,7 @@ class Direct3DV3UpsampleStage(IO.ComfyNode):
             display_name="Direct3D-V3 Upsample Stage",
             category="model/conditioning/direct3d_v3",
             description="Sets up the next stage of the cascade from the previous stage's sampled latent: decodes it and voxelizes it at the "
-                        "higher resolution, with the image features and the kept mesh of the first stage.",
+                        "higher resolution, with the image features of the first stage.",
             inputs=[
                 IO.Conditioning.Input("positive", tooltip="The positive of the previous stage."),
                 IO.Latent.Input("samples", tooltip="The previous stage's sampled latent."),
@@ -436,7 +377,7 @@ class Direct3DV3UpsampleStage(IO.ComfyNode):
         if images is None:
             raise ValueError("Direct3D-V3: the positive comes from no Direct3D-V3 Conditioning.")
         meshes = [(v, f.long()) for v, f in _decode(samples)]
-        return _stage(images, meshes, samples.get("direct3d_keep"), int(resolution))
+        return _stage(images, meshes, int(resolution))
 
 
 class Direct3DV3Decode(IO.ComfyNode):
