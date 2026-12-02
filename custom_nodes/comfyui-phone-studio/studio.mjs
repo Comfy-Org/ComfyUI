@@ -57,9 +57,64 @@ const DISCONNECT_NOTICE='PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscal
 function isMemoryFailure(text){
   return /cuda|out of memory|\boom\b|cudamalloc|할당.*(실패|불가)|memory\s*error/i.test(String(text||''));
 }
-const REF_MAX=10;
-function imageRefCount(d){return Math.min(REF_MAX,Math.max(1,Number(d?.refCount)||1))}
+const REF_MAX={image:10,image_h3:10,edit_krea2:2,edit_qwen:1,edit_h3:1};
+function refMaxFor(k=mode){
+  if(k==='image')return REF_MAX.image;
+  if(k==='image_h3')return REF_MAX.image_h3;
+  if(k==='edit')return REF_MAX['edit_'+editEngine()]||1;
+  return 1;
+}
+function imageRefCount(d,max=refMaxFor()){return Math.min(max,Math.max(1,Number(d?.refCount)||1))}
 function imageRefKey(i){return i===1?'image':('image'+i)}
+function clearImageRefSlot(owner,slot){
+  const key=imageRefKey(slot);
+  const d=drafts[owner];
+  if(!d)return;
+  d[key]='';
+  delete d[key+'SelectedFile'];
+}
+function setImageRefCount(owner,next,{min=1,max=refMaxFor(owner)}={}){
+  const d=drafts[owner]||(drafts[owner]={});
+  const cur=imageRefCount(d,max);
+  next=Math.min(max,Math.max(min,Number(next)||min));
+  if(next<cur){
+    // H3: visible extras are slots 1..(count-1) via imageRefKey; Krea uses 1..count.
+    const firstClear=owner==='image_h3'?next:next+1;
+    const lastClear=owner==='image_h3'?cur-1:cur;
+    for(let slot=firstClear;slot<=lastClear;slot++)clearImageRefSlot(owner,slot);
+  }
+  d.refCount=String(next);save();draw();
+}
+function filledKreaRefs(d){
+  const files=[];
+  const count=imageRefCount(d,REF_MAX.image);
+  for(let i=1;i<=count;i++){
+    const file=d[imageRefKey(i)];
+    if(file)files.push(file);
+  }
+  return files;
+}
+function filledH3ExtraRefs(d){
+  // Picture 1 is the sheet. Extra UI slots 2..count map to image / image2 / …
+  const files=[];
+  const count=imageRefCount(d,REF_MAX.image_h3);
+  for(let picture=2;picture<=count;picture++){
+    const file=d[imageRefKey(picture-1)];
+    if(file)files.push({picture,file,key:imageRefKey(picture-1)});
+  }
+  return files;
+}
+function refSlotBar(parent,owner,{min=1,max=refMaxFor(owner),label='참조 칸'}={}){
+  const d=drafts[owner],count=imageRefCount(d,max);
+  const bar=el('div',undefined,'ref-slot-bar');
+  const add=button(label+' 추가',()=>setImageRefCount(owner,count+1,{min,max}));
+  add.disabled=count>=max;add.title=count>=max?('최대 '+max+'칸'):('빈 '+label+'을 하나 더 만듭니다');
+  const remove=button('마지막 칸 제거',()=>setImageRefCount(owner,count-1,{min,max}));
+  remove.disabled=count<=min;remove.title=count<=min?('최소 '+min+'칸'):('맨 끝 칸을 없앱니다');
+  bar.append(add,remove);
+  parent.append(el('p',label+' '+count+' / '+max+' · 빈 칸은 생성 시 무시됩니다.','hint'));
+  parent.append(bar);
+}
 function offlineError(err){
   if(err?.name==='TimeoutError'||err?.name==='AbortError')
     return Error('PC 응답이 지연되고 있습니다. ComfyUI와 Tailscale 연결을 확인하세요.');
@@ -427,7 +482,7 @@ function gallerySibling(row,dir,{skipFailed=false}={}){
   while(node&&skipFailed&&node.classList.contains('is-failed'))node=node[dir];
   return node||null;
 }
-function resultNavigation(back,row,hasMore=()=>false,loadMore,{prevLabel='이전 사진',nextLabel='이후 사진',skipFailed=false}={}){
+function resultNavigation(back,row,hasMore=()=>false,loadMore,{prevLabel='이전',nextLabel='이후',skipFailed=false}={}){
   // Gallery prev/next across completed result rows — not video-tab story slots.
   const bar=el('div',undefined,'result-nav');
   const previous=button(prevLabel,()=>gallerySibling(row,'previousElementSibling',{skipFailed})?.click());
@@ -445,7 +500,13 @@ function resultNavigation(back,row,hasMore=()=>false,loadMore,{prevLabel='이전
   previous.disabled=!gallerySibling(row,'previousElementSibling',{skipFailed});
   next.disabled=!gallerySibling(row,'nextElementSibling',{skipFailed})&&!hasMore();
   const hint=el('span','','hint');hint.setAttribute('role','status');
-  bar.append(back,previous,next,hint);return bar;
+  if(back)bar.append(back);
+  bar.append(previous,next,hint);return bar;
+}
+function resultTitleRow(title,nav){
+  const row=el('div',undefined,'result-title-row');
+  row.append(el('h3',title),nav);
+  return row;
 }
 async function library(name,kind,title,archive=false){
   const owner=mode, body=modal(title), panel=$('#panel'), session=++libRequest;
@@ -745,20 +806,20 @@ function editEngineToggle(p){
 function imageH3PictureNotes(d){
   const notes=[];
   if(d.sheet)notes.push('<Picture 1> = 캐릭터 시트 · '+(d.sheetSelectedFile?.label||d.sheet.split('/').pop()));
-  const count=imageRefCount(d);
-  for(let i=2;i<=count;i++){
-    const file=d[imageRefKey(i-1)];
-    if(file)notes.push('<Picture '+i+'> = 추가 참조 · '+(d[imageRefKey(i-1)+'SelectedFile']?.label||file.split('/').pop()));
-  }
+  // Submitted Pictures are packed: empty UI slots are skipped, so notes use packed indices.
+  filledH3ExtraRefs(d).forEach((ref,idx)=>{
+    const picture=idx+2;
+    notes.push('<Picture '+picture+'> = 추가 참조 · '+(d[ref.key+'SelectedFile']?.label||ref.file.split('/').pop()));
+  });
   return notes;
 }
 function imageH3Controls(p,d){
   media(p,'sheet','캐릭터 시트 · Picture 1','image');
   p.append(el('p','시트를 MiniMaxH3ImageConditioning의 <Picture 1>로 넣습니다. 얼굴 클로즈업·전신 앞·뒤를 읽고 시트 배치는 버립니다. 텍스트 인코더는 16GB VRAM 보호를 위해 CPU에서 실행합니다.','hint'));
-  const count=imageRefCount(d);
-  select(p,'refCount','참조 장 수 · 시트 포함',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
-  for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'추가 참조 · Picture '+i,'image',i);
-  if(count>1)p.append(el('p','프롬프트에서 <Picture 2>부터 순서대로 지칭합니다.','hint'));
+  const max=refMaxFor('image_h3'),count=imageRefCount(d,max);
+  refSlotBar(p,'image_h3',{min:1,max,label:'참조 칸'});
+  for(let i=2;i<=count;i++)media(p,imageRefKey(i-1),'참조 '+i+' · Picture 후보','image',i);
+  p.append(el('p','「참조 칸 추가」로 최대 '+max+'장(시트 포함)까지 늘립니다. 비운 칸은 빼고, 채운 순서대로 <Picture 2>…에 붙습니다.','hint'));
   field(p,'prompt','장면 설명','area',{required:true,placeholder:'누가 무엇을 하는지. Gemma 작성을 켜면 대기열 순서가 될 때 첨부 시트·참조를 반영해 영문으로 정리합니다.'});
   canvasControls(p,d,{grid:32});
   const writer=el('label',undefined,'writer-option'),writerOn=el('input');
@@ -798,9 +859,9 @@ function imageH3Controls(p,d){
 }
 function editControls(p,d){
   editEngineToggle(p);
-  media(p,'image','편집할 이미지','image');
+  media(p,'image','참조 1 · 편집할 이미지','image');
   if(editEngine()==='qwen'){
-    field(p,'prompt','편집 지시 · 영어로 구체적으로','area',{required:true,placeholder:'예: Change her outfit to a red raincoat. Preserve the exact facial identity.'});
+    editPromptField(p,d);
     p.append(el('p','Qwen 2.1 Image Edit · 원본을 참조 이미지로 넣고 지시만 바꿉니다. 기본 8스텝 · CFG 1 · resolution 0(원본 크기).','hint'));
     const sample=pair(p);num(sample,'steps','스텝',1,40,1);num(sample,'cfg','CFG',0,8,.1);
     const a=adv(p);
@@ -811,7 +872,7 @@ function editControls(p,d){
     return;
   }
   if(editEngine()==='h3'){
-    field(p,'prompt','편집 지시 · 영어로 구체적으로','area',{required:true,placeholder:'예: Change her outfit to a red raincoat. Preserve the exact facial identity.'});
+    editPromptField(p,d);
     p.append(el('p','MiniMax H3 Image Edit · 짧은 지시는 자동으로 Edit <Picture 1> 형식으로 붙습니다. 기본 6스텝 · CFG 1 · 원본 크기.','hint'));
     const sample=pair(p);num(sample,'steps','스텝',1,40,1);num(sample,'cfg','CFG',0,8,.1);
     const a=adv(p);
@@ -824,8 +885,8 @@ function editControls(p,d){
     seedControls(a);
     return;
   }
-  media(p,'person','두 번째 참조 · 인물(선택)','image');
-  p.append(el('p','한 장만 쓰면 그 이미지를 편집합니다. 인물+장면이면 위가 장면, 아래가 인물입니다(공식 가이드: scene=image1, person=image2).','hint'));
+  media(p,'person','참조 2 · 인물(선택)','image');
+  p.append(el('p','Krea 2 편집 참조는 최대 2장입니다. 한 장만 쓰면 그 이미지를 편집하고, 두 장을 쓰면 위=장면·아래=인물(scene=image1, person=image2). 비운 두 번째 칸은 무시됩니다. Qwen/H3 편집은 원본 1장만 씁니다.','hint'));
   select(p,'version','Edit LoRA 버전',[['1.2','Identity Edit 1.2'],['2.0','Identity / General Edit 2.0']],true);
   if(d.version==='2.0')select(p,'task','2.0 작업 종류',[['identity','Identity · 인물 유지 재배치'],['general','General · 지시 편집']],true);
   else d.task='identity';
@@ -834,7 +895,7 @@ function editControls(p,d){
   num(sample,'steps','스텝',1,40,1);
   num(sample,'cfg','CFG',0,8,.1);
   p.append(el('p','이미지 탭 Turbo와 맞춰 기본 10스텝/CFG1. 삭제·큰 제거는 Raw 20/CFG3. 레시피를 고르면 스텝·CFG가 맞춰지고, 아래에서 직접 바꿔도 됩니다.','hint'));
-  field(p,'prompt','편집 지시 · 영어로 구체적으로','area',{required:true,placeholder:'예: Change her outfit to a red raincoat. Preserve the exact facial identity.'});
+  editPromptField(p,d);
   p.append(el('p','가이드: 전신이면 신발·자세까지 쓰고, 옷은 무엇을 입을지/벗을지 명시하세요. 빛은 “어디를 비추는지”로 적습니다. 한 번에 LoRA 하나만 씁니다(둘 다 1.0이면 깨집니다).','hint'));
   d.ratioMode??='auto';
   d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
@@ -981,14 +1042,12 @@ function imagePromptControls(p,d){
   const textMode=d.branch==='0',id=imageRuleId(d);
   segment(p,'branch',[['0','글로 장면 묘사'],['1','참조 사진을 보고 묘사']]);
   if(!textMode){
-    const count=imageRefCount(d);
-    select(p,'refCount','참조 사진 수',Array.from({length:REF_MAX},(_,i)=>[String(i+1),(i+1)+'장']),true);
-    for(let i=1;i<=count;i++)media(p,imageRefKey(i),'참조 사진','image',i);
+    const max=refMaxFor('image'),count=imageRefCount(d,max);
+    refSlotBar(p,'image',{min:1,max,label:'참조 칸'});
+    for(let i=1;i<=count;i++)media(p,imageRefKey(i),'참조 '+i,'image',i);
     p.append(el('p','기존 캐릭터 시트도 여기 참조 사진으로 넣습니다(별도 시트 칸 없음). 얼굴은 클로즈업·몸은 전신 칸을 읽고 시트 배치는 버립니다.',
     'hint'));
-    p.append(el('p',count>1
-      ?('지칭 예: 「1번 사진」「사진 2」「photo 1」(영문 프롬프트는 Reference photo 1). 슬롯 번호=업로드 순서. 상한 '+REF_MAX+'장.')
-      :('여러 장을 쓰려면 위에서 장 수를 늘리세요. 상한 '+REF_MAX+'장.'),
+    p.append(el('p','지칭 예: 「1번 사진」「사진 2」「photo 1」(영문 프롬프트는 Reference photo 1). 채운 칸만 순서대로 전송 · 상한 '+max+'장.',
     'hint'));
   }
   const row=pair(p);
@@ -1182,12 +1241,11 @@ function graphFor(k,d){
     for(const key of Object.keys(n(5)))if(key.startsWith('images.'))delete n(5)[key];
     n(5)['images.image_1']=['4',0];
     if(d.useVaeRef===false)delete n(5).vae;else n(5).vae=['3',0];
-    const count=imageRefCount(d);
-    for(let i=2;i<=count;i++){
-      const loadId=String(100+i),file=need(d[imageRefKey(i-1)],'Picture '+i+' 참조');
-      g[loadId]={class_type:'LoadImage',inputs:{image:file},_meta:{title:'Picture '+i}};
-      n(5)['images.image_'+i]=[loadId,0];
-    }
+    filledH3ExtraRefs(d).forEach((ref,idx)=>{
+      const picture=idx+2,loadId=String(100+picture);
+      g[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'Picture '+picture}};
+      n(5)['images.image_'+picture]=[loadId,0];
+    });
     Object.assign(n(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
     for(const id of loraSlots(k)){
       if(d['lora'+id])n(id).lora_name=d['lora'+id];
@@ -1207,9 +1265,8 @@ function graphFor(k,d){
     for(const id of [32,33,34,35])n(id).value=d['rule'+id];
     n(5).text=d.negative;n(28).index=Number(d.rebalance);n(26).mode=d.upscale;n(45).mode=d.qualityTier;
     if(d.branch==='1'){
-      const count=imageRefCount(d);
-      const files=[];
-      for(let i=1;i<=count;i++)files.push(need(d[imageRefKey(i)],i+'번 참조 사진'));
+      const files=filledKreaRefs(d);
+      if(!files.length)throw Error('참조 사진을 한 장 이상 넣으세요.');
       n(12).image=files[0];
       g[12]._meta={title:'참조 사진 1'};
       let last=['12',0];
@@ -1221,7 +1278,7 @@ function graphFor(k,d){
       }
       if(files.length>1){
         n(13).image=last;
-        const note='\nReference photos are numbered 1–'+files.length+' in upload order. When the user says photo N, 사진 N, or N번, use that numbered reference.';
+        const note='\nReference photos are numbered 1–'+files.length+' in upload order (empty slots skipped). When the user says photo N, 사진 N, or N번, use that numbered reference.';
         for(const id of [34,35])n(id).value=(d['rule'+id]||n(id).value||'')+note;
       }
     }
@@ -1400,6 +1457,62 @@ async function writePrompt(d,{aspectRatio,durationSeconds,imageFile,brief}={}){
   }catch(error){if(error.code||error.status&&error.status<500)throw error}
   return writerResult(session);
 }
+const EDIT_ENRICH_SYSTEM='You rewrite the user\'s image-edit instruction into one clear English edit prompt. Translate Korean or any other language into English. Preserve every concrete detail: colors, clothing, materials, counts, left/right, body ownership, contact, quoted text, and negations. Concretize only vague how/where wording; do not invent a new person, scene, or unrelated props. Output only the English edit instruction with no quotes, labels, or commentary.';
+function editEnrichModel(){
+  return configs.image?.graph?.[10]?.inputs?.model_name
+    ||configs.edit?.graph?.[10]?.inputs?.model_name
+    ||'Qwen3-VL-8B-Instruct-Unredacted-MAX-FP8';
+}
+async function awaitJobNodeText(promptId,nodeIds,timeoutMs=240000){
+  const started=Date.now();
+  while(Date.now()-started<timeoutMs){
+    await new Promise(resolve=>setTimeout(resolve,700));
+    let response;
+    try{response=await fetch('/api/jobs/'+encodeURIComponent(promptId),{cache:'no-store',signal:AbortSignal.timeout(12000)})}
+    catch{continue}
+    if(response.status===404||!response.ok)continue;
+    const job=await response.json();
+    if(job.status==='pending'||job.status==='in_progress')continue;
+    if(job.status==='failed')throw Error(job.execution_error?.exception_message||'영문 정리에 실패했습니다.');
+    if(job.status==='cancelled')throw Error('영문 정리가 취소됐습니다.');
+    if(job.status==='completed'){
+      for(const id of nodeIds){
+        const out=job.outputs?.[id];
+        if(!out)continue;
+        if(Array.isArray(out.text)&&out.text[0])return String(out.text[0]).trim();
+        if(Array.isArray(out.string)&&out.string[0])return String(out.string[0]).trim();
+      }
+      throw Error('영문 정리 결과를 읽지 못했습니다.');
+    }
+  }
+  throw Error('영문 정리가 시간 초과됐습니다.');
+}
+async function enrichEditInstruction(d){
+  // Same QwenVL PromptEnhancer path as Krea image text writing — faster than Gemma4/Mac for short edits.
+  const brief=need((d.prompt||'').trim(),'편집 지시');
+  const model=editEnrichModel();
+  const styles=(await api('/object_info/AILab_QwenVL_PromptEnhancer')).AILab_QwenVL_PromptEnhancer.input.required.enhancement_style;
+  const styleChoices=Array.isArray(styles[0])?styles[0]:styles[1]?.options||[];
+  const enhancement_style=styleChoices.includes('📝 Enhance')?'📝 Enhance':(styleChoices.includes('📝 Detailed Visual')?'📝 Detailed Visual':styleChoices[0]);
+  const graph={
+    '1':{class_type:'AILab_QwenVL_PromptEnhancer',inputs:{
+      model_name:model,quantization:'None (FP16)',attention_mode:'auto',use_torch_compile:false,device:'auto',
+      prompt_text:brief,enhancement_style,custom_system_prompt:EDIT_ENRICH_SYSTEM,
+      max_tokens:256,temperature:0.4,top_p:0.9,repetition_penalty:1.1,keep_model_loaded:false,seed:1}},
+    '2':{class_type:'PreviewAny',inputs:{source:['1',0]},_meta:{title:'영문 편집 지시'}}
+  };
+  const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
+    body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:('edit-enrich · '+brief).slice(0,100)},partial_execution_targets:['2']})});
+  return await awaitJobNodeText(queued.prompt_id,['2','1']);
+}
+function editPromptField(p,d){
+  field(p,'prompt','편집 지시 · 한국어 가능','area',{required:true,placeholder:'예: 빨간 우비로 바꿔 줘. 얼굴·포즈는 그대로.'});
+  p.append(el('p','생성 전에 이미지 탭과 같은 QwenVL이 한→영 번역·구체화합니다(짧은 지시는 Gemma4보다 빠른 편).','hint'));
+  const preview=button('영문 지시만 미리보기',()=>submitStudio(true));
+  preview.disabled=locked.has('edit')||Array.from(filesPending).some(key=>key.startsWith('edit:'));
+  p.append(preview);
+  if(d.english)p.append(el('p','최근 영문 정리 · '+d.english,'written'));
+}
 $('#form').onsubmit=e=>{e.preventDefault();return submitStudio()};
 async function submitStudio(preview=false){
   const k=mode,d={...drafts[k]},photo=k==='image'&&d.branch==='1';
@@ -1458,17 +1571,24 @@ async function submitStudio(preview=false){
             setDraft('canvasRatio',d.canvasRatio,'edit');
           }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
         }
+        if(mode===k)message('편집 지시를 영문으로 정리하는 중…');
+        const english=await enrichEditInstruction(d);
+        setDraft('english',english,'edit');d.english=english;
+        if(preview){
+          if(mode===k){message('영문 지시를 정리했습니다.');showResult()}
+          return;
+        }
         if(mode===k)message(busy?'대기열에 추가하는 중…':'PC에 작업을 보내고 있습니다…');
       }
       const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
       const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[editEngine()].save]:({video:['29'],extend:['14','37','39']})[k];
-      const graph=graphFor(k,d);
+      const graph=graphFor(k,k==='edit'?{...d,prompt:d.english||d.prompt}:d);
       if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
       if(k==='image_h3'&&d.queueWriter)attachQueuedImageWriter(graph,d);
-      const extra={phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{}),...(k==='edit'?{phone_studio_edit_engine:editEngine()}:{})};
+      const extra={phone_studio_brief:brief.trim().slice(0,100),...(k==='image'?{phone_studio_prompt_reuse:true}:{}),...(k==='edit'?{phone_studio_edit_engine:editEngine(),phone_studio_edit_english:(d.english||'').slice(0,200)}:{})};
       const result=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
         body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:extra,partial_execution_targets:targets})});
-      jobs.unshift({id:result.prompt_id,k,preview,when:Date.now(),status:'대기 중'});jobs.splice(40);save();if(k===mode)message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'접수했습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');poll()}
+      jobs.unshift({id:result.prompt_id,k,preview,when:Date.now(),status:'대기 중',english:k==='edit'?d.english:undefined});jobs.splice(40);save();if(k===mode)message(preview?'영문 프롬프트 미리보기를 요청했습니다.':'접수했습니다. 다른 화면에서도 진행 상태를 확인할 수 있습니다.');poll()}
   }catch(err){if(mode===k)message(err.name==='TimeoutError'||err.name==='AbortError'?'PC 응답이 지연되고 있습니다. 연결을 확인한 뒤 다시 눌러 주세요.':
     err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY'?(err.message||'PC가 생성 중입니다. 대기열이 끝난 뒤 다시 시도하세요.'):
     err.code==='GENERATION_BUSY'?'PC의 Writer가 이미 작업 중입니다. 완료 후 다시 눌러 주세요.':
@@ -1707,7 +1827,7 @@ async function restoreResultSettings(j){
     if(mode===j.k)showResult();
   }catch{/* Previously saved media remains viewable if its PC record has expired. */}
 }
-let fetchingWriterResult=false,selectedWriterResult=null;
+let fetchingWriterResult=false,selectedWriterResult=null,resultBrowseId=null;
 async function syncLatestWriter(){
   if(mode!=='writer'||document.hidden||fetchingWriterResult)return;
   fetchingWriterResult=true;
@@ -1735,14 +1855,35 @@ function showResult(){
       selectedWriterResult=usePC?'local':'pc';showResult();
     }));
     for(const [k,label] of [['video','영상 생성에 사용'],['extend','이어가기에 사용']])r.append(button(label,async()=>{await openMode(k);setDraft('prompt',text);draw()}));return}
+  if(mode==='edit'&&drafts.edit?.english){
+    r.append(el('h2','영문 편집 지시'),el('p',drafts.edit.english,'written'));
+  }
   const recent=jobs.find(j=>j.k===mode&&j.preview);
   const owned=jobs.filter(j=>j.k===mode&&!j.preview);
+  const done=owned.filter(job=>job.status==='완료'&&(job.items||[]).length);
   // Prefer completed/active work so a stale CUDA OOM failure does not sticky-dominate after refresh.
-  const j=owned.find(j=>j.status==='완료')
-    ||owned.find(j=>['대기 중','생성 중'].includes(j.status))
-    ||owned.find(j=>j.status==='실패'&&j.error&&Date.now()-j.when<120000);
+  let j=owned.find(job=>job.status==='완료')
+    ||owned.find(job=>['대기 중','생성 중'].includes(job.status))
+    ||owned.find(job=>job.status==='실패'&&job.error&&Date.now()-job.when<120000);
+  if(j?.status==='완료'&&done.length){
+    j=done.find(job=>job.id===resultBrowseId)||j;
+    resultBrowseId=j.id;
+  }
   if(j){
-    r.append(el('h2',j.status==='완료'?'최근 결과':j.status));if(j.error)r.append(el('p',j.error));
+    if(j.status==='완료'){
+      const row=el('div',undefined,'result-title-row');
+      row.append(el('h2','최근 결과'));
+      if(done.length>1){
+        const idx=Math.max(0,done.findIndex(job=>job.id===j.id));
+        const nav=el('div',undefined,'result-nav');
+        const previous=button('이전',()=>{resultBrowseId=done[Math.min(done.length-1,idx+1)].id;showResult()});
+        const next=button('이후',()=>{resultBrowseId=done[Math.max(0,idx-1)].id;showResult()});
+        previous.disabled=idx>=done.length-1;next.disabled=idx<=0;
+        nav.append(previous,next);row.append(nav);
+      }
+      r.append(row);
+    }else r.append(el('h2',j.status));
+    if(j.error)r.append(el('p',j.error));
     if(['대기 중','생성 중'].includes(j.status)){
       const box=el('div',undefined,'job-progress');box.id='job-progress';
       const progress=progressForJob(j.id);
@@ -1767,7 +1908,7 @@ function openHistory(){
     const row=button(label+' · '+j.status+' · '+new Date(j.when).toLocaleTimeString('ko',{hour:'2-digit',minute:'2-digit'}),async()=>{
       if(!overview.hidden)listScroll=panel.scrollTop;overview.hidden=true;detail.replaceChildren();panel.scrollTop=0;
       const back=button('전체 기록',()=>{detail.replaceChildren();overview.hidden=false;row.focus({preventScroll:true});panel.scrollTop=listScroll});
-      const box=el('div');detail.append(resultNavigation(back,row),el('h3',label+' · '+j.status),box);back.focus();
+      const box=el('div');detail.append(back,resultTitleRow(label+' · '+j.status,resultNavigation(null,row)),box);back.focus();
       if(j.error)box.append(el('p',j.error));
       for(const i of j.items||[])resultItem(box,i,j.id);
       if(j.settings?.editableLoras===undefined&&j.status==='완료'){
@@ -1832,8 +1973,8 @@ function openCompleted(){
     if(!overview.hidden)listScroll=panel.scrollTop;
     overview.hidden=true;detail.replaceChildren();panel.scrollTop=0;
     const back=button('완료 목록으로',()=>{detail.replaceChildren();overview.hidden=false;opener.focus({preventScroll:true});panel.scrollTop=listScroll});
-    const nav=resultNavigation(back,opener,()=>!more.hidden,load);
-    const contents=el('div');detail.append(nav,contents);back.focus();
+    const nav=resultNavigation(null,opener,()=>!more.hidden,load);
+    const contents=el('div');detail.append(back,resultTitleRow('최근 결과',nav),contents);back.focus();
     await fillCompletedJob(contents,job);
   }
   async function load(){
@@ -1997,10 +2138,12 @@ function openQueueDetail(opener,title,fill,{gallery=false}={}){
     detail.replaceChildren();detail.hidden=true;overview.hidden=false;
     opener?.focus({preventScroll:true});if(host)host.scrollTop=scroll;
   });
-  // Left: 작업 현황으로. Right: gallery prev/next across completed result photos.
+  // Back alone; gallery prev/next sit on the same row as「최근 결과」.
   const older=$('#queue-recent-more');
-  const nav=gallery
-    ?resultNavigation(back,opener,()=>Boolean(older&&!older.hidden),async()=>{
+  const contents=el('div');
+  detail.append(back);
+  if(gallery){
+    const nav=resultNavigation(null,opener,()=>Boolean(older&&!older.hidden),async()=>{
       if(!older||older.hidden)return false;
       const list=$('#queue-recent-list');
       const before=list?.childElementCount||0;
@@ -2011,10 +2154,12 @@ function openQueueDetail(opener,title,fill,{gallery=false}={}){
         if(older.hidden)return false;
       }
       return (list?.childElementCount||0)>before;
-    },{skipFailed:true})
-    :(()=>{const bar=el('div',undefined,'result-nav');bar.append(back);return bar})();
-  const contents=el('div');
-  detail.append(el('h3',title),nav,contents);back.focus();
+    },{skipFailed:true});
+    detail.append(resultTitleRow('최근 결과',nav));
+    if(title&&title!=='최근 결과')detail.append(el('p',title,'hint'));
+    detail.append(contents);
+  }else detail.append(el('h3',title),contents);
+  back.focus();
   return fill(contents);
 }
 function fitWorkspace(){
