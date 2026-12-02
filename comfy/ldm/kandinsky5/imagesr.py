@@ -3,6 +3,7 @@ from torch import nn
 
 import comfy.model_management
 import comfy.model_prefetch
+import comfy.ops
 import comfy.patcher_extension
 from comfy.ldm.common_dit import pad_to_patch_size
 from comfy.ldm.flux.layers import EmbedND
@@ -88,6 +89,18 @@ class KandinskyImageSR(nn.Module):
         )
         self.out_layer = ImageSROutLayer(model_dim, time_dim, 16, PATCH_SIZE, operation_settings)
         self.register_buffer("time_embed_table", torch.empty(len(BAKED_TIMESTEPS), time_dim, dtype=torch.float32, device=device))
+        self.register_load_state_dict_post_hook(self._check_missing_weights)
+
+    @staticmethod
+    def _check_missing_weights(module, incompatible_keys):
+        missing = list(incompatible_keys.missing_keys)
+        # Mixed-precision layers leave weight unset on a missing checkpoint entry.
+        missing.extend(
+            name + ".weight" for name, layer in module.named_modules()
+            if isinstance(layer, comfy.ops.MixedPrecisionOp) and layer.weight is None
+        )
+        if missing:
+            raise RuntimeError("Incomplete Kandinsky ImageSR checkpoint. Missing: " + ", ".join(missing))
 
     def forward(self, x, timestep, timestep_index=None, transformer_options={}, **kwargs):
         return comfy.patcher_extension.WrapperExecutor.new_class_executor(
@@ -99,7 +112,9 @@ class KandinskyImageSR(nn.Module):
         height, width = x.shape[-2:]
         if timestep_index is None:
             available = torch.tensor(BAKED_TIMESTEPS, device=x.device, dtype=torch.float32)
-            timestep_index = (timestep[:, None] / 1000.0 - available).abs().argmin(dim=1)
+            distance, timestep_index = (timestep[:, None] / 1000.0 - available).abs().min(dim=1)
+            if not (distance <= 1e-4).all():
+                raise ValueError("Kandinsky ImageSR only supports its baked timesteps. Use the Kandinsky ImageSR node.")
         time_embed = _table_rows(self.time_embed_table, timestep_index, x.device)
         x = pad_to_patch_size(x.unsqueeze(2), PATCH_SIZE)
         x = self.visual_embeddings(x).squeeze(1)

@@ -18,6 +18,7 @@ try:
         register_layout_class,
         get_layout_class,
     )
+    from comfy_kitchen.tensor.base import BaseLayoutParams
     _CK_AVAILABLE = True
     if torch.version.cuda is None:
         ck.registry.disable("cuda")
@@ -46,6 +47,12 @@ except ImportError as e:
     _CK_AVAILABLE = False
 
     class QuantizedTensor:
+        pass
+
+    class QuantizedLayout:
+        pass
+
+    class BaseLayoutParams:
         pass
 
     class _CKFp8Layout:
@@ -188,10 +195,11 @@ class TensorCoreFP8E5M2Layout(_TensorCoreFP8LayoutBase):
     FP8_DTYPE = torch.float8_e5m2
 
 
-class TensorBlockINT8Layout(_CKTensorWiseINT8Layout):
+class TensorBlockINT8Layout(QuantizedLayout):
     """INT8 weights with one scale per 32 consecutive input features."""
 
     GROUP_SIZE = 32
+    Params = BaseLayoutParams
 
     @classmethod
     def quantize(cls, tensor, stochastic_rounding=0, **kwargs):
@@ -210,8 +218,20 @@ class TensorBlockINT8Layout(_CKTensorWiseINT8Layout):
     def dequantize(cls, qdata, params):
         blocks = qdata.reshape(-1, cls.GROUP_SIZE)
         scales = params.scale.reshape(-1, 1).float()
-        block_params = cls.Params(scale=scales, orig_dtype=params.orig_dtype, orig_shape=blocks.shape)
-        return super().dequantize(blocks, block_params).reshape(params.orig_shape)
+        block_params = _CKTensorWiseINT8Layout.Params(scale=scales, orig_dtype=params.orig_dtype, orig_shape=blocks.shape)
+        return _CKTensorWiseINT8Layout.dequantize(blocks, block_params).reshape(params.orig_shape)
+
+    @classmethod
+    def get_plain_tensors(cls, qtensor):
+        return qtensor._qdata, qtensor._params.scale
+
+    @classmethod
+    def state_dict_tensors(cls, qdata, params):
+        return {"": qdata, "_scale": params.scale}
+
+    @classmethod
+    def supports_fast_matmul(cls):
+        return False
 
 
 # Backward compatibility alias - default to E4M3

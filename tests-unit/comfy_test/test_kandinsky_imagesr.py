@@ -1,11 +1,14 @@
 import json
+from types import SimpleNamespace
 
+import pytest
 import torch
 
 import comfy.model_detection
 import comfy.ops
 import comfy.supported_models
 from comfy.ldm.kandinsky5.imagesr import BAKED_TIMESTEPS, CREATIVITY_TIMESTEPS, KandinskyImageSR
+from comfy_extras import nodes_kandinsky_imagesr
 
 
 def test_imagesr_checkpoint_detection():
@@ -19,6 +22,33 @@ def test_imagesr_checkpoint_detection():
     assert config.unet_config["ff_dim"] == 256
     assert config.unet_config["time_dim"] == 32
     assert config.latent_format.shift_factor == 0.0
+
+
+def test_imagesr_rejects_malformed_baked_tables_and_grid():
+    model = KandinskyImageSR(128, 256, 32, 1, operations=comfy.ops.disable_weight_init, device="meta")
+    weights = model.state_dict()
+    metadata = {"kandinsky-imagesr.transformer_config": json.dumps({
+        "baked_visual_modulation": True, "baked_timesteps": list(reversed(BAKED_TIMESTEPS)),
+    })}
+    with pytest.raises(ValueError, match="unsupported baked modulation metadata"):
+        comfy.model_detection.detect_unet_config(weights, "", metadata=metadata)
+
+    weights["time_embed_table"] = torch.empty((), device="meta")
+    with pytest.raises(ValueError, match="Invalid baked modulation tables"):
+        comfy.model_detection.detect_unet_config(weights, "")
+
+
+@pytest.mark.parametrize("key", [
+    "visual_transformer_blocks.1.xattn_bias_table",
+    "visual_transformer_blocks.1.feed_forward.in_layer.weight",
+])
+def test_imagesr_rejects_incomplete_checkpoint(key):
+    source = KandinskyImageSR(128, 256, 32, 2, operations=comfy.ops.disable_weight_init)
+    weights = source.state_dict()
+    weights.pop(key)
+    model = KandinskyImageSR(128, 256, 32, 2, operations=comfy.ops.mixed_precision_ops(compute_dtype=torch.float32))
+    with pytest.raises(RuntimeError, match=f"Missing: .*{key}"):
+        model.load_state_dict(weights, strict=False)
 
 
 def test_imagesr_uses_the_same_table_row_for_explicit_and_inferred_timesteps():
@@ -38,6 +68,13 @@ def test_imagesr_uses_the_same_table_row_for_explicit_and_inferred_timesteps():
     torch.testing.assert_close(result, detected)
 
 
+@pytest.mark.parametrize("timestep", [200.0, float("nan"), float("inf")])
+def test_imagesr_rejects_non_baked_timesteps(timestep):
+    model = KandinskyImageSR(128, 256, 32, 1, operations=torch.nn, device="meta")
+    with pytest.raises(ValueError, match="only supports its baked timesteps"):
+        model(torch.empty(1, 16, 5, 7), torch.tensor([timestep]))
+
+
 def test_repacked_q8_0_linear_preserves_block_scales():
     ops = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32)
     layer = ops.Linear(64, 2, bias=False)
@@ -53,3 +90,36 @@ def test_repacked_q8_0_linear_preserves_block_scales():
     torch.testing.assert_close(layer(x), torch.nn.functional.linear(x, expected_weight), rtol=0, atol=0)
     torch.testing.assert_close(layer.state_dict()["weight"], codes)
     torch.testing.assert_close(layer.state_dict()["weight_scale"], scales)
+    assert not layer.weight.layout_cls.supports_fast_matmul()
+    assert layer.weight.layout_cls.linear_input_act(layer.weight, x) is NotImplemented
+
+
+@pytest.mark.parametrize("scale", ["x1", "x2", "x4"])
+def test_imagesr_node_stitches_odd_rgba_batches(monkeypatch, scale):
+    monkeypatch.setattr(nodes_kandinsky_imagesr, "TILE_SIZE", 32)
+    monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda *args, **kwargs: None)
+    device = torch.device("cpu")
+    monkeypatch.setattr(comfy.model_management, "intermediate_device", lambda: device)
+
+    diffusion = object.__new__(comfy.model_base.KandinskyImageSR)
+    diffusion.process_latent_in = diffusion.process_latent_out = lambda x: x
+    diffusion.apply_model = lambda x, *args, **kwargs: x
+    model = SimpleNamespace(
+        model=diffusion, load_device=device, model_options={},
+        memory_required=lambda shape: 0, pre_run=lambda: None, cleanup=lambda: None,
+    )
+    vae = SimpleNamespace(
+        latent_channels=16, latent_dim=2,
+        spacial_compression_encode=lambda: 8, spacial_compression_decode=lambda: 8,
+        encode=lambda x: x, decode=lambda x: x,
+    )
+    # One short axis needs padding while the other spans overlapping tiles.
+    rgb = torch.tensor([0.25, 0.75]).reshape(2, 1, 1, 1).expand(2, 5, 35, 3)
+    alpha = torch.linspace(0, 1, 175).reshape(1, 5, 35, 1).expand(2, -1, -1, -1)
+    image = torch.cat((rgb, alpha), dim=-1)
+    result, = nodes_kandinsky_imagesr.KandinskyImageSR.execute(model, vae, image, scale, 4)
+    factor = int(scale[1:])
+    assert result.shape == (2, 5 * factor, 35 * factor, 4)
+    torch.testing.assert_close(result[..., :3], rgb[:, :1, :1].expand_as(result[..., :3]))
+    expected_alpha = comfy.utils.common_upscale(alpha.movedim(-1, 1), 35 * factor, 5 * factor, "bilinear", "disabled")
+    torch.testing.assert_close(result[..., 3:4], expected_alpha.movedim(1, -1))
