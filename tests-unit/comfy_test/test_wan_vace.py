@@ -28,6 +28,10 @@ def _build_tiny_vace_model():
         dtype=torch.float32,
         operations=nn,
     )
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("modulation"):
+                torch.nn.init.normal_(param, std=0.02)
     model.eval()
     return model
 
@@ -165,3 +169,18 @@ def test_vace_runs_normally_when_strength_nonzero(nonzero_strength):
     assert patch_calls == [1]
     assert block_calls == [1, 1]
     assert not torch.equal(out_zero, out_nonzero)
+
+
+@torch.no_grad()
+def test_vace_raises_on_mismatched_strength_and_context_lengths():
+    model = _build_tiny_vace_model()
+    x, timestep, context, vace_context = _make_inputs(num_vace=1)
+
+    with pytest.raises(ValueError, match="vace_strength length"):
+        model(
+            x,
+            timestep,
+            context,
+            vace_context=vace_context,
+            vace_strength=[0.0, 1.0],
+        )

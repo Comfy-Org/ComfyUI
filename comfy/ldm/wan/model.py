@@ -833,8 +833,13 @@ class VaceWanModel(WanModel):
                 context = torch.concat([context_clip, context], dim=1)
                 context_img_len = clip_fea.shape[-2]
 
+        if len(vace_strength) != vace_context.shape[1]:
+            raise ValueError(
+                f"vace_strength length ({len(vace_strength)}) must match vace_context count ({vace_context.shape[1]})"
+            )
+
         active_vace = [
-            idx for idx, s in enumerate(vace_strength[:vace_context.shape[1]])
+            idx for idx, s in enumerate(vace_strength)
             if (bool(torch.any(s != 0).item()) if isinstance(s, torch.Tensor) else s != 0)
         ]
 
@@ -845,7 +850,7 @@ class VaceWanModel(WanModel):
             else:
                 context_vace = context[:, context_img_len:]
 
-            if len(active_vace) < len(vace_strength) or len(active_vace) < vace_context.shape[1]:
+            if len(active_vace) < len(vace_strength):
                 vace_context = vace_context[:, active_vace]
                 active_strengths = [vace_strength[idx] for idx in active_vace]
             else:
