@@ -2331,7 +2331,7 @@ BEST_VIEW_FREE_CANDIDATES = 256
 
 
 def _best_view_samples(mesh, dev):
-    """Area-weighted surface samples (face centroids) with their face ids and unit normals, plus the triangles,
+    """Area-weighted surface samples (random points on the faces) with their face ids and unit normals, plus the triangles,
     their BVH, the bounding-box centre and the camera distance."""
     vertices, faces = get_mesh_batch_item(mesh, 0)[:2]
     vertices, faces = vertices.to(dev).float(), faces.to(dev).long()
@@ -2340,9 +2340,15 @@ def _best_view_samples(mesh, dev):
     area = cross.norm(dim=-1)
     generator = torch.Generator(device=dev).manual_seed(0)
     picked = torch.multinomial(area, BEST_VIEW_SAMPLES, replacement=True, generator=generator)
+    # Uniform points inside each picked face, folded back into the triangle when they land past its diagonal.
+    u, v = torch.rand(2, BEST_VIEW_SAMPLES, 1, device=dev, generator=generator)
+    flip = u + v > 1.0
+    u, v = torch.where(flip, 1.0 - u, u), torch.where(flip, 1.0 - v, v)
+    a = tri[picked, 0]
+    point = a + u * (tri[picked, 1] - a) + v * (tri[picked, 2] - a)
     center = (vertices.amin(0) + vertices.amax(0)) * 0.5
     size = max(2.0 * float((vertices - center).norm(dim=-1).amax()), 1e-6)
-    return {"tri": tri, "bvh": _build_triangle_bvh(tri), "face": picked, "point": tri[picked].mean(1),
+    return {"tri": tri, "bvh": _build_triangle_bvh(tri), "face": picked, "point": point,
             "normal": cross[picked] / area[picked, None], "center": center, "distance": BEST_VIEW_DISTANCE * size}
 
 
