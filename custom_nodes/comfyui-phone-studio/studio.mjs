@@ -48,6 +48,7 @@ const clipKey='frame-phone-krea-clip';
 function savedClip(){try{return localStorage.getItem(clipKey)}catch{return null}}
 let stored={};try{stored=JSON.parse(localStorage.getItem(key)||'{}')}catch{}
 let lastEditEngine=stored.editEngine||'krea2';
+let lastStartedEngineKey=null;
 const priorImage=stored.drafts?.image;
 const drafts={...stored.drafts,image:stored.drafts?.sceneImage}, jobs=stored.jobs||[], configs={}, locked=new Set(), filesPending=new Set();
 let mode=modes[stored.mode]?stored.mode:'image', libRequest=0, modelList=[], loras=[];
@@ -57,7 +58,7 @@ const DISCONNECT_NOTICE='PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscal
 function isMemoryFailure(text){
   return /cuda|out of memory|\boom\b|cudamalloc|할당.*(실패|불가)|memory\s*error/i.test(String(text||''));
 }
-const REF_MAX={image:10,image_h3:10,edit_krea2:2,edit_qwen:1,edit_h3:1};
+const REF_MAX={image:10,image_h3:10,edit_krea2:2,edit_qwen:10,edit_h3:10};
 function refMaxFor(k=mode){
   if(k==='image')return REF_MAX.image;
   if(k==='image_h3')return REF_MAX.image_h3;
@@ -72,13 +73,14 @@ function clearImageRefSlot(owner,slot){
   if(!d)return;
   d[key]='';
   delete d[key+'SelectedFile'];
+  if(owner==='edit'&&slot===2){d.person='';delete d.personSelectedFile}
 }
 function setImageRefCount(owner,next,{min=1,max=refMaxFor(owner)}={}){
   const d=drafts[owner]||(drafts[owner]={});
   const cur=imageRefCount(d,max);
   next=Math.min(max,Math.max(min,Number(next)||min));
   if(next<cur){
-    // H3: visible extras are slots 1..(count-1) via imageRefKey; Krea uses 1..count.
+    // H3 image: visible extras are slots 1..(count-1) via imageRefKey; Krea/edit use 1..count (slot 1 = target).
     const firstClear=owner==='image_h3'?next:next+1;
     const lastClear=owner==='image_h3'?cur-1:cur;
     for(let slot=firstClear;slot<=lastClear;slot++)clearImageRefSlot(owner,slot);
@@ -101,6 +103,18 @@ function filledH3ExtraRefs(d){
   for(let picture=2;picture<=count;picture++){
     const file=d[imageRefKey(picture-1)];
     if(file)files.push({picture,file,key:imageRefKey(picture-1)});
+  }
+  return files;
+}
+function filledEditExtraRefs(d){
+  // image = edit target (Picture / image_1). Extras: image2… ; Krea2 also accepts legacy person as slot 2.
+  const files=[];
+  const max=refMaxFor('edit');
+  const count=imageRefCount(d,max);
+  for(let slot=2;slot<=count;slot++){
+    const key=imageRefKey(slot);
+    const file=(slot===2&&(d.person||d.image2))?(d.image2||d.person):d[key];
+    if(file)files.push({slot,file,key:slot===2&&d.person&&!d.image2?'person':key});
   }
   return files;
 }
@@ -222,20 +236,21 @@ function defaults(k){
     const eg=(configs[editConfigKey()]||configs.edit)?.graph;
     if(eng==='qwen'&&eg){
       const sampler=eg[6].inputs;
-      return {engine:'qwen',prompt:eg[5].inputs.prompt||'',image:'',person:'',resolution:Number(eg[5].inputs.resolution||0),
+      return {engine:'qwen',prompt:eg[5].inputs.prompt||'',image:'',person:'',refCount:'1',writingStyle:'enriched',
+        resolution:Number(eg[5].inputs.resolution||0),
         seed:sampler.seed,seedPolicy:'random',steps:8,cfg:1,sampler:'euler',scheduler:'simple',denoise:1,
         unet:eg[1].inputs.unet_name,weightDtype:eg[1].inputs.weight_dtype||'default',
         clipName:eg[2].inputs.clip_name,vaeName:eg[3].inputs.vae_name};
     }
     if(eng==='h3'&&eg){
       const sampler=eg[7].inputs;
-      return {engine:'h3',prompt:eg[5].inputs.prompt||'',image:'',person:'',useVaeRef:true,
+      return {engine:'h3',prompt:eg[5].inputs.prompt||'',image:'',person:'',refCount:'1',writingStyle:'enriched',useVaeRef:true,
         seed:sampler.seed,seedPolicy:'random',steps:6,cfg:1,sampler:'euler',scheduler:'simple',denoise:1,
         unet:eg[1].inputs.unet_name,weightDtype:eg[1].inputs.weight_dtype||'default',
         clipName:eg[2].inputs.clip_name,vaeName:eg[3].inputs.vae_name};
     }
     const patch=n(7),pos=n(10),sampler=n(12);
-    return {engine:'krea2',prompt:pos.prompt,image:'',person:'',version:'1.2',task:'identity',recipe:'turbo',
+    return {engine:'krea2',prompt:pos.prompt,image:'',person:'',refCount:'1',writingStyle:'enriched',version:'1.2',task:'identity',recipe:'turbo',
       ratioMode:'auto',canvasRatio:n(9).aspect_ratio,megapixels:n(9).megapixels,seed:sampler.seed,seedPolicy:'random',
       unet:n(1).unet_name,weightDtype:n(1).weight_dtype,clipName:n(2).clip_name,vaeName:n(3).vae_name,
       grounding_px:pos.grounding_px,ref_boost:patch.ref_boost,ref_boost_a:patch.ref_boost_a,fit_mode:patch.fit_mode,
@@ -326,6 +341,32 @@ function progressForJob(jobId){
   if(pendingIndex>=0)return {phase:'pending',stages:[],pendingIndex};
   return null;
 }
+async function waitComfyQueueIdle({label='작업',timeoutMs=1800000}={}){
+  // Hold until this client can start at the front — menu toggles must not free VRAM early.
+  const started=Date.now();
+  while(Date.now()-started<timeoutMs){
+    let status=null;
+    try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
+    catch(err){if(err.offline)throw err}
+    if(!(comfyQueueBusy(status)||liveQueueBusy()))return status;
+    message(label+' · 대기열 앞자리가 되면 시작합니다…');
+    await new Promise(resolve=>setTimeout(resolve,1200));
+  }
+  throw Error('대기열이 비지 않아 '+label+'을(를) 시작하지 못했습니다.');
+}
+async function prepareWhenJobStarts(label,engineKey){
+  let status=null;
+  try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
+  catch(err){if(err.offline)throw err}
+  const wasBusy=comfyQueueBusy(status)||liveQueueBusy();
+  await waitComfyQueueIdle({label});
+  // Unload only when this job can start and the engine (or prior queue work) needs a switch.
+  if(wasBusy||lastStartedEngineKey!==engineKey){
+    await prepareEngineVram({label:label+'용 메모리'});
+  }
+  lastStartedEngineKey=engineKey;
+  if(engineKey?.startsWith('edit:'))lastEditEngine=engineKey.slice(5);
+}
 async function prepareEngineVram({label='모델 메모리',requireIdle=true}={}){
   let status;
   try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
@@ -367,7 +408,6 @@ async function prepareEngineVram({label='모델 메모리',requireIdle=true}={})
 }
 async function openMode(k){
   if(k==='image'&&stored.imageEngine==='h3')k='image_h3';
-  const previousEngine=stored.imageEngine||(mode==='image_h3'?'h3':'krea2');
   if(k==='image_h3')stored.imageEngine='h3';
   if(k==='image')stored.imageEngine='krea2';
   mode=k;save();$('#fields').replaceChildren();$('#result').replaceChildren();message('');$('#run').disabled=true;
@@ -381,26 +421,7 @@ async function openMode(k){
     if(b.dataset.mode===imageNavMode(k))b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');
   }
   try{
-    if(isImageMode(k)&&previousEngine!==stored.imageEngine){
-      message(stored.imageEngine==='h3'?'H3용 VRAM을 비우는 중…':'Krea 2용 VRAM을 비우는 중…');
-      try{await prepareEngineVram({label:stored.imageEngine==='h3'?'H3용 메모리':'Krea 2용 메모리'})}
-      catch(err){
-        if(err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY')message(err.message+' 생성 버튼에서 다시 정리합니다.');
-        else throw err;
-      }
-      if(mode!==k)return;
-    }
-    if(k==='edit'&&lastEditEngine!==editEngine()){
-      const label=EDIT_ENGINES[editEngine()].vram;
-      message(label+'용 VRAM을 비우는 중…');
-      try{await prepareEngineVram({label:label+'용 메모리'})}
-      catch(err){
-        if(err.code==='COMFYUI_BUSY'||err.code==='COMFYUI_BECAME_BUSY')message(err.message+' 생성 버튼에서 다시 정리합니다.');
-        else throw err;
-      }
-      if(mode!==k)return;
-      lastEditEngine=editEngine();
-    }
+    // Engine menu toggles only change the next-job preference — never unload here.
     const configKey=k==='edit'?editConfigKey():k;
     if(k!=='writer'&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
     if(k==='edit'&&!configs.edit)configs.edit=await api('/mobile/config/edit');
@@ -416,8 +437,14 @@ async function openMode(k){
       modelList=(await api('/h3studio/models')).models.filter(m=>m.runtime_ready && m.family==='gguf');
     const saved=drafts[k];
     if(k==='edit'){
-      const keep={image:saved?.image,person:saved?.person,prompt:saved?.prompt,
+      const keep={image:saved?.image,person:saved?.person,prompt:saved?.prompt,refCount:saved?.refCount||'1',
+        writingStyle:saved?.writingStyle==='faithful'?'faithful':'enriched',english:saved?.english,
         imageSelectedFile:saved?.imageSelectedFile,personSelectedFile:saved?.personSelectedFile};
+      for(let i=2;i<=10;i++){
+        const key=imageRefKey(i);
+        if(saved?.[key])keep[key]=saved[key];
+        if(saved?.[key+'SelectedFile'])keep[key+'SelectedFile']=saved[key+'SelectedFile'];
+      }
       const switched=saved?.engine&&saved.engine!==editEngine();
       drafts.edit={...defaults('edit'),...(switched?{}:saved),...keep,engine:editEngine()};
     }else drafts[k]={...defaults(k),...saved};
@@ -801,7 +828,7 @@ function editEngineToggle(p){
     box.append(b);
   }
   p.append(box);
-  p.append(el('p','공식 가이드 기본값 · Krea2 Turbo 10/CFG1 · Qwen 8/CFG1 · H3 6/CFG1. 원본 비율을 유지합니다.','hint'));
+  p.append(el('p','메뉴에서 엔진만 바꾸면 설정만 바뀝니다. 모델 해제는 이 편집 작업이 실제로 시작될 때 합니다. 기본 · Krea2 Turbo 10/CFG1 · Qwen 8/CFG1 · H3 6/CFG1.','hint'));
 }
 function imageH3PictureNotes(d){
   const notes=[];
@@ -857,12 +884,25 @@ function imageH3Controls(p,d){
   field(a,'clipName','CLIP 파일','text');
   field(a,'vaeName','VAE 파일','text');
 }
+function editExtraRefControls(p,d){
+  const eng=editEngine(),max=refMaxFor('edit'),count=imageRefCount(d,max);
+  if(eng==='krea2'&&!d.person&&d.image2){d.person=d.image2;d.personSelectedFile=d.image2SelectedFile}
+  refSlotBar(p,'edit',{min:1,max,label:'참조 칸'});
+  if(eng==='krea2'){
+    if(count>=2)media(p,'person','추가 참조 · 인물','image',2);
+    p.append(el('p','편집 대상 1장 + 추가 참조 최대 1장(합계 '+max+'). 두 장을 쓰면 위=장면·아래=인물. 빈 칸은 무시합니다.','hint'));
+    return;
+  }
+  for(let slot=2;slot<=count;slot++)media(p,imageRefKey(slot),'추가 참조 · '+(eng==='h3'?('<Picture '+slot+'>'):('image_'+slot)),'image',slot);
+  p.append(el('p','편집 대상이 1번입니다. 「참조 칸 추가」로 최대 '+max+'장까지 붙입니다. 빈 칸은 빼고 채운 순서대로 이어 붙습니다.','hint'));
+}
 function editControls(p,d){
   editEngineToggle(p);
-  media(p,'image','참조 1 · 편집할 이미지','image');
+  media(p,'image','편집할 이미지 · 1번','image');
+  editExtraRefControls(p,d);
   if(editEngine()==='qwen'){
     editPromptField(p,d);
-    p.append(el('p','Qwen 2.1 Image Edit · 원본을 참조 이미지로 넣고 지시만 바꿉니다. 기본 8스텝 · CFG 1 · resolution 0(원본 크기).','hint'));
+    p.append(el('p','Qwen 2.1 Image Edit · 원본을 image_1로 넣고 추가 참조는 image_2…. 기본 8스텝 · CFG 1 · resolution 0(원본 크기).','hint'));
     const sample=pair(p);num(sample,'steps','스텝',1,40,1);num(sample,'cfg','CFG',0,8,.1);
     const a=adv(p);
     num(a,'resolution','참조 해상도 · 0=원본',0,2048,32);
@@ -873,7 +913,7 @@ function editControls(p,d){
   }
   if(editEngine()==='h3'){
     editPromptField(p,d);
-    p.append(el('p','MiniMax H3 Image Edit · 짧은 지시는 자동으로 Edit <Picture 1> 형식으로 붙습니다. 기본 6스텝 · CFG 1 · 원본 크기.','hint'));
+    p.append(el('p','MiniMax H3 Image Edit · 짧은 지시는 자동으로 Edit <Picture 1> 형식으로 붙습니다. 추가 참조는 <Picture 2>…. 기본 6스텝 · CFG 1 · 원본 크기.','hint'));
     const sample=pair(p);num(sample,'steps','스텝',1,40,1);num(sample,'cfg','CFG',0,8,.1);
     const a=adv(p);
     const label=el('label',undefined,'writer-option'),check=el('input');
@@ -885,8 +925,6 @@ function editControls(p,d){
     seedControls(a);
     return;
   }
-  media(p,'person','참조 2 · 인물(선택)','image');
-  p.append(el('p','Krea 2 편집 참조는 최대 2장입니다. 한 장만 쓰면 그 이미지를 편집하고, 두 장을 쓰면 위=장면·아래=인물(scene=image1, person=image2). 비운 두 번째 칸은 무시됩니다. Qwen/H3 편집은 원본 1장만 씁니다.','hint'));
   select(p,'version','Edit LoRA 버전',[['1.2','Identity Edit 1.2'],['2.0','Identity / General Edit 2.0']],true);
   if(d.version==='2.0')select(p,'task','2.0 작업 종류',[['identity','Identity · 인물 유지 재배치'],['general','General · 지시 편집']],true);
   else d.task='identity';
@@ -1194,6 +1232,11 @@ function graphFor(k,d){
       Object.assign(en(5),{prompt:need((d.prompt||'').trim(),'편집 지시'),negative_prompt:'',resolution:Number(d.resolution||0)});
       for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
       en(5)['images.image_1']=['4',0];en(5).vae=['3',0];
+      filledEditExtraRefs(d).forEach((ref,idx)=>{
+        const n=idx+2,loadId=String(100+n);
+        eg[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'참조 image_'+n}};
+        en(5)['images.image_'+n]=[loadId,0];
+      });
       Object.assign(en(6),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
       return eg;
     }
@@ -1205,6 +1248,11 @@ function graphFor(k,d){
       for(const key of Object.keys(en(5)))if(key.startsWith('images.'))delete en(5)[key];
       en(5)['images.image_1']=['4',0];
       if(d.useVaeRef===false)delete en(5).vae;else en(5).vae=['3',0];
+      filledEditExtraRefs(d).forEach((ref,idx)=>{
+        const picture=idx+2,loadId=String(100+picture);
+        eg[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'Picture '+picture}};
+        en(5)['images.image_'+picture]=[loadId,0];
+      });
       Object.assign(en(7),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
       return eg;
     }
@@ -1221,8 +1269,9 @@ function graphFor(k,d){
     Object.assign(n(10),{prompt:need((d.prompt||'').trim(),'편집 지시'),grounding_px:Number(d.grounding_px)});
     Object.assign(n(11),{prompt:'',grounding_px:Number(d.grounding_px)});
     Object.assign(n(12),{seed:+d.seed,steps:+d.steps,cfg:+d.cfg,sampler_name:d.sampler,scheduler:d.scheduler,denoise:+d.denoise});
-    if(d.person){
-      g['15']={class_type:'LoadImage',inputs:{image:d.person},_meta:{title:'인물 참조'}};
+    const person=d.person||d.image2||filledEditExtraRefs(d)[0]?.file;
+    if(person){
+      g['15']={class_type:'LoadImage',inputs:{image:person},_meta:{title:'인물 참조'}};
       g['16']={class_type:'VAEEncode',inputs:{pixels:['15',0],vae:['3',0]},_meta:{title:'인물 Latent'}};
       n(7).source_latent_b=['16',0];n(7).source_image_b=['15',0];
       n(10).image_b=['15',0];n(11).image_b=['15',0];
@@ -1457,11 +1506,15 @@ async function writePrompt(d,{aspectRatio,durationSeconds,imageFile,brief}={}){
   }catch(error){if(error.code||error.status&&error.status<500)throw error}
   return writerResult(session);
 }
-const EDIT_ENRICH_SYSTEM='You rewrite the user\'s image-edit instruction into one clear English edit prompt. Translate Korean or any other language into English. Preserve every concrete detail: colors, clothing, materials, counts, left/right, body ownership, contact, quoted text, and negations. Concretize only vague how/where wording; do not invent a new person, scene, or unrelated props. Output only the English edit instruction with no quotes, labels, or commentary.';
+const EDIT_ENRICH_SYSTEM_FAITHFUL='You translate the user\'s image-edit instruction into clear English. Preserve every meaningful word and detail: colors, clothing, materials, counts, left/right, body ownership, contact, quoted text, and negations. Do not add new details, props, lighting, or style. Do not invent a new person or scene. Keep the instruction concise. Output only the English edit instruction with no quotes, labels, or commentary.';
+const EDIT_ENRICH_SYSTEM_ENRICHED='You rewrite the user\'s image-edit instruction into one clear English edit prompt. Translate Korean or any other language into English. Preserve every concrete detail: colors, clothing, materials, counts, left/right, body ownership, contact, quoted text, and negations. Concretize only vague how/where wording; do not invent a new person, scene, or unrelated props. Output only the English edit instruction with no quotes, labels, or commentary.';
 function editEnrichModel(){
   return configs.image?.graph?.[10]?.inputs?.model_name
     ||configs.edit?.graph?.[10]?.inputs?.model_name
     ||'Qwen3-VL-8B-Instruct-Unredacted-MAX-FP8';
+}
+function editEnrichSystem(d){
+  return d?.writingStyle==='faithful'?EDIT_ENRICH_SYSTEM_FAITHFUL:EDIT_ENRICH_SYSTEM_ENRICHED;
 }
 async function awaitJobNodeText(promptId,nodeIds,timeoutMs=240000){
   const started=Date.now();
@@ -1491,23 +1544,30 @@ async function enrichEditInstruction(d){
   // Same QwenVL PromptEnhancer path as Krea image text writing — faster than Gemma4/Mac for short edits.
   const brief=need((d.prompt||'').trim(),'편집 지시');
   const model=editEnrichModel();
+  const faithful=d.writingStyle==='faithful';
   const styles=(await api('/object_info/AILab_QwenVL_PromptEnhancer')).AILab_QwenVL_PromptEnhancer.input.required.enhancement_style;
   const styleChoices=Array.isArray(styles[0])?styles[0]:styles[1]?.options||[];
-  const enhancement_style=styleChoices.includes('📝 Enhance')?'📝 Enhance':(styleChoices.includes('📝 Detailed Visual')?'📝 Detailed Visual':styleChoices[0]);
+  const enhancement_style=faithful
+    ?(styleChoices.includes('📝 Enhance')?'📝 Enhance':styleChoices[0])
+    :(styleChoices.includes('📝 Detailed Visual')?'📝 Detailed Visual':(styleChoices.includes('📝 Enhance')?'📝 Enhance':styleChoices[0]));
   const graph={
     '1':{class_type:'AILab_QwenVL_PromptEnhancer',inputs:{
       model_name:model,quantization:'None (FP16)',attention_mode:'auto',use_torch_compile:false,device:'auto',
-      prompt_text:brief,enhancement_style,custom_system_prompt:EDIT_ENRICH_SYSTEM,
-      max_tokens:256,temperature:0.4,top_p:0.9,repetition_penalty:1.1,keep_model_loaded:false,seed:1}},
+      prompt_text:brief,enhancement_style,custom_system_prompt:editEnrichSystem(d),
+      max_tokens:256,temperature:faithful?0.2:0.4,top_p:0.9,repetition_penalty:1.1,keep_model_loaded:false,seed:1}},
     '2':{class_type:'PreviewAny',inputs:{source:['1',0]},_meta:{title:'영문 편집 지시'}}
   };
   const queued=await api('/prompt',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-    body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:('edit-enrich · '+brief).slice(0,100)},partial_execution_targets:['2']})});
+    body:JSON.stringify({prompt:graph,client_id:uuid(),extra_data:{phone_studio_brief:('edit-enrich · '+brief).slice(0,100),phone_studio_edit_tone:faithful?'faithful':'enriched'},partial_execution_targets:['2']})});
   return await awaitJobNodeText(queued.prompt_id,['2','1']);
 }
 function editPromptField(p,d){
+  d.writingStyle=d.writingStyle==='faithful'?'faithful':'enriched';
   field(p,'prompt','편집 지시 · 한국어 가능','area',{required:true,placeholder:'예: 빨간 우비로 바꿔 줘. 얼굴·포즈는 그대로.'});
-  p.append(el('p','생성 전에 이미지 탭과 같은 QwenVL이 한→영 번역·구체화합니다(짧은 지시는 Gemma4보다 빠른 편).','hint'));
+  segment(p,'writingStyle',[['faithful','담백히'],['enriched','구체화']]);
+  p.append(el('p',d.writingStyle==='faithful'
+    ?'생성 전에 QwenVL이 한→영만 옮깁니다. 세부 추가는 하지 않습니다.'
+    :'생성 전에 QwenVL이 한→영 번역과 함께 모호한 표현만 구체화합니다.','hint'));
   const preview=button('영문 지시만 미리보기',()=>submitStudio(true));
   preview.disabled=locked.has('edit')||Array.from(filesPending).some(key=>key.startsWith('edit:'));
   p.append(preview);
@@ -1527,23 +1587,17 @@ async function submitStudio(preview=false){
       drafts.writer.pcAtLastWrite=drafts.writer.pcResult?.completed_at??0;
       selectedWriterResult=null;setDraft('written',text,k);if(k===mode)message('프롬프트를 작성했습니다.')}
     else{
+      if(k==='image'){
+        if(mode===k)message('Krea 2 실행 순서가 되면 필요 시 VRAM을 비웁니다…');
+        await prepareWhenJobStarts('Krea 2','image:krea2');
+        if(mode===k)message('PC에 작업을 보내고 있습니다…');
+      }
       if(k==='image_h3'){
-        let status=null;
-        try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
-        catch(err){if(err.offline)throw err;/* status probe failed — still enqueue if live queue shows work */}
-        const busy=comfyQueueBusy(status)||liveQueueBusy();
-        if(d.queueWriter){
-          if(mode===k)message(busy
-            ?'생성 중이므로 대기열에 바로 추가합니다. 순서가 되면 첨부 참조로 Gemma4가 작성합니다…'
-            :'대기열에 넣은 뒤 순서가 되면 첨부 참조로 Gemma4가 작성합니다…');
-        }else if(busy){
-          // Do not block regenerate with VRAM prep while another H3/Comfy job is already running.
-          if(mode===k)message('생성 중이므로 대기열에 바로 추가합니다…');
-        }else{
-          if(mode===k)message('H3 실행 전 VRAM을 비우는 중…');
-          await prepareEngineVram({label:'H3용 메모리'});
-        }
-        if(mode===k)message(busy?'대기열에 추가하는 중…':'PC에 작업을 보내고 있습니다…');
+        if(mode===k)message(d.queueWriter
+          ?'대기열 앞자리가 되면 필요 시 메모리를 비운 뒤 첨부 참조로 Gemma4가 작성합니다…'
+          :'H3 실행 순서가 되면 필요 시 VRAM을 비웁니다…');
+        await prepareWhenJobStarts('H3','image:h3');
+        if(mode===k)message('PC에 작업을 보내고 있습니다…');
       }
       if(k==='edit'&&editEngine()==='krea2'&&!loras.length){
         const inputs=(await api('/object_info/LoraLoaderModelOnly')).LoraLoaderModelOnly.input.required;
@@ -1551,14 +1605,8 @@ async function submitStudio(preview=false){
       }
       if(k==='edit'){
         const eng=editEngine();
-        let status=null;
-        try{status=await api('/h3studio/status',{cache:'no-store',signal:AbortSignal.timeout(12000)})}
-        catch(err){if(err.offline)throw err}
-        const busy=comfyQueueBusy(status)||liveQueueBusy();
-        if(!busy){
-          if(mode===k)message(EDIT_ENGINES[eng].vram+' 실행 전 VRAM을 비우는 중…');
-          await prepareEngineVram({label:EDIT_ENGINES[eng].vram+'용 메모리'});
-        }else if(mode===k)message('생성 중이므로 대기열에 바로 추가합니다…');
+        if(mode===k)message(EDIT_ENGINES[eng].vram+' 실행 순서가 되면 필요 시 VRAM을 비웁니다…');
+        await prepareWhenJobStarts(EDIT_ENGINES[eng].vram,'edit:'+eng);
         if(eng==='krea2'){
           if(!editRatios){
             const spec=(await api('/object_info/ResolutionSelector')).ResolutionSelector.input.required.aspect_ratio;
@@ -1571,14 +1619,14 @@ async function submitStudio(preview=false){
             setDraft('canvasRatio',d.canvasRatio,'edit');
           }else d.canvasRatio=migrateEditRatio(d.canvasRatio,editRatios);
         }
-        if(mode===k)message('편집 지시를 영문으로 정리하는 중…');
+        if(mode===k)message(d.writingStyle==='faithful'?'편집 지시를 담백히 영문으로 옮기는 중…':'편집 지시를 영문으로 구체화하는 중…');
         const english=await enrichEditInstruction(d);
         setDraft('english',english,'edit');d.english=english;
         if(preview){
           if(mode===k){message('영문 지시를 정리했습니다.');showResult()}
           return;
         }
-        if(mode===k)message(busy?'대기열에 추가하는 중…':'PC에 작업을 보내고 있습니다…');
+        if(mode===k)message('PC에 작업을 보내고 있습니다…');
       }
       const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
       const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[editEngine()].save]:({video:['29'],extend:['14','37','39']})[k];
