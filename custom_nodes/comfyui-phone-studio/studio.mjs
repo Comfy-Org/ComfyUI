@@ -45,7 +45,21 @@ function editLoraName(d){
 }
 const key='frame-phone-v1';
 const clipKey='frame-phone-krea-clip';
+const recentDaysKey='frame-phone-recent-days';
+const RECENT_DAY_OPTIONS=[['3','3일'],['7','7일'],['30','1달']];
 function savedClip(){try{return localStorage.getItem(clipKey)}catch{return null}}
+function recentDays(){
+  try{
+    const value=localStorage.getItem(recentDaysKey);
+    if(value==='7'||value==='30'||value==='3')return value;
+  }catch{}
+  return '3';
+}
+function setRecentDays(days){
+  const picked=days==='7'||days==='30'?days:'3';
+  try{localStorage.setItem(recentDaysKey,picked)}catch{}
+  return picked;
+}
 let stored={};try{stored=JSON.parse(localStorage.getItem(key)||'{}')}catch{}
 let lastEditEngine=stored.editEngine||'krea2';
 let lastStartedEngineKey=null;
@@ -2270,6 +2284,7 @@ function recentJobTitle(job){
   const own=jobs.find(j=>j.id===job.id);
   if(own?.detailSource)return '디테일 +12스텝';
   if(own)return modes[own.k][1];
+  if(job.title)return job.title;
   if(job.status==='failed')return '실패한 작업';
   return mediaResult(job.preview_output)?.label||'작업 결과';
 }
@@ -2283,6 +2298,18 @@ function jobThumbCover(job){
     pic.onerror=()=>pic.remove();cover.append(pic);
   }
   return cover;
+}
+function archivedJobMedia(job){
+  const files=Array.isArray(job?.archived_outputs)&&job.archived_outputs.length
+    ?job.archived_outputs
+    :(job?.preview_output?[job.preview_output]:[]);
+  const seen=new Set(),items=[];
+  for(const file of files){
+    const item=mediaResult(file);if(!item)continue;
+    const key=item.type+'/'+item.name;if(seen.has(key))continue;seen.add(key);
+    items.push(item);
+  }
+  return items;
 }
 async function fillCompletedJob(contents,job){
   contents.textContent='결과를 불러오는 중…';
@@ -2298,7 +2325,17 @@ async function fillCompletedJob(contents,job){
     const settings=full.workflow?.prompt?jobSettings(full):own?.settings;
     if(!items.length&&!english&&!settings?.prompts?.length)contents.textContent='이 작업에 표시할 사진이나 영상이 없습니다.';
     resultDetails(contents,settings,english);
-  }catch(e){contents.textContent=e.message+' · 저장된 사진이나 영상에서도 파일을 확인할 수 있습니다.'}
+  }catch(e){
+    const items=archivedJobMedia(job);
+    if(!contents.isConnected)return;
+    if(items.length){
+      contents.replaceChildren();
+      for(const item of items)resultItem(contents,item,job.id);
+      contents.append(el('p','PC 작업 기록이 사라져 보관된 미리보기를 표시합니다.','hint'));
+      return;
+    }
+    contents.textContent=e.message+' · 저장된 사진이나 영상에서도 파일을 확인할 수 있습니다.';
+  }
 }
 function fillFailedJob(contents,job){
   const err=job.execution_error||{};
@@ -2467,12 +2504,26 @@ function buildJobs(p){
   const completed=button('완료된 작업 보기',openCompleted);completed.className='completed-open';
   completed.title='이번 세션이 아닌 과거 PC 완료 기록';
   const stopped=el('div');stopped.id='queue-stopped';
-  const recent=el('section');recent.id='queue-recent';recent.dataset.limit='12';
+  const recent=el('section');recent.id='queue-recent';recent.dataset.limit='12';recent.dataset.days=recentDays();
   const recentList=el('div',undefined,'completed-list');recentList.id='queue-recent-list';
   const recentStatus=el('p','불러오는 중…','hint');recentStatus.id='queue-recent-status';recentStatus.setAttribute('role','status');
   const older=button('이전 결과 더 보기',()=>{recent.dataset.limit=String(Number(recent.dataset.limit)+12);refreshRecentResults()});
   older.id='queue-recent-more';older.hidden=true;
-  recent.append(el('h3','최근 결과 · 실패와 완료'),el('p','아래로 스크롤하면 방금 끝난 작업의 썸네일을 볼 수 있습니다.','hint'),recentList,recentStatus,older);
+  const filters=el('fieldset',undefined,'recent-days');filters.id='queue-recent-days';
+  filters.append(el('legend','기간'));
+  for(const [value,label] of RECENT_DAY_OPTIONS){
+    const choice=el('label');
+    const radio=el('input');radio.type='radio';radio.name='recent-days';radio.value=value;
+    radio.checked=value===recent.dataset.days;
+    radio.onchange=()=>{
+      recent.dataset.days=setRecentDays(value);
+      recent.dataset.limit='12';
+      delete recentList.dataset.snapshot;
+      refreshRecentResults();
+    };
+    choice.append(radio,document.createTextNode(label));filters.append(choice);
+  }
+  recent.append(el('h3','최근 결과 · 실패와 완료'),el('p','선택한 기간의 완료·실패 결과를 새로고침 후에도 유지합니다. 기본은 최근 3일입니다.','hint'),filters,recentList,recentStatus,older);
   overview.append(completed,notice,el('h3','진행 중'),running,writer,stopped,pendingTitle,pending,recent,button('이 기기의 작업 기록',openHistory));
   p.append(overview,detail);
   renderQueue();refreshQueue();refreshWriterStatus();
@@ -2636,16 +2687,18 @@ async function refreshRecentResults(){
   const section=$('#queue-recent'),list=$('#queue-recent-list'),status=$('#queue-recent-status'),older=$('#queue-recent-more');
   if(!section||!list||section.dataset.loading||$('#queue-overview')?.hidden)return;
   const limit=Math.max(1,Number(section.dataset.limit)||12);
+  const days=section.dataset.days||recentDays();
+  section.dataset.days=days;
   section.dataset.loading='1';if(older)older.disabled=true;
   try{
-    const page=await api('/api/jobs?'+new URLSearchParams({status:'completed,failed',sort_by:'created_at',sort_order:'desc',limit:String(limit)}),{cache:'no-store',signal:AbortSignal.timeout(12000)});
+    const page=await api('/mobile/recent-results?'+new URLSearchParams({days,limit:String(limit),offset:'0'}),{cache:'no-store',signal:AbortSignal.timeout(12000)});
     if(!section.isConnected)return;
     const rows=page.jobs||[];
-    const snapshot=JSON.stringify(rows.map(j=>[j.id,j.status,j.execution_end_time,j.preview_output?.filename,j.execution_error?.exception_message]));
+    const snapshot=JSON.stringify([days,rows.map(j=>[j.id,j.status,j.execution_end_time,j.preview_output?.filename,j.execution_error?.exception_message])]);
     if(list.dataset.snapshot!==snapshot){
       list.replaceChildren();list.dataset.snapshot=snapshot;
       for(const job of rows){
-        if(job.status==='completed'&&!job.outputs_count&&!job.preview_output)continue;
+        if(job.status==='completed'&&!job.outputs_count&&!job.preview_output&&!(job.archived_outputs||[]).length)continue;
         const row=button('',()=>{
           if(job.status==='failed'){
             openQueueDetail(row,'실패 · '+recentJobTitle(job),(contents)=>fillFailedJob(contents,job),{gallery:true});
@@ -2659,11 +2712,13 @@ async function refreshRecentResults(){
         const meta=[when?new Date(when).toLocaleString('ko',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'}):'',
           job.status==='failed'?'실패':('결과 '+(job.outputs_count||0)+'개'),job.id.slice(0,8)].filter(Boolean).join(' · ');
         const caption=el('span');
-        caption.append(el('strong',recentJobTitle(job)),el('small',meta));
+        const title=job.title||recentJobTitle(job);
+        caption.append(el('strong',title),el('small',meta));
         row.append(jobThumbCover(job),caption);list.append(row);
       }
     }
-    if(status)status.textContent=list.childElementCount?'':'아직 표시할 실패·완료 결과가 없습니다.';
+    const dayLabel=({3:'3일',7:'7일',30:'1달'})[Number(days)]||(days+'일');
+    if(status)status.textContent=list.childElementCount?'':'최근 '+dayLabel+' 안에 표시할 실패·완료 결과가 없습니다.';
     if(older)older.hidden=!page.pagination?.has_more;
   }catch{if(status)status.textContent='최근 결과를 불러오지 못했습니다. 다시 연결되면 갱신합니다.'}
   finally{delete section.dataset.loading;if(older)older.disabled=false}

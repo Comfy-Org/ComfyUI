@@ -79,6 +79,10 @@ dialog{padding:18px;width:min(94%,580px);max-height:82dvh;border:1px solid var(-
 #queue-recent{margin:8px 0 18px}
 #queue-recent .hint:empty{display:none}
 #queue-recent .completed-row.is-failed strong{color:var(--danger)}
+.recent-days{border:0;padding:0;margin:0 0 12px;min-width:0;display:flex;flex-wrap:wrap;gap:0 14px;align-items:center}
+.recent-days legend{font-size:14px;font-weight:700;padding:0;margin-right:4px}
+.recent-days label{display:inline-flex;align-items:center;gap:6px;min-height:44px;cursor:pointer;font-weight:600}
+.recent-days input{margin:0;accent-color:var(--accent)}
 .completed-cover.is-failed{color:var(--danger);font-weight:700}
 .failure-reason{margin:12px 0;padding:12px;border-left:3px solid var(--danger);background:var(--surface);color:var(--danger);white-space:pre-wrap;overflow-wrap:anywhere}
 #queue-detail:not([hidden]){display:grid;gap:10px}
