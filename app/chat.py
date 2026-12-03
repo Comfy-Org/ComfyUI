@@ -149,6 +149,36 @@ async def get_chat_history(request):
     })
 
 
+async def get_chat_files(request):
+    directory = os.path.join(folder_paths.models_dir, "model_states")
+    files = []
+    for root, _, names in os.walk(directory):
+        for name in names:
+            path = os.path.join(root, name)
+            if name.endswith(".safetensors") and folder_paths.is_within_directory(directory, path):
+                files.append(os.path.relpath(path, directory).replace(os.sep, "/").removesuffix(".safetensors"))
+    return web.json_response(sorted(files), headers={"Cache-Control": "no-store"})
+
+
+async def create_chat(request):
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or not isinstance(body.get("filename"), str) or not body["filename"].strip():
+        return web.json_response({"error": "expected a nonempty JSON string filename"}, status=400)
+    try:
+        path = state_path(body["filename"])
+    except ValueError as error:
+        return web.json_response({"error": str(error)}, status=400)
+    try:
+        with open(path, "xb") as file:
+            file.write(safetensors.serialize({}, metadata={METADATA_KEY: json.dumps({"chat history": []})}))
+    except FileExistsError:
+        return web.json_response({"error": "A model state with this filename already exists"}, status=409)
+    return web.json_response({"filename": body["filename"]}, status=201)
+
+
 async def reset_chat(request):
     try:
         body = await request.json()
@@ -188,4 +218,6 @@ def add_routes(routes):
     routes.post("/chat/input")(post_chat_input)
     routes.get("/chat/waiting")(get_chat_waiting)
     routes.get("/chat/history")(get_chat_history)
+    routes.get("/chat/files")(get_chat_files)
+    routes.post("/chat/files")(create_chat)
     routes.post("/chat/reset")(reset_chat)
