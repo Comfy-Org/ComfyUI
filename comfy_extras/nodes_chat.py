@@ -27,11 +27,12 @@ def save_media(value):
     elif isinstance(value, VideoInput):
         kind = "video"
         filename = prefix + ".mp4"
+        os.makedirs(folder_paths.get_temp_directory(), exist_ok=True)
         value.save_to(os.path.join(folder_paths.get_temp_directory(), filename), format=VideoContainer.MP4, codec=VideoCodec.H264)
         files = [ui.SavedResult(filename, "", io.FolderType.temp)]
     else:
         raise ValueError("Chat media inputs require IMAGE, AUDIO or VIDEO")
-    return [dict(file, kind=kind) for file in files]
+    return chat.store_media(files, kind)
 
 
 class ChatInput(io.ComfyNode):
@@ -123,7 +124,11 @@ class Chat(io.ComfyNode):
             if user_message is not None:
                 history.extend({"message_id": f"{prompt_id}:{node_id}:user", "kind": "user", "text": value}
                                for value in user_message)
-            history.extend({key: message[key] for key in ("message_id", "kind", "text")} for message in messages)
+            for message in messages:
+                saved = {key: message[key] for key in ("message_id", "kind", "text")}
+                if PromptServer.instance.asset_manager.enabled:
+                    saved["replacements"] = message["replacements"]
+                history.append(saved)
             state.metadata["chat history"] = history
             await state.save_async(path)
         for message in messages:
