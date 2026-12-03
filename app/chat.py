@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import tempfile
 import threading
 import uuid
 
@@ -8,16 +9,38 @@ from aiohttp import web
 import safetensors
 
 import comfy.model_management
+import folder_paths
+from app.database.db import dependencies_available
 from app.model_state import state_path
 from comfy.model_state import METADATA_KEY
 from server import PromptServer
+
+if dependencies_available():
+    from app.assets.services.ingest import upload_from_temp_path
+
+
+def store_media(files, kind):
+    if not PromptServer.instance.asset_manager.enabled:
+        return [dict(file, kind=kind) for file in files]
+    items = []
+    for file in files:
+        directory = tempfile.mkdtemp(prefix="chat_", dir=folder_paths.get_temp_directory())
+        path = os.path.join(directory, file["filename"])
+        os.replace(os.path.join(folder_paths.get_temp_directory(), file["subfolder"], file["filename"]), path)
+        result = upload_from_temp_path(
+            path,
+            name=file["filename"], tags=["output", "chat"], client_filename=file["filename"],
+        )
+        items.append({"kind": kind, "filename": result.asset.hash, "subfolder": "", "type": "output"})
+    return items
 
 
 class Waiter:
     def __init__(self, prompt_id, client_id, node_id, input_node_id, generator_node_id, filename):
         self.payload = {"prompt_id": prompt_id, "request_id": uuid.uuid4().hex, "node_id": node_id,
                         "input_node_id": input_node_id, "generator_node_id": generator_node_id,
-                        "filename": filename, "history": read_chat_history(filename)}
+                        "filename": filename, "history": read_chat_history(filename),
+                        "assets_enabled": PromptServer.instance.asset_manager.enabled}
         self.client_id = client_id
         self.text = None
         self.answered = threading.Event()
@@ -120,7 +143,10 @@ async def get_chat_history(request):
         history = read_chat_history(filename)
     except ValueError as error:
         return web.json_response({"error": str(error)}, status=400)
-    return web.json_response(history)
+    return web.json_response(history, headers={
+        "Cache-Control": "no-store",
+        "X-Comfy-Assets-Enabled": str(PromptServer.instance.asset_manager.enabled).lower(),
+    })
 
 
 async def reset_chat(request):
