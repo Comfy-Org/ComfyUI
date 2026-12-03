@@ -31,13 +31,13 @@ def v3_picker(upload=io.UploadType.image, **bounds):
     return Picker
 
 
-def v1_picker(upload_flag="image_upload", **bounds):
+def v1_picker(upload_flag="image_upload", options=OPTIONS, **bounds):
     upload = {upload_flag: True} if upload_flag else {}
 
     class Picker:
         @classmethod
         def INPUT_TYPES(cls):
-            return {"required": {"image": (OPTIONS, {**upload, **bounds})}}
+            return {"required": {"image": (options, {**upload, **bounds})}}
 
         RETURN_TYPES = ()
         FUNCTION = "run"
@@ -66,6 +66,7 @@ def v1_picker(upload_flag="image_upload", **bounds):
     pytest.param({"min": 0, "max": 1}, "a.png", set(), id="legacy-string-counts-as-one"),
     pytest.param({"min": 2, "max": 3}, "a.png", {"value_smaller_than_min"}, id="legacy-string-below-min"),
     pytest.param({"min": 2, "max": 1}, {"__value__": ["a.png"]}, {"value_smaller_than_min"}, id="min-above-max-rejects-at-validation"),
+    pytest.param({"min": "0", "max": 2}, "a.png", set(), id="non-numeric-bounds-ignored"),
     pytest.param({"min": 0, "max": 2}, {"__value__": ["a.png", "x.png"]}, {"value_not_in_list"}, id="unknown-file-reported-once"),
 ])
 async def test_combo_selection_count_is_validated(monkeypatch, make_picker, bounds, value, expected_errors):
@@ -109,3 +110,15 @@ async def test_multicombo_bounds_without_upload_are_ignored(monkeypatch, caplog)
         assert errors == {}
 
     assert caplog.messages.count("Picker: MultiCombo min and max are ignored without upload on ['image']") == 1
+
+
+async def test_count_error_omits_long_option_lists(monkeypatch):
+    options = [f"{i}.png" for i in range(25)]
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "Picker", v1_picker(options=options, min=0, max=1))
+    prompt = {"probe": {"class_type": "Picker", "inputs": {"image": {"__value__": options[:2]}}}}
+
+    valid, _, _, errors = await execution.validate_prompt("count", prompt, None)
+
+    [error] = errors["probe"]["errors"]
+    assert error["type"] == "value_bigger_than_max"
+    assert error["extra_info"]["input_config"] is None

@@ -2,7 +2,7 @@ import logging
 
 import pytest
 
-from comfy_api.latest._io import Autogrow, Combo, DynamicCombo, FolderType, MultiCombo, Schema, UploadType
+from comfy_api.latest._io import Autogrow, Combo, DynamicCombo, FolderType, MultiCombo, PriceBadge, Schema, UploadType
 
 
 def test_multicombo_serializes_multi_select_as_object():
@@ -126,3 +126,32 @@ def test_multicombo_bounds_without_upload_warn_inside_dynamic_inputs(caplog, req
         schema.validate()
 
     assert caplog.messages == [f"{node_id}: MultiCombo min and max are ignored without upload on ['{expected_id}']"]
+
+
+@pytest.mark.parametrize("kwargs,warns", [
+    pytest.param({"extra_dict": {"image_upload": True}, "min": 0, "max": 1}, False, id="upload-in-extra-dict"),
+    pytest.param({"extra_dict": {"min": 2, "max": 2}}, True, id="bounds-in-extra-dict"),
+])
+def test_multicombo_bounds_warning_reads_serialized_options(caplog, request, kwargs, warns):
+    node_id = f"Extra_{request.node.callspec.id}"
+    schema = Schema(node_id=node_id, inputs=[MultiCombo.Input("files", options=["a", "b"], **kwargs)])
+    schema.finalize()
+
+    with caplog.at_level(logging.WARNING):
+        schema.validate()
+
+    assert caplog.messages == ([f"{node_id}: MultiCombo min and max are ignored without upload on ['files']"] if warns else [])
+
+
+def test_multicombo_bounds_warning_waits_for_a_valid_schema(caplog):
+    broken = Schema(node_id="WarnAfterValidate", inputs=[_bounded_without_upload()], price_badge=PriceBadge(expr=""))
+    broken.finalize()
+    fixed = Schema(node_id="WarnAfterValidate", inputs=[_bounded_without_upload(), MultiCombo.Input("more", options=["a"], max=1)])
+    fixed.finalize()
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(ValueError):
+            broken.validate()
+        fixed.validate()
+
+    assert caplog.messages == ["WarnAfterValidate: MultiCombo min and max are ignored without upload on ['files', 'more']"]

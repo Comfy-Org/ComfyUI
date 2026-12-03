@@ -45,6 +45,9 @@ class UploadType(str, Enum):
     model = "file_upload"
 
 
+COMBO_UPLOAD_FLAGS = ("image_upload", "animated_image_upload", "video_upload", "audio_upload", "file_upload", "mesh_upload")
+
+
 class RemoteOptions:
     def __init__(self, route: str, refresh_button: bool, control_after_refresh: Literal["first", "last"]="first",
                  timeout: int=None, max_retries: int=None, refresh: int=None):
@@ -1857,8 +1860,10 @@ def _multicombo_ids_with_ignored_bounds(inputs: list[Input], prefix: list[str]):
             yield from _multicombo_ids_with_ignored_bounds(i.inputs, prefix + [i.id])
         elif isinstance(i, DynamicInput):
             yield from _multicombo_ids_with_ignored_bounds(i.get_all()[1:], prefix + [i.id])
-        elif isinstance(i, MultiCombo.Input) and i.upload is None and (i.min is not None or i.max is not None):
-            yield finalize_prefix(prefix, i.id)
+        elif isinstance(i, MultiCombo.Input):
+            options = i.as_dict()
+            if ("min" in options or "max" in options) and not any(options.get(flag) for flag in COMBO_UPLOAD_FLAGS):
+                yield finalize_prefix(prefix, i.id)
 
 
 @dataclass
@@ -1951,11 +1956,6 @@ class Schema:
             issues.append(f"Output ids must be unique, but {[item for item, count in Counter(output_ids).items() if count > 1]} are not.")
         if len(issues) > 0:
             raise ValueError("\n".join(issues))
-        if self.node_id not in _multicombo_bounds_warned:
-            ignored = list(dict.fromkeys(_multicombo_ids_with_ignored_bounds(self.inputs, [])))
-            if ignored:
-                _multicombo_bounds_warned.add(self.node_id)
-                logging.warning(f"{self.node_id}: MultiCombo min and max are ignored without upload on {ignored}")
         # validate inputs and outputs
         for input in self.inputs:
             input.validate()
@@ -1963,6 +1963,11 @@ class Schema:
             output.validate()
         if self.price_badge is not None:
             self.price_badge.validate()
+        if self.node_id not in _multicombo_bounds_warned:
+            ignored = list(dict.fromkeys(_multicombo_ids_with_ignored_bounds(self.inputs, [])))
+            if ignored:
+                _multicombo_bounds_warned.add(self.node_id)
+                logging.warning(f"{self.node_id}: MultiCombo min and max are ignored without upload on {ignored}")
 
     def finalize(self):
         """Add hidden based on selected schema options, and give outputs without ids default ids."""

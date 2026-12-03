@@ -875,15 +875,14 @@ class PromptExecutor:
             self._notify_prompt_lifecycle("end", prompt_id)
 
 
-COMBO_UPLOAD_FLAGS = ("image_upload", "animated_image_upload", "video_upload", "audio_upload", "file_upload", "mesh_upload")
-
-
 def combo_selection_limits(extra_info):
-    if not any(extra_info.get(flag) for flag in COMBO_UPLOAD_FLAGS):
+    if not any(extra_info.get(flag) for flag in _io.COMBO_UPLOAD_FLAGS):
         return None
     minimum = extra_info.get("min")
     maximum = extra_info.get("max")
     if minimum is None and maximum is None:
+        return None
+    if not all(bound is None or isinstance(bound, (int, float)) for bound in (minimum, maximum)):
         return None
     minimum = 1 if minimum is None else minimum
     return minimum, max(1, minimum) if maximum is None else maximum
@@ -1136,15 +1135,13 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                         invalid_vals = [v for v in val if v not in combo_options]
                     else:
                         invalid_vals = [val] if val not in combo_options else []
-                    if invalid_vals:
-                        input_config = info
-                        list_info = ""
 
-                        # Don't send back gigantic lists like if they're lots of
-                        # scanned model filepaths
-                        if len(combo_options) > 20:
+                    # Don't send back gigantic lists like if they're lots of
+                    # scanned model filepaths
+                    input_config = info if len(combo_options) <= 20 else None
+                    if invalid_vals:
+                        if input_config is None:
                             list_info = f"(list of length {len(combo_options)})"
-                            input_config = None
                         else:
                             list_info = str(combo_options)
 
@@ -1161,7 +1158,7 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                         errors.append(error)
                         continue
 
-                    count_error = combo_selection_count_error(x, val, info, extra_info)
+                    count_error = combo_selection_count_error(x, val, input_config, extra_info)
                     if count_error is not None:
                         errors.append(count_error)
                         continue
