@@ -10,6 +10,9 @@ adds, in the throwaway file only, the columns the designs propose: ``assets.kind
 4. A trigram index over its life: build time, size, and what it adds to inserts and deletes.
 5. The first list call on a new connection, with the OS file cache dropped when
    ``BENCH_DROP_CACHES=1`` (Linux, needs sudo).
+6. Panel list calls while another connection inserts new assets, or rewrites the metadata
+   of existing ones the way a rescan does.
+7. The same list calls with a 256 MB page cache, to see how much of the time is the cache.
 
     python tests-unit/assets_test/benchmarks/asset_design_benchmark.py --sizes 10000,100000
 """
@@ -26,9 +29,10 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-from asset_search_benchmark import FROM, PAGE, Library, build, connect, has_trigram, like, percentile
+from asset_search_benchmark import FROM, PAGE, Library, build, connect, has_trigram, insert_rows, like, percentile
 
 TAB = "EXISTS (SELECT 1 FROM asset_tags t WHERE t.asset_id=a.id AND t.tag_name IN ('output','temp'))"
 WORD = "(a.name LIKE ? OR a.search_text LIKE ? OR a.id IN (SELECT asset_id FROM asset_user_tags WHERE tag_id IN (SELECT id FROM user_tags WHERE name LIKE ?)))"
@@ -47,14 +51,24 @@ def prepare(connection: sqlite3.Connection) -> dict:
         " WHEN mime_type LIKE 'audio/%' THEN 'audio' WHEN mime_type LIKE 'model/%' THEN '3d' ELSE 'other' END")
     connection.commit()
     kind_ms = (time.perf_counter() - started) * 1000
+    started = time.perf_counter()
+    folders = [(os.path.dirname(path).removeprefix("/library/output"), content_id)
+               for content_id, path in connection.execute("SELECT id, path FROM asset_contents")]
+    connection.executemany("UPDATE assets SET folder=? WHERE content_id=?", folders)
+    connection.commit()
+    folder_ms = (time.perf_counter() - started) * 1000
     connection.execute(
         "UPDATE assets SET job_id = 'job' || (rowid / 4), folder = CASE WHEN rowid % 5 < 2 THEN ''"
         " ELSE 'project' || (rowid % 40) || CASE WHEN rowid % 3 = 0 THEN '/final' ELSE '' END END")
     connection.execute("UPDATE assets SET job_id = 'bigjob' WHERE rowid IN (SELECT rowid FROM assets LIMIT 100)")
     connection.execute("UPDATE asset_contents SET mtime_ns = rowid * 1000")
+    connection.commit()
+    started = time.perf_counter()
     connection.execute("CREATE INDEX ix_assets_folder ON assets(folder)")
     connection.commit()
-    return {"fill kind for every row (one UPDATE)": round(kind_ms, 1)}
+    return {"fill kind for every row (one UPDATE)": round(kind_ms, 1),
+            "fill folder for every row from its path (read, split in Python, write back)": round(folder_ms, 1),
+            "build the index on folder (one time)": round((time.perf_counter() - started) * 1000, 1)}
 
 
 def list_call(connection, where: list[str], params: list, runs: int, order: str = NEWEST, cursor: str = "") -> dict:
@@ -122,6 +136,10 @@ def small_operations(connection, library: Library, runs: int) -> dict:
     results["folder list with counts"] = timed(runs, lambda: execute(f"SELECT a.folder, count(*) FROM assets a WHERE {TAB} GROUP BY a.folder").fetchall())
     results["user tag suggestions for a prefix, with counts"] = timed(runs, lambda: execute(
         "SELECT ut.name, (SELECT count(*) FROM asset_user_tags WHERE tag_id=ut.id) FROM user_tags ut WHERE ut.name LIKE ? ORDER BY ut.name LIMIT 20", ("por%",)).fetchall())
+
+    refine = "SELECT t.tag_name, count(*) FROM asset_tags t WHERE t.asset_id IN (SELECT a.id FROM assets a WHERE {}) GROUP BY t.tag_name"
+    results["tag counts for the tab (tags/refine)"] = timed(runs, lambda: execute(refine.format(TAB)).fetchall())
+    results["tag counts for the tab + word (tags/refine with q)"] = timed(runs, lambda: execute(refine.format(TAB + " AND " + WORD), [like("portrait")] * 3).fetchall())
 
     def add_tag():
         execute("INSERT INTO user_tags(name) VALUES('benchmark-tag')")
@@ -271,6 +289,46 @@ def first_calls(path: str, cases: list[tuple]) -> dict:
     return result
 
 
+def during_writes(path: str, library: Library, size: int, cases: list[tuple], runs: int) -> dict:
+    """The panel keeps listing while a scan adds assets, and while a rescan rewrites metadata."""
+    library.rnd = random.Random(size + 2)
+    new_rows = library.rows(size + 20_000_000, 10_000_000)
+
+    def insert(connection):
+        insert_rows(connection, [next(new_rows) for _ in range(100)], False)
+
+    def rescan(connection):
+        connection.execute("UPDATE assets SET system_metadata=? WHERE rowid IN (SELECT rowid FROM assets ORDER BY random() LIMIT 100)", (GENERATION,))
+
+    result = {}
+    for name, write in (("a scan inserts", insert), ("a rescan updates", rescan)):
+        stop = threading.Event()
+        batches = [0]
+
+        def writer():
+            connection = connect(path)
+            while not stop.is_set():
+                write(connection)
+                connection.commit()
+                batches[0] += 1
+                time.sleep(0.005)
+            connection.close()
+
+        thread = threading.Thread(target=writer, daemon=True)
+        thread.start()
+        reader = connect(path)
+        try:
+            result[name] = {label: list_call(reader, where, params, runs, order, cursor) for label, where, params, order, cursor in cases}
+        finally:
+            stop.set()
+            thread.join()
+            reader.close()
+        if batches[0] == 0:
+            raise SystemExit("the writer wrote nothing; the readers were not contended")
+        result[name]["batches of 100 written meanwhile"] = batches[0]
+    return result
+
+
 def to_markdown(report: dict) -> str:
     lines = [f"### {report['size']:,} assets", "",
              f"Milliseconds, median of {report['runs']} runs. A list call is a page of {PAGE} plus the total.", "",
@@ -287,6 +345,12 @@ def to_markdown(report: dict) -> str:
                   "| per 100 assets | no index | + combined text row (B only) | + index A | + index B |", "|---|---:|---:|---:|---:|",
                   f"| insert | {per['insert']} | {per['insert copy']} | {per['insert index A']} | {per['insert index B']} |",
                   f"| delete | {per['delete']} | {per['delete copy']} | {per['delete index A']} | {per['delete index B']} |"]
+    lines += ["", "**Panel list calls under other conditions** (p50, p95 in brackets)", "",
+              "| case | alone | while a scan inserts | while a rescan updates | alone, 256 MB page cache |", "|---|---:|---:|---:|---:|"]
+    for label in report["big_cache"]:
+        cells = [report["panel"][label], report["during_writes"]["a scan inserts"][label],
+                 report["during_writes"]["a rescan updates"][label], report["big_cache"][label]]
+        lines.append(f"| {label} | " + " | ".join(f"{c['p50']:.1f} ({c['p95']:.1f})" for c in cells) + " |")
     first = report["first_call"]
     cache = "OS file cache dropped" if first["os_cache_dropped"] else "OS file cache warm"
     lines += ["", f"**First list call on a new connection** ({cache}): "
@@ -324,6 +388,12 @@ def main() -> None:
             }
             connection.close()
             report["first_call"] = first_calls(path, [cases[0], cases[6]])
+            chosen = [cases[0], cases[1], cases[6], cases[10]]
+            connection = connect(path)
+            connection.execute("PRAGMA cache_size=-262144")
+            report["big_cache"] = {label: list_call(connection, where, params, args.runs, order, cursor) for label, where, params, order, cursor in chosen}
+            connection.close()
+            report["during_writes"] = during_writes(path, library, size, chosen, args.runs)
             connection = connect(path)
             report["index"] = index_lifecycle(connection, library, size, args.runs) if identity["fts5_trigram"] else None
             connection.close()

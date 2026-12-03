@@ -33,8 +33,8 @@ jobs:
       uses: actions/setup-python@v5
       with:
         python-version: '3.12'
-    - name: Install SQLAlchemy
-      run: pip install "SQLAlchemy>=2.0.0"
+    - name: Install SQLAlchemy, Pillow and PyAV
+      run: pip install "SQLAlchemy>=2.0.0" "Pillow>=10.1.0" "av>=17.1.0"
     - name: Run benchmark
       shell: bash
       run: |
@@ -49,7 +49,14 @@ jobs:
           --sizes "${{ matrix.os == 'ubuntu-latest' && '10000,100000,1000000' || '10000,100000' }}" \
           --json "asset-design-${{ matrix.os }}.json" \
           --markdown "$GITHUB_STEP_SUMMARY"
+    - name: Run files benchmark
+      shell: bash
+      run: |
+        python tests-unit/assets_test/benchmarks/asset_files_benchmark.py \
+          --json "asset-files-${{ matrix.os }}.json" \
+          --markdown "$GITHUB_STEP_SUMMARY"
     - uses: actions/upload-artifact@v4
+      if: always()
       with:
         name: asset-search-${{ matrix.os }}
         path: asset-*-${{ matrix.os }}.json
