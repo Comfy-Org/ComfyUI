@@ -848,8 +848,6 @@ def _friendly_http_message(status: int, body: Any) -> str:
     if status == 401:
         return "Unauthorized: Please login first to use this node."
     if status == 402:
-        # Adding credits does not lift a workspace budget, so show comfy-api's sentence for that refusal:
-        # "message" from /proxy, "detail" from Router.
         if isinstance(body, dict) and body.get("error_type") == "budget_exceeded":
             for key in ("detail", "message"):
                 if isinstance(body.get(key), str) and body[key]:
