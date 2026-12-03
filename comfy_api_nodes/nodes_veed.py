@@ -12,6 +12,7 @@ from comfy_api_nodes.apis.veed import (
     VeedCleanAudioRequest,
     VeedCleanAudioVideoRequest,
     VeedDubbingRequest,
+    VeedFabricH3Request,
     VeedFabricRequest,
     VeedGreenScreenRequest,
     VeedJob,
@@ -24,17 +25,23 @@ from comfy_api_nodes.util import (
     download_url_as_bytesio,
     download_url_to_video_output,
     poll_op,
+    router_op,
     sync_op,
     upload_audio_to_comfyapi,
     upload_image_to_comfyapi,
     upload_video_to_comfyapi,
     validate_audio_duration,
+    validate_image_aspect_ratio,
+    validate_image_dimensions,
     validate_video_duration,
     video_to_images_and_mask,
 )
 
 VEED_PATH = "/proxy/veed/v1"
 MAX_FABRIC_AUDIO_SECONDS = 300
+MIN_FABRIC_H3_AUDIO_SECONDS = 1
+MAX_FABRIC_H3_AUDIO_SECONDS = 14
+MIN_FABRIC_H3_IMAGE_SIDE = 128
 MAX_LIPSYNC_AUDIO_SECONDS = 600
 MAX_BACKGROUND_REMOVAL_SECONDS = 60
 MAX_CLEAN_AUDIO_SECONDS = 1799
@@ -149,6 +156,92 @@ class VeedFabricNode(IO.ComfyNode):
             ),
         )
         return IO.NodeOutput(await download_url_to_video_output(job.result.video.url))
+
+
+class VeedFabricH3Node(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="VeedFabricH3Node",
+            display_name="VEED Fabric H3",
+            category="partner/video/VEED",
+            description="Turn a still image and a speech track into a talking, lip-synced video with VEED Fabric H3. "
+            "The prompt can direct gestures, objects, emotion and camera movement; the video is as long as the audio.",
+            inputs=[
+                IO.Image.Input(
+                    "image",
+                    tooltip="Image with a clearly visible face. The video keeps its aspect ratio.",
+                ),
+                IO.Audio.Input(
+                    "audio",
+                    tooltip=f"Speech to lip-sync to, {MIN_FABRIC_H3_AUDIO_SECONDS} to {MAX_FABRIC_H3_AUDIO_SECONDS} "
+                    "seconds. Sets the video length.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="Optional. Describe what you want to see: gestures, objects, emotion and one camera move, "
+                    "e.g. 'Lifts the mug, takes a sip, then keeps talking. Static camera.' "
+                    "Don't write the spoken words.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+                IO.Combo.Input(
+                    "resolution",
+                    options=["768p", "1080p", "2k"],
+                    default="768p",
+                    tooltip="Short side of the video. The model renders 768p; 1080p and 2k are upscaled from it.",
+                ),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
+                expr="""
+                {
+                  "type":"usd",
+                  "usd": $lookup({"768p": 0.17875, "1080p": 0.286, "2k": 0.3575}, widgets.resolution),
+                  "format":{"suffix":"/second"}
+                }
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls, image: Input.Image, audio: Input.Audio, prompt: str, seed: int, resolution: str
+    ) -> IO.NodeOutput:
+        validate_image_dimensions(image, min_width=MIN_FABRIC_H3_IMAGE_SIDE, min_height=MIN_FABRIC_H3_IMAGE_SIDE)
+        validate_image_aspect_ratio(image, (1, 4), (4, 1), strict=False)
+        validate_audio_duration(
+            audio, min_duration=MIN_FABRIC_H3_AUDIO_SECONDS, max_duration=MAX_FABRIC_H3_AUDIO_SECONDS
+        )
+        response = await router_op(
+            cls,
+            "veed/fabric-h3",
+            response_model=VeedJobResponse,
+            data=VeedFabricH3Request(
+                image_url=await upload_image_to_comfyapi(cls, image, mime_type="image/png"),
+                audio_url=await _upload_audio(cls, audio),
+                prompt=prompt or None,
+                resolution=resolution,
+            ),
+        )
+        return IO.NodeOutput(await download_url_to_video_output(response.data.result.video.url))
 
 
 class VeedLipsyncNode(IO.ComfyNode):
@@ -531,6 +624,7 @@ class VeedExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
         return [
             VeedFabricNode,
+            VeedFabricH3Node,
             VeedLipsyncNode,
             VeedRemoveVideoBackgroundNode,
             VeedCleanAudioNode,
