@@ -2215,7 +2215,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ImageCrop": "Crop Image",
     "ImageStitch": "Stitch Images",
     "ImageBlend": "Blend Images",
-    "ImageBlur": "Blur Image",
     "ImageQuantize": "Quantize Image",
     "ImageSharpen": "Sharpen Image",
     "ImageScaleToTotalPixels": "Scale Image to Total Pixels",
