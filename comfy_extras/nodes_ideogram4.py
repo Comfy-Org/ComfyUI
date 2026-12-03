@@ -1,11 +1,17 @@
-"""Ideogram 4 sampling helper and the Ideogram 4.6 magic prompt
+"""Ideogram 4 sampling helper, the Ideogram 4.6 magic prompt and edit snapback
 """
 
 import json
 import math
+from io import BytesIO
 
+import numpy as np
+import scipy.ndimage
 import torch
 import torch.nn.functional as F
+from kornia.color import lab_to_rgb, rgb_to_lab
+from PIL import Image
+from kornia.filters import gaussian_blur2d
 from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
 
@@ -50,11 +56,11 @@ class Ideogram4Scheduler(io.ComfyNode):
             display_name="Ideogram 4 Scheduler",
             category="model/sampling/schedulers",
             inputs=[
-                io.Int.Input("steps", default=20, min=1, max=200),
+                io.Int.Input("steps", default=20, min=1, max=200, tooltip="20 for Ideogram 4, 12 for Ideogram 4.6."),
                 io.Int.Input("width", default=1024, min=256, max=8192, step=16),
                 io.Int.Input("height", default=1024, min=256, max=8192, step=16),
-                io.Float.Input("mu", default=0.0, min=-10.0, max=10.0, step=0.05),
-                io.Float.Input("std", default=1.75, min=0.1, max=5.0, step=0.05),
+                io.Float.Input("mu", default=0.0, min=-10.0, max=10.0, step=0.05, tooltip="0.0 for Ideogram 4, 1.25 for Ideogram 4.6."),
+                io.Float.Input("std", default=1.75, min=0.1, max=5.0, step=0.05, tooltip="1.75 for Ideogram 4, 2.25 for Ideogram 4.6."),
                 io.Float.Input("alpha", default=0.5, min=0.0, max=2.0, step=0.05, optional=True,
                                tooltip="Resolution shift of the schedule mean: mu + alpha * log(pixels / 512^2). 0.5 for Ideogram 4, 0.25 for Ideogram 4.6."),
             ],
@@ -77,12 +83,14 @@ def magic_prompt_aspect_ratio(width, height):
 
 
 def magic_prompt_reference(image):
-    # training downscaled references to at most 1024 px on the long side
-    h, w = image.shape[1:3]
-    scale = 1024 / max(h, w)
-    if scale >= 1.0:
+    # training shrank references to at most 1024 px on the long side with PIL and re-encoded them as JPEG at quality 90
+    if max(image.shape[1:3]) <= 1024:
         return image
-    return F.interpolate(image.movedim(-1, 1), size=(round(h * scale), round(w * scale)), mode="bicubic", antialias=True).movedim(1, -1).clamp(0.0, 1.0)
+    pil = Image.fromarray(image[0].mul(255).round().clamp(0, 255).to(torch.uint8).cpu().numpy())
+    pil.thumbnail((1024, 1024))
+    buffer = BytesIO()
+    pil.save(buffer, format="JPEG", quality=90)
+    return torch.from_numpy(np.array(Image.open(buffer).convert("RGB"))).float().div(255).unsqueeze(0)
 
 
 class Ideogram46MagicPrompt(io.ComfyNode):
@@ -135,10 +143,80 @@ class Ideogram46MagicPrompt(io.ComfyNode):
         return io.NodeOutput(json.dumps(caption, ensure_ascii=False, separators=(",", ":")))
 
 
+def snapback(image, reference, mask, change_threshold, blur, feather, shade_match):
+    # Ideogram's diff snapback: [H, W, 3] images in 0..1, change_threshold on the 0..255 scale
+    diff = (image - reference).abs().mean(-1)[None, None] * 255
+    if blur > 0:
+        k = int(round(blur * 8 + 1)) | 1  # the kernel size OpenCV picks for a float sigma
+        diff = gaussian_blur2d(diff, (k, k), (blur, blur), border_type="reflect")
+    core = diff[0, 0] >= change_threshold
+    if mask is not None:
+        core |= mask > 0.5
+    if not core.any():
+        return reference
+    dist = torch.from_numpy(scipy.ndimage.distance_transform_edt((~core).cpu().numpy())).to(image)
+    if feather > 0:
+        a = (1.0 - dist / feather).clamp(0.0, 1.0)
+        a = a * a * (3 - 2 * a)
+    else:
+        a = core.to(image.dtype)
+    if shade_match:
+        ring = (dist > 0) & (dist <= max(round(feather), 1))
+        if ring.sum() > 50:
+            lab = rgb_to_lab(image.movedim(-1, 0)[None])
+            shift = (rgb_to_lab(reference.movedim(-1, 0)[None]) - lab)[0][:, ring].mean(-1)
+            image = lab_to_rgb(lab + shift[None, :, None, None])[0].movedim(0, -1)
+    return torch.lerp(reference, image, a[..., None])
+
+
+class Ideogram46Snapback(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="Ideogram46Snapback",
+            display_name="Ideogram 4.6 Snapback",
+            category="image/postprocessing",
+            description="Restores the pixels an edit did not change from the reference, so they don't drift over repeated edits. "
+                        "An edit that changes the whole image only slightly, such as a subtle restyle, can be partly reverted. "
+                        "An image generated at the reference size floored to multiples of 32 is first resized back to the reference size; "
+                        "images of any other size pass through unchanged.",
+            inputs=[
+                io.Image.Input("image", tooltip="The decoded edit."),
+                io.Image.Input("reference", tooltip="The image being edited (the first reference)."),
+                io.Mask.Input("mask", optional=True, tooltip="Areas that always keep the edited pixels."),
+                io.Float.Input("change_threshold", default=15.0, min=0.0, max=255.0, step=0.5, advanced=True,
+                               tooltip="Mean RGB difference (0-255), after blurring, from which a pixel counts as changed."),
+                io.Float.Input("blur", default=8.0, min=0.0, max=64.0, step=0.5, advanced=True, tooltip="Gaussian sigma of the difference before the threshold."),
+                io.Float.Input("feather", default=60.0, min=0.0, max=512.0, step=1.0, advanced=True,
+                               tooltip="Width in pixels of the blend from the changed areas to the reference."),
+                io.Boolean.Input("shade_match", default=True, advanced=True,
+                                 tooltip="Shift the edit's colors to match the reference just outside the changed areas."),
+            ],
+            outputs=[io.Image.Output()],
+        )
+
+    @classmethod
+    def execute(cls, image, reference, change_threshold, blur, feather, shade_match, mask=None) -> io.NodeOutput:
+        h, w = reference.shape[1:3]
+        if image.shape[1:3] == (h // 32 * 32, w // 32 * 32) != (h, w):
+            # generated on the 32 px reference grid: back to the reference size, as Ideogram does before snapback
+            image = F.interpolate(image.movedim(-1, 1), size=(h, w), mode="bicubic").movedim(1, -1).clamp(0.0, 1.0)
+        if image.shape[1:3] != (h, w):
+            return io.NodeOutput(image)
+        if mask is not None:
+            mask = mask.reshape(-1, *mask.shape[-2:]).to(image.device)
+            if mask.shape[-2:] != image.shape[1:3]:
+                mask = F.interpolate(mask[:, None], size=image.shape[1:3], mode="nearest")[:, 0]
+        reference = reference[0].to(image)
+        out = [snapback(image[i], reference, None if mask is None else mask[min(i, mask.shape[0] - 1)], change_threshold, blur, feather, shade_match)
+               for i in range(image.shape[0])]
+        return io.NodeOutput(torch.stack(out))
+
+
 class Ideogram4Extension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
-        return [Ideogram4Scheduler, Ideogram46MagicPrompt]
+        return [Ideogram4Scheduler, Ideogram46MagicPrompt, Ideogram46Snapback]
 
 
 async def comfy_entrypoint() -> Ideogram4Extension:
