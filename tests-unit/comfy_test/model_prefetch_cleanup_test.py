@@ -131,7 +131,7 @@ def test_malloc_graph_cleanup_failure_still_cleans_queues(monkeypatch):
 def test_cleanup_releases_block_pin_without_module_records(monkeypatch):
     module = torch.nn.Linear(2, 2)
     module._v_block = "block"
-    module._v_block_faulted = True
+    module._v_blocks_faulted = ["block"]
     calls = []
     monkeypatch.setattr(model_prefetch.comfy_aimdo.model_vbar, "vbar_unpin", calls.append)
     model_prefetch.PREFETCH_QUEUES = [[(None, (module, []))]]
@@ -139,5 +139,32 @@ def test_cleanup_releases_block_pin_without_module_records(monkeypatch):
     model_prefetch.cleanup_prefetch_queues()
 
     assert calls == ["block"]
-    assert not hasattr(module, "_v_block_faulted")
+    assert not hasattr(module, "_v_blocks_faulted")
     assert model_prefetch.PREFETCH_QUEUES == []
+
+
+@pytest.mark.parametrize("failing", ["weight", "first", "second"])
+def test_failed_unpin_still_cleans_all_graph_blocks(monkeypatch, failing):
+    calls = []
+    def unpin(block):
+        calls.append(block)
+        if block == failing:
+            raise RuntimeError("unpin failed")
+    monkeypatch.setattr(model_prefetch.comfy_aimdo.model_vbar, "vbar_unpin", unpin)
+    module = torch.nn.Linear(4, 4)
+    module._v = "weight"
+    module._prefetch = {"signature": "sig"}
+    module._v_blocks_faulted = ["first", "second"]
+    with pytest.raises(RuntimeError, match="unpin failed"):
+        model_prefetch.cleanup_prefetched_modules(module, [module])
+    assert calls == ["weight", "first", "second"]
+    assert not hasattr(module, "_prefetch") and not hasattr(module, "_v_blocks_faulted")
+
+
+def test_partial_graph_fault_releases_already_pinned_blocks(monkeypatch):
+    released = []
+    monkeypatch.setattr(model_prefetch.comfy_aimdo.model_vbar, "vbar_fault", lambda block: "sig" if block == "first" else None)
+    monkeypatch.setattr(model_prefetch.comfy_aimdo.model_vbar, "vbar_unpin", released.append)
+    module = torch.nn.Linear(4, 4)
+    assert model_prefetch.fault_graph_blocks(module, ["first", "second"]) is None
+    assert released == ["first"] and not hasattr(module, "_v_blocks_faulted")
