@@ -59,7 +59,7 @@ def supported(model):
     continues from: no attention method set on it and no comfy-kitchen attention (the conditions of
     GatedAttention.kv_cache_type and of the attend() branch in GatedAttention.forward)."""
     import comfy.model_management
-    layers = list(model.model.layers) + (list(model.mtp.layers) if model.mtp is not None else [])
+    layers = list(model.model.layers) + list(model.mtp.layers)
     methods = [layer.self_attn.comfy_attention.method for layer in layers if hasattr(layer, "self_attn")]
     if not comfy.model_management.comfy_kitchen_attention_enabled() and all(m is None for m in methods):
         return True
