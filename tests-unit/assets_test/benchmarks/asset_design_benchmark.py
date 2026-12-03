@@ -298,7 +298,8 @@ def during_writes(path: str, library: Library, size: int, cases: list[tuple], ru
         insert_rows(connection, [next(new_rows) for _ in range(100)], False)
 
     def rescan(connection):
-        connection.execute("UPDATE assets SET system_metadata=? WHERE rowid IN (SELECT rowid FROM assets ORDER BY random() LIMIT 100)", (GENERATION,))
+        first = library.rnd.randrange(1, size)
+        connection.execute("UPDATE assets SET system_metadata=? WHERE rowid BETWEEN ? AND ?", (GENERATION, first, first + 99))
 
     result = {}
     for name, write in (("a scan inserts", insert), ("a rescan updates", rescan)):
@@ -372,6 +373,7 @@ def main() -> None:
                 "No search index unless a row says so. Host timing varies; read the sizes of the differences, not single numbers.", ""]
     reports = []
     for size in [int(s) for s in args.sizes.split(",")]:
+        runs = args.runs if size < 1_000_000 else min(args.runs, 5)  # a list call takes seconds at this size
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "assets.sqlite")
             library = Library()
@@ -381,21 +383,21 @@ def main() -> None:
             cases = panel_cases(connection, library, size)
             report = {
                 "size": size,
-                "runs": args.runs,
+                "runs": runs,
                 "one_time": one_time,
-                "panel": {label: list_call(connection, where, params, args.runs, order, cursor) for label, where, params, order, cursor in cases},
-                "operations": small_operations(connection, library, args.runs),
+                "panel": {label: list_call(connection, where, params, runs, order, cursor) for label, where, params, order, cursor in cases},
+                "operations": small_operations(connection, library, runs),
             }
             connection.close()
             report["first_call"] = first_calls(path, [cases[0], cases[6]])
             chosen = [cases[0], cases[1], cases[6], cases[10]]
             connection = connect(path)
             connection.execute("PRAGMA cache_size=-262144")
-            report["big_cache"] = {label: list_call(connection, where, params, args.runs, order, cursor) for label, where, params, order, cursor in chosen}
+            report["big_cache"] = {label: list_call(connection, where, params, runs, order, cursor) for label, where, params, order, cursor in chosen}
             connection.close()
-            report["during_writes"] = during_writes(path, library, size, chosen, args.runs)
+            report["during_writes"] = during_writes(path, library, size, chosen, runs)
             connection = connect(path)
-            report["index"] = index_lifecycle(connection, library, size, args.runs) if identity["fts5_trigram"] else None
+            report["index"] = index_lifecycle(connection, library, size, runs) if identity["fts5_trigram"] else None
             connection.close()
         reports.append(report)
         markdown.append(to_markdown(report))
