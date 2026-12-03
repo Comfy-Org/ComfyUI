@@ -406,7 +406,7 @@ class BlockSparseAttention(io.ComfyNode):
                 io.Model.Input("model", tooltip="The model to patch."),
                 io.DynamicCombo.Input("selection", display_name="method", options=[
                     io.DynamicCombo.Option("spark-attn", [
-                        io.Float.Input("keep_percent", default=10.0, min=0.5, max=95.0, step=0.5,
+                        io.Float.Input("keep_percent", default=20.0, min=0.5, max=95.0, step=0.5,
                                        tooltip="Percent of key blocks each query block keeps exactly; every other "
                                                "block reaches each query row as one weighted summary key. "
                                                "Higher is closer to dense."),
