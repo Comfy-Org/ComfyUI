@@ -2328,6 +2328,7 @@ BEST_VIEW_SAMPLES = 100_000
 BEST_VIEW_YAW_STEP = 5.0
 BEST_VIEW_ELEVATIONS = range(-10, 50, 5)
 BEST_VIEW_FREE_CANDIDATES = 256
+BEST_VIEW_FIT_FILL = 0.9  # share of the frame height the mesh's widest extent fills with "fit each view"
 
 
 def _best_view_samples(mesh, dev):
@@ -2432,6 +2433,15 @@ def _best_view_camera(direction, front, samples, dev):
             "cameraType": "perspective", "zoom": BEST_VIEW_ZOOM, "up": dict(zip("xyz", away.tolist()))}
 
 
+def _best_view_fit(camera, vertices, dev):
+    """Zoom the camera until the mesh's widest projected extent, across or up, fills BEST_VIEW_FIT_FILL of the
+    frame height, so square and landscape renders keep all of it."""
+    eye, f, r, u, _, _ = _mesh_view_camera(camera, dev)
+    rel = vertices - eye
+    extent = float((torch.maximum((rel @ r).abs(), (rel @ u).abs()) / (rel @ f)).amax())
+    return {**camera, "zoom": math.tan(math.radians(BEST_VIEW_FOV) * 0.5) * BEST_VIEW_FIT_FILL / extent}
+
+
 class CreateBestCameraViews(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -2442,7 +2452,7 @@ class CreateBestCameraViews(IO.ComfyNode):
             category="3d",
             description="Cameras around a mesh, placed to see as much of its surface as head-on as possible, for "
                         "Render Mesh and Bake Texture From Views. Framed like Create Camera Info with the mesh "
-                        "connected (distance 4, fov 35, zoom 2.5).",
+                        "connected (distance 4, fov 35, zoom 2.5), or zoomed per view to fill the frame.",
             inputs=[
                 IO.Mesh.Input("mesh"),
                 IO.Int.Input("count", default=6, min=1, max=64,
@@ -2451,16 +2461,24 @@ class CreateBestCameraViews(IO.ComfyNode):
                                tooltip="orbit and poles: Create Camera Orbit's layout (side cameras plus top and bottom "
                                        "from 5 cameras), turned and tilted to fit the mesh; the one UltraTex was trained "
                                        "on. free: any directions, picked one by one for the most new surface."),
+                IO.Combo.Input("framing", options=["fixed", "fit each view"], advanced=True,
+                               tooltip="fixed: the same zoom for every camera, fitting the mesh's bounding sphere; the "
+                                       "framing UltraTex expects. fit each view: zoom each camera in until the mesh fills "
+                                       "90% of the frame height, for more texture detail on long or flat meshes."),
             ],
             outputs=[IO.Load3DCamera.Output(display_name="camera_info")],
         )
 
     @classmethod
-    def execute(cls, mesh, count, layout="orbit and poles") -> IO.NodeOutput:
+    def execute(cls, mesh, count, layout="orbit and poles", framing="fixed") -> IO.NodeOutput:
         dev = comfy.model_management.get_torch_device()
         samples = _best_view_samples(mesh, dev)
         directions = _best_view_free(samples, count, dev) if layout == "free" else _best_view_orbit_and_poles(samples, count, dev)
-        return IO.NodeOutput([_best_view_camera(d, directions[0], samples, dev) for d in directions])
+        cameras = [_best_view_camera(d, directions[0], samples, dev) for d in directions]
+        if framing == "fit each view":
+            vertices = samples["tri"].reshape(-1, 3)
+            cameras = [_best_view_fit(camera, vertices, dev) for camera in cameras]
+        return IO.NodeOutput(cameras)
 
 
 def _fill_holes_v2_gpu(verts, faces, max_perimeter, colors=None, fill_chains=False, max_verts=16):
