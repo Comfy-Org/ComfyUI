@@ -292,8 +292,11 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
     else:
         sink, sink_q = patch.sinks(transformer_options, n_tokens)
 
+    # A VBAR fallback cast starts at offset 0 of the stream's cast buffer, so the
+    # gate's cast between chunks could overwrite a held QKV weight: hold only without a gate.
     can_hold_qkv = (
-        getattr(attn.qkv_proj, "quant_format", None) == "int8_tensorwise"
+        gate is None
+        and getattr(attn.qkv_proj, "quant_format", None) == "int8_tensorwise"
         and getattr(attn.qkv_proj, "layout_type", None) == "TensorWiseINT8Layout"
         and not getattr(attn.qkv_proj, "_full_precision_mm", False)
         and not getattr(attn.qkv_proj, "comfy_force_cast_weights", False)
