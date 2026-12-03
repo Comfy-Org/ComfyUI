@@ -1,7 +1,7 @@
 name: Asset search benchmark
 
 # Reports timings in the run summary. It never fails a PR on a number: hosted runners
-# vary too much for that. See tests-unit/assets_test/benchmarks/asset_search_benchmark.py.
+# vary too much for that. See the two scripts in tests-unit/assets_test/benchmarks/.
 on:
   pull_request:
     paths:
@@ -23,9 +23,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-2022, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PYTHONUTF8: '1'
+      BENCH_DROP_CACHES: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
     steps:
     - uses: actions/checkout@v4
     - name: Set up Python
@@ -41,7 +42,14 @@ jobs:
           --sizes "${{ inputs.sizes || '10000,100000' }}" \
           --json "asset-search-${{ matrix.os }}.json" \
           --markdown "$GITHUB_STEP_SUMMARY"
+    - name: Run design benchmark
+      shell: bash
+      run: |
+        python tests-unit/assets_test/benchmarks/asset_design_benchmark.py \
+          --sizes "${{ matrix.os == 'ubuntu-latest' && '10000,100000,1000000' || '10000,100000' }}" \
+          --json "asset-design-${{ matrix.os }}.json" \
+          --markdown "$GITHUB_STEP_SUMMARY"
     - uses: actions/upload-artifact@v4
       with:
         name: asset-search-${{ matrix.os }}
-        path: asset-search-${{ matrix.os }}.json
+        path: asset-*-${{ matrix.os }}.json
