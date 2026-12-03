@@ -657,7 +657,7 @@ class IndexListContextHandler(ContextHandlerABC):
         state = self._sample_windows(executor, guider, sigmas[:steps + 1], extra_args, callback, noise, latent_image, denoise_mask, disable_pbar,
                                      window_state, windows, total_steps)
         if steps == len(sigmas) - 1:
-            return state
+            return model.model_sampling.inverse_noise_scaling(sigmas[-1], state)
         # joint finish: the noise that reproduces the assembled state from the original latent, so user masks still inpaint from it
         sigma = sigmas[steps]
         model_sampling = model.model_sampling
