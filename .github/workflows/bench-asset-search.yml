@@ -1,0 +1,47 @@
+name: Asset search benchmark
+
+# Reports timings in the run summary. It never fails a PR on a number: hosted runners
+# vary too much for that. See tests-unit/assets_test/benchmarks/asset_search_benchmark.py.
+on:
+  pull_request:
+    paths:
+      - 'tests-unit/assets_test/benchmarks/**'
+      - '.github/workflows/bench-asset-search.yml'
+  workflow_dispatch:
+    inputs:
+      sizes:
+        description: 'Library sizes, comma separated'
+        default: '10000,100000'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2022, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - name: Install SQLAlchemy
+      run: pip install "SQLAlchemy>=2.0.0"
+    - name: Run benchmark
+      shell: bash
+      run: |
+        python tests-unit/assets_test/benchmarks/asset_search_benchmark.py \
+          --sizes "${{ inputs.sizes || '10000,100000' }}" \
+          --json "asset-search-${{ matrix.os }}.json" \
+          --markdown "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-artifact@v4
+      with:
+        name: asset-search-${{ matrix.os }}
+        path: asset-search-${{ matrix.os }}.json
