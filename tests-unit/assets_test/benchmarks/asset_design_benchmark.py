@@ -235,13 +235,14 @@ def index_lifecycle(connection, library: Library, size: int, runs: int) -> dict:
     select_b = "(rowid, text) SELECT a.rowid, s.text FROM assets a JOIN asset_search s ON s.asset_id=a.id"
     result = {"build_ms": {}, "index_mb": {}}
     for table, columns, select in (("fts_a", "name, search_text", select_a), ("fts_b", "text", select_b)):
+        pages = execute("PRAGMA page_count").fetchone()[0]
         started = time.perf_counter()
         execute(f"CREATE VIRTUAL TABLE {table} USING fts5({columns}, tokenize='trigram')")
         execute(f"INSERT INTO {table} {select}")
         connection.commit()
         result["build_ms"][table] = round((time.perf_counter() - started) * 1000)
-        megabytes = execute("SELECT sum(pgsize) FROM dbstat WHERE name LIKE ?", (table + "%",)).fetchone()[0]
-        result["index_mb"][table] = round((megabytes or 0) / 1e6, 1)
+        grown = (execute("PRAGMA page_count").fetchone()[0] - pages) * execute("PRAGMA page_size").fetchone()[0]
+        result["index_mb"][table] = round(grown / 1e6, 1)
 
     samples = {key: [] for key in ("insert", "insert copy", "insert index A", "insert index B",
                                    "delete", "delete copy", "delete index A", "delete index B")}
