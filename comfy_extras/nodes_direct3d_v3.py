@@ -316,11 +316,14 @@ class Direct3DV3Conditioning(IO.ComfyNode):
                 IO.Image.Input("front_image", tooltip="The front image, aligned with the mesh. Clay renders or normal-map images give the most surface detail; detail "
                                                     "that is only painted in a colour photo is mostly lost."),
                 IO.Mask.Input("front_mask", optional=True, tooltip="Foreground mask, e.g. from Remove Background. Without one the whole image is the subject."),
-                *[input for side in VIEWS for input in (
-                    IO.Image.Input(f"{side}_image", optional=True,
-                                   tooltip=f"The character's {side} side, seen square on, framed (same scale and height) and lit like the front image. "
-                                           "Every step also predicts the mesh from this view, blended in where the surface faces it."),
-                    IO.Mask.Input(f"{side}_mask", optional=True, tooltip=f"Foreground mask of the {side} image."))],
+                IO.DynamicCombo.Input("extra_views", options=[
+                    IO.DynamicCombo.Option("off", []),
+                    IO.DynamicCombo.Option("on", [input for side in VIEWS for input in (
+                        IO.Image.Input(f"{side}_image", optional=True,
+                                       tooltip=f"The character's {side} side, seen square on, framed (same scale and height) and lit like the front image."),
+                        IO.Mask.Input(f"{side}_mask", optional=True, tooltip=f"Foreground mask of the {side} image."))]),
+                ], tooltip="More images: the left, back and right sides. Every step also predicts the mesh from each of them, blended in where the "
+                           "surface faces that view."),
             ],
             outputs=[
                 IO.Conditioning.Output(display_name="positive"),
@@ -330,7 +333,7 @@ class Direct3DV3Conditioning(IO.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, clip_vision, resolution, mesh, front_image, front_mask=None, **sides) -> IO.NodeOutput:
+    def execute(cls, clip_vision, resolution, mesh, front_image, extra_views, front_mask=None) -> IO.NodeOutput:
         resolution = int(resolution)
 
         def fit_mask(m, images):
@@ -338,8 +341,8 @@ class Direct3DV3Conditioning(IO.ComfyNode):
                 return torch.ones(images.shape[:3])
             return F.interpolate(m.unsqueeze(1), size=images.shape[1:3], mode="bilinear").squeeze(1) if m.shape[1:] != images.shape[1:3] else m
 
-        views = [side for side in VIEWS if sides.get(f"{side}_image") is not None]
-        contexts = _encode_views(clip_vision, [(front_image, fit_mask(front_mask, front_image))] + [(sides[f"{side}_image"], fit_mask(sides.get(f"{side}_mask"), sides[f"{side}_image"]))
+        views = [side for side in VIEWS if extra_views.get(f"{side}_image") is not None]
+        contexts = _encode_views(clip_vision, [(front_image, fit_mask(front_mask, front_image))] + [(extra_views[f"{side}_image"], fit_mask(extra_views.get(f"{side}_mask"), extra_views[f"{side}_image"]))
                                                                                                     for side in views],
                                  [r for r in STAGES if r >= resolution])
         device = comfy.model_management.get_torch_device()
