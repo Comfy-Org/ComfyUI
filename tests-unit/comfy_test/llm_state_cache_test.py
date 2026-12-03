@@ -33,6 +33,7 @@ def fresh_cache(monkeypatch):
     monkeypatch.setattr(cache, "MAX_ENTRIES", 4)
     monkeypatch.setattr(cache, "_warned", [])
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
+    monkeypatch.setattr(comfy.model_management, "comfy_kitchen_attention_enabled", lambda: False)  # whatever the arguments say
 
 
 def _tiny_model(monkeypatch, layers=4):
