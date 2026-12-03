@@ -833,6 +833,13 @@ def test_disabled_provider_message_reaches_the_user_verbatim():
         ),
         (
             {
+                "detail": "Payment Required: a workspace budget has been reached.",
+                "error_type": "budget_exceeded",
+            },
+            "Payment Required: a workspace budget has been reached.",
+        ),
+        (
+            {
                 "error": "insufficient_credits",
                 "error_type": "insufficient_credits",
                 "message": "Payment Required: this team API key bills your team workspace, which has no credits.",
