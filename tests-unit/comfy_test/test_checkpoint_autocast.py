@@ -4,6 +4,16 @@ import torch
 from comfy.ldm.modules.diffusionmodules.util import checkpoint
 
 
+def test_checkpoint_accepts_optional_input():
+    def forward(x, context):
+        return x + 1 if context is None else x + context
+
+    with torch.no_grad():
+        output = checkpoint(forward, (torch.ones(2), None), (), True)
+
+    torch.testing.assert_close(output, torch.full((2,), 2.0))
+
+
 @pytest.mark.parametrize("device_type", ["cpu", "cuda", "xpu"])
 @pytest.mark.parametrize("dtype", [None, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("cache_enabled", [False, True])

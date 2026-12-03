@@ -202,7 +202,7 @@ class CheckpointFunction(torch.autograd.Function):
             device_type: {"enabled": torch.is_autocast_enabled(device_type),
                           "dtype": torch.get_autocast_dtype(device_type),
                           "cache_enabled": torch.is_autocast_cache_enabled()}
-            for device_type in {"cpu", "cuda"} | {x.device.type for x in args}
+            for device_type in {"cpu", "cuda"} | {x.device.type for x in args if isinstance(x, torch.Tensor)}
             if torch.amp.is_autocast_available(device_type)
             and (device_type != torch._C._get_privateuse1_backend_name() or torch.is_autocast_enabled(device_type))
         }
