@@ -848,12 +848,9 @@ def _friendly_http_message(status: int, body: Any) -> str:
     if status == 401:
         return "Unauthorized: Please login first to use this node."
     if status == 402:
-        # comfy-api writes the reason (a used-up budget, or which wallet the key
-        # bills) and keeps the prefix the frontend matches on. A bare 402 from
-        # an older server has no such message.
-        msg = body.get("message") if isinstance(body, dict) else None
-        if isinstance(msg, str) and msg.startswith("Payment Required: "):
-            return msg
+        # Adding credits does not lift a workspace budget, so show comfy-api's sentence for that refusal.
+        if isinstance(body, dict) and body.get("error_type") == "budget_exceeded" and body.get("message"):
+            return body["message"]
         return "Payment Required: Please add credits to your account to use this node."
     if status == 409 and not (isinstance(body, dict) and body.get("error_type")):
         return "There is a problem with your account. Please contact support@comfy.org."
