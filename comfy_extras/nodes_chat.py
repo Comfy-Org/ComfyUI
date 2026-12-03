@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import uuid
@@ -33,6 +34,15 @@ def save_media(value):
     else:
         raise ValueError("Chat media inputs require IMAGE, AUDIO or VIDEO")
     return chat.store_media(files, kind)
+
+
+def media_routes(media_tags):
+    tags = json.loads(media_tags[0]) if media_tags else {}
+    if not isinstance(tags, dict) or any(not isinstance(tag, str) for tag in tags.values()):
+        raise ValueError("Chat media_tags must map media socket names to tag names")
+    names = "|".join(re.escape(tag) for tag in dict.fromkeys(tags.values()) if tag)
+    pattern = re.compile(r"<((?:image|video|audio)\d*" + ("|" + names if names else "") + r")>.*?</\1>", re.DOTALL)
+    return tags, pattern
 
 
 class ChatInput(io.ComfyNode):
@@ -90,34 +100,49 @@ class Chat(io.ComfyNode):
                 io.String.Input("user_message", force_input=True, optional=True),
                 io.Autogrow.Input("media", optional=True, template=io.Autogrow.TemplatePrefix(
                     io.AnyType.Input("media", lazy=True), prefix="media", min=0, max=100)),
+                io.String.Input("media_tags", default="{}", optional=True, socketless=True,
+                                tooltip='Maps media sockets to tag names, for example {"media0":"image2","media1":"image1"}. Unassigned sockets use <image>.'),
             ],
             hidden=[io.Hidden.unique_id],
             description="Chat transcript, inline media and model-state saving. One workflow run is one turn.",
         )
 
     @classmethod
-    def check_lazy_status(cls, text, media=None, **kwargs):
-        if not any(re.search(r"<image>.*?</image>", value, re.DOTALL) for value in text):
+    def check_lazy_status(cls, text, media=None, media_tags=None, **kwargs):
+        tags, pattern = media_routes(media_tags)
+        needed = {match.group(1) for value in text for match in pattern.finditer(value)}
+        # V3 wraps an empty Autogrow as ({}, "media") during lazy evaluation.
+        if not needed or isinstance(media, tuple):
             return []
-        return [key for value, key in (media or {}).values() if value is None or all(item is None for item in value)]
+        return [key for name, (value, key) in (media or {}).items()
+                if (tags.get(name) or "image") in needed and (value is None or all(item is None for item in value))]
 
     @classmethod
-    async def execute(cls, text, filename, model_state=None, user_message=None, media=None):
+    async def execute(cls, text, filename, model_state=None, user_message=None, media=None, media_tags=None):
         path = state_path(filename[0])
-        values = iter(item for items in (media or {}).values() if items is not None for item in items if item is not None)
+        tags, pattern = media_routes(media_tags)
+        values = {}
+        for name, items in (media or {}).items():
+            if items is not None:
+                values.setdefault(tags.get(name) or "image", []).extend(item for item in items if item is not None)
+        values = {tag: iter(items) for tag, items in values.items()}
         prompt_id = get_executing_context().prompt_id
         node_id = cls.hidden.unique_id
         messages = []
         for index, value in enumerate(text):
             replacements = []
-            for match in re.finditer(r"<image>.*?</image>", value, re.DOTALL):
-                item = next(values, None)
+            for match in pattern.finditer(value):
+                tag = match.group(1)
+                results = values.get(tag)
+                item = next(results, None) if results is not None else None
                 if item is None:
-                    raise ValueError("Connect one media result to Chat for each <image> request")
+                    raise ValueError(f"Connect one media result assigned to <{tag}> for each <{tag}> request")
                 replacements.append({"start": match.start(), "end": match.end(), "items": save_media(item)})
             messages.append({"prompt_id": prompt_id, "node_id": node_id,
-                             "message_id": f"{prompt_id}:{node_id}:assistant:{index}", "kind": "assistant",
-                             "text": value, "replacements": replacements})
+                              "message_id": f"{prompt_id}:{node_id}:assistant:{index}", "kind": "assistant",
+                              "text": value, "replacements": replacements})
+            if tags:
+                messages[-1]["media_tags"] = list(dict.fromkeys(tag for tag in tags.values() if tag))
         if model_state:
             state = model_state[-1]
             history = chat.read_chat_history(filename[0])
@@ -126,6 +151,8 @@ class Chat(io.ComfyNode):
                                for value in user_message)
             for message in messages:
                 saved = {key: message[key] for key in ("message_id", "kind", "text")}
+                if "media_tags" in message:
+                    saved["media_tags"] = message["media_tags"]
                 if PromptServer.instance.asset_manager.enabled:
                     saved["replacements"] = message["replacements"]
                 history.append(saved)
