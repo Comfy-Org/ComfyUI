@@ -85,7 +85,7 @@ class Chat(io.ComfyNode):
             node_id="Chat", display_name="Chat", category="text/chat", is_output_node=True, is_input_list=True,
             inputs=[
                 io.String.Input("text", force_input=True),
-                io.String.Input("filename", default="chat", socketless=True),
+                io.String.Input("filename", default="chat-001", socketless=True),
                 io.ModelState.Input("model_state", optional=True),
                 io.String.Input("user_message", force_input=True, optional=True),
                 io.Autogrow.Input("media", optional=True, template=io.Autogrow.TemplatePrefix(
