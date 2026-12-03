@@ -4,8 +4,8 @@
     python tools/convert_ideogram4_6.py <release>/transformer ideogram4_6_int8_convrot.safetensors --int8 --attention comfy_kitchen_int8
 
 Fuses to_q/to_k/to_v into qkv and renames to_out.0 to o (the original Ideogram layout the native model uses),
-dtypes are kept. The text encoder is the stock Qwen3-VL-8B (qwen3vl_8b_*.safetensors) and the VAE equals
-ideogram4_vae.safetensors (the release stores the bn stats in (pi, pj, c) order, ComfyUI expects (c, pi, pj)).
+dtypes are kept. The text encoder is the stock Qwen3-VL-8B (qwen3vl_8b_*.safetensors) and the VAE is the stock
+flux2-vae.safetensors: the release VAE only differs in its bn stats, the Ideogram46 latent format converts.
 
 --int8 quantizes the block linears (attention, feed forward and adaln modulation) to rotated per-row INT8
 (int8_tensorwise with convrot); the embedders, projections and final layer stay as they are.
