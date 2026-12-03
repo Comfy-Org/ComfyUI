@@ -197,6 +197,25 @@ class Flux3ImageRequest(BaseModel):
     safety_tolerance: int = Field(2, ge=0, le=4)
 
 
+class Flux31ImageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(...)
+    images: list[str] | None = Field(None, description="1 to 10 reference images (URL or base64), 9 with a mask.")
+    mask: str | None = Field(None, description="White areas of image 1 may change, black areas stay.")
+    bounding_boxes: list[dict[str, Any]] | None = Field(
+        None, description="Up to 32 rows; bbox is [top, left, bottom, right] as fractions of the frame."
+    )
+    mode: str = Field(...)
+    aspect_ratio: str = Field(...)
+    resolution: str | None = Field(None)
+    width: int | None = Field(None, description="Exact size; overrides aspect_ratio and resolution.")
+    height: int | None = Field(None)
+    grounding: str = Field(...)
+    safety_tolerance: int = Field(...)
+    output_format: str = Field(...)
+
+
 class Flux3MaxKeyframe(BaseModel):
     image_url: str = Field(...)
     frame_index: int = Field(..., description="Frame position in the 24 fps output, at most duration * 24.")
