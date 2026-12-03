@@ -849,8 +849,10 @@ def _friendly_http_message(status: int, body: Any) -> str:
         return "Unauthorized: Please login first to use this node."
     if status == 402:
         # Adding credits does not lift a workspace budget, so show comfy-api's sentence for that refusal.
-        if isinstance(body, dict) and body.get("error_type") == "budget_exceeded" and body.get("message"):
-            return body["message"]
+        if isinstance(body, dict) and body.get("error_type") == "budget_exceeded":
+            msg = body.get("message")
+            if isinstance(msg, str) and msg:
+                return msg
         return "Payment Required: Please add credits to your account to use this node."
     if status == 409 and not (isinstance(body, dict) and body.get("error_type")):
         return "There is a problem with your account. Please contact support@comfy.org."
