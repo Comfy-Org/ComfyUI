@@ -851,9 +851,9 @@ def _friendly_http_message(status: int, body: Any) -> str:
         # Adding credits does not lift a workspace budget, so show comfy-api's sentence for that refusal:
         # "message" from /proxy, "detail" from Router.
         if isinstance(body, dict) and body.get("error_type") == "budget_exceeded":
-            detail = _response_detail(body)
-            if detail:
-                return detail
+            for key in ("detail", "message"):
+                if isinstance(body.get(key), str) and body[key]:
+                    return body[key]
         return "Payment Required: Please add credits to your account to use this node."
     if status == 409 and not (isinstance(body, dict) and body.get("error_type")):
         return "There is a problem with your account. Please contact support@comfy.org."

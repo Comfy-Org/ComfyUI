@@ -848,6 +848,7 @@ def test_disabled_provider_message_reaches_the_user_verbatim():
         ),
         ({"error_type": "budget_exceeded"}, None),
         ({"error_type": "budget_exceeded", "message": {"text": "over budget"}}, None),
+        ({"error_type": "budget_exceeded", "detail": [{"loc": None, "msg": "over budget"}]}, None),
         ({"message": "Payment Required"}, None),
         ("Payment Required", None),
         (None, None),
