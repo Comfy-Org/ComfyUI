@@ -1,0 +1,1 @@
+filename,input_type,input_width,input_height,input_dpi,preprocess,model,node,processing_width,processing_height,output_width,output_height,runtime_seconds,vram_peak_mb,mask_quality,edge_quality,crop_quality,print_suitability,issues,notes
