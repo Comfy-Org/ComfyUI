@@ -966,20 +966,17 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
     for x in models:
         if not x.is_dynamic():
             free_for_dynamic = False
-        loaded_model = LoadedModel(x)
-        try:
-            loaded_model_index = current_loaded_models.index(loaded_model)
-        except:
-            loaded_model_index = None
+        # Look up by identity first: a LoadedModel built for a clone registers a
+        # weakref.finalize on it, which keeps a throw-away instance alive as long as the clone.
+        loaded = next((m for m in current_loaded_models if m.model is x), None)
 
-        if loaded_model_index is not None:
-            loaded = current_loaded_models[loaded_model_index]
+        if loaded is not None:
             loaded.currently_used = True
             models_to_load.append(loaded)
         else:
             if hasattr(x, "model"):
                 logging.info(f"Requested to load {x.model.__class__.__name__}")
-            models_to_load.append(loaded_model)
+            models_to_load.append(LoadedModel(x))
 
     for loaded_model in models_to_load:
         to_unload = []
