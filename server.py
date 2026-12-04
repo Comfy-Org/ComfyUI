@@ -1539,7 +1539,24 @@ class PromptServer():
         await self.start_multi_address([(address, port)], call_on_start=call_on_start)
 
     async def start_multi_address(self, addresses, call_on_start=None, verbose=True):
-        runner = web.AppRunner(self.app, access_log=None)
+        app = self.app
+        baseurl = args.baseurl.strip().strip("/")
+        baseurl = "/" + baseurl if baseurl else ""
+        if baseurl:
+            # Mount the whole app under the prefix instead of renaming routes one by one,
+            # so everything registered on self.app moves with it: the API, the websocket,
+            # static files, /internal and routes added by custom nodes.
+            # Requests are created by the outer app, so it needs the same upload limit.
+            app = web.Application(client_max_size=round(args.max_upload_size * 1024 * 1024))
+
+            async def redirect_to_baseurl(request):
+                raise web.HTTPFound(baseurl + "/")
+
+            # Added before the sub-app so that it wins for the bare prefix.
+            app.router.add_get(baseurl, redirect_to_baseurl)
+            app.add_subapp(baseurl, self.app)
+
+        runner = web.AppRunner(app, access_log=None)
         await runner.setup()
         ssl_ctx = None
         scheme = "http"
@@ -1582,7 +1599,7 @@ class PromptServer():
                 address_print = address
 
             if verbose:
-                logging.info("To see the GUI go to: {}://{}:{}".format(scheme, address_print, port))
+                logging.info("To see the GUI go to: {}://{}:{}{}".format(scheme, address_print, port, baseurl + "/" if baseurl else ""))
 
         if call_on_start is not None:
             call_on_start(scheme, self.address, self.port)
