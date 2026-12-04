@@ -1354,14 +1354,16 @@ class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
             video_text += t
             video_embeds += e
 
-        skip_template = kwargs.get("skip_template", False)
-        if text.startswith('<|im_start|>'):
-            skip_template = True
         if prevent_empty_text and text == '':
             text = ' '
 
-        if skip_template:
+        vision_block = "<|vision_start|><|image_pad|><|vision_end|>"
+        if text.startswith('<|im_start|>'):
             llama_text = text
+        elif kwargs.get("skip_template", False):
+            image_prefix = "" if "<|image_pad|>" in text else vision_block * len(images)
+            video_prefix = "" if "<|video_pad|>" in text else video_text
+            llama_text = image_prefix + video_prefix + text
         else:
             if llama_template is not None:
                 template = llama_template
@@ -1369,7 +1371,6 @@ class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
                 template = self.llama_template
             else:
                 template = self.llama_template_images
-                vision_block = "<|vision_start|><|image_pad|><|vision_end|>"
                 template = template.replace(vision_block, vision_block * len(images) + video_text, 1)
             llama_text = template.format(text)
             if system_prompt:
