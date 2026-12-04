@@ -547,6 +547,18 @@ def test_adaptive_switch_preserves_sequential_output(monkeypatch, sampled):
     assert model.generate(embeds.clone(), mtp=False, **{**settings, "repetition_penalty": 1.0, "presence_penalty": 0.0}) != expected
 
 
+def _resume(model, path, embeds, **kwargs):
+    # The next turn reopens the saved file, as a later prompt would, and feeds the pending tokens before its own.
+    saved = comfy.model_state.ModelState.open(path, create="never")
+    pending = model.model.embed_tokens(torch.tensor([saved.metadata["pending"]]))
+    embeds = torch.cat([pending, embeds], dim=1)
+    positions = torch.arange(saved.metadata["position"], saved.metadata["position"] + embeds.shape[1]).unsqueeze(0)
+    try:
+        return model.generate(embeds, do_sample=False, model_state=saved, position_ids=positions, **kwargs)
+    finally:
+        saved.release()
+
+
 @pytest.mark.parametrize("mtp", [False, "3", "tree2s2"])
 @pytest.mark.parametrize("penalized", [False, True])
 def test_continuation_from_model_state_matches_uninterrupted_generation(monkeypatch, tmp_path, mtp, penalized):
@@ -558,24 +570,119 @@ def test_continuation_from_model_state_matches_uninterrupted_generation(monkeypa
         path = str(tmp_path / f"{cutoff}.safetensors")
         state = comfy.model_state.ModelState.open(path)
         first = model.generate(embeds.clone(), do_sample=False, max_length=cutoff, mtp=mtp, model_state=state, **penalties)
-        assert state.metadata["length"] == embeds.shape[1] + cutoff - 1
-        assert state.metadata["pending"] == first[-1:]
+        # the last decode step's rows are saved as pending tokens, so the DeltaNet state holds none uncommitted
+        pending = state.metadata["pending"]
+        assert 1 < len(pending) <= 9 and pending == first[-len(pending):]
+        assert state.metadata["length"] == state.metadata["position"] == embeds.shape[1] + cutoff - len(pending)
+        assert all(c["uncommitted"] == 0 for c in state.metadata["caches"] if "uncommitted" in c)
         state.flush()
         state.save(path)
-
-        # The next turn reopens the saved file, as a later prompt would.
-        saved = comfy.model_state.ModelState.open(path, create="never")
-        pending = model.model.embed_tokens(torch.tensor([saved.metadata["pending"]]))
-        rest = model.generate(pending, do_sample=False, max_length=20 - cutoff, mtp=mtp, model_state=saved,
-                              position_ids=torch.tensor([[saved.metadata["position"]]]), **penalties)
-        saved.release()
+        rest = _resume(model, path, torch.empty(1, 0, 64), max_length=20 - cutoff, mtp=mtp, **penalties)
         assert first + rest == expected
+
+
+def _prefill_spy(monkeypatch, model):
+    # the rows of each prefill forward, and the last hidden state each generate's first logits read
+    from comfy.text_encoders.llama import BaseGenerate
+    rows, hidden = [], []
+    prefill = BaseGenerate.prefill
+    monkeypatch.setattr(BaseGenerate, "prefill", lambda self, embeds, *a, **kw: rows.append(embeds.shape[1]) or prefill(self, embeds, *a, **kw))
+    logits = model.logits
+    model.logits = lambda x: hidden.append(x[:, -1].clone()) or logits(x)
+    return rows, hidden
+
+
+def _two_turns(model, tmp_path, new, mtp, rows, hidden):
+    """(resumed ids, single-pass ids, their prefills' last hidden states, pending tokens) for a 5-token first turn
+    and a resumed second turn of `new` tokens."""
+    embeds, turn = torch.randn(1, 5, 64), torch.randn(1, new, 64)
+    path = str(tmp_path / "state.safetensors")
+    state = comfy.model_state.ModelState.open(path)
+    first = model.generate(embeds.clone(), do_sample=False, max_length=6, mtp=mtp, model_state=state)
+    pending = state.metadata["pending"]
+    state.flush()
+    state.save(path)
+    rows.clear(), hidden.clear()
+    resumed = _resume(model, path, turn.clone(), max_length=12, mtp=mtp)
+    resumed_hidden = hidden[0]
+    resumed_rows = list(rows)
+    hidden.clear()
+    full = torch.cat([embeds, model.model.embed_tokens(torch.tensor([first])), turn], dim=1)
+    expected = model.generate(full, do_sample=False, max_length=12, mtp=mtp)
+    return resumed, expected, resumed_hidden, hidden[0], pending, resumed_rows
+
+
+@pytest.mark.parametrize("mtp", [False, "3", True])
+@pytest.mark.parametrize("new", [3, 30, 4200])
+def test_resumed_turn_matches_a_single_pass_prefill(monkeypatch, tmp_path, mtp, new):
+    # 3 new tokens take the decode rows, 30 one batched forward, 4200 also outgrow the saved 4096-token capacity
+    model = _tiny_model(monkeypatch)
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    resumed, expected, resumed_hidden, expected_hidden, pending, resumed_rows = _two_turns(model, tmp_path, new, mtp, rows, hidden)
+    if len(pending) + new > 8:
+        assert resumed_rows == [len(pending) + new]
+    else:
+        assert max(resumed_rows) <= 8 and sum(resumed_rows) == len(pending) + new
+    assert resumed == expected
+    torch.testing.assert_close(resumed_hidden, expected_hidden, atol=1e-4, rtol=1e-4)
+
+
+def test_resumed_state_grows_to_the_next_capacity(monkeypatch, tmp_path):
+    model = _tiny_model(monkeypatch)
+    state = comfy.model_state.ModelState()
+    model.generate(torch.randn(1, 5, 64), do_sample=False, max_length=4, mtp="3", model_state=state)
+    state.flush()
+
+    def capacities():
+        return {t.shape[2] for name, t in state.tensors.items() if name.endswith(".key.weight") and t.ndim == 4}
+    assert state.metadata["capacity"] == max(capacities()) == 4096
+    turn = torch.cat([model.model.embed_tokens(torch.tensor([state.metadata["pending"]])), torch.randn(1, 4200, 64)], dim=1)
+    positions = torch.arange(state.metadata["position"], state.metadata["position"] + turn.shape[1]).unsqueeze(0)
+    model.generate(turn, do_sample=False, max_length=4, mtp="3", model_state=state, position_ids=positions)
+    state.flush()
+    assert state.metadata["capacity"] == max(capacities()) == 8192
+    state.release()
+
+
+def test_a_state_saved_with_uncommitted_rows_resumes_through_the_decode_rows(monkeypatch, tmp_path):
+    # files saved before the rewind still hold the last step's rows in the DeltaNet side buffers
+    from comfy.text_encoders.llama import BaseGenerate
+    from comfy.text_encoders.qwen35 import Qwen35
+    model = _tiny_model(monkeypatch)
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    rewind = Qwen35.save_generation_state
+    saves = []
+
+    def save(self, state, *args):
+        BaseGenerate.save_generation_state(self, state, *args)
+        saves.append([c.get("uncommitted", 0) for c in state["caches"]])
+        Qwen35.save_generation_state = rewind  # only the first turn's state is saved the old way
+    monkeypatch.setattr(Qwen35, "save_generation_state", save)
+    resumed, expected, resumed_hidden, expected_hidden, pending, resumed_rows = _two_turns(model, tmp_path, 30, "3", rows, hidden)
+    assert len(pending) == 1 and max(saves[0]) > 0
+    assert max(resumed_rows) <= 8 and sum(resumed_rows) == 31
+    assert resumed == expected
+    torch.testing.assert_close(resumed_hidden, expected_hidden, atol=1e-4, rtol=1e-4)
+
+
+def test_an_int8_attention_cache_resumes_through_the_decode_rows(monkeypatch, tmp_path):
+    import comfy.text_encoders.llama as llama
+    from comfy.text_encoders.qwen35 import GatedAttention
+    model = _tiny_model(monkeypatch, head_dim=256)
+    monkeypatch.setattr(llama, "Int8DecodeCache", _FakePacked, raising=False)
+    monkeypatch.setattr(GatedAttention, "kv_cache_type", lambda self, device, dtype: llama.Int8FixedKVCache)
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    *_, pending, resumed_rows = _two_turns(model, tmp_path, 30, "3", rows, hidden)
+    assert max(resumed_rows) <= 8 and sum(resumed_rows) == len(pending) + 30
 
 
 class _FakePacked:
     # Int8DecodeCache boundary with 4-row pages: records the BF16 refreshes it is asked for
     def __init__(self, batch, heads, capacity, device):
         self.key = torch.zeros(batch, (capacity + 3) // 4, heads, 4, 256, dtype=torch.int8)
+        self.value = torch.zeros(batch, (capacity + 3) // 4, heads, 256, 4, dtype=torch.int8)
+        self.key_scale = torch.zeros(batch, (capacity + 3) // 4, heads, 4)
+        self.value_scale = torch.zeros(batch, (capacity + 3) // 4, heads, 256)
         self.updates = []
 
     def update(self, key, value, length, initialize=False):

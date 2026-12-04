@@ -1,12 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing_extensions import override
-import json
-import time
 
 import comfy.model_state
 import comfy.model_management
-from comfy.text_encoders import llm_state_cache
 from comfy.text_encoders.token_stream import stream_generated_tokens
 from comfy_api.latest import ComfyExtension, io
 from server import PromptServer
@@ -90,7 +87,6 @@ class TextGenerateV2(io.ComfyNode):
                 io.Combo.Input("mtp", options=["auto", "off", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], default="auto", optional=True, tooltip="Speculative decoding with the checkpoint's multi-token-prediction head. No effect without MTP weights. auto adapts the draft depth and breadth to observed token matches and execution cost; 2-5 pins a constant draft depth; tree modes pin both breadth and depth. Sampled output stays correctly distributed but differs from non-MTP output for the same seed."),
                 io.String.Input("system_prompt", force_input=True, optional=True, tooltip="Replaces the system prompt in the model's chat template. Ignored when the default template is not used."),
                 io.ModelState.Input("model_state", optional=True, tooltip="Continues the conversation held by this model state and extends it with this turn. The prompt should be a single text turn."),
-                io.Combo.Input("prefix_cache", options=["env", "off", "on"], default="env", optional=True, advanced=True, tooltip="With no model_state wired in or out, reuse the state of an earlier call that shares this prompt's start (one kept per conversation). Needs the checkpoint's MTP head and mtp not off. Off where attention uses comfy-kitchen (e.g. --use-ck-attention) or the checkpoint sets its own attention method. env follows COMFY_LLM_PREFIX_CACHE."),
             ],
             outputs=[
                 io.String.Output(display_name="generated_text"),
@@ -101,7 +97,7 @@ class TextGenerateV2(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, clip, prompt, max_length, sampling_mode, image=None, thinking=False, use_default_template=True, video=None, audio=None, mtp="auto", system_prompt="", images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None, audios: io.Autogrow.Type = None, model_state=None, prefix_cache="env") -> io.NodeOutput:
+    def execute(cls, clip, prompt, max_length, sampling_mode, image=None, thinking=False, use_default_template=True, video=None, audio=None, mtp="auto", system_prompt="", images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None, audios: io.Autogrow.Type = None, model_state=None) -> io.NodeOutput:
 
         mtp = {"off": False, "auto": True}.get(mtp, mtp)
 
@@ -114,8 +110,7 @@ class TextGenerateV2(io.ComfyNode):
             system_prompt = ""
         state = comfy.model_state.ModelState() if model_state is None else model_state.copy()
         dynprompt = cls.hidden.dynprompt if cls.hidden is not None else None
-        wired = dynprompt is not None and any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values())
-        if not wired:
+        if dynprompt is None or not any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
             comfy.model_management.register_ephemeral_model(state)
         tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt)
 
@@ -130,23 +125,20 @@ class TextGenerateV2(io.ComfyNode):
         presence_penalty = sampling_mode.get("presence_penalty", 0.0)
 
         node_id = cls.hidden.unique_id if cls.hidden else None
-        # the cache keeps its own states: a wired state takes the explicit path
-        mode = "off" if model_state is not None or wired else None if prefix_cache == "env" else prefix_cache
-        with llm_state_cache.call_mode(mode):
-            generated_text = _generate_text(
-                clip, tokens, node_id,
-                do_sample=do_sample,
-                max_length=max_length,
-                temperature=temperature,
-                top_k=top_k,
-                top_p=top_p,
-                min_p=min_p,
-                repetition_penalty=repetition_penalty,
-                presence_penalty=presence_penalty,
-                seed=seed,
-                mtp=mtp,
-                state=state,
-            )
+        generated_text = _generate_text(
+            clip, tokens, node_id,
+            do_sample=do_sample,
+            max_length=max_length,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            presence_penalty=presence_penalty,
+            seed=seed,
+            mtp=mtp,
+            state=state,
+        )
 
         # </think> ends reasoning; without one, reasoning opened by the output or prompt was cut off by max_length
         reasoning, sep, text = generated_text.partition("</think>")
@@ -323,7 +315,7 @@ class TextGenerateLTX2Prompt(TextGenerate):
             node_id="TextGenerateLTX2Prompt",
             display_name="Generate LTX2 Prompt",
             category=parent_schema.category,
-            inputs=[i for i in parent_schema.inputs if i.id not in ("model_state", "prefix_cache")],
+            inputs=[i for i in parent_schema.inputs if i.id != "model_state"],
             outputs=parent_schema.outputs[:2],
             hidden=parent_schema.hidden,
             search_aliases=["prompt enhance", "LLM", "gemma"],
@@ -365,25 +357,6 @@ class TextGenerateLTX2Prompt(TextGenerate):
         return io.NodeOutput(out.args[0] or prompt, out.args[1])
 
 
-class LLMPrefixCacheStats(io.ComfyNode):
-    """The last generate's prompt state cache line, as JSON, for clients that track reuse; wire the generated text in so it runs after."""
-    @classmethod
-    def define_schema(cls):
-        return io.Schema(node_id="LLMPrefixCacheStats", category="text",
-                         inputs=[io.String.Input("text", force_input=True)],
-                         outputs=[io.String.Output(display_name="stats")])
-
-    @classmethod
-    def fingerprint_inputs(cls, **kwargs):
-        return time.time()
-
-    @classmethod
-    def execute(cls, text) -> io.NodeOutput:
-        st = dict(llm_state_cache.stats)
-        st.setdefault("hit", st.get("prefix_len", 0) > 0)
-        return io.NodeOutput(json.dumps(st))
-
-
 class TextgenExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
@@ -391,7 +364,6 @@ class TextgenExtension(ComfyExtension):
             TextGenerateV2,
             TextGenerate,
             TextGenerateLTX2Prompt,
-            LLMPrefixCacheStats,
         ]
 
 async def comfy_entrypoint() -> TextgenExtension:

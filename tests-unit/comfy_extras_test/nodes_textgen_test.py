@@ -46,7 +46,6 @@ def node_for(cls, consumed):
 def test_text_generation_schemas_preserve_state_and_hidden_inputs(cls):
     schema = cls.GET_SCHEMA()
     assert next(i for i in schema.inputs if i.id == "model_state").optional
-    assert next(i for i in schema.inputs if i.id == "prefix_cache").options == ["env", "off", "on"]
     assert [o.io_type for o in schema.outputs] == ["STRING", "STRING", "MODEL_STATE"]
     assert schema.hidden == [io.Hidden.unique_id, io.Hidden.dynprompt]
     media_ids = {i.id for i in schema.inputs}
@@ -123,7 +122,7 @@ def test_direct_generation_without_prompt_graph(monkeypatch, cls, prepared):
 def test_ltx_prompt_keeps_its_two_output_contract(monkeypatch):
     monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
     schema = TextGenerateLTX2Prompt.GET_SCHEMA()
-    assert all(i.id not in ("model_state", "prefix_cache") for i in schema.inputs)
+    assert all(i.id != "model_state" for i in schema.inputs)
     assert len(schema.outputs) == 2
     assert schema.hidden == [io.Hidden.unique_id, io.Hidden.dynprompt]
     output = node_for(TextGenerateLTX2Prompt, False).execute(Clip(), "A lighthouse", 8, {"sampling_mode": "off"})
@@ -146,35 +145,3 @@ def test_v1_replacement_preserves_state_and_media_connections(monkeypatch):
     assert migrated == {"clip": ["clip", 0], "model_state": ["open", 0], "images.image1": ["image", 0],
                         "videos.video1": ["video", 0], "audios.audio1": ["audio", 0], "prompt": "Continue"}
     assert replacement.output_mapping is None
-
-
-@pytest.mark.parametrize("consumed", [False, True])
-@pytest.mark.parametrize("continuing", [False, True])
-@pytest.mark.parametrize("env_mode", ["off", "on"])
-@pytest.mark.parametrize("mode", ["env", "on", "off"])
-def test_prefix_cache_mode_applies_only_without_a_wired_state(monkeypatch, consumed, continuing, env_mode, mode):
-    from comfy.text_encoders import llm_state_cache
-    monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
-    monkeypatch.setattr(llm_state_cache, "MODE", env_mode)
-    seen = []
-
-    class CachingClip(Clip):
-        def generate(self, tokens, state, **kwargs):
-            seen.append(llm_state_cache.enabled())
-            return super().generate(tokens, state, **kwargs)
-
-    source = ModelState(metadata={"turn": 1}) if continuing else None
-    node_for(TextGenerateV2, consumed).execute(CachingClip(), "Hi", 8, {"sampling_mode": "off"}, model_state=source, prefix_cache=mode)
-    on = env_mode == "on" if mode == "env" else mode == "on"
-    assert seen == [on and not consumed and not continuing]
-    assert not llm_state_cache.enabled()
-
-
-@pytest.mark.parametrize("last", [{"prompt_len": 50, "prefix_len": 42}, {"prompt_len": 50, "prefix_len": 0}, {}])
-def test_prefix_cache_stats_report_the_last_call(monkeypatch, last):
-    from comfy.text_encoders import llm_state_cache
-    from comfy_extras.nodes_textgen import LLMPrefixCacheStats
-    import json
-    monkeypatch.setattr(llm_state_cache, "stats", dict(last))
-    stats = json.loads(LLMPrefixCacheStats.execute("text").args[0])
-    assert stats == {**last, "hit": last.get("prefix_len", 0) > 0}

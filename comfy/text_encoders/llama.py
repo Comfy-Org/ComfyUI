@@ -202,6 +202,14 @@ class KVCacheModel(nn.Module):
         return self.layers, []
 
     def load(self, state, device):
+        saved = state.tensors if state.tensors is not None else state.patcher.model.state_dict()
+        if saved and any(saved[name].shape != value.shape for name, value in self.state_dict().items()):
+            # a state saved at a smaller capacity: its rows become the start of the larger cache
+            state.flush()
+            for name, value in self.state_dict().items():
+                grown = torch.zeros(value.shape, dtype=value.dtype)
+                grown[tuple(slice(0, n) for n in state.tensors[name].shape)] = state.tensors[name]
+                state.tensors[name] = grown
         model = state.load(self, device)
         model.caches, model.extra_caches = self.caches, self.extra_caches
         for cache, layer in zip(model.caches + model.extra_caches, model.layers, strict=True):

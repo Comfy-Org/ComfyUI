@@ -17,7 +17,6 @@ from comfy.quant_ops import QuantizedTensor
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_for_device
 from comfy import sd1_clip
 import comfy.text_encoders.qwen_vl
-from . import llm_state_cache
 
 from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
 from .token_stream import report_generated_tokens
@@ -416,19 +415,16 @@ class GatedDeltaNet(nn.Module):
         b = self.in_proj_b(x)
         a = self.in_proj_a(x)
 
-        # Conv1d; a prefill continuing a cached prefix starts its conv window from the cached state
+        # Conv1d; a prefill continuing a resumed state starts its window from the saved one
         continuing = past_key_value is not None and past_key_value.index > 0
         if continuing:
-            combined = torch.cat([past_key_value.conv_state, mixed_qkv], dim=-1)
-            past_key_value.conv_state.copy_(combined[:, :, -past_key_value.conv_state.shape[-1]:])
-            with comfy.ops.CastBiasWeightContext(self.conv1d, combined, offloadable=True) as (conv_weight, conv_bias):
-                mixed_qkv = F.silu(F.conv1d(combined, conv_weight, conv_bias, groups=self.conv1d.groups))
-        else:
-            if past_key_value is not None:
-                conv_state = past_key_value.conv_state
-                conv_state_init = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
-                conv_state.copy_(conv_state_init[:, :, -conv_state.shape[-1]:])
-            mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len])
+            mixed_qkv = torch.cat([past_key_value.conv_state, mixed_qkv], dim=-1)
+        if past_key_value is not None:
+            conv_state = past_key_value.conv_state
+            conv_state_init = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
+            conv_state.copy_(conv_state_init[:, :, -conv_state.shape[-1]:])
+        start = mixed_qkv.shape[-1] - seq_len
+        mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, start:start + seq_len])
 
         # Split QKV and compute beta/g
         mixed_qkv = mixed_qkv.transpose(1, 2)  # [B, seq_len, conv_dim]
@@ -929,12 +925,14 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return super().forward(x, attention_mask=attention_mask, embeds=embeds, num_tokens=num_tokens, intermediate_output=intermediate_output, final_layer_norm_intermediate=final_layer_norm_intermediate, dtype=dtype, position_ids=position_ids, past_key_values=past_key_values)
 
     def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
-        if past_key_values[0].index == 0:
+        # A resumed state continues in one batched forward unless its DeltaNet layers still hold uncommitted
+        # decode rows or an INT8 attention cache would re-pack its prefix from the new rows alone.
+        batched = embeds.shape[1] > SPEC_ROWS and not any(isinstance(kv, Int8FixedKVCache) or isinstance(kv, LinearKV) and kv.uncommitted for kv in past_key_values)
+        if past_key_values[0].index == 0 or batched:
             return super().prefill(embeds, past_key_values, position_ids, **kwargs)
-        # Resumed DeltaNet must preserve its recurrent and convolution state, so the new
-        # tokens go through the deferred decode kernels in rows of 1, 4 or 8. A multi-row
-        # chunk is a verify tree that is one chain: each row attends and commits after the
-        # row before it.
+        # Otherwise the new tokens go through the deferred decode kernels in rows of 1, 4 or 8.
+        # A multi-row chunk is a verify tree that is one chain: each row attends and commits
+        # after the row before it.
         kwargs.pop("decode_buffers", None)
         trackers = [kv.ctl_tracker if isinstance(kv, LinearKV) else kv.tracker for kv in past_key_values]
         start = 0
@@ -954,15 +952,26 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return result
 
     def cache_capacity(self, needed, state):
-        # a saved state fixes its capacity when first created, rounded up so later turns fit
-        capacity = state.get("capacity", (needed + 4095) // 4096 * 4096)
-        if needed > capacity:
-            raise ValueError(f"The saved cache holds {capacity} tokens but this generation needs {needed}")
-        return capacity
+        # a saved state keeps its capacity until a turn needs more, rounded up so later turns fit
+        capacity = state.get("capacity", 0)
+        return capacity if needed <= capacity else (needed + 4095) // 4096 * 4096
+
+    def save_generation_state(self, state, cache, ids, generator, capacity, position):
+        # The last decode step leaves its accepted rows uncommitted in the DeltaNet state. Save the state before them
+        # and feed them again with the next turn, so it can continue in one batched forward.
+        rows = next(kv.uncommitted for kv in cache.caches if isinstance(kv, LinearKV))
+        if 0 < rows < len(ids):
+            for kv in cache.caches:
+                kv.index -= rows
+                if isinstance(kv, LinearKV):
+                    kv.uncommitted, kv.ctl_tracker["path"] = 0, None
+            position -= rows
+        super().save_generation_state(state, cache, ids, generator, capacity, position)
+        if 0 < rows < len(ids):
+            state["pending"] = ids[-rows - 1:]
 
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
-        prefix_cache = kwargs.pop("prefix_cache", None)
         if self.mtp is None or not mtp or kwargs.get("initial_input_ids") is not None:
             return super().generate(embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
                                     top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
@@ -971,16 +980,11 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         if do_sample and temperature != 0.0:
             sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
                         "seed": seed if seed is not None else 42}
-        try:
-            return self._generate_mtp(embeds, max_length, stop_tokens, mtp, sampling=sampling, position_ids=kwargs.get("position_ids"),
-                                      repetition_penalty=repetition_penalty, presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
-                                      model_state=kwargs.get("model_state"), prefix_cache=prefix_cache)
-        except BaseException:
-            if prefix_cache is not None:
-                llm_state_cache.abort()
-            raise
+        return self._generate_mtp(embeds, max_length, stop_tokens, mtp, sampling=sampling, position_ids=kwargs.get("position_ids"),
+                                  repetition_penalty=repetition_penalty, presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
+                                  model_state=kwargs.get("model_state"))
 
-    def _generate_mtp(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None, repetition_penalty=1.0, presence_penalty=0.0, model_state=None, prefix_cache=None):
+    def _generate_mtp(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None, repetition_penalty=1.0, presence_penalty=0.0, model_state=None):
         device = embeds.device
         cfg = self.model.config
         if stop_tokens is None:
@@ -993,12 +997,8 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         past_length = state.get("length", 0)
         cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + 7, state)
         generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
-        if prefix_cache is not None:
-            # the prompt state cache: the cached conversation with the longest matching prefix, prefilled to the end
-            cache, x, cap = llm_state_cache.prefill(self, model_state.owner, embeds, prefix_cache, cap, position_ids)
-        else:
-            cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, mtp=True).load(model_state, device)
-            self.restore_generation_state(state, cache, generator)
+        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, mtp=True).load(model_state, device)
+        self.restore_generation_state(state, cache, generator)
         pkv = cache.caches
         # repair window: drafting ahead plus a near-full rollback
         mtp_kv = cache.extra_caches[0]
@@ -1024,8 +1024,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # cross-step state lives in static carriers: nothing allocated inside a step may outlive it
         nt_buf = torch.empty((embeds.shape[0], 1), device=device, dtype=torch.long)
         h_buf = torch.empty((embeds.shape[0], 1, cfg.hidden_size), device=device, dtype=dt)
-        if prefix_cache is None:
-            x, _, _ = self.prefill(embeds, pkv, position_ids)
+        x, _, _ = self.prefill(embeds, pkv, position_ids)
         lg0 = self.logits(x)[:, -1]
         pen_mask = torch.zeros((lg0.shape[-1],), device=device, dtype=torch.bool) if penalized else None
         if penalized and "penalty_tokens" in state:
@@ -1269,9 +1268,6 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             # A resumed cache decodes as a chain until its next verify installs a tree.
             for kv in pkv:
                 (kv.ctl_tracker if isinstance(kv, LinearKV) else kv.tracker)["tree"] = None
-        if prefix_cache is not None:
-            llm_state_cache.finish(prefix_cache, ids)
-            return ids
         self.save_generation_state(state, cache, ids, generator, cap, pkv[0].index + rope_offset)
         return ids
 
@@ -1421,14 +1417,9 @@ class Qwen35ClipModel(sd1_clip.SDClipModel):
         position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
         if resume:
             position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
-        prefix_cache = None
-        if (llm_state_cache.enabled() and not state and mtp and self.transformer.mtp is not None and len(tokens_only) == 1
-                and llm_state_cache.supported(self.transformer)):
-            # no state to continue: the prompt state cache finds a matching prefix itself (image positions are hashed)
-            prefix_cache = llm_state_cache.prompt_ids(tokens_only[0], embeds_info, embeds.shape[1])
         return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed,
                                          presence_penalty=presence_penalty, position_ids=position_ids, mtp=mtp,
-                                         model_state=self.model_state, prefix_cache=prefix_cache)
+                                         model_state=self.model_state)
 
 
 class Qwen35TEModel(sd1_clip.SD1ClipModel):
