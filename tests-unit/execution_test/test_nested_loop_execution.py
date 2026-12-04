@@ -922,7 +922,6 @@ BODIES_READING_AN_EARLIER_LOOP = {
 @pytest.mark.parametrize("cache_type", [False, CacheType.LRU, CacheType.RAM_PRESSURE])
 @pytest.mark.parametrize("body", sorted(BODIES_READING_AN_EARLIER_LOOP))
 def test_loop_body_reads_an_earlier_loop_after_ram_pressure_evicts_it(monkeypatch, body, cache_type):
-    # With no memory available, the RAM pressure cache evicts every output after each node.
     monkeypatch.setattr(comfy.system_memory, "virtual_memory_available", lambda: 0)
     monkeypatch.setattr(comfy_execution.caching, "virtual_memory_available", lambda: 0)
     build_prompt, expected, increments = BODIES_READING_AN_EARLIER_LOOP[body]
