@@ -32,8 +32,8 @@ class DiagonalGaussianDistribution(object):
         if self.deterministic:
             self.var = self.std = torch.zeros_like(self.mean, device=self.parameters.device)
 
-    def sample(self):
-        x = self.mean + self.std * torch.randn(self.mean.shape, device=self.parameters.device)
+    def sample(self, rng=None):
+        x = self.mean + self.std * torch.randn(self.mean.shape, device=self.parameters.device, generator=rng)
         return x
 
     def kl(self, other=None):
