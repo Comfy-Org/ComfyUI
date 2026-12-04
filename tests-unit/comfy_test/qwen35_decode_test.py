@@ -644,6 +644,39 @@ def test_resumed_state_grows_to_the_next_capacity(monkeypatch, tmp_path):
     state.release()
 
 
+@pytest.mark.parametrize("int8", [False, True])
+def test_a_growing_turn_matches_one_that_started_with_room(monkeypatch, int8):
+    from comfy.text_encoders.qwen35 import int8_decode_is_available
+    device = torch.device("cuda:0" if int8 else "cpu")
+    if int8 and not (torch.cuda.is_available() and int8_decode_is_available(device)):
+        pytest.skip("INT8 decode needs CUDA comfy-kitchen")
+    model = _tiny_model(monkeypatch, head_dim=256).to(device)
+    if int8:
+        for layer in model.model.layers:
+            if hasattr(layer, "self_attn"):
+                layer.self_attn.comfy_attention.method = "comfy_kitchen_int8"
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    embeds, turn = torch.randn(1, 5, 64, device=device), torch.randn(1, 4200, 64, device=device)
+    runs = []
+    for start in (None, 8192):
+        state = comfy.model_state.ModelState(metadata={} if start is None else {"capacity": start})
+        first = model.generate(embeds.clone(), do_sample=False, max_length=6, mtp="3", model_state=state)
+        state.flush()
+        capacity = state.metadata["capacity"]
+        pending = model.model.embed_tokens(torch.tensor([state.metadata["pending"]], device=device))
+        resumed = torch.cat([pending, turn], dim=1)
+        positions = torch.arange(state.metadata["position"], state.metadata["position"] + resumed.shape[1], device=device).unsqueeze(0)
+        hidden.clear()
+        second = model.generate(resumed, do_sample=False, max_length=12, mtp="3", model_state=state, position_ids=positions)
+        state.flush()
+        assert (capacity, state.metadata["capacity"]) == (start or 4096, 8192)
+        assert any(type(kv).__name__ == "Int8FixedKVCache" for kv in model.init_kv_cache(1, 4096, device, torch.bfloat16, mtp=True).caches) == int8
+        runs.append((first, second, hidden[0].float().cpu()))
+        state.release()
+    assert runs[0][:2] == runs[1][:2]
+    torch.testing.assert_close(runs[0][2], runs[1][2], atol=0, rtol=0)
+
+
 def test_a_state_saved_with_uncommitted_rows_resumes_through_the_decode_rows(monkeypatch, tmp_path):
     # files saved before the rewind still hold the last step's rows in the DeltaNet side buffers
     from comfy.text_encoders.llama import BaseGenerate
