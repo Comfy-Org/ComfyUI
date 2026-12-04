@@ -943,6 +943,8 @@ async def select_lazy_inputs_statically(prompt_id, prompt, unique_id, obj_class,
                 lazy_links.add(x)
                 first_round_inputs[x] = val
                 continue
+            if extra_info.get("rawLink", False):
+                return set(), None
             val = fold_constant_link(prompt, val)
             if val is NOT_CONSTANT:
                 return set(), None

@@ -66,6 +66,14 @@ class AcceptAllSwitch(SwitchNode):
         return dataclasses.replace(SwitchNode.define_schema(), node_id="AcceptAllSwitch", accept_all_inputs=True)
 
 
+class RawLinkSwitch(SwitchNode):
+    @classmethod
+    def define_schema(cls):
+        schema = SwitchNode.define_schema()
+        inputs = [io.Boolean.Input("switch", raw_link=True), *schema.inputs[1:]]
+        return dataclasses.replace(schema, node_id="RawLinkSwitch", inputs=inputs)
+
+
 @pytest.fixture(autouse=True)
 def test_nodes(monkeypatch):
     for class_type, cls in {
@@ -77,6 +85,7 @@ def test_nodes(monkeypatch):
         "UnmarkedSwitch": UnmarkedSwitch,
         "HiddenPromptSwitch": HiddenPromptSwitch,
         "AcceptAllSwitch": AcceptAllSwitch,
+        "RawLinkSwitch": RawLinkSwitch,
         "PrimitiveBoolean": Boolean,
     }.items():
         monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, class_type, cls)
@@ -199,6 +208,16 @@ def test_switch_does_not_fold_primitive_fed_by_other_node():
     prompt = switch_prompt(["selector", 0])
     prompt["selector"] = node("PrimitiveBoolean", value=["root", 0])
     prompt["root"] = node("BoolSource", value=True)
+
+    valid, _, _, node_errors = validate(prompt)
+
+    assert not valid
+    assert error_types(node_errors, "broken") == ["value_not_in_list"]
+
+
+def test_switch_does_not_fold_raw_link_selector():
+    prompt = switch_prompt(["selector", 0], switch_class="RawLinkSwitch")
+    prompt["selector"] = node("PrimitiveBoolean", value=True)
 
     valid, _, _, node_errors = validate(prompt)
 
