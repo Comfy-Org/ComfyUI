@@ -538,8 +538,10 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
                 if len(required_inputs) > 0:
                     for i in required_inputs:
                         execution_list.make_input_strong_link(unique_id, i)
+                    get_progress_state().pending_progress(unique_id)
                     return (ExecutionResult.PENDING, None, None)
                 if execution_list.is_staged_node_blocked():
+                    get_progress_state().pending_progress(unique_id)
                     return (ExecutionResult.PENDING, None, None)
 
             def execution_block_cb(block):
