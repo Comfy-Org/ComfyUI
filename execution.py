@@ -767,6 +767,7 @@ class PromptExecutor:
         ram_release_callback = self.caches.outputs.ram_release if self.cache_type == CacheType.RAM_PRESSURE else None
         comfy.memory_management.set_ram_cache_release_state(ram_release_callback, ram_headroom)
 
+        execution_list = None
         try:
             with torch.inference_mode():
                 dynamic_prompt = DynamicPrompt(prompt)
@@ -856,8 +857,6 @@ class PromptExecutor:
                             emit_cached_output(self.server, node_id, _node_meta(dynamic_prompt, node_id), cached, prompt_id, ui_node_outputs, self.asset_manager)
                     self.add_message("execution_success", { "prompt_id": prompt_id }, broadcast=False)
 
-                # The finished list can outlive the prompt until garbage collection, so drop its kept loop results now.
-                execution_list.externalBlockResults.clear()
                 ui_outputs = {}
                 meta_outputs = {}
                 for node_id, ui_info in ui_node_outputs.items():
@@ -871,6 +870,9 @@ class PromptExecutor:
                 if comfy.model_management.DISABLE_SMART_MEMORY:
                     comfy.model_management.unload_all_models()
         finally:
+            # The finished list can outlive the prompt until garbage collection, so drop its kept loop results now.
+            if execution_list is not None:
+                execution_list.externalBlockResults.clear()
             if self.cache_type == CacheType.RAM_PRESSURE:
                 detail("RAM cache evictions: prompt=%s active=%s full=%s", prompt_id, self.caches.outputs.active_evictions, self.caches.outputs.full_evictions)
             comfy.memory_management.set_ram_cache_release_state(None, 0)

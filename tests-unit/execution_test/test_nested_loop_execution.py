@@ -1,3 +1,4 @@
+import asyncio
 import copy
 
 import pytest
@@ -903,4 +904,39 @@ def test_only_a_run_without_an_output_cache_keeps_loop_results(monkeypatch, cach
     execute_prompt(prompt, "loop-result-lifetime", ["capture"], cache_type)
 
     assert any(kept_after_a_node) == (cache_type == CacheType.NONE)
+    assert len(execution_lists) == 1 and not execution_lists[0].externalBlockResults, "loop results outlived the prompt"
+
+
+class Cancel:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"value": ("INT",)}}
+
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+
+    def execute(self, value):
+        raise asyncio.CancelledError()
+
+
+def test_a_cancelled_prompt_drops_its_kept_loop_results(monkeypatch):
+    execution_lists = []
+
+    class RecordingExecutionList(ExecutionList):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            execution_lists.append(self)
+
+    monkeypatch.setattr(execution, "ExecutionList", RecordingExecutionList)
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestCancel", Cancel)
+    prompt = {
+        "start": {"class_type": "TestConstant", "inputs": {"value": 0}},
+        **incrementing_loop("first", ["start", 0]),
+        "cancel": {"class_type": "TestCancel", "inputs": {"value": ["first_close", 0]}},
+    }
+    executor = PromptExecutor(Server(), cache_type=CacheType.NONE, cache_args={"ram": 0, "ram_inactive": 0})
+
+    with pytest.raises(asyncio.CancelledError):
+        executor.execute(prompt, "cancelled-loop", execute_outputs=["cancel"])
+
     assert len(execution_lists) == 1 and not execution_lists[0].externalBlockResults, "loop results outlived the prompt"
