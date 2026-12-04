@@ -81,17 +81,19 @@ def gaussian_kernel(kernel_size: int, sigma: float, device=None, dtype=torch.flo
 class Blur(io.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = io.MatchType.Template("input_type", [io.Image, io.Mask])
         return io.Schema(
             node_id="ImageBlur",
-            display_name="Blur Image",
+            display_name="Blur Image/Mask",
+            search_aliases=["blur mask"],
             category="image/filters",
             inputs=[
-                io.Image.Input("image"),
+                io.MatchType.Input("image", template=template, display_name="image or mask"),
                 io.Int.Input("blur_radius", default=1, min=1, max=31, step=1),
                 io.Float.Input("sigma", default=1.0, min=0.1, max=10.0, step=0.1),
             ],
             outputs=[
-                io.Image.Output(),
+                io.MatchType.Output(template=template, display_name="blurred"),
             ],
         )
 
@@ -100,16 +102,16 @@ class Blur(io.ComfyNode):
         if blur_radius == 0:
             return io.NodeOutput(image)
 
-        image = image.to(comfy.model_management.get_torch_device())
-        batch_size, height, width, channels = image.shape
+        is_type_image = is_image(image)
+        image = init_image_mask_input(image, is_type_image).to(comfy.model_management.get_torch_device())
+        channels = image.shape[1]
 
         kernel_size = blur_radius * 2 + 1
         kernel = gaussian_kernel(kernel_size, sigma, device=image.device, dtype=image.dtype).repeat(channels, 1, 1).unsqueeze(1)
 
-        image = image.permute(0, 3, 1, 2) # Torch wants (B, C, H, W) we use (B, H, W, C)
         padded_image = F.pad(image, (blur_radius,blur_radius,blur_radius,blur_radius), 'reflect')
         blurred = F.conv2d(padded_image, kernel, padding=kernel_size // 2, groups=channels)[:,:,blur_radius:-blur_radius, blur_radius:-blur_radius]
-        blurred = blurred.permute(0, 2, 3, 1)
+        blurred = finalize_image_mask_input(blurred, is_type_image)
 
         return io.NodeOutput(blurred.to(comfy.model_management.intermediate_device()))
 
