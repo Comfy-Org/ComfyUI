@@ -248,7 +248,7 @@ class ElevenLabsVoiceSelector(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "voice",
-                    options=ELEVENLABS_VOICE_OPTIONS,
+                    options=ELEVENLABS_VOICE_OPTIONS + list(_LEGACY_ELEVENLABS_VOICE_MAP.keys()),
                     tooltip="Choose a voice from the predefined ElevenLabs voices.",
                 ),
             ],
