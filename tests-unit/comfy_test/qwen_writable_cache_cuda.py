@@ -128,14 +128,15 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
                     mm.reset_cast_buffers()
                     mm.cleanup_ephemeral_models()
                     assert not mm.EPHEMERAL_MODELS and all(ref() is None for ref in dead), (mode, dead)
-                    assert any(cache.get("uncommitted") for cache in state.metadata["caches"])  # The last DeltaNet update has not been committed.
+                    # The last decode step's rows go to the next turn as pending tokens, so none stay uncommitted.
+                    assert len(state.metadata["pending"]) > 1 and not any(cache.get("uncommitted") for cache in state.metadata["caches"])
                     # The next turn copies the state, reopened by name or still in memory, onto a fresh cache.
                     source = state if path is None else model_state.ModelState.open(path, create="never")
                     assert source.metadata == json.loads(json.dumps(state.metadata))
                     turn = source.copy()
                     assert turn.metadata == source.metadata and turn.metadata is not source.metadata
                     assert all(torch.equal(v, saved[k]) for k, v in turn.tensors.items())
-                    restored = model.init_kv_cache(1, turn.metadata["capacity"], device, torch.bfloat16, mtp=bool(mtp)).load(turn, device)
+                    restored = model.init_kv_cache(1, turn.metadata["capacity"], device, torch.bfloat16, mtp=bool(mtp)).load(turn, device, turn.metadata["capacity"])
                     restored.restore_state(turn.metadata["caches"])
                     resumed = original_forward(None, embeds=continuation, attention_mask=None, past_key_values=restored.caches)[0].clone()
                     prefetch.cleanup_prefetch_queues()

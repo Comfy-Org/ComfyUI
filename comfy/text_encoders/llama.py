@@ -201,15 +201,9 @@ class KVCacheModel(nn.Module):
     def get_dynamic_vram__units(self):
         return self.layers, []
 
-    def load(self, state, device):
-        saved = state.tensors if state.tensors is not None else state.patcher.model.state_dict()
-        if saved and any(saved[name].shape != value.shape for name, value in self.state_dict().items()):
-            # a state saved at a smaller capacity: its rows become the start of the larger cache
-            state.flush()
-            for name, value in self.state_dict().items():
-                grown = torch.zeros(value.shape, dtype=value.dtype)
-                grown[tuple(slice(0, n) for n in state.tensors[name].shape)] = state.tensors[name]
-                state.tensors[name] = grown
+    def load(self, state, device, capacity):
+        if state.metadata.get("capacity", capacity) < capacity:
+            state.grow({name: value.shape for name, value in self.state_dict().items()})
         model = state.load(self, device)
         model.caches, model.extra_caches = self.caches, self.extra_caches
         for cache, layer in zip(model.caches + model.extra_caches, model.layers, strict=True):
@@ -1329,7 +1323,7 @@ class BaseGenerate:
         generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
         cache = past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
         if isinstance(cache, KVCacheModel):
-            cache = cache.load(model_state, device)
+            cache = cache.load(model_state, device, max_cache_len)
             self.restore_generation_state(state, cache, generator)
             past_key_values = cache.caches
 

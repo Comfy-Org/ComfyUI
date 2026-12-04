@@ -960,14 +960,16 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # The last decode step leaves its accepted rows uncommitted in the DeltaNet state. Save the state before them
         # and feed them again with the next turn, so it can continue in one batched forward.
         rows = next(kv.uncommitted for kv in cache.caches if isinstance(kv, LinearKV))
-        if 0 < rows < len(ids):
+        # with no generated token before them, the rows are prompt tokens: save the state as it is
+        rewind = rows < len(ids)
+        if rewind:
             for kv in cache.caches:
                 kv.index -= rows
                 if isinstance(kv, LinearKV):
                     kv.uncommitted, kv.ctl_tracker["path"] = 0, None
             position -= rows
         super().save_generation_state(state, cache, ids, generator, capacity, position)
-        if 0 < rows < len(ids):
+        if rewind:
             state["pending"] = ids[-rows - 1:]
 
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
@@ -997,7 +999,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         past_length = state.get("length", 0)
         cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + 7, state)
         generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
-        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, mtp=True).load(model_state, device)
+        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, mtp=True).load(model_state, device, cap)
         self.restore_generation_state(state, cache, generator)
         pkv = cache.caches
         # repair window: drafting ahead plus a near-full rollback

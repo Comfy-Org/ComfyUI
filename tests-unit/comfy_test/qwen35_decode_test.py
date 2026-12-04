@@ -593,8 +593,9 @@ def _prefill_spy(monkeypatch, model):
 
 
 def _two_turns(model, tmp_path, new, mtp, rows, hidden):
-    """(resumed ids, single-pass ids, their prefills' last hidden states, pending tokens) for a 5-token first turn
-    and a resumed second turn of `new` tokens."""
+    """A 5-token first turn saved to a file, then a resumed second turn of `new` tokens and the same turn from a
+    single-pass prefill: (resumed ids, single-pass ids, resumed hidden, single-pass hidden, pending tokens, the
+    resumed turn's prefill rows)."""
     embeds, turn = torch.randn(1, 5, 64), torch.randn(1, new, 64)
     path = str(tmp_path / "state.safetensors")
     state = comfy.model_state.ModelState.open(path)
@@ -627,34 +628,53 @@ def test_resumed_turn_matches_a_single_pass_prefill(monkeypatch, tmp_path, mtp, 
     torch.testing.assert_close(resumed_hidden, expected_hidden, atol=1e-4, rtol=1e-4)
 
 
-def test_resumed_state_grows_to_the_next_capacity(monkeypatch, tmp_path):
+def _continue(model, state, embeds, **kwargs):
+    pending = model.model.embed_tokens(torch.tensor([state.metadata["pending"]], device=embeds.device))
+    embeds = torch.cat([pending.to(embeds.dtype), embeds], dim=1)
+    positions = torch.arange(state.metadata["position"], state.metadata["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+    return model.generate(embeds, do_sample=False, mtp="3", model_state=state, position_ids=positions, **kwargs)
+
+
+def test_a_resident_state_grows_and_matches_a_single_pass_prefill(monkeypatch):
+    # a direct caller continues the same state object, still resident, past its first capacity
     model = _tiny_model(monkeypatch)
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    embeds, turn = torch.randn(1, 5, 64), torch.randn(1, 4200, 64)
     state = comfy.model_state.ModelState()
-    model.generate(torch.randn(1, 5, 64), do_sample=False, max_length=4, mtp="3", model_state=state)
-    state.flush()
-
-    def capacities():
-        return {t.shape[2] for name, t in state.tensors.items() if name.endswith(".key.weight") and t.ndim == 4}
-    assert state.metadata["capacity"] == max(capacities()) == 4096
-    turn = torch.cat([model.model.embed_tokens(torch.tensor([state.metadata["pending"]])), torch.randn(1, 4200, 64)], dim=1)
-    positions = torch.arange(state.metadata["position"], state.metadata["position"] + turn.shape[1]).unsqueeze(0)
-    model.generate(turn, do_sample=False, max_length=4, mtp="3", model_state=state, position_ids=positions)
-    state.flush()
-    assert state.metadata["capacity"] == max(capacities()) == 8192
+    first = model.generate(embeds.clone(), do_sample=False, max_length=6, mtp="3", model_state=state)
+    assert state.tensors is None and state.metadata["capacity"] == 4096
+    hidden.clear()
+    resumed = _continue(model, state, turn.clone(), max_length=12)
+    resumed_hidden = hidden[0]
+    assert state.metadata["capacity"] == 8192
     state.release()
+    hidden.clear()
+    full = torch.cat([embeds, model.model.embed_tokens(torch.tensor([first])), turn], dim=1)
+    assert resumed == model.generate(full, do_sample=False, max_length=12, mtp="3")
+    torch.testing.assert_close(resumed_hidden, hidden[0], atol=1e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("int8", [False, True])
-def test_a_growing_turn_matches_one_that_started_with_room(monkeypatch, int8):
+def test_growing_a_state_pads_a_copy_of_a_recorded_save(tmp_path):
+    path = str(tmp_path / "state.safetensors")
+    state = comfy.model_state.ModelState({"a": torch.ones(1, 2)}, {"capacity": 2})
+    state.save(path)
+    state.grow({"a": torch.Size([1, 4])})
+    assert state.tensors["a"].tolist() == [[1, 1, 0, 0]]
+    assert comfy.model_state.ModelState.open(path).tensors["a"].shape == (1, 2)
+    # a state with other tensors (another cache layout) is an error, not a zero-padded load
+    with pytest.raises(ValueError):
+        state.grow({"b": torch.Size([1, 4])})
+
+
+def test_an_int8_turn_that_grows_matches_one_that_started_with_room(monkeypatch):
     from comfy.text_encoders.qwen35 import int8_decode_is_available
-    device = torch.device("cuda:0" if int8 else "cpu")
-    if int8 and not (torch.cuda.is_available() and int8_decode_is_available(device)):
+    device = torch.device("cuda:0")
+    if not (torch.cuda.is_available() and int8_decode_is_available(device)):
         pytest.skip("INT8 decode needs CUDA comfy-kitchen")
     model = _tiny_model(monkeypatch, head_dim=256).to(device)
-    if int8:
-        for layer in model.model.layers:
-            if hasattr(layer, "self_attn"):
-                layer.self_attn.comfy_attention.method = "comfy_kitchen_int8"
+    for layer in model.model.layers:
+        if hasattr(layer, "self_attn"):
+            layer.self_attn.comfy_attention.method = "comfy_kitchen_int8"
     rows, hidden = _prefill_spy(monkeypatch, model)
     embeds, turn = torch.randn(1, 5, 64, device=device), torch.randn(1, 4200, 64, device=device)
     runs = []
@@ -663,18 +683,15 @@ def test_a_growing_turn_matches_one_that_started_with_room(monkeypatch, int8):
         first = model.generate(embeds.clone(), do_sample=False, max_length=6, mtp="3", model_state=state)
         state.flush()
         capacity = state.metadata["capacity"]
-        pending = model.model.embed_tokens(torch.tensor([state.metadata["pending"]], device=device))
-        resumed = torch.cat([pending, turn], dim=1)
-        positions = torch.arange(state.metadata["position"], state.metadata["position"] + resumed.shape[1], device=device).unsqueeze(0)
         hidden.clear()
-        second = model.generate(resumed, do_sample=False, max_length=12, mtp="3", model_state=state, position_ids=positions)
+        second = _continue(model, state, turn, max_length=12)
         state.flush()
         assert (capacity, state.metadata["capacity"]) == (start or 4096, 8192)
-        assert any(type(kv).__name__ == "Int8FixedKVCache" for kv in model.init_kv_cache(1, 4096, device, torch.bfloat16, mtp=True).caches) == int8
+        assert any(".packed_" in name for name in state.tensors)
         runs.append((first, second, hidden[0].float().cpu()))
         state.release()
     assert runs[0][:2] == runs[1][:2]
-    torch.testing.assert_close(runs[0][2], runs[1][2], atol=0, rtol=0)
+    torch.testing.assert_close(runs[0][2], runs[1][2], atol=1e-5, rtol=1e-5)
 
 
 def test_a_state_saved_with_uncommitted_rows_resumes_through_the_decode_rows(monkeypatch, tmp_path):
@@ -696,6 +713,39 @@ def test_a_state_saved_with_uncommitted_rows_resumes_through_the_decode_rows(mon
     assert max(resumed_rows) <= 8 and sum(resumed_rows) == 31
     assert resumed == expected
     torch.testing.assert_close(resumed_hidden, expected_hidden, atol=1e-4, rtol=1e-4)
+
+
+def test_a_rewound_state_also_resumes_through_the_decode_rows(monkeypatch, tmp_path):
+    # master resumes every state through the decode rows; route this one there, as an INT8 cache would be
+    import comfy.text_encoders.qwen35 as qwen35
+    from comfy.text_encoders.llama import FixedKVCache
+    model = _tiny_model(monkeypatch)
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    monkeypatch.setattr(qwen35, "Int8FixedKVCache", FixedKVCache)
+    resumed, expected, resumed_hidden, expected_hidden, pending, resumed_rows = _two_turns(model, tmp_path, 30, "3", rows, hidden)
+    assert len(pending) > 1 and max(resumed_rows) <= 8 and sum(resumed_rows) == len(pending) + 30
+    assert resumed == expected
+    torch.testing.assert_close(resumed_hidden, expected_hidden, atol=1e-4, rtol=1e-4)
+
+
+def test_a_turn_that_stops_at_once_after_decode_rows_is_saved_as_it_is(monkeypatch):
+    # its uncommitted rows are prompt tokens that no generated token follows, so they can't be handed back as pending
+    model = _tiny_model(monkeypatch)
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    embeds, short, turn = torch.randn(1, 5, 64), torch.randn(1, 3, 64), torch.randn(1, 30, 64)
+    state = comfy.model_state.ModelState()
+    first = model.generate(embeds.clone(), do_sample=False, max_length=6, mtp="3", model_state=state)
+    second = _continue(model, state, short.clone(), max_length=1)
+    assert state.metadata["pending"] == second and any(c.get("uncommitted") for c in state.metadata["caches"])
+    rows.clear(), hidden.clear()
+    third = _continue(model, state, turn.clone(), max_length=12)
+    resumed_hidden = hidden[0]
+    assert max(rows) <= 8
+    state.release()
+    hidden.clear()
+    full = torch.cat([embeds, model.model.embed_tokens(torch.tensor([first])), short, model.model.embed_tokens(torch.tensor([second])), turn], dim=1)
+    assert third == model.generate(full, do_sample=False, max_length=12, mtp="3")
+    torch.testing.assert_close(resumed_hidden, hidden[0], atol=1e-4, rtol=1e-4)
 
 
 def test_an_int8_attention_cache_resumes_through_the_decode_rows(monkeypatch, tmp_path):

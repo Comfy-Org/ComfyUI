@@ -286,6 +286,22 @@ class ModelState:
         self._values.tensors = None
         return model
 
+    def grow(self, shapes):
+        """Zero-pad the snapshot's tensors to larger shapes, keeping their values at the start."""
+        self.flush()
+        if self.tensors.keys() != shapes.keys():
+            raise ValueError("The model state does not match this model's tensors")
+        if self._values.saved_versions:
+            # a recorded save keeps its own tensors, as in load()
+            values = self.copy()._values
+            values.metadata = self.metadata
+            self._values = values
+        for name, shape in shapes.items():
+            saved = self.tensors[name]
+            if saved.shape != shape:
+                self.tensors[name] = torch.zeros(shape, dtype=saved.dtype)
+                self.tensors[name][tuple(slice(0, n) for n in saved.shape)] = saved
+
     def flush(self):
         """Materialize an immutable CPU snapshot without unloading the model."""
         self._values.flush(self.patcher)
