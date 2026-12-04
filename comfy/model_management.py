@@ -901,6 +901,10 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
         shift_model = current_loaded_models[i]
         if device is None or shift_model.device == device:
             if shift_model not in keep_loaded and not shift_model.is_dead():
+                model = shift_model.model
+                if for_dynamic and model.is_dynamic() and model.model.dynamic_pins[model.load_device]["active"]:
+                    memory_required -= model.loaded_size()
+                    continue
                 can_unload.append((-shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
                 shift_model.currently_used = False
 
@@ -1537,7 +1541,6 @@ def reset_cast_buffers():
                         if not bucket:
                             del buckets[size]
 
-            pin_state["active"] = False
             model.partially_unload_ram(1e30, subsets=[ "patches", "patches-loaded", "patches-fast" ])
             for subset in ("patches", "patches-loaded", "patches-fast"):
                 pin_state[subset] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, pinned_hostbuf_size(model.model_size())), [], [-1], [0], [0], {})
