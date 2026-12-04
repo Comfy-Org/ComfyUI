@@ -12,8 +12,10 @@ from app.template_catalog import (
     FETCHED_AT_HEADER,
     FULL_MAX_AGE,
     SOURCE_HEADER,
+    ListMedia,
     TemplateCatalogRoutes,
     TemplateCatalogService,
+    media_key,
     register_routes,
 )
 from app import comfy_api_env
@@ -100,7 +102,8 @@ class FakeCcc:
                 "categories": [{"moduleName": "default", "title": "Image", "templates": self.templates}],
             }
         else:
-            body = {"snapshot_id": self.snapshot_id(), "items": self.templates[:1], "next_cursor": None}
+            item = {**self.templates[0], "category": {"key": "image", "title": "Image"}}
+            body = {"snapshot_id": self.snapshot_id(), "total": 1, "items": [item]}
         if request.query.get("view") == "full" and self.full_list_override is not None:
             body = self.full_list_override(body)
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
@@ -448,6 +451,7 @@ async def test_cache_is_per_comfyui_version(make, fake_ccc):
 
     versions = [dict(r.query)["comfyui_version"] for r in fake_ccc.lists("full")]
     assert versions == ["0.46.0", "0.47.0"]
+    assert (upgraded.cache_dir / "lists" / "en__0.46.0.json").is_file()
 
 
 async def test_media_is_downloaded_once_then_served_from_cache(make, fake_ccc):
@@ -524,11 +528,11 @@ async def test_media_no_longer_listed_is_deleted(make, fake_ccc, clock, tmp_path
     await service.wait_idle()
 
     stored = sorted(p.name for p in (tmp_path / "cache" / "media").iterdir())
-    assert stored == ["flux_simple-w__v1"]
+    assert stored == ["flux_simple-w.v1"]
 
 
 async def test_inputs_beyond_the_limit_drop_the_least_recently_used(make, fake_ccc, clock, tmp_path):
-    service, client = await make(input_cache_limit=len(INPUT) * 2)
+    service, client = await make(media_cache_limit=len(INPUT) * 2)
     await client.get(FULL + "en")
     await service.wait_idle()
     fake_ccc.publish(template("a"), template("b"), template("c"))
@@ -541,8 +545,8 @@ async def test_inputs_beyond_the_limit_drop_the_least_recently_used(make, fake_c
         await client.get(media(f"{name}-i"))
 
     stored = {p.name for p in (tmp_path / "cache" / "media").iterdir()}
-    assert "a-i__v1" not in stored
-    assert {"b-i__v1", "c-i__v1"} <= stored
+    assert "a-i.v1" not in stored
+    assert {"b-i.v1", "c-i.v1"} <= stored
 
 
 async def test_refresh_is_limited_to_once_per_ten_seconds(make, fake_ccc, clock):
@@ -578,7 +582,7 @@ async def test_status_reports_each_list(make, fake_ccc):
     ("auto", False, "0.46.0", True),
 ])
 async def test_routes_follow_the_arguments(tmp_path, monkeypatch, source, offline, version, enabled):
-    monkeypatch.delitem(feature_flags.SERVER_FEATURE_FLAGS, "template_catalog", raising=False)
+    monkeypatch.setattr(feature_flags, "SERVER_FEATURE_FLAGS", dict(feature_flags.SERVER_FEATURE_FLAGS))
     monkeypatch.setattr("app.template_catalog.args", SimpleNamespace(templates_source=source, offline=offline, comfy_api_base=""))
     monkeypatch.setattr("app.template_catalog.__version__", version)
     monkeypatch.setattr("app.template_catalog.folder_paths.base_path", str(tmp_path))
@@ -675,3 +679,100 @@ async def test_full_list_outside_the_catalog_schema_is_refused(make, fake_ccc, n
     response = await client.get(FULL + "en")
 
     assert response.status == 503
+
+
+async def test_media_keys_do_not_collide():
+    assert media_key("/api/v1/catalog/media/a__b/c") != media_key("/api/v1/catalog/media/a/b__c")
+
+
+async def test_a_list_from_another_catalog_is_not_used(make, fake_ccc, session):
+    service, client = await make()
+    await client.get(FULL + "en")
+    await service.wait_idle()
+
+    other = TemplateCatalogService(lambda: session, "https://other.example", service.cache_dir, COMFYUI_VERSION)
+
+    assert other.status()["lists"] == []
+
+
+async def test_a_graph_cached_with_other_bytes_is_downloaded_again(make, fake_ccc, tmp_path):
+    graph = template("flux_simple")["workflowUrl"]
+    fake_ccc.files[graph] = b"tampered"
+    service, client = await make()
+    await client.get(graph)
+    fake_ccc.files[graph] = WORKFLOW
+
+    await client.get(FULL + "en")
+    await service.wait_idle()
+
+    assert (tmp_path / "cache" / "media" / "flux_simple-w.v1").read_bytes() == WORKFLOW
+
+
+async def test_a_check_that_answers_304_restores_a_missing_graph(make, fake_ccc, clock, tmp_path):
+    service, client = await make()
+    await client.get(FULL + "en")
+    await service.wait_idle()
+    graph_file = tmp_path / "cache" / "media" / "flux_simple-w.v1"
+    graph_file.unlink()
+
+    clock.now += FULL_MAX_AGE
+    await client.get(FULL + "en")
+    await service.wait_idle()
+
+    assert graph_file.read_bytes() == WORKFLOW
+
+
+async def test_full_list_answers_304_to_its_etag_and_names_its_snapshot(make, fake_ccc):
+    _, client = await make()
+    first = await client.get(FULL + "en")
+
+    again = await client.get(FULL + "en", headers={"If-None-Match": first.headers["ETag"]})
+
+    assert first.headers["X-Catalog-Snapshot"] == fake_ccc.snapshot_id()
+    assert again.status == 304
+
+
+async def test_a_file_larger_than_the_limit_is_still_served(make, fake_ccc):
+    _, client = await make(media_cache_limit=1)
+
+    response = await client.get(media("flux_simple-i"))
+
+    assert response.status == 200
+    assert await response.read() == INPUT
+
+
+async def test_media_downloaded_before_any_list_counts_toward_the_limit(make, fake_ccc, clock, tmp_path):
+    _, client = await make(media_cache_limit=len(INPUT))
+
+    await client.get(media("flux_simple-i"))
+    clock.now += 1
+    await client.get(media("wan_video-i"))
+
+    assert {p.name for p in (tmp_path / "cache" / "media").iterdir()} == {"wan_video-i.v1"}
+
+
+async def test_an_unwritable_cache_still_serves_the_list(make, fake_ccc, monkeypatch):
+    def fail(path, data):
+        raise OSError("read-only")
+
+    monkeypatch.setattr("app.template_catalog.atomic_write", fail)
+    _, client = await make()
+
+    response = await client.get(FULL + "en")
+
+    assert response.status == 200
+    assert names(await response.json()) == ["flux_simple", "wan_video"]
+
+
+async def test_cleanup_keeps_the_graphs_of_a_refresh_in_progress(make, fake_ccc, tmp_path):
+    service, client = await make()
+    await client.get(FULL + "en")
+    await service.wait_idle()
+    fake_ccc.files[media("extra-w")] = WORKFLOW
+    await client.get(media("extra-w"))
+    staged = ListMedia(graphs={media("extra-w"): sha(WORKFLOW)})
+
+    service._staged["ja"] = staged
+    service._cleanup()
+
+    assert (tmp_path / "cache" / "media" / "extra-w.v1").is_file()

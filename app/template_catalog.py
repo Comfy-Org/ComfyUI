@@ -37,8 +37,9 @@ QUERY_TIMEOUT = 4.0
 REFRESH_TIMEOUT = 30.0
 FULL_MAX_AGE = 300.0
 REFRESH_MIN_INTERVAL = 10.0
-INPUT_CACHE_LIMIT = 1024 * 1024 * 1024
+MEDIA_CACHE_LIMIT = 1024 * 1024 * 1024
 PREFETCH_CONCURRENCY = 4
+DOWNLOAD_CHUNK = 64 * 1024
 MEDIA_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=QUERY_TIMEOUT, sock_read=30.0)
 
 Locale = Literal["en", "zh", "zh-TW", "ru", "ja", "ko", "fr", "es", "ar", "tr", "pt-BR", "fa", "he", "it"]
@@ -89,7 +90,7 @@ def media_key(path: str) -> str:
     match = MEDIA_PATH.match(path)
     if not match:
         raise CatalogError(f"not a catalog media path: {path}")
-    return f"{match.group(1)}__{match.group(2)}"
+    return f"{match.group(1)}.{match.group(2)}"
 
 
 MediaPath = Annotated[str, StringConstraints(pattern=MEDIA_PATH.pattern)]
@@ -130,6 +131,7 @@ class _FullListQuery(BaseModel):
 
 
 class _StoredList(BaseModel):
+    catalog_url: str
     body: str
     etag: str | None
     fetched_at: float
@@ -138,6 +140,7 @@ class _StoredList(BaseModel):
 class _MediaEntry(BaseModel):
     type: str
     size: int
+    sha256: str
     used: float
 
 
@@ -197,15 +200,16 @@ class TemplateCatalogService:
         cache_dir: str | Path,
         comfyui_version: str,
         clock: Callable[[], float] = time.time,
-        input_cache_limit: int = INPUT_CACHE_LIMIT,
+        media_cache_limit: int = MEDIA_CACHE_LIMIT,
     ):
         self.session = session
         self.catalog_url = catalog_url.rstrip("/")
         self.cache_dir = Path(cache_dir)
         self.comfyui_version = comfyui_version
         self.clock = clock
-        self.input_cache_limit = input_cache_limit
+        self.media_cache_limit = media_cache_limit
         self._lists: dict[str, FullList] = {}
+        self._staged: dict[str, ListMedia] = {}
         self._cold_locks: dict[str, asyncio.Lock] = {}
         self._refreshes: dict[str, asyncio.Task] = {}
         self._downloads: dict[str, asyncio.Task] = {}
@@ -238,12 +242,11 @@ class TemplateCatalogService:
         if not self._lists_dir.is_dir():
             return
         suffix = f"__{self.comfyui_version}.json"
-        for path in self._lists_dir.glob("*.json"):
-            if not path.name.endswith(suffix):
-                path.unlink(missing_ok=True)
-                continue
+        for path in self._lists_dir.glob(f"*{suffix}"):
             try:
                 stored = _StoredList.model_validate_json(path.read_bytes())
+                if stored.catalog_url != self.catalog_url:
+                    continue
                 body = stored.body.encode("utf-8")
                 snapshot_id, count, media = parse_full_list(body)
                 entry = FullList(
@@ -261,11 +264,19 @@ class TemplateCatalogService:
             self._lists[entry.locale] = entry
 
     def _save_list(self, entry: FullList) -> None:
-        stored = _StoredList(body=entry.body.decode("utf-8"), etag=entry.etag, fetched_at=entry.fetched_at)
-        atomic_write(self._list_path(entry.locale), stored.model_dump_json().encode("utf-8"))
+        stored = _StoredList(
+            catalog_url=self.catalog_url, body=entry.body.decode("utf-8"), etag=entry.etag, fetched_at=entry.fetched_at
+        )
+        try:
+            atomic_write(self._list_path(entry.locale), stored.model_dump_json().encode("utf-8"))
+        except OSError as exc:
+            logging.warning("Could not save the template catalog list for %s: %s", entry.locale, exc)
 
     def _save_media_index(self) -> None:
-        atomic_write(self._media_index_path, _MediaIndex.dump_json(self._media_index))
+        try:
+            atomic_write(self._media_index_path, _MediaIndex.dump_json(self._media_index))
+        except OSError as exc:
+            logging.warning("Could not save the template catalog media index: %s", exc)
 
     def cancel_tasks(self) -> None:
         for task in [*self._refreshes.values(), *self._downloads.values(), *self._background]:
@@ -389,12 +400,14 @@ class TemplateCatalogService:
             fetched = await self._fetch_full(locale, entry.etag if entry else None, REFRESH_TIMEOUT, usage_source)
             if fetched is None:
                 if entry is not None:
+                    await self._store_graphs(entry.media.graphs)
                     entry.fetched_at = self.clock()
                     entry.last_error = None
                     self._save_list(entry)
                 return
             body, etag = fetched
             snapshot_id, count, media = parse_full_list(body)
+            self._staged[locale] = media
             await self._store_graphs(media.graphs)
         except (aiohttp.ClientError, asyncio.TimeoutError, CatalogError, OSError) as exc:
             message = str(exc) or type(exc).__name__
@@ -402,6 +415,8 @@ class TemplateCatalogService:
                 entry.last_error = message
             logging.info("Template catalog refresh failed for %s: %s", locale, message)
             return
+        finally:
+            self._staged.pop(locale, None)
         now = self.clock()
         replacement = FullList(locale, body, etag, snapshot_id, count, media, fetched_at=now, checked_at=now)
         self._lists[locale] = replacement
@@ -419,14 +434,14 @@ class TemplateCatalogService:
         return True
 
     async def _store_graphs(self, graphs: dict[str, str]) -> None:
-        """Downloads every graph that is not cached. Raises when one cannot be stored."""
+        """Downloads every graph that is not cached with its expected SHA-256. Raises when one cannot be stored."""
         async def store(path: str) -> None:
             async with self._graph_slots:
                 status = await self._download(path, graphs[path])
                 if status != 200:
                     raise CatalogError(f"could not store template graph {path}: {status}")
 
-        missing = [path for path in graphs if not self._is_cached(media_key(path))]
+        missing = [path for path, sha in graphs.items() if not self._is_cached(media_key(path), sha)]
         results = await asyncio.gather(*(store(path) for path in missing), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
@@ -441,10 +456,10 @@ class TemplateCatalogService:
 
     def _referenced(self) -> ListMedia:
         merged = ListMedia()
-        for entry in self._lists.values():
-            merged.graphs.update(entry.media.graphs)
-            merged.inputs.update(entry.media.inputs)
-            merged.other |= entry.media.other
+        for media in [*(entry.media for entry in self._lists.values()), *self._staged.values()]:
+            merged.graphs.update(media.graphs)
+            merged.inputs.update(media.inputs)
+            merged.other |= media.other
         return merged
 
     def _cleanup(self) -> None:
@@ -463,24 +478,32 @@ class TemplateCatalogService:
         self._media_index.pop(key, None)
         (self._media_dir / key).unlink(missing_ok=True)
 
-    def _input_keys(self) -> set[str]:
-        return {media_key(path) for path in self._referenced().inputs}
+    def _evictable(self) -> set[str]:
+        graphs = {media_key(path) for path in self._referenced().graphs}
+        return set(self._media_index) - graphs
 
-    def _evict_inputs(self) -> None:
-        input_keys = self._input_keys()
-        inputs = sorted(
-            ((key, info) for key, info in self._media_index.items() if key in input_keys),
+    def _evict(self, keep: str) -> None:
+        evictable = self._evictable()
+        total = sum(info.size for key, info in self._media_index.items() if key in evictable)
+        oldest_first = sorted(
+            ((key, info) for key, info in self._media_index.items() if key in evictable and key != keep),
             key=lambda item: item[1].used,
         )
-        total = sum(info.size for _, info in inputs)
-        for key, info in inputs:
-            if total <= self.input_cache_limit:
+        for key, info in oldest_first:
+            if total <= self.media_cache_limit:
                 break
             total -= info.size
             self._delete_media(key)
 
-    def _is_cached(self, key: str) -> bool:
-        return key in self._media_index and (self._media_dir / key).is_file()
+    def _is_cached(self, key: str, sha256: str | None) -> bool:
+        info = self._media_index.get(key)
+        if info is None or (sha256 is not None and info.sha256 != sha256):
+            return False
+        return (self._media_dir / key).is_file()
+
+    def _expected_sha256(self, path: str) -> str | None:
+        referenced = self._referenced()
+        return referenced.graphs.get(path) or referenced.inputs.get(path)
 
     async def _download(self, path: str, expected_sha256: str | None = None) -> int:
         """Downloads one media file into the cache. Returns 200, or the status to answer."""
@@ -494,32 +517,38 @@ class TemplateCatalogService:
 
     async def _download_once(self, path: str, key: str, expected_sha256: str | None) -> int:
         try:
+            self._media_dir.mkdir(parents=True, exist_ok=True)
             async with self._require_session().get(f"{self.catalog_url}{path}", timeout=MEDIA_TIMEOUT) as response:
                 if response.status in (404, 410):
                     return response.status
                 if response.status != 200:
                     logging.info("Template media %s: catalog answered %s", path, response.status)
                     return 502
-                data = await response.read()
                 content_type = response.headers.get("Content-Type", "application/octet-stream")
-        except (aiohttp.ClientError, asyncio.TimeoutError, CatalogError) as exc:
+                tmp, sha256, size = await _receive(response, self._media_dir)
+        except (aiohttp.ClientError, asyncio.TimeoutError, CatalogError, OSError) as exc:
             logging.info("Could not download template media %s: %s", path, str(exc) or type(exc).__name__)
             return 502
-        referenced = self._referenced()
-        expected = expected_sha256 or referenced.graphs.get(path) or referenced.inputs.get(path)
-        if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+        expected = expected_sha256 or self._expected_sha256(path)
+        if expected is not None and sha256 != expected:
+            os.remove(tmp)
             logging.warning("Template media %s does not match its SHA-256; not stored", path)
             return 502
-        atomic_write(self._media_dir / key, data)
-        self._media_index[key] = _MediaEntry(type=content_type, size=len(data), used=self.clock())
-        self._evict_inputs()
+        try:
+            os.replace(tmp, self._media_dir / key)
+        except OSError as exc:
+            os.remove(tmp)
+            logging.info("Could not store template media %s: %s", path, exc)
+            return 502
+        self._media_index[key] = _MediaEntry(type=content_type, size=size, sha256=sha256, used=self.clock())
+        self._evict(keep=key)
         self._save_media_index()
         return 200
 
     async def get_media(self, path: str) -> MediaFile | int:
         """A catalog media file from the cache, downloaded on first use, or the status to answer."""
         key = media_key(path)
-        if not self._is_cached(key):
+        if not self._is_cached(key, self._expected_sha256(path)):
             status = await self._download(path)
             if status != 200:
                 return status
@@ -527,7 +556,7 @@ class TemplateCatalogService:
         if info is None:
             return 502
         info.used = self.clock()
-        if key in self._input_keys():
+        if key in self._evictable():
             self._save_media_index()
         return MediaFile(self._media_dir / key, info.type)
 
@@ -548,6 +577,23 @@ class TemplateCatalogService:
                 for entry in self._lists.values()
             ],
         }
+
+
+async def _receive(response: aiohttp.ClientResponse, directory: Path) -> tuple[str, str, int]:
+    """Streams a response body into a temporary file in directory. Returns its path, SHA-256 and size."""
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with os.fdopen(fd, "wb") as f:
+            async for chunk in response.content.iter_chunked(DOWNLOAD_CHUNK):
+                digest.update(chunk)
+                size += len(chunk)
+                f.write(chunk)
+    except BaseException:
+        os.remove(tmp)
+        raise
+    return tmp, digest.hexdigest(), size
 
 
 def _error(status: int, code: str, message: str) -> web.Response:
@@ -602,10 +648,13 @@ def register_routes(app: web.Application, service: TemplateCatalogService) -> No
             headers = {
                 SOURCE_HEADER: entry.source,
                 FETCHED_AT_HEADER: str(int(entry.fetched_at)),
+                "X-Catalog-Snapshot": entry.snapshot_id,
                 "Cache-Control": "no-store",
             }
             if entry.etag:
                 headers["ETag"] = entry.etag
+                if request.headers.get("If-None-Match") == entry.etag:
+                    return web.Response(status=304, headers=headers)
             return web.Response(body=entry.body, content_type="application/json", headers=headers)
 
         forwarded = await service.query(
