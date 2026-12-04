@@ -66,6 +66,7 @@ def test_dropped_connection_after_rate_limiting_is_reported_as_rate_limit(monkey
     server = ThrottleThenDrop(throttled=2)
     with pytest.raises(ApiServerError, match=r"rate-limited this request \(2 rate-limit retries\)") as err:
         asyncio.run(_run(server.handle, monkeypatch, max_retries_on_rate_limit=5))
+    assert str(err.value).startswith("Rate Limit Exceeded:")
     assert "Run fewer API nodes at the same time" in str(err.value)
     assert "currently unreachable" not in str(err.value)
     assert server.calls == 3

@@ -1333,9 +1333,10 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
             if rate_limit_attempts:
                 # The connection errors came after the server was already throttling this request, so the
                 # likely cause is too many requests at once, not an outage. Say so, so the user (or an agent
-                # reading the error) lowers concurrency instead of waiting out an outage that isn't there.
+                # reading the error) lowers concurrency instead of waiting out an outage that isn't there. The
+                # "Rate Limit Exceeded:" prefix is what the frontend matches to show its rate-limit guidance.
                 raise ApiServerError(
-                    f"The API server at {default_base_url()} rate-limited this request "
+                    f"Rate Limit Exceeded: The API server at {default_base_url()} rate-limited this request "
                     f"({rate_limit_attempts} rate-limit retries) and then stopped responding. "
                     f"Too many API requests are likely running at once. "
                     f"Run fewer API nodes at the same time, wait a minute, and try again."
