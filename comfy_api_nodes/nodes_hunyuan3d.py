@@ -127,8 +127,9 @@ class TencentTextToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentTextToModelNode",
-            display_name="Hunyuan3D: Text to Model",
+            display_name="Hy3D: Text to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             essentials_category="3D",
             inputs=[
                 IO.Combo.Input(
@@ -246,8 +247,9 @@ class TencentImageToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentImageToModelNode",
-            display_name="Hunyuan3D: Image(s) to Model",
+            display_name="Hy3D: Image(s) to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             essentials_category="3D",
             inputs=[
                 IO.Combo.Input(
@@ -459,8 +461,9 @@ class TencentHunyuan3D36TextToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentHunyuan3D36TextToModelNode",
-            display_name="Hunyuan3D 3.6: Text to Model",
+            display_name="Hy3D 3.6: Text to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             inputs=[
                 IO.String.Input("prompt", multiline=True, default="", tooltip="Up to 1024 characters."),
                 IO.Combo.Input(
@@ -547,8 +550,9 @@ class TencentHunyuan3D36ImageToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentHunyuan3D36ImageToModelNode",
-            display_name="Hunyuan3D 3.6: Image(s) to Model",
+            display_name="Hy3D 3.6: Image(s) to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             inputs=[
                 IO.Image.Input("image", tooltip="Front view."),
                 IO.Image.Input("image_left", optional=True),
@@ -654,8 +658,9 @@ class TencentModelTo3DUVNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentModelTo3DUVNode",
-            display_name="Hunyuan3D: Model to UV",
+            display_name="Hy3D: Model to UV",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="Perform UV unfolding on a 3D model to generate UV texture. "
             "Input model must have less than 30000 faces.",
             inputs=[
@@ -744,8 +749,9 @@ class Tencent3DTextureEditNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="Tencent3DTextureEditNode",
-            display_name="Hunyuan3D: 3D Texture Edit",
+            display_name="Hy3D: 3D Texture Edit",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="After inputting the 3D model, perform 3D model texture redrawing.",
             inputs=[
                 IO.MultiType.Input(
@@ -833,8 +839,9 @@ class Tencent3DPartNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="Tencent3DPartNode",
-            display_name="Hunyuan3D: 3D Part",
+            display_name="Hy3D: 3D Part",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="Automatically perform component identification and generation based on the model structure.",
             inputs=[
                 IO.MultiType.Input(
@@ -906,8 +913,9 @@ class TencentSmartTopologyNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentSmartTopologyNode",
-            display_name="Hunyuan3D: Smart Topology",
+            display_name="Hy3D: Smart Topology",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="Perform smart retopology on a 3D model. "
             "Supports GLB/OBJ formats; max 200MB; recommended for high-poly models.",
             inputs=[
