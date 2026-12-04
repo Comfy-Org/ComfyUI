@@ -124,3 +124,14 @@ async def test_count_error_omits_long_option_lists(monkeypatch):
     [error] = errors["probe"]["errors"]
     assert error["type"] == "value_bigger_than_max"
     assert error["extra_info"]["input_config"] is None
+
+
+async def test_non_numeric_bounds_warn_once(monkeypatch, caplog):
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "NonNumericPicker", v1_picker(min="few", max=2))
+
+    for _ in range(2):
+        prompt = {"probe": {"class_type": "NonNumericPicker", "inputs": {"image": "a.png"}}}
+        valid, _, _, errors = await execution.validate_prompt("count", prompt, None)
+        assert valid is True
+
+    assert caplog.messages.count("NonNumericPicker: min and max on 'image' are ignored because they are not numbers (min='few', max=2)") == 1

@@ -885,27 +885,28 @@ def selection_bound(value):
     return value if isinstance(value, (int, float)) else None
 
 
-def combo_selection_limits(extra_info):
+_invalid_selection_bounds_warned = set()
+
+
+def combo_selection_limits(class_type, input_name, extra_info):
     if not any(extra_info.get(flag) for flag in _io.COMBO_UPLOAD_FLAGS):
         return None
-    minimum = extra_info.get("min")
-    maximum = extra_info.get("max")
-    if minimum is None and maximum is None:
+    raw_min = extra_info.get("min")
+    raw_max = extra_info.get("max")
+    if raw_min is None and raw_max is None:
         return None
-    if minimum is not None:
-        minimum = selection_bound(minimum)
-        if minimum is None:
-            return None
-    if maximum is not None:
-        maximum = selection_bound(maximum)
-        if maximum is None:
-            return None
+    minimum = None if raw_min is None else selection_bound(raw_min)
+    maximum = None if raw_max is None else selection_bound(raw_max)
+    if (raw_min is not None and minimum is None) or (raw_max is not None and maximum is None):
+        if (class_type, input_name) not in _invalid_selection_bounds_warned:
+            _invalid_selection_bounds_warned.add((class_type, input_name))
+            logging.warning(f"{class_type}: min and max on '{input_name}' are ignored because they are not numbers (min={raw_min!r}, max={raw_max!r})")
+        return None
     minimum = 1 if minimum is None else minimum
     return minimum, max(1, minimum) if maximum is None else maximum
 
 
-def combo_selection_count_error(input_name, val, input_config, extra_info):
-    limits = combo_selection_limits(extra_info)
+def combo_selection_count_error(input_name, val, input_config, limits):
     if limits is None:
         return None
     minimum, maximum = limits
@@ -1113,7 +1114,8 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
 
             if x not in validate_function_inputs and not validate_has_kwargs:
                 is_combo = isinstance(input_type, list) or input_type == io.Combo.io_type
-                is_bounded_selection = is_combo and combo_selection_limits(extra_info) is not None
+                selection_limits = combo_selection_limits(class_type, x, extra_info) if is_combo else None
+                is_bounded_selection = selection_limits is not None
                 if not is_combo and "min" in extra_info and val < extra_info["min"]:
                     error = {
                         "type": "value_smaller_than_min",
@@ -1174,7 +1176,7 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                         errors.append(error)
                         continue
 
-                    count_error = combo_selection_count_error(x, val, input_config, extra_info)
+                    count_error = combo_selection_count_error(x, val, input_config, selection_limits)
                     if count_error is not None:
                         errors.append(count_error)
                         continue
