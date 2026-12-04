@@ -875,6 +875,16 @@ class PromptExecutor:
             self._notify_prompt_lifecycle("end", prompt_id)
 
 
+def selection_bound(value):
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+        return int(value) if value.is_integer() else value
+    return value if isinstance(value, (int, float)) else None
+
+
 def combo_selection_limits(extra_info):
     if not any(extra_info.get(flag) for flag in _io.COMBO_UPLOAD_FLAGS):
         return None
@@ -882,8 +892,14 @@ def combo_selection_limits(extra_info):
     maximum = extra_info.get("max")
     if minimum is None and maximum is None:
         return None
-    if not all(bound is None or isinstance(bound, (int, float)) for bound in (minimum, maximum)):
-        return None
+    if minimum is not None:
+        minimum = selection_bound(minimum)
+        if minimum is None:
+            return None
+    if maximum is not None:
+        maximum = selection_bound(maximum)
+        if maximum is None:
+            return None
     minimum = 1 if minimum is None else minimum
     return minimum, max(1, minimum) if maximum is None else maximum
 

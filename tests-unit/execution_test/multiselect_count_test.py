@@ -66,7 +66,9 @@ def v1_picker(upload_flag="image_upload", options=OPTIONS, **bounds):
     pytest.param({"min": 0, "max": 1}, "a.png", set(), id="legacy-string-counts-as-one"),
     pytest.param({"min": 2, "max": 3}, "a.png", {"value_smaller_than_min"}, id="legacy-string-below-min"),
     pytest.param({"min": 2, "max": 1}, {"__value__": ["a.png"]}, {"value_smaller_than_min"}, id="min-above-max-rejects-at-validation"),
-    pytest.param({"min": "0", "max": 2}, "a.png", set(), id="non-numeric-bounds-ignored"),
+    pytest.param({"min": "0", "max": "2"}, {"__value__": ["a.png", "b.png"]}, set(), id="numeric-string-bounds-within"),
+    pytest.param({"min": "0", "max": "2"}, {"__value__": OPTIONS}, {"value_bigger_than_max"}, id="numeric-string-bounds-enforced"),
+    pytest.param({"min": "few", "max": 2}, "a.png", set(), id="non-numeric-bounds-ignored"),
     pytest.param({"min": 0, "max": 2}, {"__value__": ["a.png", "x.png"]}, {"value_not_in_list"}, id="unknown-file-reported-once"),
 ])
 async def test_combo_selection_count_is_validated(monkeypatch, make_picker, bounds, value, expected_errors):
