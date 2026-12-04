@@ -12,6 +12,7 @@ import folder_paths
 from server import PromptServer
 from .media_library import MOVIES, PICTURES, register
 from .phone_queue import register_queue
+from .phone_projects import register as register_projects
 from .krea_detail import register_detail
 from .h3_image_prompt import register as register_h3_image_prompt
 from .h3_queued_image_writer import H3QueuedImagePromptWriter
@@ -29,6 +30,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
 CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit", "edit_qwen", "edit_h3", "face_fix"}
 PromptServer.instance.add_on_prompt_handler(attach_cache)
 register(ROUTES)
+register_projects(ROUTES)
 register_queue(ROUTES, PromptServer.instance)
 register_detail(ROUTES, PromptServer.instance)
 register_h3_image_prompt(ROUTES)

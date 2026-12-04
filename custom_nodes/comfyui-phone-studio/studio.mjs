@@ -3,7 +3,75 @@ const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefine
 const button=(label,fn)=>{const b=el('button',label);b.type='button';b.onclick=()=>Promise.resolve().then(fn).catch(error=>message(error.message));return b};
 const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],image_h3:['이미지','이미지 생성','MINIMAX H3 IMAGE','이미지 생성하기','▧'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],tools:['기타 툴','Face Fix','PIXELAI · H3 FACE FIX','얼굴 고치기','⚙'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
 const toolsConfigKey=()=>'face_fix';
+const projectStorageKey='frame-phone-project';
+let activeProject=null, projectList=[];
 const isImageMode=k=>k==='image'||k==='image_h3';
+function applyProjectOutputPrefix(graph){
+  if(!activeProject?.id)return;
+  const base='FrameStudio/Projects/'+activeProject.id;
+  for(const node of Object.values(graph||{})){
+    const prefix=node?.inputs?.filename_prefix;
+    if(typeof prefix!=='string'||!prefix.trim())continue;
+    const leaf=prefix.replaceAll('\\','/').split('/').filter(Boolean).pop()||'out';
+    node.inputs.filename_prefix=base+'/'+leaf;
+  }
+}
+async function refreshProjects(){
+  const data=await api('/mobile/projects',{cache:'no-store'});
+  projectList=Array.isArray(data?.projects)?data.projects:[];
+  activeProject=projectList.find(p=>p.id===data?.active)||null;
+  try{
+    if(activeProject)localStorage.setItem(projectStorageKey,activeProject.id);
+    else localStorage.removeItem(projectStorageKey);
+  }catch{}
+  return data;
+}
+function projectControls(parent){
+  const box=el('section',undefined,'project-panel');
+  box.append(el('strong','프로젝트'));
+  box.append(el('p','선택한 프로젝트 폴더에 이미지·영상 결과가 모이고, 파일 선택에서 바로 고를 수 있습니다.','hint'));
+  const current=activeProject?activeProject.name:'없음';
+  const status=el('p','현재 · '+current,'hint');status.setAttribute('role','status');box.append(status);
+  const items=[['','프로젝트 없음'],...projectList.map(p=>[p.id,p.name])];
+  const pick=field(box,'projectId','프로젝트 선택','select',{items,refresh:false});
+  pick.value=activeProject?.id||'';
+  pick.onchange=async()=>{
+    pick.disabled=true;
+    try{
+      await post('/mobile/projects/select',{id:pick.value||null});
+      await refreshProjects();
+      if(mode==='tools')draw();
+      message(activeProject?'프로젝트 «'+activeProject.name+'» 을(를) 켰습니다.':'프로젝트를 끄고 기본 저장 위치를 씁니다.');
+    }catch(err){message(err.message||String(err));pick.value=activeProject?.id||''}
+    finally{pick.disabled=false}
+  };
+  const createRow=el('div',undefined,'pair');
+  const nameInput=el('input');nameInput.type='text';nameInput.placeholder='새 프로젝트 이름';nameInput.maxLength=80;
+  const create=button('만들기',async()=>{
+    const name=nameInput.value.trim();
+    if(!name){message('프로젝트 이름을 입력하세요.');return}
+    create.disabled=true;
+    try{
+      await post('/mobile/projects',{name});
+      await refreshProjects();
+      nameInput.value='';
+      if(mode==='tools')draw();
+      message('프로젝트 «'+(activeProject?.name||name)+'» 을(를) 만들고 선택했습니다.');
+    }catch(err){message(err.message||String(err))}
+    finally{create.disabled=false}
+  });
+  createRow.append(nameInput,create);box.append(createRow);
+  if(activeProject){
+    const actions=el('div',undefined,'actions');
+    actions.append(
+      button('프로젝트 사진',()=>library(null,'image','프로젝트 사진',true,{projectRoot:'project:'+activeProject.id})),
+      button('프로젝트 영상',()=>library(null,'video','프로젝트 영상',true,{projectRoot:'project:'+activeProject.id})),
+    );
+    box.append(actions);
+    box.append(el('p','저장 위치 · output/'+(activeProject.path||('FrameStudio/Projects/'+activeProject.id)),'hint'));
+  }
+  parent.append(box);
+}
 const imageNavMode=k=>isImageMode(k)?'image':k;
 const EDIT_ENGINES={
   krea2:{config:'edit',label:'KREA 2 EDIT',save:'14',vram:'Krea 2 편집'},
@@ -575,6 +643,7 @@ async function openMode(k,{imageEngine}={}){
     if(k!=='writer'&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
     if(k==='tools')configs.tools=configs[configKey];
     if(k==='edit'&&!configs.edit)configs.edit=await api('/mobile/config/edit');
+    try{await refreshProjects()}catch{/* Project list is optional for other tabs. */}
     if(isImageMode(k)&&!imageRatios){
       const spec=(await api('/object_info/Resolution')).Resolution.input.required.aspect_ratio;
       imageRatios=Array.isArray(spec[0])?spec[0]:spec[1].options;
@@ -689,7 +758,7 @@ function resultTitleRow(title,nav){
   row.append(el('h3',title),nav);
   return row;
 }
-async function library(name,kind,title,archive=false){
+async function library(name,kind,title,archive=false,{preferProject=false,projectRoot=null}={}){
   const owner=mode, body=modal(title), panel=$('#panel'), session=++libRequest;
   const active=()=>panel.open&&session===libRequest;
   body.textContent='PC 폴더를 여는 중…';
@@ -699,9 +768,15 @@ async function library(name,kind,title,archive=false){
   let sources=await response.json(), previous={};if(!active())return;
   const memoryKey=(archive?'phone-results-':'phone-media-')+kind;
   try{previous=JSON.parse(localStorage.getItem(memoryKey)||'{}')}catch{}
-  if(archive)sources.roots=sources.roots.filter(s=>s.id==='output');
+  const wantProject=projectRoot||((preferProject||!archive)&&activeProject?.id?('project:'+activeProject.id):null);
+  if(archive){
+    if(wantProject&&sources.roots.some(s=>s.id===wantProject))
+      sources.roots=sources.roots.filter(s=>s.id===wantProject||s.id==='output');
+    else sources.roots=sources.roots.filter(s=>s.id==='output');
+  }
   let root=previous.root||(archive?'recent':'input'), path=previous.path||'', serial=0, timer;
   const recent='recent';
+  if(wantProject&&sources.roots.some(s=>s.id===wantProject)){root=wantProject;path=''}
   if(root!==recent&&!sources.roots.some(s=>s.id===root)){root=archive?recent:'input';path=''}
   const remember=()=>{try{localStorage.setItem(memoryKey,JSON.stringify({root,path}))}catch{}};
   const sourceId=()=>root===recent?'output':root;
@@ -865,6 +940,7 @@ function media(parent,name,title,kind,badge){
     row.append(fromExtend);
   }
   row.append(latest,label,button('PC에서 선택',()=>library(name,kind,title)));
+  if(activeProject?.id)row.append(button('프로젝트에서',()=>library(name,kind,title,false,{preferProject:true})));
   if(val)row.append(button('비우기',()=>{selectMedia(owner,name,'','');refreshMedia(owner,name)}));
   if(pending){for(const b of row.querySelectorAll('button'))b.disabled=true;const status=el('span','파일을 가져오는 중…','hint');status.setAttribute('role','status');row.append(status)}
   box.append(row);parent.append(box);
@@ -1362,7 +1438,8 @@ function draw(){
   }
   if(k==='extend'){media(p,'video','이어갈 원본 영상','video');continuationReferences(p,d);if(d.restore==='2')media(p,'manual','첫 프레임 PNG','image')}
   if(k==='tools'){
-    p.append(el('p','완성된 H3 클립의 작은·먼 얼굴을 다시 그려 붙입니다. 얼굴 사진 또는 캐릭터 시트가 필요합니다.','hint'));
+    projectControls(p);
+    p.append(el('p','Face Fix · 완성된 H3 클립의 작은·먼 얼굴을 다시 그려 붙입니다. 얼굴 사진 또는 캐릭터 시트가 필요합니다.','hint'));
     media(p,'video','고칠 영상','video');
     media(p,'sheet','얼굴 / 캐릭터 시트','image',1);
     const count=imageRefCount(d,REF_MAX.tools);
@@ -1952,6 +2029,7 @@ async function runStudioQueuedJob(item){
     const graph=graphFor(k,k==='edit'?{...d,prompt:d.english||d.prompt}:d);
     if(k==='image'&&d.english&&normalizeWriterBackend(d)==='gemma4')injectPrewrittenImagePrompt(graph,d,d.english);
     if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
+    applyProjectOutputPrefix(graph);
     const extra={phone_studio_brief:String(brief||'').trim().slice(0,100),
       ...(k==='image'?{phone_studio_prompt_reuse:true}:{}),
       ...(k==='edit'?{phone_studio_edit_engine:eng,phone_studio_edit_english:(d.english||'').slice(0,200)}:{})};

@@ -29,6 +29,12 @@ def roots():
         "input": ("PC 입력 폴더", Path(folder_paths.get_input_directory())),
         "output": ("생성 결과 폴더", Path(folder_paths.get_output_directory())),
     }
+    try:
+        from .phone_projects import project_roots
+        items.update(project_roots())
+    except Exception:
+        # Picker must still open when project metadata is missing or unreadable.
+        pass
     config = settings_file()
     if config.is_file():
         for path in json.loads(config.read_text(encoding="utf-8")):
@@ -217,7 +223,8 @@ def register(routes):
             if path.resolve() == folder:
                 return web.json_response({"id": key})
         config = settings_file()
-        paths = [str(v[1]) for k, v in current.items() if k not in {"input", "output"}]
+        paths = [str(v[1]) for k, v in current.items()
+                 if k not in {"input", "output"} and not str(k).startswith("project:")]
         temp = config.with_suffix(".tmp")
         temp.write_text(json.dumps([*paths, str(folder)], ensure_ascii=False), encoding="utf-8")
         temp.replace(config)
