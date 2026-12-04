@@ -870,7 +870,8 @@ class PromptExecutor:
                 if comfy.model_management.DISABLE_SMART_MEMORY:
                     comfy.model_management.unload_all_models()
         finally:
-            # The finished list can outlive the prompt until garbage collection, so drop its kept loop results now.
+            # The list can outlive the prompt, until garbage collection or through an escaping exception's traceback,
+            # so drop its kept loop results on every exit.
             if execution_list is not None:
                 execution_list.externalBlockResults.clear()
             if self.cache_type == CacheType.RAM_PRESSURE:
