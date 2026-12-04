@@ -852,6 +852,7 @@ def _friendly_http_message(status: int, body: Any) -> str:
             for key in ("detail", "message"):
                 if isinstance(body.get(key), str) and body[key]:
                     return body[key]
+            return "Payment Required: a workspace budget has been reached."
         return "Payment Required: Please add credits to your account to use this node."
     if status == 409 and not (isinstance(body, dict) and body.get("error_type")):
         return "There is a problem with your account. Please contact support@comfy.org."
