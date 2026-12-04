@@ -630,12 +630,16 @@ def _two_turns(model, tmp_path, new, mtp, rows, hidden):
 @pytest.mark.parametrize("mtp", [False, "3", True])
 @pytest.mark.parametrize("new", [3, 30, 4200])
 def test_resumed_turn_matches_a_single_pass_prefill(monkeypatch, tmp_path, mtp, new):
-    # 3 new tokens take the decode rows, 30 one batched forward, 4200 also outgrow the saved 4096-token capacity
+    # 3 new tokens take the decode rows, 30 one batched forward, 4200 three equal batched forwards that also
+    # outgrow the saved 4096-token capacity
     model = _tiny_model(monkeypatch)
     rows, hidden = _prefill_spy(monkeypatch, model)
     resumed, expected, resumed_hidden, expected_hidden, pending, resumed_rows = _two_turns(model, tmp_path, new, mtp, rows, hidden)
-    if len(pending) + new > 8:
-        assert resumed_rows == [len(pending) + new]
+    total = len(pending) + new
+    if total > 2048:
+        assert len(resumed_rows) == 3 and sum(resumed_rows) == total and max(resumed_rows) - min(resumed_rows) <= 1
+    elif total > 8:
+        assert resumed_rows == [total]
     else:
         assert max(resumed_rows) <= 8 and sum(resumed_rows) == len(pending) + new
     assert resumed == expected

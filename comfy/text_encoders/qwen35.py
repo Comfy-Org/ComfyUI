@@ -21,6 +21,8 @@ import comfy.text_encoders.qwen_vl
 from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
 from .token_stream import report_generated_tokens
 
+RESUME_ROWS = 2048
+
 
 @dataclass
 class LinearKV(FixedKV):
@@ -928,8 +930,16 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # A resumed state continues in one batched forward unless its DeltaNet layers still hold uncommitted
         # decode rows or an INT8 attention cache would re-pack its prefix from the new rows alone.
         batched = embeds.shape[1] > SPEC_ROWS and not any(isinstance(kv, Int8FixedKVCache) or isinstance(kv, LinearKV) and kv.uncommitted for kv in past_key_values)
-        if past_key_values[0].index == 0 or batched:
+        if past_key_values[0].index == 0:
             return super().prefill(embeds, past_key_values, position_ids, **kwargs)
+        if batched:
+            # in equal pieces of at most RESUME_ROWS: one forward over a long resumed part gives one of two results,
+            # run to run, with the model compiler on (cause not yet found)
+            pieces = -(-embeds.shape[1] // RESUME_ROWS)
+            bounds = [embeds.shape[1] * k // pieces for k in range(pieces + 1)]
+            for a, b in zip(bounds, bounds[1:]):
+                result = super().prefill(embeds[:, a:b], past_key_values, position_ids[..., a:b] if position_ids is not None else None, **kwargs)
+            return result
         # Otherwise the new tokens go through the deferred decode kernels in rows of 1, 4 or 8.
         # A multi-row chunk is a verify tree that is one chain: each row attends and commits
         # after the row before it.
