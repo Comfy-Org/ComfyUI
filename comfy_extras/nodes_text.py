@@ -1,8 +1,64 @@
-import os
+import hashlib
 import json
+import os
+from pathlib import Path
 from typing_extensions import override
 from comfy_api.latest import io, ComfyExtension, ui
 import folder_paths
+
+
+def _input_text_file(input_dir: Path, path: Path) -> Path | None:
+    if path.suffix.lower() != ".txt":
+        return None
+    resolved = Path(os.path.realpath(path))
+    if resolved.suffix.lower() != ".txt" or not folder_paths.is_within_directory(input_dir, resolved):
+        return None
+    return resolved if resolved.is_file() else None
+
+
+class LoadTextNode(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        input_dir = Path(folder_paths.get_input_directory()).resolve()
+        files = []
+        for directory, subdirs, names in os.walk(input_dir):
+            parent = Path(directory)
+            # Skip linked directories, including Windows junctions.
+            subdirs[:] = [name for name in subdirs if (parent / name).resolve() == parent / name]
+            for name in names:
+                path = parent / name
+                if _input_text_file(input_dir, path) is not None:
+                    files.append(path.relative_to(input_dir).as_posix())
+
+        return io.Schema(
+            node_id="LoadText",
+            display_name="Load Text",
+            category="text",
+            description="Load a UTF-8 .txt file from the input directory.",
+            inputs=[io.Combo.Input("file", options=sorted(files))],
+            outputs=[io.String.Output(display_name="text")],
+        )
+
+    @staticmethod
+    def _file_path(file: str) -> Path:
+        input_dir = Path(folder_paths.get_input_directory())
+        path = _input_text_file(input_dir, input_dir / file)
+        if path is None:
+            raise ValueError(f"Invalid input text file: {file!r}")
+        return path
+
+    @classmethod
+    def execute(cls, file) -> io.NodeOutput:
+        with cls._file_path(file).open(encoding="utf-8-sig", newline="") as stream:
+            return io.NodeOutput(stream.read())
+
+    @classmethod
+    def fingerprint_inputs(cls, file):
+        digest = hashlib.sha256()
+        with cls._file_path(file).open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
 
 
 class SaveTextNode(io.ComfyNode):
@@ -75,6 +131,7 @@ class TextExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         return [
+            LoadTextNode,
             SaveTextNode
         ]
 
