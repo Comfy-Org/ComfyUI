@@ -1,3 +1,5 @@
+import math
+
 import torch
 from pydantic import BaseModel
 from typing_extensions import override
@@ -30,6 +32,7 @@ from comfy_api_nodes.apis.bria import (
     BriaReseasonRequest,
     BriaRestoreRequest,
     BriaStatusResponse,
+    BriaUpscaleExactRequest,
     BriaVideoEraseRequest,
     BriaVideoGreenScreenRequest,
     BriaVideoReplaceBackgroundRequest,
@@ -41,13 +44,17 @@ from comfy_api_nodes.util import (
     convert_mask_to_image,
     download_url_to_image_tensor,
     download_url_to_video_output,
+    downscale_image_tensor,
     downscale_image_tensor_by_max_side,
     get_image_dimensions,
+    get_number_of_images,
     poll_op,
+    router_op,
     sync_op,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
+    validate_image_dimensions,
     validate_string,
     validate_video_duration,
     video_to_images_and_mask,
@@ -60,6 +67,17 @@ BRIA_MAX_RATIO = 3.0
 BRIA_MIN_SHORT_SIDE = 224
 BRIA_ASPECT_RATIOS = ["1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9"]
 BRIA_FIBO_2_ASPECT_RATIOS = ["16:10", "10:16", "2:1", "1:2", "21:9", "9:21", "3:1", "1:3", "4:1", "1:4", "5:1", "1:5"]
+BRIA_UPSCALE_EXACT_MIN_SIDE = 256
+BRIA_UPSCALE_EXACT_MAX_INPUT_PIXELS = 4096 * 4096
+BRIA_UPSCALE_EXACT_MAX_OUTPUT_PIXELS = 70_000_000
+BRIA_UPSCALE_EXACT_MAX_ASPECT_RATIO = 15.9
+
+
+def _upscale_exact_max_factor(height: int, width: int) -> float:
+    factor = (math.floor(math.sqrt(BRIA_UPSCALE_EXACT_MAX_OUTPUT_PIXELS / (width * height)) * 100) + 1) / 100
+    while round(width * factor) * round(height * factor) > BRIA_UPSCALE_EXACT_MAX_OUTPUT_PIXELS:
+        factor = round(factor - 0.01, 2)
+    return factor
 
 
 def _upscaled_output_side(height: int, width: int, multiplier: int) -> int:
@@ -224,7 +242,7 @@ class BriaRemoveImageBackground(IO.ComfyNode):
             node_id="BriaRemoveImageBackground",
             display_name="Bria Remove Image Background",
             category="partner/image/Bria",
-            description="Remove the background from an image using Bria RMBG 2.0.",
+            description="Remove the background from an image using Bria RMBG 2.0 or RMBG 3.0.",
             inputs=[
                 IO.Image.Input("image"),
                 IO.DynamicCombo.Input(
@@ -249,8 +267,9 @@ class BriaRemoveImageBackground(IO.ComfyNode):
                     display_mode=IO.NumberDisplay.number,
                     control_after_generate=True,
                     tooltip="Seed controls whether the node should re-run; "
-                    "results are non-deterministic regardless of seed.",
+                    "the same image always gives the same result regardless of seed.",
                 ),
+                IO.Combo.Input("model", options=["RMBG2", "RMBG3"], default="RMBG2", optional=True),
             ],
             outputs=[IO.Image.Output()],
             hidden=[
@@ -260,7 +279,7 @@ class BriaRemoveImageBackground(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.018}""",
+                expr="""{"type":"usd","usd":0.02574}""",
             ),
         )
 
@@ -270,16 +289,20 @@ class BriaRemoveImageBackground(IO.ComfyNode):
         image: Input.Image,
         moderation: dict,
         seed: int,
+        model: str = "RMBG2",
     ) -> IO.NodeOutput:
         response = await sync_op(
             cls,
             ApiEndpoint(path="/proxy/bria/v2/image/edit/remove_background", method="POST"),
             data=BriaRemoveBackgroundRequest(
-                image=await upload_image_to_comfyapi(cls, image, wait_label="Uploading image"),
+                image=await upload_image_to_comfyapi(
+                    cls, image, total_pixels=178_000_000, wait_label="Uploading image"
+                ),
                 sync=False,
                 visual_input_content_moderation=moderation.get("visual_input_moderation", False),
                 visual_output_content_moderation=moderation.get("visual_output_moderation", False),
                 seed=seed,
+                model=model,
             ),
             response_model=BriaStatusResponse,
         )
@@ -801,6 +824,134 @@ class BriaIncreaseResolution(IO.ComfyNode):
             ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
             status_extractor=lambda r: r.status,
             response_model=BriaImageResultResponse,
+        )
+        return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
+
+
+class BriaUpscaleExact(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="BriaUpscaleExact",
+            display_name="Bria Upscale Exact",
+            category="partner/image/Bria",
+            description="Upscale an image up to 4x with Bria Upscale Exact, which keeps the original detail. "
+            "Input up to 16.8 megapixels, output up to 70 megapixels.",
+            inputs=[
+                IO.Image.Input("image"),
+                IO.Float.Input(
+                    "upscale_factor",
+                    default=2.0,
+                    min=1.0,
+                    max=4.0,
+                    step=0.1,
+                    display_mode=IO.NumberDisplay.number,
+                    tooltip="Factor to multiply the image width and height by. "
+                    "The output is limited to 70 megapixels.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=1,
+                    max=4294967295,
+                    control_after_generate=True,
+                    tooltip="Seed controls the fine details the model adds; "
+                    "the same seed and image give the same result.",
+                ),
+                IO.Boolean.Input(
+                    "auto_downscale",
+                    default=False,
+                    tooltip="Lower the factor when the output would exceed 70 megapixels, "
+                    "and downscale images over 16.8 megapixels first.",
+                ),
+                IO.DynamicCombo.Input(
+                    "moderation",
+                    options=[
+                        IO.DynamicCombo.Option("false", []),
+                        IO.DynamicCombo.Option(
+                            "true",
+                            [
+                                IO.Boolean.Input("visual_input_moderation", default=False),
+                                IO.Boolean.Input("visual_output_moderation", default=False),
+                            ],
+                        ),
+                    ],
+                    tooltip="Moderation settings",
+                ),
+            ],
+            outputs=[IO.Image.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["upscale_factor"]),
+                expr="""
+                (
+                  $f := widgets.upscale_factor;
+                  $f < 1.15
+                    ? {"type":"usd","usd":0.1144}
+                    : {
+                        "type":"range_usd",
+                        "min_usd":0.1144,
+                        "max_usd":($f < 1.65 ? 0.2288 : 0.3432),
+                        "format":{"approximate":true}
+                      }
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        image: Input.Image,
+        upscale_factor: float,
+        seed: int,
+        auto_downscale: bool,
+        moderation: dict,
+    ) -> IO.NodeOutput:
+        if get_number_of_images(image) != 1:
+            raise ValueError("The image input must contain exactly one image, not a batch.")
+        validate_image_dimensions(image, min_width=BRIA_UPSCALE_EXACT_MIN_SIDE, min_height=BRIA_UPSCALE_EXACT_MIN_SIDE)
+        height, width = get_image_dimensions(image)
+        if max(width, height) / min(width, height) > BRIA_UPSCALE_EXACT_MAX_ASPECT_RATIO:
+            raise ValueError(
+                f"The image is {width}x{height} pixels, but aspect ratios up to 15.9:1 are supported. "
+                "Crop the image first."
+            )
+        if width * height > BRIA_UPSCALE_EXACT_MAX_INPUT_PIXELS:
+            if not auto_downscale:
+                raise ValueError(
+                    f"The image is {width}x{height} pixels, but at most 16.8 megapixels (4096x4096) are supported. "
+                    "Enable auto_downscale or use a smaller image."
+                )
+            image = downscale_image_tensor(image, total_pixels=BRIA_UPSCALE_EXACT_MAX_INPUT_PIXELS)
+            height, width = get_image_dimensions(image)
+        output_width, output_height = round(width * upscale_factor), round(height * upscale_factor)
+        if output_width * output_height > BRIA_UPSCALE_EXACT_MAX_OUTPUT_PIXELS:
+            max_factor = _upscale_exact_max_factor(height, width)
+            if not auto_downscale:
+                raise ValueError(
+                    f"The output would be {output_width}x{output_height} pixels, but at most 70 megapixels are "
+                    f"supported. The largest factor for this {width}x{height} image is {math.floor(max_factor * 10) / 10}. "
+                    "Enable auto_downscale or lower the factor."
+                )
+            upscale_factor = max_factor
+        response = await router_op(
+            cls,
+            "bria/image-upscale-exact",
+            response_model=BriaImageResultResponse,
+            data=BriaUpscaleExactRequest(
+                image=await upload_image_to_comfyapi(cls, image, total_pixels=None, wait_label="Uploading image"),
+                upscale_factor=upscale_factor,
+                seed=seed,
+                visual_input_content_moderation=moderation.get("visual_input_moderation", False),
+                visual_output_content_moderation=moderation.get("visual_output_moderation", False),
+            ),
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
 
@@ -2175,6 +2326,7 @@ class BriaExtension(ComfyExtension):
             BriaEraser,
             BriaExpandImage,
             BriaIncreaseResolution,
+            BriaUpscaleExact,
             BriaRemoveVideoBackground,
             BriaVideoGreenScreen,
             BriaVideoReplaceBackground,
