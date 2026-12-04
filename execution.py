@@ -572,6 +572,9 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
                         comfy_aimdo.control.analyze()
                     comfy.model_prefetch.cleanup_prefetch_queues()
                     comfy.model_management.reset_cast_buffers()
+                    for model in comfy.model_management.loaded_models():
+                        if model is not None and model.is_dynamic():
+                            model.model.dynamic_pins[model.load_device]["active"] = False
                     comfy_aimdo.model_vbar.vbars_reset_watermark_limits()
                 comfy.model_management.cleanup_ephemeral_models()
 
