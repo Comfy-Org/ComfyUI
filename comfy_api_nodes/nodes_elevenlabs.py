@@ -34,32 +34,53 @@ ELEVENLABS_VOICE = "ELEVENLABS_VOICE"  # Custom type for voice selection
 
 # Predefined ElevenLabs voices: (voice_id, display_name, gender, accent)
 ELEVENLABS_VOICES = [
-    ("CwhRBWXzGAHq8TQ4Fs17", "Roger", "male", "american"),
-    ("EXAVITQu4vr4xnSDxMaL", "Sarah", "female", "american"),
-    ("FGY2WhTYpPnrIDTdsKH5", "Laura", "female", "american"),
-    ("IKne3meq5aSn9XLyUdCD", "Charlie", "male", "australian"),
-    ("JBFqnCBsd6RMkjVDRZzb", "George", "male", "british"),
-    ("N2lVS1w4EtoT3dr4eOWO", "Callum", "male", "american"),
-    ("SAz9YHcvj6GT2YYXdXww", "River", "neutral", "american"),
-    ("SOYHLrjzK2X1ezoPC6cr", "Harry", "male", "american"),
-    ("TX3LPaxmHKxFdv7VOQHJ", "Liam", "male", "american"),
-    ("Xb7hH8MSUJpSbSDYk0k2", "Alice", "female", "british"),
-    ("XrExE9yKIg1WjnnlVkGX", "Matilda", "female", "american"),
-    ("bIHbv24MWmeRgasZH58o", "Will", "male", "american"),
-    ("cgSgspJ2msm6clMCkdW9", "Jessica", "female", "american"),
-    ("cjVigY5qzO86Huf0OWal", "Eric", "male", "american"),
+    ("gOupLcAkjEnguROwi4oS", "Darian", "male", "american"),
+    ("OZ0L6eISlOejga3XjDFt", "Talia", "female", "american"),
+    ("WQP7cQUF5aAS6Axh5yaa", "Elara", "female", "american"),
+    ("jSuBIjxMKhqIfb0wCK1F", "Baxter", "male", "australian"),
+    ("6WwXjDDEMyNmFG95zycZ", "Eldrin", "male", "british"),
+    ("fs2OqxduwXgp9foh2xjK", "Callum", "male", "american"),
+    ("dvbL7qkNGZY1IqPGZAjM", "Elowen", "neutral", "american"),
+    ("10NkTYmU7tSz3Kkl3Lex", "Kaelen", "male", "american"),
+    ("ktkP7Nsj67dw2zcplQYt", "Lawrence", "male", "american"),
+    ("BFd5oBc2DDna33pSi4Gf", "Alicia", "female", "british"),
+    ("QtY3JBOUKEB5xzrRfOKc", "Maisie", "female", "american"),
+    ("7QN34D2r3hCNwbOYIeK0", "Warren", "male", "american"),
+    ("g7LVvkPWALzPxOQbF6OE", "Jade", "female", "american"),
+    ("l7kNoIfnJKPg7779LI2t", "Eddie", "male", "american"),
     ("hpp4J3VqNfWAUOO0d1Us", "Bella", "female", "american"),
-    ("iP95p4xoKVk53GoZ742B", "Chris", "male", "american"),
-    ("nPczCjzI2devNBz1zQrb", "Brian", "male", "american"),
-    ("onwK4e9ZLuTAKqWW03F9", "Daniel", "male", "british"),
-    ("pFZP5JQG7iQjIQuC4Bku", "Lily", "female", "british"),
-    ("pNInz6obpgDQGcFmaJgB", "Adam", "male", "american"),
-    ("pqHfZKP75CvOlQylNhV4", "Bill", "male", "american"),
+    ("AaOhDHYJ1XLZk74lXhdE", "Caleb", "male", "american"),
+    ("8dEUmyPMdDdK91vboYih", "Sawyer", "male", "american"),
+    ("fnYMz3F5gMEDGMWcH1ex", "Finley", "male", "british"),
+    ("22N9cF8z0o7y23njdyaY", "Florence", "female", "british"),
+    ("FrS6cKLB1wg4WYgPa9GW", "Wyatt", "male", "american"),
 ]
 
 ELEVENLABS_VOICE_OPTIONS = [f"{name} ({gender}, {accent})" for _, name, gender, accent in ELEVENLABS_VOICES]
 ELEVENLABS_VOICE_MAP = {
     f"{name} ({gender}, {accent})": voice_id for voice_id, name, gender, accent in ELEVENLABS_VOICES
+}
+# Backwards-compatible mapping for saved workflows referencing pre-Dec-31 default voice labels
+_LEGACY_ELEVENLABS_VOICE_MAP = {
+    "Roger (male, american)": "gOupLcAkjEnguROwi4oS",
+    "Sarah (female, american)": "OZ0L6eISlOejga3XjDFt",
+    "Laura (female, american)": "WQP7cQUF5aAS6Axh5yaa",
+    "Charlie (male, australian)": "jSuBIjxMKhqIfb0wCK1F",
+    "George (male, british)": "6WwXjDDEMyNmFG95zycZ",
+    "River (neutral, american)": "dvbL7qkNGZY1IqPGZAjM",
+    "Harry (male, american)": "10NkTYmU7tSz3Kkl3Lex",
+    "Liam (male, american)": "ktkP7Nsj67dw2zcplQYt",
+    "Alice (female, british)": "BFd5oBc2DDna33pSi4Gf",
+    "Matilda (female, american)": "QtY3JBOUKEB5xzrRfOKc",
+    "Will (male, american)": "7QN34D2r3hCNwbOYIeK0",
+    "Jessica (female, american)": "g7LVvkPWALzPxOQbF6OE",
+    "Eric (male, american)": "l7kNoIfnJKPg7779LI2t",
+    "Chris (male, american)": "AaOhDHYJ1XLZk74lXhdE",
+    "Brian (male, american)": "8dEUmyPMdDdK91vboYih",
+    "Daniel (male, british)": "fnYMz3F5gMEDGMWcH1ex",
+    "Lily (female, british)": "22N9cF8z0o7y23njdyaY",
+    "Bill (male, american)": "FrS6cKLB1wg4WYgPa9GW",
+    "Adam (male, american)": "8dEUmyPMdDdK91vboYih",
 }
 
 ELEVENLABS_V4_TTS_SETTINGS = [
@@ -239,7 +260,7 @@ class ElevenLabsVoiceSelector(IO.ComfyNode):
 
     @classmethod
     def execute(cls, voice: str) -> IO.NodeOutput:
-        voice_id = ELEVENLABS_VOICE_MAP.get(voice)
+        voice_id = ELEVENLABS_VOICE_MAP.get(voice) or _LEGACY_ELEVENLABS_VOICE_MAP.get(voice)
         if not voice_id:
             raise ValueError(f"Unknown voice: {voice}")
         return IO.NodeOutput(voice_id)
