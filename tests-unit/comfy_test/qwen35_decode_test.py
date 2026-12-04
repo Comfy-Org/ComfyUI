@@ -703,6 +703,27 @@ def test_an_int8_turn_that_grows_matches_one_that_started_with_room(monkeypatch)
     torch.testing.assert_close(runs[0][2], runs[1][2], atol=1e-5, rtol=1e-5)
 
 
+def test_a_batched_resume_on_cuda_matches_a_single_pass_prefill(monkeypatch):
+    # bf16 with the device's attention: the rectangular causal mask and the DeltaNet state continued from a saved one
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+    device = torch.device("cuda:0")
+    model = _tiny_model(monkeypatch).to(device, torch.bfloat16)
+    rows, hidden = _prefill_spy(monkeypatch, model)
+    embeds, turn = torch.randn(1, 5, 64, device=device, dtype=torch.bfloat16), _ids(30)
+    state = comfy.model_state.ModelState()
+    first = model.generate(embeds.clone(), do_sample=False, max_length=6, mtp=False, model_state=state)
+    pending = state.metadata["pending"]
+    rows.clear(), hidden.clear()
+    resumed = _continue(model, state, turn, mtp=False)
+    resumed_hidden = hidden[0]
+    assert rows[0] == len(pending) + len(turn)
+    state.release()
+    hidden.clear()
+    assert resumed == model.generate(torch.cat([embeds, _embed(model, first, turn)], dim=1), do_sample=False, max_length=12, mtp=False)
+    torch.testing.assert_close(resumed_hidden.float(), hidden[0].float(), atol=0.05, rtol=0.02)
+
+
 def test_a_state_saved_with_uncommitted_rows_resumes_through_the_decode_rows(monkeypatch, tmp_path):
     # files saved before the rewind still hold the last step's rows in the DeltaNet side buffers
     from comfy.text_encoders.llama import BaseGenerate
