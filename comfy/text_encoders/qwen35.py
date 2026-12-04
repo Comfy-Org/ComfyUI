@@ -964,9 +964,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         rewind = rows < len(ids)
         if rewind:
             for kv in cache.caches:
-                kv.index -= rows
-                if isinstance(kv, LinearKV):
-                    kv.uncommitted, kv.ctl_tracker["path"] = 0, None
+                kv.rollback(rows)
             position -= rows
         super().save_generation_state(state, cache, ids, generator, capacity, position)
         if rewind:
