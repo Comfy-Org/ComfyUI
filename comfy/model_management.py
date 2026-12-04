@@ -1598,6 +1598,15 @@ def get_data_stream(device):
         DATA_STREAMS[device] = new_stream(device)
     return DATA_STREAMS[device]
 
+BACKBONE_PREFETCH_STREAMS = {}
+
+def get_backbone_prefetch_stream(device):
+    """Keep one compute stream per CUDA device across model unloads to reuse its BLAS workspace."""
+    device = torch.cuda.current_stream(device).device
+    if device not in BACKBONE_PREFETCH_STREAMS:
+        BACKBONE_PREFETCH_STREAMS[device] = new_stream(device)
+    return BACKBONE_PREFETCH_STREAMS[device]
+
 def sync_all_offload_streams():
     if NUM_STREAMS == 0:
         synchronize()
