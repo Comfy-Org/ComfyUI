@@ -14,7 +14,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
-from aiohttp.client_exceptions import ClientError, ContentTypeError
+from aiohttp.client_exceptions import ClientConnectorError, ClientError, ContentTypeError
 from pydantic import BaseModel
 
 from comfy import utils
@@ -1330,17 +1330,12 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 request_data=request_body_log,
                 error_message=f"ApiServerError: {str(e)}",
             )
-            if rate_limit_attempts:
-                # The connection errors came after the server was already throttling this request, so the
-                # likely cause is too many requests at once, not an outage. Say so, so the user (or an agent
-                # reading the error) lowers concurrency instead of waiting out an outage that isn't there. The
-                # "Rate Limit Exceeded:" prefix is what the frontend matches to show its rate-limit guidance.
+            if rate_limit_attempts and isinstance(e, ClientConnectorError):
                 throttling_host = urlparse(url)
                 raise ApiServerError(
-                    f"Rate Limit Exceeded: The API server at {throttling_host.scheme}://{throttling_host.netloc} "
-                    f"rate-limited this request "
-                    f"({rate_limit_attempts} rate-limit retries) and then stopped responding. "
-                    f"Too many API requests are likely running at once. "
+                    f"Rate Limit Exceeded: The server at {throttling_host.scheme}://{throttling_host.netloc} "
+                    f"rate-limited this request, then the connection to it failed. "
+                    f"Too many API requests are probably running at once. "
                     f"Run fewer API nodes at the same time, wait a minute, and try again."
                 ) from e
             raise ApiServerError(
