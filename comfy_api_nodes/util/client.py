@@ -1330,6 +1330,16 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 request_data=request_body_log,
                 error_message=f"ApiServerError: {str(e)}",
             )
+            if rate_limit_attempts:
+                # The connection errors came after the server was already throttling this request, so the
+                # likely cause is too many requests at once, not an outage. Say so, so the user (or an agent
+                # reading the error) lowers concurrency instead of waiting out an outage that isn't there.
+                raise ApiServerError(
+                    f"The API server at {default_base_url()} rate-limited this request "
+                    f"({rate_limit_attempts} rate-limit retries) and then stopped responding. "
+                    f"Too many API requests are likely running at once. "
+                    f"Run fewer API nodes at the same time, wait a minute, and try again."
+                ) from e
             raise ApiServerError(
                 f"The API server at {default_base_url()} is currently unreachable. "
                 f"The service may be experiencing issues."
