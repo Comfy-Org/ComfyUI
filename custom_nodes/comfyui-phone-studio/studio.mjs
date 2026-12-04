@@ -1,7 +1,8 @@
 const $=s=>document.querySelector(s);
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n};
 const button=(label,fn)=>{const b=el('button',label);b.type='button';b.onclick=()=>Promise.resolve().then(fn).catch(error=>message(error.message));return b};
-const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],image_h3:['이미지','이미지 생성','MINIMAX H3 IMAGE','이미지 생성하기','▧'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
+const modes={image:['이미지','이미지 생성','KREA 2 TURBO','이미지 생성하기','▧'],image_h3:['이미지','이미지 생성','MINIMAX H3 IMAGE','이미지 생성하기','▧'],edit:['편집','이미지 편집','KREA 2 EDIT','편집하기','✎'],video:['영상','영상 생성','MINIMAX H3 · POV','영상 생성하기','▷'],extend:['이어가기','영상 이어가기','MINIMAX H3 · CONTINUE','이어 만들기','⇢'],tools:['기타 툴','Face Fix','PIXELAI · H3 FACE FIX','얼굴 고치기','⚙'],writer:['Writer','프롬프트 작성','H3 PROMPT WRITER','프롬프트 작성하기','✍']};
+const toolsConfigKey=()=>'face_fix';
 const isImageMode=k=>k==='image'||k==='image_h3';
 const imageNavMode=k=>isImageMode(k)?'image':k;
 const EDIT_ENGINES={
@@ -72,7 +73,7 @@ const DISCONNECT_NOTICE='PC 연결이 끊겼습니다. ComfyUI(8188)와 Tailscal
 function isMemoryFailure(text){
   return /cuda|out of memory|\boom\b|cudamalloc|할당.*(실패|불가)|memory\s*error/i.test(String(text||''));
 }
-const REF_MAX={image:10,image_h3:10,edit_krea2:2,edit_qwen:10,edit_h3:10,writer:10};
+const REF_MAX={image:10,image_h3:10,edit_krea2:2,edit_qwen:10,edit_h3:10,writer:10,tools:10};
 const IMAGE_WRITER_PRESETS=[
   ['none','프리셋 없음'],
   ['scene','시트→장면'],
@@ -90,7 +91,18 @@ function refMaxFor(k=mode){
   if(k==='image_h3')return REF_MAX.image_h3;
   if(k==='edit')return REF_MAX['edit_'+editEngine()]||1;
   if(k==='writer')return REF_MAX.writer;
+  if(k==='tools')return REF_MAX.tools;
   return 1;
+}
+function filledToolsExtraRefs(d){
+  // sheet = ref_image_0 / identity. Extra UI slots 2..count → image / image2 → ref_image_1…
+  const files=[];
+  const count=imageRefCount(d,REF_MAX.tools);
+  for(let picture=2;picture<=count;picture++){
+    const file=d[imageRefKey(picture-1)];
+    if(file)files.push({picture,file,key:imageRefKey(picture-1),refIndex:picture-1});
+  }
+  return files;
 }
 function normalizeWriterBackend(d){return d?.writerBackend==='gemma4'?'gemma4':'qwen'}
 function normalizeImageWriterPreset(d){
@@ -113,9 +125,10 @@ function setImageRefCount(owner,next,{min=1,max=refMaxFor(owner)}={}){
   const cur=imageRefCount(d,max);
   next=Math.min(max,Math.max(min,Number(next)||min));
   if(next<cur){
-    // H3 image: visible extras are slots 1..(count-1) via imageRefKey; Krea/edit use 1..count (slot 1 = target).
-    const firstClear=owner==='image_h3'?next:next+1;
-    const lastClear=owner==='image_h3'?cur-1:cur;
+    // H3 image / Face Fix: visible extras are slots 1..(count-1) via imageRefKey; Krea/edit use 1..count (slot 1 = target).
+    const sheetPrimary=owner==='image_h3'||owner==='tools';
+    const firstClear=sheetPrimary?next:next+1;
+    const lastClear=sheetPrimary?cur-1:cur;
     for(let slot=firstClear;slot<=lastClear;slot++)clearImageRefSlot(owner,slot);
   }
   d.refCount=String(next);save();draw();
@@ -321,6 +334,13 @@ function defaults(k){
   if(k==='video')return {prompt:'',branch:'ref',image:'',last:'',person:'',background:'',
     frameUse:'first',useSheet:false,sheet:'',sheetMethod:'한 장으로 생성',sheetQuality:'20스텝',
     pov:n(4).pov?'on':'off',speed:String(n(2).value),seconds:n(4).seconds,scale:n(4).scale,ratio:n(4).aspect_ratio,seed:n(3).noise_seed};
+  if(k==='tools'){
+    const track=g?.[163]?.inputs||{},load=g?.[260]?.inputs||{};
+    return {video:'',sheet:'',refCount:'1',image:'',
+      faceSelect:track.select||'largest_face',faceIndex:String(track.select_index??0),
+      identityTrack:track.identity_track===false?'off':'on',
+      frameCap:String(load.frame_load_cap||0)};
+  }
   return {prompt:n(2).value,video:'',sheet:n(41).sheet===autoSheet?'':n(41).sheet,withoutSheet:n(41).without_sheet,sheetQuality:n(41).quality||'20스텝',
     sheetMethod:g[101]?.inputs.method||'한 장으로 생성',
     background:n(20).background===noBackground?'':n(20).background,restore:String(n(48).value),seedvrContinuation:true,
@@ -418,6 +438,7 @@ function studioJobTitle(k,d){
   if(k==='edit')return ({krea2:'Krea 2 이미지 편집',qwen:'Qwen 이미지 편집',h3:'H3 이미지 편집'})[d?.editEngine||editEngine()]||'이미지 편집';
   if(k==='video')return 'H3 영상 생성';
   if(k==='extend')return 'H3 영상 이어가기';
+  if(k==='tools')return 'H3 Face Fix';
   return modes[k]?.[1]||k;
 }
 function needsClientEnrich(k,d){
@@ -550,8 +571,9 @@ async function openMode(k,{imageEngine}={}){
   }
   try{
     // Engine menu toggles only change the next-job preference — never unload here.
-    const configKey=k==='edit'?editConfigKey():k;
+    const configKey=k==='edit'?editConfigKey():k==='tools'?toolsConfigKey():k;
     if(k!=='writer'&&!configs[configKey])configs[configKey]=await api('/mobile/config/'+configKey);
+    if(k==='tools')configs.tools=configs[configKey];
     if(k==='edit'&&!configs.edit)configs.edit=await api('/mobile/config/edit');
     if(isImageMode(k)&&!imageRatios){
       const spec=(await api('/object_info/Resolution')).Resolution.input.required.aspect_ratio;
@@ -1339,6 +1361,23 @@ function draw(){
     }
   }
   if(k==='extend'){media(p,'video','이어갈 원본 영상','video');continuationReferences(p,d);if(d.restore==='2')media(p,'manual','첫 프레임 PNG','image')}
+  if(k==='tools'){
+    p.append(el('p','완성된 H3 클립의 작은·먼 얼굴을 다시 그려 붙입니다. 얼굴 사진 또는 캐릭터 시트가 필요합니다.','hint'));
+    media(p,'video','고칠 영상','video');
+    media(p,'sheet','얼굴 / 캐릭터 시트','image',1);
+    const count=imageRefCount(d,REF_MAX.tools);
+    for(let picture=2;picture<=count;picture++){
+      const key=imageRefKey(picture-1);
+      media(p,key,'추가 얼굴 / 시트 '+picture,'image',picture);
+    }
+    refSlotBar(p,'tools',{min:1,max:REF_MAX.tools,label:'얼굴·시트 칸'});
+    const a=adv(p);
+    select(a,'faceSelect','추적할 얼굴',[['largest_face','가장 큰 얼굴'],['smallest_face','가장 작은 얼굴'],['left_most','왼쪽'],['right_most','오른쪽']]);
+    num(a,'faceIndex','얼굴 번호 · 0부터',0,8,1);
+    select(a,'identityTrack','얼굴 정체성 추적',[['on','켬 · 시트와 맞춤'],['off','끔 · 크기만']]);
+    num(a,'frameCap','프레임 제한 · 0=전체',0,300,1);
+    a.append(el('p','여러 명이면 한 번에 한 사람만 고칩니다. 얼굴 번호·추가 시트를 바꾼 뒤 결과를 다시 넣으세요.','hint'));
+  }
   if(k==='writer'){
     d.engine=['gemma4_image','qwen_image'].includes(d.engine)?d.engine:'h3_video';
     select(p,'engine','작성 엔진',[
@@ -1359,9 +1398,9 @@ function draw(){
       if(d.wmode!=='T2VA')media(p,'image','프롬프트용 이미지','image');
     }
   }
-  if(k!=='image'&&k!=='image_h3'&&k!=='edit')field(p,'prompt',k==='extend'?'이어질 행동':'장면과 행동','area',
+  if(k!=='image'&&k!=='image_h3'&&k!=='edit'&&k!=='tools')field(p,'prompt',k==='extend'?'이어질 행동':'장면과 행동','area',
     {required:true,placeholder:'누가 무엇을 하는지 적으세요.'});
-  if(k!=='image'&&k!=='image_h3'&&k!=='edit'&&!(k==='writer'&&(d.engine==='gemma4_image'||d.engine==='qwen_image')))filmingChoices(p,d);
+  if(k!=='image'&&k!=='image_h3'&&k!=='edit'&&k!=='tools'&&!(k==='writer'&&(d.engine==='gemma4_image'||d.engine==='qwen_image')))filmingChoices(p,d);
   if(k==='video'||k==='extend'){
     const label=el('label',undefined,'writer-option'),check=el('input');check.type='checkbox';check.name='queueWriter';
     check.checked=!!d.queueWriter;label.append(check,el('span','현재 Writer 설정으로 프롬프트 작성 후 생성'));p.append(label);
@@ -1401,6 +1440,8 @@ function draw(){
     const a=adv(p);select(a,'restore','SeedVR2 시작 프레임',[['1','영상 끝 5프레임 복원'],['0','복원 후 캐릭터 시트 합성'],['2','직접 올린 PNG 복원']],true);
     if(d.restore==='0'&&!d.withoutSheet){num(a,'brow','눈썹 결',0,1.5,.05);num(a,'skin','피부톤',0,1,.05)}
     seedControls(a);
+  }else if(k==='tools'){
+    /* Controls are rendered above. */
   }else if(k==='writer'){
     d.autoVram??='on';
     if(d.engine==='h3_video'){
@@ -1413,14 +1454,42 @@ function draw(){
       const a=adv(p);select(a,'autoVram','작성 직전 VRAM 비우기',[['on','켬'],['off','끔']]);
     }
   }
-  if(k!=='writer'&&k!=='edit')showLoras(p,k);
+  if(k!=='writer'&&k!=='edit'&&k!=='tools')showLoras(p,k);
   $('#run').disabled=locked.has(k)||Array.from(filesPending).some(x=>x.startsWith(k+':'));
   $('#run').textContent=locked.has(k)?'처리 중…':modes[k][3];
   showResult();
 }
 function graphFor(k,d){
-  const g=JSON.parse(JSON.stringify(configs[k].graph)), n=i=>g[i].inputs;
+  const source=k==='tools'?(configs.tools||configs.face_fix):configs[k];
+  const g=JSON.parse(JSON.stringify(source.graph)), n=i=>g[i].inputs;
   if(d.seedPolicy==='random')d.seed=crypto.getRandomValues(new Uint32Array(1))[0];
+  if(k==='tools'){
+    n(260).video=need(d.video,'고칠 영상');
+    n(260).frame_load_cap=Math.max(0,Number(d.frameCap)||0);
+    const face=need(d.sheet,'얼굴 / 캐릭터 시트');
+    n(257).image=face;
+    // Identity lock on the tracker + PixelAI H3 ref_image_0 (existing 257→258→259 chain).
+    n(163).identity_reference=['257',0];
+    n(163).select=d.faceSelect||'largest_face';
+    n(163).select_index=Math.max(0,Number(d.faceIndex)||0);
+    n(163).identity_track=d.identityTrack!=='off';
+    if(d.faceSelect==='smallest_face'||Number(d.faceIndex)>0)n(163).identity_track=false;
+    for(const key of Object.keys(n(164)))if(/^ref_images\.ref_image_\d+$/.test(key)&&key!=='ref_images.ref_image_0')delete n(164)[key];
+    filledToolsExtraRefs(d).forEach((ref)=>{
+      const loadId=String(500+ref.refIndex);
+      const resizeA=String(520+ref.refIndex);
+      const resizeB=String(540+ref.refIndex);
+      g[loadId]={class_type:'LoadImage',inputs:{image:ref.file},_meta:{title:'Face ref '+ref.picture}};
+      g[resizeA]={class_type:'ResizeImageMaskNode',inputs:{
+        input:[loadId,0],resize_type:'scale total pixels','resize_type.megapixels':2,scale_method:'area',
+      },_meta:{title:'Face resize A '+ref.picture}};
+      g[resizeB]={class_type:'ResizeImageMaskNode',inputs:{
+        input:[resizeA,0],resize_type:'scale to multiple','resize_type.multiple':32,scale_method:'area',
+      },_meta:{title:'Face resize B '+ref.picture}};
+      n(164)['ref_images.ref_image_'+ref.refIndex]=[resizeB,0];
+    });
+    return g;
+  }
   if(k==='edit'){
     const eng=editEngine();
     const source=configs[editConfigKey()]||configs.edit;
@@ -1879,7 +1948,7 @@ async function runStudioQueuedJob(item){
     setPrepStatus(job,'prompt','생성 대기열에 넣는 중…');
     const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
     const eng=d.editEngine||editEngine();
-    const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[eng].save]:({video:['29'],extend:['14','37','39']})[k];
+    const targets=k==='image'?(preview?['65']:['9','65']):k==='image_h3'?['9']:k==='edit'?[EDIT_ENGINES[eng].save]:k==='tools'?['192']:({video:['29'],extend:['14','37','39']})[k];
     const graph=graphFor(k,k==='edit'?{...d,prompt:d.english||d.prompt}:d);
     if(k==='image'&&d.english&&normalizeWriterBackend(d)==='gemma4')injectPrewrittenImagePrompt(graph,d,d.english);
     if((k==='video'||k==='extend')&&d.queueWriter)await attachQueuedWriter(graph,k,d);
@@ -1923,7 +1992,7 @@ async function pumpPrepQueue(){
 }
 function enqueueStudioJob(k,d,preview=false){
   const id='prep-'+uuid();
-  const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||'';
+  const brief=d.prompt||(k==='image'&&(d.fixedConditions||d.image))||(k==='image_h3'&&d.sheet)||(k==='tools'&&(d.video||d.sheet))||'';
   const job={id,k,preview,when:Date.now(),status:'처리 중',prep:'queued',title:studioJobTitle(k,d),
     brief:String(brief||'').trim().slice(0,100)};
   const snap=JSON.parse(JSON.stringify(d));
@@ -1954,6 +2023,12 @@ async function submitStudio(preview=false){
   if(k==='edit'&&!d.image){message('편집할 이미지를 선택하세요.');return}
   if(k==='image_h3'&&d.branch!=='text'&&!d.sheet){message('캐릭터 시트를 선택하세요.');return}
   if(k==='image_h3'&&d.branch==='text'&&!d.prompt.trim()){message('장면 설명을 입력하세요.');return}
+  if(k==='tools'){
+    if(!d.video){message('고칠 영상을 선택하세요.');return}
+    if(!d.sheet){message('얼굴 사진 또는 캐릭터 시트를 선택하세요.');return}
+    enqueueStudioJob(k,d,preview);
+    return;
+  }
   if(!photo&&!d.prompt.trim()&&!(k==='image'&&d.fixedConditions.trim())){message(k==='edit'?'편집 지시를 입력하세요.':'장면 설명이나 고정 조건을 입력하세요.');return}
   // Preview still needs the written English on this screen — run through the same queue so submit stays free.
   enqueueStudioJob(k,d,preview);
@@ -2005,14 +2080,17 @@ function resultItem(container,item,jobId){
     if(type==='output'&&/\.(mp4|webm|mkv|mov)$/i.test(item.name))asset.poster=outputThumb(item.name)
   }else{asset.alt=item.name.split('/').pop();asset.loading='lazy'}
   asset.className='preview';container.append(el('h3',item.label),asset);const actions=el('div',undefined,'actions');
-  if(type==='output'&&/\.(mp4|webm|mkv|mov)$/i.test(item.name))actions.append(button('이 영상 이어가기',()=>sendMedia(item,'extend','video')));
+  if(type==='output'&&/\.(mp4|webm|mkv|mov)$/i.test(item.name))actions.append(
+    button('이 영상 이어가기',()=>sendMedia(item,'extend','video')),
+    button('Face Fix에 넣기',()=>sendMedia(item,'tools','video')));
   else if(type==='output'&&/\.(jpg|jpeg|png|webp)$/i.test(item.name))actions.append(
     button('이전 사진으로',()=>useAsStoryPhoto(item,'image')),
     button('이후 사진으로',()=>useAsStoryPhoto(item,'last')),
     button('편집에 사용',()=>sendMedia(item,'edit','image')),
     button('영상 시트로 사용',async()=>{await sendMedia(item,'video','sheet');setDraft('branch','ref','video');setDraft('useSheet',true,'video');draw()}),
     button('이어가기 시트로 사용',()=>sendMedia(item,'extend','sheet')),
-    button('H3 시트로 사용',()=>sendMedia(item,'image_h3','sheet')));
+    button('H3 시트로 사용',()=>sendMedia(item,'image_h3','sheet')),
+    button('Face Fix 시트로',()=>sendMedia(item,'tools','sheet')));
   const a=el('a','파일 열기','download');a.href=url;a.target='_blank';a.rel='noopener';actions.append(a);container.append(hint,actions);
   if(type==='output'&&!item.video)detailAction(container,item.name,jobId);
 }
@@ -2026,7 +2104,7 @@ function mediaResult(file){
 }
 function jobMedia(outputs,modeKey){
   const seen=new Set(),items=[];
-  const preferred=({image:['9'],image_h3:['9'],edit:['14','8','9'],video:['29'],extend:['39','37','14']})[modeKey]||[];
+  const preferred=({image:['9'],image_h3:['9'],edit:['14','8','9'],video:['29'],extend:['39','37','14'],tools:['192']})[modeKey]||[];
   for(const id of new Set([...preferred,...Object.keys(outputs||{})])){
     for(const files of Object.values(outputs?.[id]||{})){
       if(!Array.isArray(files))continue;

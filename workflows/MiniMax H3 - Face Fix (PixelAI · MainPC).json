@@ -1149,7 +1149,7 @@
         "size_mode": "per_frame",
         "Y": 0,
         "absent_shots": "off",
-        "detector": "face_yolov8n.pt"
+        "detector": "segm\\face_yolov8n.pt"
       },
       "title": "H3 Face Track Crop (768 crop per frame)"
     },

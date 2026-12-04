@@ -26,7 +26,7 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "H3QueuedImagePromptWriter": "Gemma4 · 예약 이미지 프롬프트",
 }
-CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit", "edit_qwen", "edit_h3"}
+CONFIG_KEYS = {"image", "image_h3", "video", "extend", "edit", "edit_qwen", "edit_h3", "face_fix"}
 PromptServer.instance.add_on_prompt_handler(attach_cache)
 register(ROUTES)
 register_queue(ROUTES, PromptServer.instance)
@@ -55,7 +55,7 @@ async def asset(request):
     return web.FileResponse(ROOT / request.match_info["asset"], headers={"Cache-Control":"no-cache"})
 
 
-@ROUTES.get("/mobile/config/{key:image|image_h3|video|extend|edit|edit_qwen|edit_h3}")
+@ROUTES.get("/mobile/config/{key:image|image_h3|video|extend|edit|edit_qwen|edit_h3|face_fix}")
 async def template(request):
     key = request.match_info["key"]
     if key not in CONFIG_KEYS:
