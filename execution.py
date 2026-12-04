@@ -908,6 +908,29 @@ def combo_value_error(input_name, val, input_type, extra_info, target=""):
         }
     }
 
+def combo_source_info(source):
+    """Resolve a PrimitiveCombo `source` ("NodeClass.input_name") to that input's (input_type, extra_info).
+
+    Returns None when the binding can't be checked: the node isn't installed, the input isn't a combo,
+    its options are remote, or the node validates that input itself (e.g. upload combos).
+    """
+    class_type, _, input_name = source.rpartition(".")
+    class_def = nodes.NODE_CLASS_MAPPINGS.get(class_type)
+    if class_def is None:
+        return None
+    input_type, _, extra_info = get_input_info(class_def, input_name)
+    if not (isinstance(input_type, list) or input_type == io.Combo.io_type) or "remote" in extra_info:
+        return None
+    if issubclass(class_def, _ComfyNodeInternal):
+        validate_function = first_real_override(class_def, "validate_inputs")
+    else:
+        validate_function = getattr(class_def, "VALIDATE_INPUTS", None)
+    if validate_function is not None:
+        argspec = inspect.getfullargspec(validate_function)
+        if input_name in argspec.args or argspec.varkw is not None:
+            return None
+    return input_type, extra_info
+
 async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
     if visiting is None:
         visiting = []
@@ -1136,6 +1159,13 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                     if error is not None:
                         errors.append(error)
                         continue
+
+    if class_type == "PrimitiveCombo" and inputs.get("source") and "value" in inputs:
+        bound = combo_source_info(inputs["source"])
+        if bound is not None:
+            error = combo_value_error("value", inputs["value"], *bound, f" of {inputs['source']}")
+            if error is not None:
+                errors.append(error)
 
     if len(validate_function_inputs) > 0 or validate_has_kwargs:
         input_data_all, _, v3_data = get_input_data(inputs, obj_class, unique_id)
