@@ -1127,6 +1127,26 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                         errors.append(error)
                         continue
 
+    # Links on inputs the node does not declare are still followed when the graph is
+    # planned (accept_all_inputs nodes rely on that), so a dangling one must be rejected
+    # here: otherwise planning raises outside any error handler and kills the worker.
+    for x, val in inputs.items():
+        if x in valid_inputs or not is_link(val):
+            continue
+        o_node = prompt.get(val[0])
+        o_class = nodes.NODE_CLASS_MAPPINGS.get(o_node.get("class_type")) if isinstance(o_node, dict) else None
+        return_types = getattr(o_class, "RETURN_TYPES", None) if o_class is not None else None
+        if return_types is None or not 0 <= int(val[1]) < len(return_types):
+            errors.append({
+                "type": "bad_linked_input",
+                "message": "Linked input refers to a missing node or output",
+                "details": f"{x}",
+                "extra_info": {
+                    "input_name": x,
+                    "received_value": val,
+                },
+            })
+
     if len(validate_function_inputs) > 0 or validate_has_kwargs:
         input_data_all, _, v3_data = get_input_data(inputs, obj_class, unique_id)
         dynamic_paths = v3_data.get("dynamic_paths", {})
