@@ -85,7 +85,7 @@ class TAESDPreviewerImpl(LatentPreviewer):
             x0_clone = x0.clone().detach()
             samples = []
             for i in range(x0_clone.shape[0]):
-                samples.append(self.taesd.decode(x0_clone[i:i+1])[0].movedim(0, 2).clone())
+                samples.append(self.taesd.decode(x0_clone[i:i+1])[0, :3].movedim(0, 2).clone())
 
             # samples[i] has shape [h, w, 3]
             h, w = samples[0].shape[0], samples[0].shape[1]
