@@ -248,12 +248,16 @@
       ],
       "flags": {},
       "id": 148,
-      "type": "MiniMaxH3MemoryEfficientSageAttentionPatch",
+      "type": "PathchSageAttentionKJ",
       "properties": {
         "widget_ue_connectable": {},
-        "Node name for S&R": "MiniMaxH3MemoryEfficientSageAttentionPatch"
+        "Node name for S&R": "PathchSageAttentionKJ"
       },
-      "order": 45
+      "order": 45,
+      "widgets_values": [
+        "auto"
+      ],
+      "title": "Sage Attention (KJ)"
     },
     {
       "mode": 0,
@@ -3453,7 +3457,7 @@
       "id": 263
     },
     {
-      "type": "MarkdownNote",
+      "type": "Note",
       "title": "How to use",
       "pos": [
         24,
