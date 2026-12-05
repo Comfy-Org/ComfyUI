@@ -201,7 +201,9 @@ class KVCacheModel(nn.Module):
     def get_dynamic_vram__units(self):
         return self.layers, []
 
-    def load(self, state, device):
+    def load(self, state, device, capacity):
+        if state.metadata.get("capacity", capacity) < capacity:
+            state.grow({name: value.shape for name, value in self.state_dict().items()})
         model = state.load(self, device)
         model.caches, model.extra_caches = self.caches, self.extra_caches
         for cache, layer in zip(model.caches + model.extra_caches, model.layers, strict=True):
@@ -1099,7 +1101,8 @@ class Llama2_(nn.Module):
 
         spec_decode = fixed_kv and any(isinstance(kv, FixedKVState) for kv in past_key_values) and 2 <= seq_len <= SPEC_ROWS and past_len > 0 and attention_mask is None
         if seq_len > 1 and not spec_decode:  # spec verify: the staircase decode bias is causal
-            causal_mask = torch.empty(past_len + seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(1)
+            # rows are this call's tokens, columns the cached prefix plus them (a prefill continuing a prefix)
+            causal_mask = torch.empty(seq_len, past_len + seq_len, dtype=x.dtype, device=x.device).fill_(torch.finfo(x.dtype).min / 4).triu_(past_len + 1)
             if mask is not None:
                 mask += causal_mask
             else:
@@ -1320,7 +1323,7 @@ class BaseGenerate:
         generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
         cache = past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
         if isinstance(cache, KVCacheModel):
-            cache = cache.load(model_state, device)
+            cache = cache.load(model_state, device, max_cache_len)
             self.restore_generation_state(state, cache, generator)
             past_key_values = cache.caches
 

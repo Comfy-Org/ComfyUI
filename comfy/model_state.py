@@ -219,11 +219,7 @@ class ModelState:
     def load(self, model, device):
         """Select this snapshot in the owner's managed model and return it ready to run."""
         self._values.check_valid(self.patcher)
-        if self._values.saved_versions:
-            values = self.copy()._values
-            # Generation already holds a reference to this metadata.
-            values.metadata = self.metadata
-            self._values = values
+        self._unshare_saved()
         patcher = self.patcher
         owner = self.owner
         if owner is not None:
@@ -285,6 +281,26 @@ class ModelState:
             patcher.set_in_use_by_current_prompt(True)
         self._values.tensors = None
         return model
+
+    def _unshare_saved(self):
+        # a recorded save keeps its own tensors
+        if self._values.saved_versions:
+            values = self.copy()._values
+            # Generation already holds a reference to this metadata.
+            values.metadata = self.metadata
+            self._values = values
+
+    def grow(self, shapes):
+        """Zero-pad the snapshot's tensors to larger shapes, keeping their values at the start."""
+        self.flush()
+        if self.tensors.keys() != shapes.keys():
+            raise ValueError("The model state does not match this model's tensors")
+        self._unshare_saved()
+        for name, shape in shapes.items():
+            saved = self.tensors[name]
+            if saved.shape != shape:
+                self.tensors[name] = torch.zeros(shape, dtype=saved.dtype)
+                self.tensors[name][tuple(slice(0, n) for n in saved.shape)] = saved
 
     def flush(self):
         """Materialize an immutable CPU snapshot without unloading the model."""
