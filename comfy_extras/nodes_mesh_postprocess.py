@@ -10,7 +10,7 @@ from server import PromptServer
 from comfy_extras.mesh3d.postprocess.qem_decimate import QEMConfig, qem_simplify, qem_cluster_decimate, _compute_vertex_normals, _connected_labels, _kitchen_op
 from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc, _point_tri_closest
 from comfy_extras.nodes_save_3d import get_mesh_batch_item, pack_variable_mesh_batch
-from comfy_extras.nodes_camera import camera_list, _xyz
+from comfy_extras.nodes_camera import camera_list, _xyz, _lookat_camera_info
 from comfy_extras.mesh3d.uv_unwrap import mesh as _uv_mesh
 from comfy_extras.mesh3d.uv_unwrap import segment as _uv_seg
 from comfy_extras.mesh3d.uv_unwrap import parameterize as _uv_param
@@ -2319,6 +2319,168 @@ class BakeTextureFromViews(IO.ComfyNode):
         return IO.NodeOutput(tex[None].to(idev), conf[None].to(idev))
 
 
+# Same framing as Create Camera Info with a mesh at distance 4, fov 35, zoom 2.5: the whole bounding sphere fits
+# the frame from every direction, so only the directions are searched.
+BEST_VIEW_FOV = 35.0
+BEST_VIEW_ZOOM = 2.5
+BEST_VIEW_DISTANCE = 4.0
+BEST_VIEW_SAMPLES = 100_000
+BEST_VIEW_YAW_STEP = 5.0
+BEST_VIEW_ELEVATIONS = range(-10, 50, 5)
+BEST_VIEW_FREE_CANDIDATES = 256
+BEST_VIEW_FIT_FILL = 0.9  # share of the frame height the mesh's widest extent fills with "fit each view"
+
+
+def _best_view_samples(mesh, dev):
+    """Area-weighted surface samples (random points on the faces) with their face ids and unit normals, plus the triangles,
+    their BVH, the bounding-box centre and the camera distance."""
+    vertices, faces = get_mesh_batch_item(mesh, 0)[:2]
+    vertices, faces = vertices.to(dev).float(), faces.to(dev).long()
+    tri = vertices[faces]
+    cross = torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = cross.norm(dim=-1)
+    generator = torch.Generator(device=dev).manual_seed(0)
+    picked = torch.multinomial(area, BEST_VIEW_SAMPLES, replacement=True, generator=generator)
+    # Uniform points inside each picked face, folded back into the triangle when they land past its diagonal.
+    u, v = torch.rand(2, BEST_VIEW_SAMPLES, 1, device=dev, generator=generator)
+    flip = u + v > 1.0
+    u, v = torch.where(flip, 1.0 - u, u), torch.where(flip, 1.0 - v, v)
+    a = tri[picked, 0]
+    point = a + u * (tri[picked, 1] - a) + v * (tri[picked, 2] - a)
+    center = (vertices.amin(0) + vertices.amax(0)) * 0.5
+    size = max(2.0 * float((vertices - center).norm(dim=-1).amax()), 1e-6)
+    return {"tri": tri, "bvh": _build_triangle_bvh(tri), "face": picked, "point": point,
+            "normal": cross[picked] / area[picked, None], "center": center, "distance": BEST_VIEW_DISTANCE * size}
+
+
+def _best_view_quality(samples, directions):
+    """(K, S) how head-on each camera direction sees each sample (cos of the view angle), 0 where it is hidden or
+    back-facing, as Bake Texture From Views skips those."""
+    point, center = samples["point"], samples["center"]
+    out = torch.zeros((len(directions), point.shape[0]), dtype=torch.float16, device=point.device)
+    for k, direction in enumerate(directions):
+        eye = center + direction * samples["distance"]
+        rays = torch.nn.functional.normalize(point - eye, dim=-1)
+        face = _closest_hit_rays_bvh(eye.expand_as(point), rays, samples["tri"], samples["bvh"])[1]
+        cos = -(rays * samples["normal"]).sum(-1).clamp_max(0.0)
+        out[k] = torch.where(face == samples["face"], cos, torch.zeros_like(cos))
+    return out
+
+
+def _best_view_direction(yaw, elevation, dev):
+    y, p = math.radians(yaw), math.radians(elevation)
+    return torch.tensor([math.cos(p) * math.sin(y), math.sin(p), math.cos(p) * math.cos(y)], device=dev)
+
+
+def _best_view_orbit_and_poles(samples, count, dev):
+    """Side cameras evenly spaced around the mesh at one elevation, plus top and bottom from 5 cameras on, as
+    Create Camera Orbit lays them out. The turn and the elevation that see the surface best win; the first camera
+    is the side camera nearest the front (+Z)."""
+    sides = count - 2 if count >= 5 else count
+    spacing = 360.0 / sides
+    offsets = [o * BEST_VIEW_YAW_STEP for o in range(math.ceil(spacing / BEST_VIEW_YAW_STEP))]
+    poles = _best_view_quality(samples, [_best_view_direction(0.0, 90.0, dev), _best_view_direction(0.0, -90.0, dev)]).amax(0) if count >= 5 else None
+    best = (-1.0, 0.0, 0.0)
+    for elevation in BEST_VIEW_ELEVATIONS:
+        quality = _best_view_quality(samples, [_best_view_direction(o + j * spacing, elevation, dev) for o in offsets for j in range(sides)])
+        for i, offset in enumerate(offsets):
+            seen = quality[i * sides:(i + 1) * sides].amax(0)
+            if poles is not None:
+                seen = torch.maximum(seen, poles)
+            score = float(seen.float().mean())
+            if score > best[0]:
+                best = (score, offset, elevation)
+    _, offset, elevation = best
+    front = min((offset + j * spacing for j in range(sides)), key=lambda yaw: abs((yaw + 180.0) % 360.0 - 180.0))
+    directions = [_best_view_direction(front + j * spacing, elevation, dev) for j in range(sides)]
+    if count >= 5:
+        directions += [_best_view_direction(0.0, 90.0, dev), _best_view_direction(0.0, -90.0, dev)]
+    return directions
+
+
+def _best_view_free(samples, count, dev):
+    """Greedy pick among evenly spread directions: each next camera adds the most head-on view of the surface the
+    cameras before it saw worst. The camera nearest the front (+Z) comes first."""
+    golden = math.pi * (3.0 - math.sqrt(5.0))
+    candidates = []
+    for i in range(BEST_VIEW_FREE_CANDIDATES):
+        y = 1.0 - 2.0 * (i + 0.5) / BEST_VIEW_FREE_CANDIDATES
+        r = math.sqrt(1.0 - y * y)
+        candidates.append(torch.tensor([r * math.sin(golden * i), y, r * math.cos(golden * i)], device=dev))
+    quality = _best_view_quality(samples, candidates)
+    seen = torch.zeros_like(quality[0])
+    picked = []
+    for _ in range(count):
+        gain = torch.maximum(quality, seen[None]).float().mean(1)
+        gain[picked] = -1.0
+        k = int(gain.argmax())
+        picked.append(k)
+        seen = torch.maximum(seen, quality[k])
+    picked.sort(key=lambda k: -float(candidates[k][2]))
+    return [candidates[k] for k in picked]
+
+
+def _best_view_camera(direction, front, samples, dev):
+    center = samples["center"]
+    position = center + direction * samples["distance"]
+    target = center.tolist()
+    if abs(float(direction[1])) < 0.99:
+        return {**_lookat_camera_info(position, target, BEST_VIEW_FOV, dev, zoom=BEST_VIEW_ZOOM), "up": {"x": 0.0, "y": 1.0, "z": 0.0}}
+    # Straight down or up: the image top points away from the front camera, as Create Camera Orbit's poles.
+    flat = front * front.new_tensor([1.0, 0.0, 1.0])
+    away = -torch.nn.functional.normalize(flat if float(flat.norm()) > 1e-3 else front.new_tensor([0.0, 0.0, 1.0]), dim=-1)
+    return {"position": dict(zip("xyz", position.tolist())), "target": dict(zip("xyz", target)), "fov": BEST_VIEW_FOV,
+            "cameraType": "perspective", "zoom": BEST_VIEW_ZOOM, "up": dict(zip("xyz", away.tolist()))}
+
+
+def _best_view_fit(camera, vertices, dev):
+    """Zoom the camera until the mesh's widest projected extent, across or up, fills BEST_VIEW_FIT_FILL of the
+    frame height, so square and landscape renders keep all of it."""
+    eye, f, r, u, _, _ = _mesh_view_camera(camera, dev)
+    rel = vertices - eye
+    extent = float((torch.maximum((rel @ r).abs(), (rel @ u).abs()) / (rel @ f)).amax())
+    return {**camera, "zoom": math.tan(math.radians(BEST_VIEW_FOV) * 0.5) * BEST_VIEW_FIT_FILL / extent}
+
+
+class CreateBestCameraViews(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="CreateBestCameraViews",
+            display_name="Create Best Camera Views",
+            search_aliases=["coverage cameras", "auto cameras", "optimal views", "mesh view cameras"],
+            category="3d",
+            description="Cameras around a mesh, placed to see as much of its surface as head-on as possible, for "
+                        "Render Mesh and Bake Texture From Views. Framed like Create Camera Info with the mesh "
+                        "connected (distance 4, fov 35, zoom 2.5), or zoomed per view to fill the frame.",
+            inputs=[
+                IO.Mesh.Input("mesh"),
+                IO.Int.Input("count", default=6, min=1, max=64,
+                             tooltip="Number of cameras. UltraTex needs 6 (or 4) in the orbit layout."),
+                IO.Combo.Input("layout", options=["orbit and poles", "free"], advanced=True,
+                               tooltip="orbit and poles: Create Camera Orbit's layout (side cameras plus top and bottom "
+                                       "from 5 cameras), turned and tilted to fit the mesh; the one UltraTex was trained "
+                                       "on. free: any directions, picked one by one for the most new surface."),
+                IO.Combo.Input("framing", options=["fixed", "fit each view"], advanced=True,
+                               tooltip="fixed: the same zoom for every camera, fitting the mesh's bounding sphere; the "
+                                       "framing UltraTex expects. fit each view: zoom each camera in until the mesh fills "
+                                       "90% of the frame height, for more texture detail on long or flat meshes."),
+            ],
+            outputs=[IO.Load3DCamera.Output(display_name="camera_info")],
+        )
+
+    @classmethod
+    def execute(cls, mesh, count, layout="orbit and poles", framing="fixed") -> IO.NodeOutput:
+        dev = comfy.model_management.get_torch_device()
+        samples = _best_view_samples(mesh, dev)
+        directions = _best_view_free(samples, count, dev) if layout == "free" else _best_view_orbit_and_poles(samples, count, dev)
+        cameras = [_best_view_camera(d, directions[0], samples, dev) for d in directions]
+        if framing == "fit each view":
+            vertices = samples["tri"].reshape(-1, 3)
+            cameras = [_best_view_fit(camera, vertices, dev) for camera in cameras]
+        return IO.NodeOutput(cameras)
+
+
 def _fill_holes_v2_gpu(verts, faces, max_perimeter, colors=None, fill_chains=False, max_verts=16):
     # Bidirectional (not pointer-doubling) CC labeling so low-id chains propagate
     # backward. Cycles-only by default; fill_chains=True opts into noisy chain fills.
@@ -3589,6 +3751,7 @@ class PostProcessMeshExtension(ComfyExtension):
             BakeAmbientOcclusion,
             RenderMesh,
             BakeTextureFromViews,
+            CreateBestCameraViews,
             MeshSmoothNormals,
         ]
 
