@@ -1906,8 +1906,18 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 weight = self.weight
                 if not isinstance(weight, QuantizedTensor):
                     return super().host_rows(input, out_dtype=out_dtype)
+                if self.quant_format in ("float8_e4m3fn", "float8_e5m2"):
+                    idx = input.reshape(-1).cpu()
+                    target_dtype = out_dtype if out_dtype is not None else weight._params.orig_dtype
+                    rows = weight._qdata[idx].to(device=input.device, dtype=target_dtype)
+                    scale = weight._params.scale
+                    if scale is not None:
+                        if scale.dim() >= 2 and scale.shape[0] == weight._qdata.shape[0]:
+                            rows = rows * scale[idx].to(device=input.device, dtype=target_dtype)
+                        else:
+                            rows = rows * scale.to(device=input.device, dtype=target_dtype)
+                    return rows.view(*input.shape, rows.shape[-1])
                 if self.quant_format != "int8_tensorwise":
-                    # TODO: fp8 tables still stream through the cast buffer
                     return self.forward_comfy_cast_weights(input, out_dtype=out_dtype)
                 idx = input.reshape(-1).cpu()
                 params = weight._params

@@ -83,6 +83,7 @@ import comfy.text_encoders.anima
 import comfy.text_encoders.ace15
 import comfy.text_encoders.longcat_image
 import comfy.text_encoders.qwen35
+import comfy.text_encoders.qwen4
 import comfy.text_encoders.qwen3vl
 import comfy.text_encoders.wevisone
 import comfy.text_encoders.minimax
@@ -277,7 +278,7 @@ class CLIP:
         model_management.archive_model_dtypes(self.cond_stage_model)
 
         self.tokenizer = tokenizer(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data)
-        self.tokenizer_metadata = {k: v for k, v in tokenizer_data.items() if k.endswith("_tokenizer_json") and isinstance(v, str)}
+        self.tokenizer_metadata = {k: v for k, v in tokenizer_data.items() if (k.endswith("_tokenizer_json") or k.endswith("_config_json")) and isinstance(v, str)}
         te_disable_dynamic = disable_dynamic or getattr(self.cond_stage_model, "disable_offload", False)
         ModelPatcher = comfy.model_patcher.ModelPatcher if te_disable_dynamic else comfy.model_patcher.CoreModelPatcher
         self.patcher = ModelPatcher(self.cond_stage_model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(state_dict))
@@ -1735,9 +1736,10 @@ def load_clip(ckpt_paths, embedding_directory=None, clip_type=CLIPType.STABLE_DI
         if model_options.get("custom_operations", None) is None:
             sd, metadata = comfy.utils.convert_old_quants(sd, model_prefix="", metadata=metadata)
         for k, v in (metadata or {}).items():
-            if k.endswith("_tokenizer_json"):
+            if k.endswith("_tokenizer_json") or k.endswith("_config_json"):
                 if k in tokenizer_data and tokenizer_data[k] != v:
-                    raise ValueError("Conflicting embedded tokenizer: {}".format(k))
+                    kind = "tokenizer" if k.endswith("_tokenizer_json") else "config"
+                    raise ValueError("Conflicting embedded {}: {}".format(kind, k))
                 tokenizer_data[k] = v
         clip_data.append(sd)
     clip = load_text_encoder_state_dicts(clip_data, embedding_directory=embedding_directory, clip_type=clip_type, model_options=model_options, disable_dynamic=disable_dynamic, tokenizer_data=tokenizer_data)
@@ -1787,6 +1789,7 @@ class TEModel(Enum):
     WEVISONE_2B = 39
     WEVISONE_4B = 40
     QWEN3VL_2B = 41
+    QWEN4 = 42
 
 
 def detect_te_model(sd):
@@ -1842,6 +1845,16 @@ def detect_te_model(sd):
             return TEModel.QWEN25_3B
         if weight.shape[0] == 512:
             return TEModel.QWEN25_7B
+    qwen4_prefix = (
+        "model.language_model."
+        if "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight" in sd
+        else ("model." if "model.layers.0.attn_hyper_connection.hc_norm.weight" in sd else None)
+    )
+    if qwen4_prefix is not None and (
+        f"{qwen4_prefix}layers.0.linear_attn.A_log" in sd
+        or f"{qwen4_prefix}layers.0.self_attn.indexer.index_qk_proj.weight" in sd
+    ):
+        return TEModel.QWEN4
     if "model.language_model.layers.0.linear_attn.A_log" in sd and "model.language_model.layers.0.input_layernorm.weight" in sd:
         weight = sd['model.language_model.layers.0.input_layernorm.weight']
         if weight.shape[0] == 1024:
@@ -2086,6 +2099,24 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         elif te_model == TEModel.JINA_CLIP_2:
             clip_target.clip = comfy.text_encoders.jina_clip_2.JinaClip2TextModelWrapper
             clip_target.tokenizer = comfy.text_encoders.jina_clip_2.JinaClip2TokenizerWrapper
+        elif te_model == TEModel.QWEN4:
+            clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {
+                "model.language_model.": "model.",
+                "model.visual.": "visual.",
+                "lm_head.": "model.lm_head.",
+                "model.mtp.": "mtp.",
+            })
+            clip_data[0] = comfy.text_encoders.qwen4.normalize_state_dict(clip_data[0])
+            qwen4_cfg = comfy.text_encoders.qwen4.detect_qwen4_config(
+                clip_data[0],
+                config_json=tokenizer_data.get("qwen4_config_json"),
+            )
+            clip_target.clip = comfy.text_encoders.qwen4.te(
+                **comfy.text_encoders.qwen4.qwen4_detect(clip_data[0]),
+                config_dict=qwen4_cfg,
+                tokenizer_json=tokenizer_data.get("qwen4_tokenizer_json"),
+            )
+            clip_target.tokenizer = comfy.text_encoders.qwen4.tokenizer(config_dict=qwen4_cfg)
         elif te_model in (TEModel.QWEN35_08B, TEModel.QWEN35_2B, TEModel.QWEN35_4B, TEModel.QWEN35_9B, TEModel.QWEN35_27B):
             clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {"model.language_model.": "model.", "model.visual.": "visual.", "lm_head.": "model.lm_head."})
             if clip_type == CLIPType.MOSS_IMAGE and te_model == TEModel.QWEN35_9B:  # MOSS-Image: stock Qwen3.5-9B, last hidden state, open think block.
@@ -2469,7 +2500,7 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
             clip_sd = model_config.process_clip_state_dict(sd)
             if len(clip_sd) > 0:
                 parameters = comfy.utils.calculate_parameters(clip_sd)
-                tokenizer_data = {**clip_sd, **{k: v for k, v in (metadata or {}).items() if k.endswith("_tokenizer_json")}}
+                tokenizer_data = {**clip_sd, **{k: v for k, v in (metadata or {}).items() if k.endswith("_tokenizer_json") or k.endswith("_config_json")}}
                 clip = CLIP(clip_target, embedding_directory=embedding_directory, tokenizer_data=tokenizer_data, parameters=parameters, state_dict=clip_sd, model_options=te_model_options, disable_dynamic=disable_dynamic)
             else:
                 logging.warning("no CLIP/text encoder weights in checkpoint, the text encoder model will not be loaded.")
