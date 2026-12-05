@@ -1176,15 +1176,13 @@ class CFGOverride(io.ComfyNode):
         sigma_hi = ms.percent_to_sigma(start_percent)  # percent->sigma decreasing, so hi >= lo
         sigma_lo = ms.percent_to_sigma(end_percent)
 
-        warned = []
-
         def predict_noise_wrapper(executor, *args, **kwargs):
             sigma = float(args[1].flatten()[0])        # args = (x, timestep, model_options, seed)
             if not (sigma_lo <= sigma <= sigma_hi):
                 return executor(*args, **kwargs)
             guider = executor.class_obj                # guider.cfg feeds cond_scale
-            if isinstance(guider, Guider_DualCFG) and not warned:
-                warned.append(True)
+            if isinstance(guider, Guider_DualCFG) and not getattr(guider, "_cfg_override_warned", False):
+                guider._cfg_override_warned = True     # reset per sampling run by outer_sample_wrapper
                 logging.warning("CFG Override has no effect on Dual CFG Guider (it uses cfg_conds and cfg_cond2_negative).")
             saved = guider.cfg
             guider.cfg = cfg
@@ -1193,8 +1191,13 @@ class CFGOverride(io.ComfyNode):
             finally:
                 guider.cfg = saved                     # restore for other steps/overrides
 
+        def outer_sample_wrapper(executor, *args, **kwargs):
+            executor.class_obj._cfg_override_warned = False  # warn at most once per sampling run
+            return executor(*args, **kwargs)
+
         predict_noise_wrapper.cfg_override = cfg       # lets guiders that skip the uncond model at cfg 1.0 see the override
         m = model.clone()
+        m.add_wrapper(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, outer_sample_wrapper)
         m.add_wrapper(comfy.patcher_extension.WrappersMP.PREDICT_NOISE, predict_noise_wrapper)
         return io.NodeOutput(m)
 

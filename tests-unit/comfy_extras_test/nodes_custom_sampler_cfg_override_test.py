@@ -83,7 +83,9 @@ def test_cfg_override_on_dual_cfg_guider_warns(setup, caplog):
     m1, _, (pos, mid, neg) = setup
     overridden = ncs.CFGOverride.execute(m1, 7.0, 0.0, 1.0)[0]
     guider = ncs.DualCFGGuider.execute(overridden, pos, mid, neg, 3.0, 5.0, "regular")[0]
-    with caplog.at_level(logging.WARNING):
-        _run(guider, m1)
-    messages = [r.getMessage() for r in caplog.records if "CFG Override has no effect on Dual CFG Guider" in r.getMessage()]
-    assert len(messages) == 1
+    for _ in range(2):  # the same guider sampled twice warns once per run
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            _run(guider, m1)
+        messages = [r.getMessage() for r in caplog.records if "CFG Override has no effect on Dual CFG Guider" in r.getMessage()]
+        assert len(messages) == 1
