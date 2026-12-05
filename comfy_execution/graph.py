@@ -122,6 +122,7 @@ class TopologicalSort:
         self.blocking = {} # Which nodes are blocked by this node
         self.externalBlocks = 0
         self.externalBlockResults = {}
+        self.externalBlockReleasers = {} # Node id -> node ids whose external block it is expected to release
         self.unblockedEvent = asyncio.Event()
 
     def get_input_info(self, unique_id, input_name):
@@ -180,15 +181,21 @@ class TopologicalSort:
         for link in links:
             self.add_strong_link(*link)
 
-    def add_external_block(self, node_id):
+    def add_external_block(self, node_id, releaser_id=None):
         assert node_id in self.blockCount, "Can't add external block to a node that isn't pending"
         self.externalBlocks += 1
         self.blockCount[node_id] += 1
+        if releaser_id is not None:
+            self.externalBlockReleasers.setdefault(releaser_id, []).append(node_id)
         def unblock(value=None):
             self.release_external_block(node_id, value)
         return unblock
 
     def release_external_block(self, node_id, value=None):
+        for node_ids in self.externalBlockReleasers.values():
+            if node_id in node_ids:
+                node_ids.remove(node_id)
+                break
         self.externalBlocks -= 1
         self.blockCount[node_id] -= 1
         if value is not None:
@@ -371,6 +378,11 @@ class ExecutionList(TopologicalSort):
 
     def complete_node_execution(self):
         node_id = self.staged_node_id
+        # A node that finishes without releasing the external blocks it owns (e.g. because an input
+        # carried an ExecutionBlocker and the node was skipped) would leave the blocked nodes waiting
+        # forever. Release them without a result instead.
+        for blocked_node_id in self.externalBlockReleasers.pop(node_id, []):
+            self.release_external_block(blocked_node_id)
         self.pop_node(node_id)
         self.execution_cache.pop(node_id, None)
         self.execution_cache_listeners.pop(node_id, None)

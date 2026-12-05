@@ -1,4 +1,5 @@
 import copy
+import threading
 
 import pytest
 
@@ -6,7 +7,7 @@ import nodes
 
 import comfy_extras.nodes_loop as nodes_loop
 from comfy_api.latest import io
-from comfy_execution.graph_utils import GraphBuilder
+from comfy_execution.graph_utils import ExecutionBlocker, GraphBuilder
 from comfy_execution.validation import validate_loops
 from execution import PromptExecutor
 
@@ -93,6 +94,18 @@ class LazySwitch:
 
     def execute(self, switch, on_false=None, on_true=None):
         return (on_true if switch else on_false,)
+
+
+class Blocker:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"value": ("INT",)}}
+
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+
+    def execute(self, value):
+        return (ExecutionBlocker(None),)
 
 
 class Capture:
@@ -300,6 +313,7 @@ def register_internal_loop_nodes(monkeypatch):
         "TestFalseBranch": FalseBranch,
         "TestTrueBranch": TrueBranch,
         "TestLazySwitch": LazySwitch,
+        "TestBlocker": Blocker,
         "TestCapture": Capture,
         "TestCapturePassthrough": CapturePassthrough,
         "TestCapturePassthroughFirst": CapturePassthroughFirst,
@@ -843,3 +857,29 @@ def test_nested_loop_does_not_flatten_list_backed_scalars():
         [[0]],
         [[1]],
     ]
+
+
+@pytest.mark.parametrize("accumulate", [False, True])
+def test_blocked_loop_body_finishes_and_blocks_end_loop_output(accumulate):
+    Capture.values = []
+    prompt = {
+        "loop": {"class_type": "StartLoop", "inputs": {"mode": "simple", "mode.num_iterations": 2}},
+        "blocker": {"class_type": "TestBlocker", "inputs": {"value": ["loop", 0]}},
+        "close": {
+            "class_type": "EndLoop",
+            "inputs": {"output_value": ["blocker", 0], "accumulate": accumulate},
+        },
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["close", 0]}},
+    }
+    result = {}
+
+    def run():
+        result["executor"] = execute_prompt(prompt, "blocked-loop-body-test", ["capture"])
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout=30)
+
+    assert not thread.is_alive(), "execution hung waiting for End Loop's external block"
+    assert result["executor"].success
+    assert Capture.values == []
