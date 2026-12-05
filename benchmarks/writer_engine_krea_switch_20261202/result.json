@@ -1,0 +1,35 @@
+{
+  "ok": true,
+  "checks": {
+    "openMode_imageEngine_arg": true,
+    "toggle_passes_engine": true,
+    "no_blind_remap_only": true,
+    "writer_qwen_engine": true,
+    "writer_backend_controls": true,
+    "writer_refs": true,
+    "inject_prewritten": true,
+    "edit_presets": true,
+    "h3_prewrite_not_queued_only": true
+  },
+  "switch_cases": {
+    "h3_to_krea": [
+      "image",
+      "krea2"
+    ],
+    "krea_to_h3": [
+      "image_h3",
+      "h3"
+    ],
+    "nav_restores_h3": [
+      "image_h3",
+      "h3"
+    ]
+  },
+  "writer_qwen": {
+    "english": "Sitting by the window, drinking coffee, expression calm.",
+    "sec": 19.41
+  },
+  "edit_qwen": {
+    "english": "Replace the hat with a red beanie."
+  }
+}
