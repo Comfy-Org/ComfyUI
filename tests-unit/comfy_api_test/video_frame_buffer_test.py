@@ -52,7 +52,8 @@ def test_get_components_frames_match_a_plain_decode(tmp_path, extension):
     _write_video(path, _noise_frames(30))
     images = VideoFromFile(path).get_components().images
     with av.open(path) as container:
-        expected = np.stack([f.to_ndarray(format="gbrpf32le") for f in container.decode(video=0)])
+        expected = np.stack([f.to_ndarray(format="rgb24") for f in container.decode(video=0)])
+    expected = np.divide(expected, 255.0, dtype=np.float32)  # 8-bit sources decode exactly as code / 255
     assert images.shape == (30, 48, 64, 3)
     assert np.array_equal(images.numpy(), expected)
 

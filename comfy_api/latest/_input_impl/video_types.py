@@ -728,6 +728,7 @@ class VideoFromFile(VideoInput):
         image_format = 'gbrpf32le'
         process_image_format = lambda a: a
         align_graph = None
+        align_unaligned_width = False
 
         streams = [video_stream]
         has_first_audio_frame = False
@@ -771,7 +772,11 @@ class VideoFromFile(VideoInput):
                                 if comp.is_alpha or frame.format.name == "pal8":
                                     alpha_channel = True
                                     break
-                            if frame.format.name in ("yuvj420p", "yuvj422p", "yuvj444p", "rgb24", "rgba", "pal8"):
+                            # Exact 8-bit path for every source of 8 bits or fewer per component: swscale's 8-bit to
+                            # float conversion scales by 65280/65535, so white would read 0.9961 and save as 254.
+                            if frame.format.name not in ("yuvj420p", "yuvj422p", "yuvj444p", "rgb24", "rgba", "pal8"):
+                                align_unaligned_width = True
+                            if all(comp.bits <= 8 for comp in frame.format.components):
                                 if isinstance(alphas, HostFrames):  # it holds float32; blocks keep 8 bits until tensor()
                                     process_image_format = lambda a: np.divide(a, 255.0, dtype=np.float32)
                                 if alpha_channel:
@@ -802,7 +807,7 @@ class VideoFromFile(VideoInput):
                                     strides=(plane.line_size, dtype.itemsize),
                                 ))
                             img = np.stack(planes * 3 if len(planes) == 1 else planes, axis=-1, dtype=np.float32)
-                        elif image_format in ('gbrpf32le', 'gbrapf32le') and frame.width % 32 != 0:
+                        elif align_unaligned_width and frame.width % 32 != 0:
                             # Fix non-deterministic video decode when the video width is not a multiple of 32
                             # For non-yuvj pixel formats: most H.264/H.265 video and static images (e.g. lossy WebP via LoadImage)
                             # Pad both axes to a multiple of 32 and smear the border so the alignment padding never bleeds into the cropped edges
