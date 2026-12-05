@@ -1669,7 +1669,7 @@ class SAM31Tracker(nn.Module):
         if comfy.model_management.is_device_cuda(device):
             try:
                 stream_device = torch.cuda.current_stream(device).device
-                backbone_stream = comfy.model_management.get_data_stream(stream_device)
+                backbone_stream = comfy.model_management.get_data_stream(stream_device, require_async_offload=False)
             except RuntimeError:
                 pass
         prefetch = backbone_stream is not None
