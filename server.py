@@ -11,6 +11,7 @@ import execution
 from comfy_execution.jobs import (
     JobStatus,
     get_job,
+    project_job_outputs,
     get_all_jobs,
     get_job_create_times,
     validate_job_id,
@@ -996,6 +997,13 @@ class PromptServer():
                 offset=offset
             )
 
+            for job in jobs:
+                if job['status'] in (JobStatus.PENDING, JobStatus.IN_PROGRESS):
+                    continue
+                revision = history[job['id']].get('output_revision')
+                if revision is not None:
+                    job['output_revision'] = revision
+
             has_more = (offset + len(jobs)) < total
 
             return web.json_response({
@@ -1032,6 +1040,18 @@ class PromptServer():
                 )
 
             return web.json_response(job)
+
+        @routes.get("/api/jobs/{job_id}/outputs")
+        async def get_job_outputs(request):
+            job_id = request.match_info["job_id"]
+            snapshot = self.prompt_queue.get_job_outputs_snapshot(job_id)
+            if snapshot is None:
+                return web.json_response({"error": "Job not found"}, status=404)
+            outputs, revision = snapshot
+            body = {"id": job_id, "outputs": project_job_outputs(outputs)}
+            if revision is not None:
+                body["output_revision"] = revision
+            return web.json_response(body)
 
         def _cancel_job_by_id(job_id):
             """Cancel a single job by id using the queue's existing mechanics.
