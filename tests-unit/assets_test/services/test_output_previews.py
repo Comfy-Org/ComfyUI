@@ -36,30 +36,30 @@ def test_the_output_row_is_never_committed_without_its_preview(session, mock_cre
     assert session.get(AssetContent, preview.content_id).hash == f"blake3:{ref['filename'][:64]}"
 
 
-def test_a_prores_output_registers_linked_to_its_proxy_made_before_the_write_lock(session, mock_create_session, roots):
+def test_a_prores_output_registers_linked_to_its_preview_made_before_the_write_lock(session, mock_create_session, roots):
     source = write_prores(roots / "output" / "clip.mov", 64, 48)
     calls: list[str] = []
-    write_session, write_proxy = ingest.create_write_session, ingest.write_video_proxy
+    write_session, write_preview = ingest.create_write_session, ingest.write_video_preview
 
-    def proxy(path):
-        calls.append("proxy")
-        return write_proxy(path)
+    def transcode(path, interrupt_check=None):
+        calls.append("transcode")
+        return write_preview(path, interrupt_check)
 
     def locked():
         calls.append("write_session")
         return write_session()
 
-    with patch.object(ingest, "write_video_proxy", proxy), patch.object(ingest, "create_write_session", locked):
+    with patch.object(ingest, "write_video_preview", transcode), patch.object(ingest, "create_write_session", locked):
         result = register_executed_output(str(source), "job")
 
-    assert calls == ["proxy", "write_session"]
+    assert calls == ["transcode", "write_session"]
     preview = session.get(Asset, result.preview_id)
     assert preview.name.endswith(".mp4") and preview.mime_type == "video/mp4"
     assert [t.name for t in preview.tags] == ["preview"]
     assert preview.system_metadata == {"kind": "video", "width": 64, "height": 48}
 
 
-def test_a_video_browsers_play_gets_no_proxy(session, mock_create_session, roots):
+def test_a_video_browsers_play_gets_no_preview(session, mock_create_session, roots):
     import av
 
     path = roots / "output" / "clip.mp4"
@@ -71,7 +71,37 @@ def test_a_video_browsers_play_gets_no_proxy(session, mock_create_session, roots
         out.mux(stream.encode(frame))
         out.mux(stream.encode(None))
 
-    with patch.object(ingest, "write_video_proxy") as proxy:
+    with patch.object(ingest, "write_video_preview") as transcode:
         result = register_executed_output(str(path), "job")
 
-    assert not proxy.called and result.preview_id is None
+    assert not transcode.called and result.preview_id is None
+
+
+def test_an_unchanged_video_reuses_its_preview(session, mock_create_session, roots):
+    source = write_prores(roots / "input" / "clip.mov", 64, 48)
+    first = register_executed_output(str(source), "job-1")
+
+    with patch.object(ingest, "write_video_preview") as transcode:
+        second = register_executed_output(str(source), "job-2")
+
+    assert not transcode.called
+    assert first.preview_id is not None and second.preview_id == first.preview_id
+
+
+def test_a_changed_video_gets_a_new_preview(session, mock_create_session, roots):
+    source = write_prores(roots / "input" / "clip.mov", 64, 48, value=0.25)
+    first = register_executed_output(str(source), "job-1")
+    write_prores(source, 64, 48, value=0.75)
+
+    second = register_executed_output(str(source), "job-2")
+
+    assert second.preview_id not in (None, first.preview_id)
+
+
+def test_an_interrupted_preview_still_registers_the_output(session, mock_create_session, roots):
+    source = write_prores(roots / "output" / "clip.mov", 64, 48)
+
+    result = register_executed_output(str(source), "job", interrupt_check=lambda: True)
+
+    assert result is not None and result.preview_id is None
+    assert list((roots / "previews").iterdir()) == []

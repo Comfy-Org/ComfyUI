@@ -95,7 +95,13 @@ def _strip_ids(output_ui: dict) -> None:
                 entry.pop("preview_id", None)
 
 
-def register_executed_outputs(output_ui: dict, job_id: str, asset_manager: "AssetManager", asset_previews: dict[str, dict] | None = None) -> dict:
+def register_executed_outputs(
+    output_ui: dict,
+    job_id: str,
+    asset_manager: "AssetManager",
+    asset_previews: dict[str, dict] | None = None,
+    interrupt_check: Callable[[], bool] | None = None,
+) -> dict:
     enriched = copy.deepcopy(output_ui)
     if not asset_manager.enabled:
         return enriched
@@ -104,7 +110,9 @@ def register_executed_outputs(output_ui: dict, job_id: str, asset_manager: "Asse
     _enrich_in_place(
         enriched,
         job_id,
-        lambda path, job: asset_manager.register_executed_output(path, job, preview_ref=previews.get(path)),
+        lambda path, job: asset_manager.register_executed_output(
+            path, job, preview_ref=previews.get(path), interrupt_check=interrupt_check
+        ),
     )
     return enriched
 

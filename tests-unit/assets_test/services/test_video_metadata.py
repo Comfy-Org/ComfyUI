@@ -56,6 +56,16 @@ class TestExtractVideoMetadata:
         assert result["fps"] == pytest.approx(8.0)
         assert result["duration"] == pytest.approx(12 / 8, abs=0.1)
 
+    def test_codec_is_the_codec_not_its_decoder(self, tmp_path: Path):
+        av = pytest.importorskip("av")
+        if "libsvtav1" not in av.codecs_available or "libdav1d" not in av.codecs_available:
+            pytest.skip("needs an AV1 encoder and libdav1d")
+        f = _make_video(tmp_path / "clip.mp4", width=64, height=64, codec="libsvtav1")
+
+        result = extract_video_metadata(str(f), mime_type="video/mp4")
+
+        assert result is not None and result["codec"] == "av1"
+
     def test_works_when_mime_type_is_none(self, tmp_path: Path):
         f = _make_mp4(tmp_path / "no_mime.mp4")
 

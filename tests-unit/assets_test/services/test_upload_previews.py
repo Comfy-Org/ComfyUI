@@ -121,14 +121,14 @@ async def test_an_uploaded_exr_comes_back_with_its_preview(mock_create_session, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["/upload/image", "multipart", "from-hash"])
-async def test_an_uploaded_prores_comes_back_with_a_playable_proxy(mock_create_session, roots, tmp_path, assets_routes_on, session, route):
+async def test_an_uploaded_prores_comes_back_with_a_playable_preview(mock_create_session, roots, tmp_path, assets_routes_on, session, route):
     mov = write_prores(tmp_path / "src.mov", 64, 48).read_bytes()
     asset = await _upload(route, mov, roots, session, name="clip.mov")
 
     assert asset["preview_id"] not in (None, asset["id"])
-    proxy = tmp_path / "proxy.mp4"
-    proxy.write_bytes(asset["preview"])
-    with av.open(str(proxy)) as container:
+    preview = tmp_path / "preview.mp4"
+    preview.write_bytes(asset["preview"])
+    with av.open(str(preview)) as container:
         assert container.streams.video[0].codec_context.name == "h264"
 
 

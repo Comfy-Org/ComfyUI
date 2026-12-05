@@ -57,7 +57,7 @@ def extract_video_metadata(
 
             width = stream.codec_context.width
             height = stream.codec_context.height
-            codec = stream.codec_context.name
+            codec = stream.codec_context.codec.canonical_name
     except (OSError, ValueError, av.error.FFmpegError) as exc:
         logger.debug("Failed to read video metadata from %s: %s", file_path, exc)
         return None

@@ -15,7 +15,7 @@ import mimetypes
 import os
 import re
 import shutil
-from typing import Any, NamedTuple, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 from sqlalchemy import false, func, select
 from sqlalchemy.orm import Session, aliased
@@ -52,7 +52,8 @@ from app.assets.services.schemas import (
     UserMetadata,
 )
 from app.assets.services.snapshot_hash import snapshot_hash
-from app.assets.services.video_proxy import needs_video_proxy, write_video_proxy
+from app.assets.services.preview_limits import PreviewSkipped
+from app.assets.services.video_preview import needs_video_preview, write_video_preview
 from app.database.db import create_session, create_write_session
 
 
@@ -160,15 +161,41 @@ def _link_preview(session: Session, record: Asset, preview: tuple[str, str, int,
         logging.warning("Could not link the preview %s", filename, exc_info=True)
 
 
-def _write_preview_proxy(abs_path: str, system_metadata: dict | None) -> dict | None:
-    """The preview ref of a browser-playable proxy, for a video that needs one."""
-    if not needs_video_proxy(system_metadata):
+def _unchanged_file_preview(locator: str, size_bytes: int, mtime_ns: int) -> tuple[str, str, int, int, os.stat_result] | None:
+    """The preview an earlier record of this same, unchanged file was given."""
+    preview = aliased(Asset)
+    with create_session() as session:
+        row = session.execute(
+            select(preview.name, preview.system_metadata)
+            .join(Asset, Asset.preview_id == preview.id)
+            .join(AssetContent, AssetContent.id == Asset.content_id)
+            .join(AssetTag, (AssetTag.asset_id == preview.id) & (AssetTag.tag_name == "preview"))
+            .where(AssetContent.path == locator, AssetContent.size_bytes == size_bytes, AssetContent.mtime_ns == mtime_ns)
+            .order_by(Asset.created_at.desc())
+            .limit(1)
+        ).first()
+    if row is None or not os.path.isfile(os.path.join(folder_paths.get_previews_directory(), row.name)):
         return None
+    system_metadata = row.system_metadata or {}
+    return _probe_preview({"filename": row.name, "width": system_metadata.get("width"), "height": system_metadata.get("height")})
+
+
+def _video_preview(
+    locator: str, system_metadata: dict | None, size_bytes: int, mtime_ns: int, interrupt_check: Callable[[], bool] | None
+) -> tuple[str, str, int, int, os.stat_result] | None:
+    """The preview of a video browsers can't play: the one it already has, else one transcoded now."""
+    if not needs_video_preview(system_metadata):
+        return None
+    reused = _unchanged_file_preview(locator, size_bytes, mtime_ns)
+    if reused is not None:
+        return reused
     try:
-        return write_video_proxy(abs_path)
+        return _probe_preview(write_video_preview(locator, interrupt_check))
+    except PreviewSkipped as skipped:
+        logging.info("Skipped the video preview for %s: %s", locator, skipped.args[0])
     except Exception:
-        logging.warning("Could not write a preview proxy for %s", abs_path, exc_info=True)
-        return None
+        logging.warning("Could not write a video preview for %s", locator, exc_info=True)
+    return None
 
 
 def link_preview(asset_id: str, preview_ref: dict) -> str | None:
@@ -843,7 +870,10 @@ def register_cached_output(
 
 
 def register_executed_output(
-    abs_path: str, job_id: str | None = None, preview_ref: dict | None = None
+    abs_path: str,
+    job_id: str | None = None,
+    preview_ref: dict | None = None,
+    interrupt_check: Callable[[], bool] | None = None,
 ) -> RegisteredAsset | None:
     locator = os.path.abspath(abs_path)
     try:
@@ -855,7 +885,11 @@ def register_executed_output(
         system_metadata = _extract_system_metadata_sync(
             locator, mime_type, stat_result
         )
-        preview = _probe_preview(preview_ref or _write_preview_proxy(locator, system_metadata))
+        preview = (
+            _probe_preview(preview_ref)
+            if preview_ref is not None
+            else _video_preview(locator, system_metadata, size_bytes, mtime_ns, interrupt_check)
+        )
         with create_write_session() as session:
             created_content_id: str | None = None
             try:
