@@ -169,23 +169,53 @@ class WebUIProgressHandler(ProgressHandler):
     def set_registry(self, registry: "ProgressRegistry"):
         self.registry = registry
 
-    def _send_progress_state(self, prompt_id: str, nodes: Dict[str, NodeProgressState]):
-        """Send the current progress state to the client"""
+    def _node_payload(self, node_id: str, state: NodeProgressState, prompt_id: str) -> dict:
+        return {
+            "value": state["value"],
+            "max": state["max"],
+            "state": state["state"].value,
+            "node_id": node_id,
+            "prompt_id": prompt_id,
+            "display_node_id": self.registry.dynprompt.get_display_node_id(node_id),
+            "parent_node_id": self.registry.dynprompt.get_parent_node_id(node_id),
+            "real_node_id": self.registry.dynprompt.get_real_node_id(node_id),
+        }
+
+    def _client_supports_delta(self) -> bool:
+        return feature_flags.supports_feature(
+            getattr(self.server_instance, "sockets_metadata", {}),
+            self.server_instance.client_id,
+            "supports_progress_state_delta",
+        )
+
+    def _send_progress_state(self, prompt_id: str, nodes: Dict[str, NodeProgressState], changed_node_id: str | None = None):
+        """Send the current progress state to the client.
+
+        Clients that announce ``supports_progress_state_delta`` only get the
+        node that changed (``"delta": True``; a node that goes back to pending
+        is sent with state ``"pending"`` so the client can drop it). Other
+        clients get the full map of non-pending nodes, as before. The full map
+        grows with every finished node, so resending it on every event makes
+        the total traffic quadratic in the number of executed nodes.
+        """
         if self.server_instance is None:
+            return
+
+        if changed_node_id is not None and changed_node_id in nodes and self._client_supports_delta():
+            self.server_instance.send_sync(
+                "progress_state",
+                {
+                    "prompt_id": prompt_id,
+                    "nodes": {changed_node_id: self._node_payload(changed_node_id, nodes[changed_node_id], prompt_id)},
+                    "delta": True,
+                },
+                self.server_instance.client_id,
+            )
             return
 
         # Only send info for non-pending nodes
         active_nodes = {
-            node_id: {
-                "value": state["value"],
-                "max": state["max"],
-                "state": state["state"].value,
-                "node_id": node_id,
-                "prompt_id": prompt_id,
-                "display_node_id": self.registry.dynprompt.get_display_node_id(node_id),
-                "parent_node_id": self.registry.dynprompt.get_parent_node_id(node_id),
-                "real_node_id": self.registry.dynprompt.get_real_node_id(node_id),
-            }
+            node_id: self._node_payload(node_id, state, prompt_id)
             for node_id, state in nodes.items()
             if state["state"] != NodeState.Pending
         }
@@ -200,7 +230,7 @@ class WebUIProgressHandler(ProgressHandler):
     def start_handler(self, node_id: str, state: NodeProgressState, prompt_id: str):
         # Send progress state of all nodes
         if self.registry:
-            self._send_progress_state(prompt_id, self.registry.nodes)
+            self._send_progress_state(prompt_id, self.registry.nodes, node_id)
 
     @override
     def update_handler(
@@ -214,7 +244,7 @@ class WebUIProgressHandler(ProgressHandler):
     ):
         # Send progress state of all nodes
         if self.registry:
-            self._send_progress_state(prompt_id, self.registry.nodes)
+            self._send_progress_state(prompt_id, self.registry.nodes, node_id)
         if image:
             # Only send new format if client supports it
             if feature_flags.supports_feature(
@@ -243,13 +273,13 @@ class WebUIProgressHandler(ProgressHandler):
     def finish_handler(self, node_id: str, state: NodeProgressState, prompt_id: str):
         # Send progress state of all nodes
         if self.registry:
-            self._send_progress_state(prompt_id, self.registry.nodes)
+            self._send_progress_state(prompt_id, self.registry.nodes, node_id)
 
     @override
     def pending_handler(self, node_id: str, state: NodeProgressState, prompt_id: str):
         # Send progress state of all nodes (the pending node drops out of it)
         if self.registry:
-            self._send_progress_state(prompt_id, self.registry.nodes)
+            self._send_progress_state(prompt_id, self.registry.nodes, node_id)
 
 class ProgressRegistry:
     """
