@@ -132,8 +132,8 @@ _CORE_FEATURE_FLAGS: dict[str, Any] = {
     "server_boot_id": uuid.uuid4().hex,
 }
 
-# Owned by app.deploy_to_cloud, which sets it via set_server_feature.
-_SERVER_SET_FEATURE_FLAGS = ("deploy_to_cloud",)
+# Owned by app.deploy_to_cloud and app.template_catalog, which set them via set_server_feature.
+_SERVER_SET_FEATURE_FLAGS = ("deploy_to_cloud", "template_catalog")
 
 def _server_feature_flags() -> dict[str, Any]:
     """Registry defaults, then core flags, then CLI flags. CLI flags cannot overwrite core or server-set flags; main.py may still set "assets"."""
