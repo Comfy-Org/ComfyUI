@@ -1692,6 +1692,21 @@ class Hunyuan3Dv2mini(Hunyuan3Dv2):
 
     latent_format = latent_formats.Hunyuan3Dv2mini
 
+class Direct3DV3(supported_models_base.BASE):
+    unet_config = {
+        "image_model": "direct3d_v3",
+    }
+
+    unet_extra_config = {}
+    memory_usage_factor = 3.0
+    latent_format = latent_formats.Direct3DV3
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.Direct3DV3(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
 class TripoSplat(supported_models_base.BASE):
     # Image -> 3D gaussian splat flow denoiser
     unet_config = {
@@ -2814,5 +2829,6 @@ models = [
     CogVideoX_T2V,
     SVD_img2vid,
     Trellis2,
+    Direct3DV3,
     DepthAnything3,
 ]

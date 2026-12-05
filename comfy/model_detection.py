@@ -826,6 +826,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["guidance_embed"] = "{}guidance_in.in_layer.weight".format(key_prefix) in state_dict_keys
         return dit_config
 
+    if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
+        return {"image_model": "direct3d_v3"}
+
     if f"{key_prefix}t_embedder.mlp.2.weight" in state_dict_keys and f"{key_prefix}blocks.0.attn1.k_norm.weight" in state_dict_keys:  # Hunyuan 3D 2.1
         dit_config = {}
         dit_config["image_model"] = "hunyuan3d2_1"
