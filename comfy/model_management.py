@@ -1542,8 +1542,9 @@ def reset_cast_buffers():
                             del buckets[size]
 
             model.partially_unload_ram(1e30, subsets=[ "patches", "patches-loaded", "patches-fast" ])
+            import comfy.pinned_memory
             for subset in ("patches", "patches-loaded", "patches-fast"):
-                pin_state[subset] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, pinned_hostbuf_size(model.model_size())), [], [-1], [0], [0], {})
+                pin_state[subset] = comfy.pinned_memory.create_pin_state_entry(8 * 1024 * 1024, pinned_hostbuf_size(model.model_size()))
 
     STREAM_CAST_BUFFERS.clear()
     STREAM_AIMDO_CAST_BUFFERS.clear()
