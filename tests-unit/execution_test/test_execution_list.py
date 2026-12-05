@@ -32,6 +32,7 @@ def execution_list():
     result.execution_cache_listeners["start"] = {("first", 0), ("end", 0)}
     result.externalBlocks = 0
     result.externalBlockResults = {}
+    result.externalBlockReleasers = {}
     result.unblockedEvent = asyncio.Event()
     return result
 
@@ -104,3 +105,26 @@ def test_multiple_external_blocks_can_be_released():
     assert graph.get_external_block_result("end") is None
     assert graph.externalBlocks == 0
     assert graph.blockCount["end"] == 2
+
+
+def test_completed_releaser_releases_its_unreleased_external_block():
+    graph = execution_list()
+
+    graph.add_external_block("end", releaser_id="start")
+    graph.complete_node_execution()
+
+    assert graph.externalBlocks == 0
+    assert graph.blockCount["end"] == 2
+    assert graph.get_external_block_result("end") is None
+
+
+def test_completed_releaser_does_not_release_an_already_released_block():
+    graph = execution_list()
+
+    graph.add_external_block("end", releaser_id="start")
+    graph.release_external_block("end", [1])
+    graph.complete_node_execution()
+
+    assert graph.externalBlocks == 0
+    assert graph.blockCount["end"] == 2
+    assert graph.get_external_block_result("end") == [1]
