@@ -2523,6 +2523,7 @@ async def init_builtin_extra_nodes():
         "nodes_resolution.py",
         "nodes_nop.py",
         "nodes_kandinsky5.py",
+        "nodes_kandinsky_imagesr.py",
         "nodes_wanmove.py",
         "nodes_ar_video.py",
         "nodes_image_compare.py",
