@@ -366,6 +366,12 @@ class ModelPatcher:
         self.patches_uuid = uuid.uuid4()
         self.parent = None
         self.pinned = set()
+        if not self.is_dynamic():
+            # Clones share self.pinned with their parent; track live patchers so
+            # only the last one to die unpins the shared weights (see __del__).
+            if not hasattr(self.model, "legacy_patchers"):
+                self.model.legacy_patchers = set()
+            self.model.legacy_patchers.add(id(self))
 
         self.attachments: dict[str] = {}
         self.additional_models: dict[str, list[ModelPatcher]] = {}
@@ -1774,8 +1780,14 @@ class ModelPatcher:
         return self.model.state_dict_for_saving(unet_state_dict, clip_state_dict=clip_state_dict, vae_state_dict=vae_state_dict, clip_vision_state_dict=clip_vision_state_dict)
 
     def __del__(self):
-        self.unpin_all_weights()
-        self.detach(unpatch_all=False)
+        legacy_patchers = getattr(getattr(self, "model", None), "legacy_patchers", None)
+        if legacy_patchers is not None:
+            legacy_patchers.discard(id(self))
+        try:
+            if not legacy_patchers:
+                self.unpin_all_weights()
+        finally:
+            self.detach(unpatch_all=False)
 
 class ModelPatcherDynamic(ModelPatcher):
 
