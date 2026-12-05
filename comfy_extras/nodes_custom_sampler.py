@@ -35,7 +35,7 @@ class BasicScheduler(io.ComfyNode):
         if denoise < 1.0:
             if denoise <= 0.0:
                 return io.NodeOutput(torch.FloatTensor([]))
-            total_steps = int(steps/denoise)
+            total_steps = comfy.samplers.partial_denoise_total_steps(steps, denoise)
 
         sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), scheduler, total_steps).cpu()
         sigmas = sigmas[-(steps + 1):]
