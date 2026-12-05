@@ -4,6 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import comfy.ops
+import comfy.memory_management
 import comfy.model_prefetch
 from comfy.ldm.modules.attention import optimized_attention_for_device
 from comfy.image_encoders.dino2 import LayerScale as DINOv3ViTLayerScale
@@ -274,7 +275,7 @@ class DINOv3ViTModel(nn.Module):
         return patches.reshape(b, h, w, self.embed_dim).permute(0, 3, 1, 2).contiguous()
 
     def forward_intermediates(self, pixel_values, indices):
-        # Un-normed patch tokens of the blocks in indices, as NCHW maps.
+        # Un-normed patch tokens of the blocks in indices, copied out of the residual stream, as NCHW maps.
         hidden_states = self.embeddings(pixel_values)
         position_embeddings = self.rope_embeddings(pixel_values)
         b = pixel_values.shape[0]
@@ -282,12 +283,12 @@ class DINOv3ViTModel(nn.Module):
         w = pixel_values.shape[-1] // self.patch_size
         device = hidden_states.device
 
-        out = []
-        queue = comfy.model_prefetch.make_prefetch_queue(list(self.layer), device, {"prefetch_dynamic_vbars": True})
+        out = [torch.empty((b, h, w, self.embed_dim), device=device, dtype=hidden_states.dtype) for _ in indices]
+        queue = comfy.model_prefetch.make_prefetch_queue(list(self.layer), device, {"prefetch_dynamic_vbars": comfy.memory_management.aimdo_enabled})
         for i, layer_module in enumerate(self.layer):
             comfy.model_prefetch.prefetch_queue_pop(queue, device, layer_module, hidden_states.dtype)
             hidden_states = layer_module(hidden_states, position_embeddings=position_embeddings)
             if i in indices:
-                out.append(hidden_states[:, self.num_prefix_tokens:].reshape(b, h, w, self.embed_dim).permute(0, 3, 1, 2))
+                out[indices.index(i)].copy_(hidden_states[:, self.num_prefix_tokens:].reshape(b, h, w, self.embed_dim))
         comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
-        return out
+        return [o.permute(0, 3, 1, 2) for o in out]
