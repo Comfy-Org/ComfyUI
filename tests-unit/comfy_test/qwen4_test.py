@@ -574,4 +574,80 @@ def test_text_generate_v2_forwards_reasoning_effort():
         reasoning_effort="low",
     )
     assert captured["kwargs"]["reasoning_effort"] == "low"
+    assert captured["kwargs"]["is_continuation"] is False
     assert res.result[0] == "hello"
+
+    # Continuation turn (model_state with existing metadata) must pass is_continuation=True so system/reasoning prompt is not duplicated
+    cont_state = ModelState()
+    cont_state.metadata["turn"] = 1
+    TextGenerateV2.execute(
+        clip=_DummyClip(),
+        prompt="follow up",
+        max_length=4,
+        sampling_mode={"sampling_mode": "off"},
+        image=None,
+        thinking=True,
+        reasoning_effort="low",
+        model_state=cont_state,
+    )
+    assert captured["kwargs"]["is_continuation"] is True
+
+
+def test_tied_lm_head_forward_logits_mtp_causality_0d_scale_and_small_budget():
+    ops = comfy.ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+
+    # 1. Tied embeddings (lm_head=False): forward_logits must project through embed_tokens -> [B, S, vocab_size]
+    cfg_tied = _tiny_qwen4_config(num_experts=0, ple=False, vision=False, mtp=True)
+    cfg_tied["lm_head"] = False
+    model = qwen4.Qwen4(cfg_tied, dtype=torch.float32, device="cpu", operations=ops)
+    _init_random_weights(model, seed=101)
+    assert not hasattr(model.model, "lm_head")
+    ids = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    cache = model.create_cache(batch_size=1, max_seq_len=32, device=torch.device("cpu"), dtype=torch.float32)
+    logits, _ = model.forward_logits(ids, past_key_values=cache)
+    assert logits.shape == (1, 4, cfg_tied["vocab_size"])
+    hidden, _ = model.model(ids)
+    expected_logits = F.linear(hidden, model.model.embed_tokens.weight)
+    torch.testing.assert_close(logits, expected_logits, atol=1e-5, rtol=1e-5)
+
+    # 2. Qwen4MTPHead.forward must be strictly causal for seq_len > 1
+    emb1 = torch.randn(1, 3, cfg_tied["hidden_size"])
+    hid1 = torch.randn(1, 3, cfg_tied["hc_count"], cfg_tied["hidden_size"])
+    emb2 = emb1.clone()
+    hid2 = hid1.clone()
+    emb2[:, 2] += 5.0
+    hid2[:, 2] -= 5.0
+    pos = torch.arange(3).unsqueeze(0)
+    freqs = model.model.compute_freqs_cis(pos, torch.device("cpu"))
+    out1, _ = model.mtp(emb1, hid1, freqs, position_ids=pos)
+    out2, _ = model.mtp(emb2, hid2, freqs, position_ids=pos)
+    torch.testing.assert_close(out1[:, :2], out2[:, :2], atol=1e-6, rtol=1e-6)
+    assert not torch.allclose(out1[:, 2], out2[:, 2])
+
+    # 3. ShardedHostEmbedding accepts 0-D scalar weight_scale
+    sharded = qwen4.ShardedHostEmbedding([8, 8], head_dim=4, fp8=True, device="cpu", dtype=torch.float32, ops=ops)
+    sharded.load_state_dict({
+        "shard_0.weight": torch.ones(8, 4, dtype=torch.float8_e4m3fn),
+        "shard_1.weight": torch.full((8, 4), 2.0, dtype=torch.float8_e4m3fn),
+        "weight_scale": torch.tensor(0.5, dtype=torch.float32),  # 0-D scalar
+    }, strict=True)
+    got = sharded.host_rows(torch.tensor([[0, 8]], dtype=torch.long), out_dtype=torch.float32)
+    torch.testing.assert_close(got[0, 0], torch.full((4,), 0.5))
+    torch.testing.assert_close(got[0, 1], torch.full((4,), 1.0))
+
+    # 4. QSA with indexer_budget < compress_ratio safely falls back to dense attention (no IndexError)
+    cfg_small_b = _tiny_qwen4_config(num_experts=0)
+    cfg_small_b["indexer_compress_ratio"] = 4
+    cfg_small_b["indexer_budget"] = 2
+    attn = qwen4.Qwen4Attention(qwen4.Qwen4Config(**cfg_small_b), device="cpu", dtype=torch.float32, ops=ops)
+    _init_random_weights(attn, seed=102)
+    x = torch.randn(1, 6, cfg_small_b["hidden_size"])
+    pos6 = torch.arange(6).unsqueeze(0)
+    f6 = qwen4.precompute_freqs_cis(attn.rotary_dim, pos6, cfg_small_b["rope_theta"], rope_dims=cfg_small_b["mrope_section"], interleaved_mrope=True, device="cpu")
+    opt_attn = qwen4.optimized_attention_for_device(torch.device("cpu"), mask=False, small_input=True)
+    shared = {}
+    kv = attn.init_kv_cache(1, 16, torch.device("cpu"), torch.float32, shared)
+    o_pre, kv = attn(x[:, :5], freqs_cis=qwen4.precompute_freqs_cis(attn.rotary_dim, pos6[:, :5], cfg_small_b["rope_theta"], rope_dims=cfg_small_b["mrope_section"], interleaved_mrope=True, device="cpu"), optimized_attention=opt_attn, past_key_value=kv, position_ids=pos6[:, :5])
+    kv.advance(5)
+    o_dec, kv = attn(x[:, 5:6], freqs_cis=qwen4.precompute_freqs_cis(attn.rotary_dim, pos6[:, 5:6], cfg_small_b["rope_theta"], rope_dims=cfg_small_b["mrope_section"], interleaved_mrope=True, device="cpu"), optimized_attention=opt_attn, past_key_value=kv, position_ids=pos6[:, 5:6])
+    assert torch.isfinite(o_pre).all() and torch.isfinite(o_dec).all()

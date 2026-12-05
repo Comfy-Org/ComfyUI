@@ -891,7 +891,7 @@ class Qwen4Attention(nn.Module):
         use_qsa = (
             self.indexer is not None
             and self.compress_ratio > 1
-            and self.indexer_budget > 0
+            and self.indexer_budget >= self.compress_ratio
         )
 
         # Always populate raw indexer keys & newly completed pooled keys so later decode steps see them.
@@ -1111,6 +1111,10 @@ class ShardedHostEmbedding(nn.Module):
                 src = f"{prefix}{suffix}"
                 if src in state_dict:
                     state_dict[f"{prefix}weight_table.{suffix}"] = state_dict.pop(src)
+        else:
+            scale_key = f"{prefix}weight_scale"
+            if scale_key in state_dict and state_dict[scale_key].ndim == 0:
+                state_dict[scale_key] = state_dict[scale_key].reshape(1)
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
     def host_rows(self, indices: torch.Tensor, out_dtype=None) -> torch.Tensor:
@@ -1129,7 +1133,8 @@ class ShardedHostEmbedding(nn.Module):
             mask = shard_ids == s
             local_idx = torch.from_numpy(flat_idx[mask] - int(offsets_arr[s])).long()
             emb = getattr(self, f"shard_{int(s)}")
-            rows = emb.host_rows(local_idx, out_dtype=target_dtype).to(indices.device)
+            w_dev = emb.weight._qdata.device if isinstance(emb.weight, comfy.ops.QuantizedTensor) else emb.weight.device
+            rows = emb.host_rows(local_idx.to(w_dev), out_dtype=target_dtype).to(indices.device)
             if scale is not None:
                 rows = rows * scale
             out[torch.from_numpy(mask).to(indices.device)] = rows
@@ -1506,10 +1511,19 @@ class Qwen4MTPHead(nn.Module):
         e_norm = self.pre_fc_norm_embedding(embeds)  # [B, S, d]
         h_norm = self.pre_fc_norm_hidden(hidden_hc)  # [B, S, C, d]
         x = self.fc_embedding(e_norm).unsqueeze(2) + self.fc_hidden(h_norm)
-        attn = optimized_attention_for_device(x.device, mask=False, small_input=True)
-        x, kv = self.layers[0](x, attention_mask=None, freqs_cis=freqs_cis, optimized_attention=attn, past_key_value=past_key_value, position_ids=position_ids)
+        seq_len = embeds.shape[1]
+        mask = None
+        if seq_len > 1:
+            past_len = past_key_value.index if past_key_value is not None else 0
+            total_len = past_len + seq_len
+            q_pos = torch.arange(past_len, total_len, device=x.device).unsqueeze(1)
+            k_pos = torch.arange(total_len, device=x.device).unsqueeze(0)
+            mask = torch.zeros((seq_len, total_len), dtype=x.dtype, device=x.device)
+            mask.masked_fill_(k_pos > q_pos, torch.finfo(x.dtype).min / 4)
+        attn = optimized_attention_for_device(x.device, mask=mask is not None, small_input=True)
+        x, kv = self.layers[0](x, attention_mask=mask, freqs_cis=freqs_cis, optimized_attention=attn, past_key_value=past_key_value, position_ids=position_ids)
         if kv is not None:
-            kv.advance(embeds.shape[1])
+            kv.advance(seq_len)
         out, _ = self.hyper_connection_mixer.pre_mix(x)
         return out, x
 
@@ -1710,7 +1724,15 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             ple_state=ple_state,
         )
         hidden = out[0]
-        logits = self.model.lm_head(hidden) if hasattr(self.model, "lm_head") else hidden
+        if hasattr(self.model, "lm_head"):
+            logits = self.model.lm_head(hidden)
+        else:
+            emb = self.model.embed_tokens
+            if not getattr(emb, "comfy_cast_weights", False):
+                logits = F.linear(hidden, emb.weight.to(hidden), None)
+            else:
+                with comfy.ops.CastBiasWeightContext(emb, hidden, offloadable=True) as (weight, _bias):
+                    logits = F.linear(hidden, weight, None)
         return logits, past_key_values
 
     def generate(

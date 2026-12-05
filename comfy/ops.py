@@ -1907,13 +1907,13 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 if not isinstance(weight, QuantizedTensor):
                     return super().host_rows(input, out_dtype=out_dtype)
                 if self.quant_format in ("float8_e4m3fn", "float8_e5m2"):
-                    idx = input.reshape(-1).cpu()
+                    idx = input.reshape(-1).to(weight._qdata.device)
                     target_dtype = out_dtype if out_dtype is not None else weight._params.orig_dtype
                     rows = weight._qdata[idx].to(device=input.device, dtype=target_dtype)
                     scale = weight._params.scale
                     if scale is not None:
                         if scale.dim() >= 2 and scale.shape[0] == weight._qdata.shape[0]:
-                            rows = rows * scale[idx].to(device=input.device, dtype=target_dtype)
+                            rows = rows * scale[idx.to(scale.device)].to(device=input.device, dtype=target_dtype)
                         else:
                             rows = rows * scale.to(device=input.device, dtype=target_dtype)
                     return rows.view(*input.shape, rows.shape[-1])

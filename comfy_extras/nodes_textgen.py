@@ -107,13 +107,14 @@ class TextGenerateV2(io.ComfyNode):
         audios = [a for a in (audios or {}).values() if a is not None]
 
         # the system prompt opens a conversation; later turns continue it
-        if not use_default_template or (model_state is not None and model_state.metadata):
+        is_continuation = bool(model_state is not None and model_state.metadata)
+        if not use_default_template or is_continuation:
             system_prompt = ""
         state = comfy.model_state.ModelState() if model_state is None else model_state.copy()
         dynprompt = cls.hidden.dynprompt if cls.hidden is not None else None
         if dynprompt is None or not any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
             comfy.model_management.register_ephemeral_model(state)
-        tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, reasoning_effort=reasoning_effort, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt)
+        tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, reasoning_effort=reasoning_effort, is_continuation=is_continuation, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt)
 
         # Get sampling parameters from dynamic combo
         do_sample = sampling_mode.get("sampling_mode") == "on"
