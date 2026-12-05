@@ -25,6 +25,7 @@ import glob
 import struct
 import ssl
 import socket
+import stat
 import ipaddress
 from PIL import Image, ImageOps
 from PIL.PngImagePlugin import PngInfo
@@ -44,6 +45,7 @@ from app.deploy_environment import get_deploy_environment
 import node_helpers
 from comfyui_version import __version__
 from app.frontend_management import FrontendManager, parse_version
+from app import view_thumbnails
 from comfy_api.internal import _ComfyNodeInternal
 from app.assets.event_log import emit
 from app.database.db import dependencies_available
@@ -271,6 +273,7 @@ class PromptServer():
         self.deploy_to_cloud_routes = deploy_to_cloud.DeployToCloudRoutes(self)
         self.supports = ["custom_nodes_from_web"]
         self.prompt_queue = execution.PromptQueue(self)
+        self.view_thumbnails = view_thumbnails.ViewThumbnails()
         self.loop = loop
         self.messages = asyncio.Queue()
         self.client_session:Optional[aiohttp.ClientSession] = None
@@ -643,8 +646,36 @@ class PromptServer():
                     filename = os.path.basename(filename)
                     file = os.path.join(output_dir, filename)
 
-                if os.path.isfile(file):
-                    if 'preview' in request.rel_url.query:
+                try:
+                    source_stat = os.stat(file)
+                except (OSError, ValueError):
+                    return web.Response(status=404)
+
+                if stat.S_ISREG(source_stat.st_mode):
+                    res = request.rel_url.query.get('res', '')
+                    can_resize = (
+                        res.isascii() and res.isdecimal() and len(res) <= 4
+                        and view_thumbnails.MIN_SIZE <= int(res) <= view_thumbnails.MAX_SIZE
+                        and 'channel' not in request.rel_url.query
+                        and filename.lower().endswith(view_thumbnails.IMAGE_EXTENSIONS)
+                    )
+                    if can_resize:
+                        preview = request.rel_url.query.get('preview')
+                        webp, quality = False, None
+                        if preview is not None:
+                            preview_info = preview.split(';')
+                            webp = preview_info[0] != 'jpeg'
+                            try:
+                                quality = max(0, min(100, int(preview_info[-1])))
+                            except ValueError:
+                                quality = 90
+                        thumbnail = await self.view_thumbnails.response(
+                            request, file, view_thumbnails.SourceVersion.from_stat(source_stat),
+                            size=int(res), webp=webp, quality=quality,
+                        )
+                        if thumbnail is not None:
+                            return thumbnail
+                    elif 'preview' in request.rel_url.query:
                         with Image.open(file) as img:
                             preview_info = request.rel_url.query['preview'].split(';')
                             image_format = preview_info[0]
