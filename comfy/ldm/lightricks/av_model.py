@@ -1,3 +1,5 @@
+import os
+import logging
 from typing import Tuple
 import torch
 import torch.nn as nn
@@ -10,6 +12,7 @@ from comfy.ldm.lightricks.model import (
     PixArtAlphaTextProjection,
     NormSingleLinearTextProjection,
     LTXVModel,
+    ChunkedRopeMatrix,
     apply_cross_attention_adaln,
     compute_prompt_timestep,
 )
@@ -19,6 +22,8 @@ import comfy.ldm.common_dit
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.quant_ops
+
+logger = logging.getLogger(__name__)
 
 class CompressedTimestep:
     """Store video timestep embeddings in compressed form using per-frame indexing."""
@@ -794,14 +799,25 @@ class LTXAVModel(LTXVModel):
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
             )
+            # Without spatial masks, all video patches in a frame share the
+            # same timestep. Reuse the per-frame inputs already computed
+            # above instead of projecting one identical row per video token.
+            av_ca_video_timestep_flat = (
+                per_frame.flatten() * self.timestep_scale_multiplier
+                if per_frame_path else timestep_flat
+            )
             av_ca_video_scale_shift_timestep, _ = self.av_ca_video_scale_shift_adaln_single(
-                timestep_flat,
+                av_ca_video_timestep_flat,
                 {"resolution": None, "aspect_ratio": None},
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
             )
+            av_ca_a2v_timestep = (
+                a_timestep_scaled.max().expand_as(per_frame).flatten() * av_ca_factor
+                if per_frame_path else a_timestep_scaled.max().expand_as(timestep_flat) * av_ca_factor
+            )
             av_ca_a2v_gate_noise_timestep, _ = self.av_ca_a2v_gate_adaln_single(
-                a_timestep_scaled.max().expand_as(timestep_flat) * av_ca_factor,
+                av_ca_a2v_timestep,
                 {"resolution": None, "aspect_ratio": None},
                 batch_size=batch_size,
                 hidden_dtype=hidden_dtype,
@@ -817,8 +833,8 @@ class LTXAVModel(LTXVModel):
             # v_patches_per_frame is None for spatial masks, set for temporal masks or no mask
             cross_av_timestep_ss = [
                 av_ca_audio_scale_shift_timestep.view(batch_size, -1, av_ca_audio_scale_shift_timestep.shape[-1]),
-                CompressedTimestep(av_ca_video_scale_shift_timestep.view(batch_size, -1, av_ca_video_scale_shift_timestep.shape[-1]), v_patches_per_frame),  # video - compressed if possible
-                CompressedTimestep(av_ca_a2v_gate_noise_timestep.view(batch_size, -1, av_ca_a2v_gate_noise_timestep.shape[-1]), v_patches_per_frame),  # video - compressed if possible
+                CompressedTimestep(av_ca_video_scale_shift_timestep.view(batch_size, -1, av_ca_video_scale_shift_timestep.shape[-1]), v_patches_per_frame, per_frame=per_frame_path),  # video - projected per frame when unmasked
+                CompressedTimestep(av_ca_a2v_gate_noise_timestep.view(batch_size, -1, av_ca_a2v_gate_noise_timestep.shape[-1]), v_patches_per_frame, per_frame=per_frame_path),  # video - projected per frame when unmasked
                 av_ca_v2a_gate_noise_timestep.view(batch_size, -1, av_ca_v2a_gate_noise_timestep.shape[-1]),
             ]
 
@@ -869,6 +885,34 @@ class LTXAVModel(LTXVModel):
         return [v_context, a_context], attention_mask
 
     def _prepare_positional_embeddings(self, pixel_coords, frame_rate, x_dtype):
+        device = pixel_coords[0].device
+        # PyTorch 2.15.0+xpu on Iris Xe raises Level Zero error 45 casting int64 pixel coordinates to float32.
+        if device.type == "xpu" and os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1":
+            coords = [coord.cpu() for coord in pixel_coords]
+            rate = frame_rate.cpu() if torch.is_tensor(frame_rate) else frame_rate
+            tables = self._prepare_positional_embeddings(coords, rate, x_dtype)
+            max_chunk_bytes = 1 << 30
+            result = []
+            for pair in tables:
+                moved = []
+                for matrix, split in pair:
+                    matrix_bytes = matrix.numel() * matrix.element_size()
+                    if matrix_bytes <= max_chunk_bytes:
+                        moved.append((matrix.to(device), split))
+                        continue
+
+                    bytes_per_token = matrix[:, :1].numel() * matrix.element_size()
+                    chunk_tokens = max(1, max_chunk_bytes // bytes_per_token)
+                    chunks = []
+                    for start in range(0, matrix.shape[1], chunk_tokens):
+                        chunks.append(matrix[:, start:start + chunk_tokens].to(device))
+                    logger.info(
+                        "LTX RoPE: split XPU transfer shape=%s size=%.1f GiB chunks=%d",
+                        tuple(matrix.shape), matrix_bytes / (1 << 30), len(chunks),
+                    )
+                    moved.append((ChunkedRopeMatrix(chunks, matrix.shape), split))
+                result.append(tuple(moved))
+            return result
         v_pixel_coords = pixel_coords[0]
         v_pe = super()._prepare_positional_embeddings(v_pixel_coords, frame_rate, x_dtype)
 
