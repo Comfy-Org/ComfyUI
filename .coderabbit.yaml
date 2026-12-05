@@ -59,7 +59,8 @@ reviews:
         Flag PR changes that violate AGENTS.md even when the code is otherwise functional.
         In particular, enforce architecture boundaries, dtype/device/memory rules,
         interface contracts, import style, no unnecessary try/except blocks, no inline
-        imports, no outbound internet paths in core ComfyUI, and narrow scoped fixes.
+        imports, no outbound internet paths in core ComfyUI (except the Comfy-Org service
+        exception in AGENTS.md), and narrow scoped fixes.
         Prefer direct findings over suggestions when a rule is violated. Only ignore
         AGENTS.md when it clearly conflicts with a newer explicit maintainer instruction
         in the PR.
