@@ -36,3 +36,10 @@ def test_taeh3_tiled_encode_has_no_nan(vae):
         full = vae.encode(pixels)
     assert latent.shape == full.shape
     assert not latent.isnan().any()
+    torch.testing.assert_close(latent, full, atol=1e-3, rtol=0)
+
+
+def test_taeh3_memory_estimate_keeps_full_temporal_extent(vae):
+    # Tiled decode/encode of taeh3 always runs over the whole clip, so the per-tile estimate must not shrink time.
+    shape = (1, 24, 502, 64, 64)
+    assert vae._tile_bounded_shape(shape, 32, 32, 16) == (1, 24, 502, 32, 32)

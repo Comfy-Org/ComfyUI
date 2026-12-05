@@ -1483,7 +1483,7 @@ class VAE:
         """Clamp a latent shape to one tile for memory estimates: peak memory of a tiled decode is per-tile. Only caller-provided tile dims are clamped."""
         s = list(shape)
         if len(s) == 5:
-            if tile_t is not None:
+            if tile_t is not None and getattr(self, "temporal_tiling", True):  # a VAE without temporal tiling always decodes the whole clip
                 s[2] = min(s[2], tile_t)
             if tile_y is not None:
                 s[3] = min(s[3], tile_y)
