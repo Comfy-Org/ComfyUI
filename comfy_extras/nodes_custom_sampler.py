@@ -787,6 +787,7 @@ class SamplerCustom(io.ComfyNode):
                 x0 = comfy.nested_tensor.NestedTensor(comfy.utils.unpack_latents(x0, latent_shapes))
             x0_out = model.model.process_latent_out(x0.cpu())
             out_denoised = latent.copy()
+            out_denoised["downscale_ratio_spacial"] = out["downscale_ratio_spacial"]
             out_denoised["samples"] = x0_out
         else:
             out_denoised = out
@@ -1066,6 +1067,7 @@ class SamplerCustomAdvanced(io.ComfyNode):
                 x0 = comfy.nested_tensor.NestedTensor(comfy.utils.unpack_latents(x0, latent_shapes))
             x0_out = guider.model_patcher.model.process_latent_out(x0.cpu())
             out_denoised = latent.copy()
+            out_denoised["downscale_ratio_spacial"] = out["downscale_ratio_spacial"]
             out_denoised["samples"] = x0_out
         else:
             out_denoised = out

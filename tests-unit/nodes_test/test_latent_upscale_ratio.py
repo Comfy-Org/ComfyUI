@@ -56,3 +56,27 @@ def test_ksampler_output_records_model_ratio(monkeypatch):
     assert sampled["downscale_ratio_spacial"] == 16
     # Hires-fix: 2048 px requested -> 2048 px decoded (128 latent px * 16).
     assert tuple(_upscale(sampled, 2048, 2048).shape) == (1, 128, 128, 128)
+
+
+class _FakeInner:
+    def process_latent_out(self, x):
+        return x
+
+
+def test_sampler_custom_denoised_output_records_model_ratio(monkeypatch):
+    from comfy_extras.nodes_custom_sampler import SamplerCustom
+
+    def prepare_callback(model, steps, x0_output):
+        x0_output["x0"] = torch.zeros(1, 4, 128, 128)
+
+    monkeypatch.setattr(latent_preview, "prepare_callback", prepare_callback)
+    monkeypatch.setattr(comfy.sample, "sample_custom", lambda model, noise, *a, **k: torch.ones_like(noise))
+    model = _FakeModel(comfy.latent_formats.SD15())
+    model.model = _FakeInner()
+    # An empty 1024 px latent built at 16x, resized by the sampler to the 8x model's grid.
+    empty = {"samples": torch.zeros(1, 128, 64, 64), "downscale_ratio_spacial": 16}
+    out, denoised = SamplerCustom.execute(model, False, 0, 1.0, [], [], None, torch.tensor([1.0, 0.0]), empty).result
+    assert tuple(out["samples"].shape) == (1, 4, 128, 128)
+    assert out["downscale_ratio_spacial"] == 8
+    assert denoised["downscale_ratio_spacial"] == 8
+    assert tuple(_upscale(denoised, 1024, 1024).shape) == (1, 4, 128, 128)
