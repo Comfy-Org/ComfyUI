@@ -48,7 +48,8 @@ def _run_chain(client_flags, n=20):
 def test_delta_client_gets_only_the_changed_node():
     messages = _run_chain({"supports_progress_state_delta": True}, n=20)
     assert len(messages) == 60
-    assert all(m.get("delta") is True for m in messages)
+    assert "delta" not in messages[0]  # the first event of a run is a full snapshot
+    assert all(m.get("delta") is True for m in messages[1:])
     assert all(len(m["nodes"]) == 1 for m in messages)
     last = messages[-1]["nodes"]["19"]
     assert last["state"] == "finished"
@@ -76,3 +77,25 @@ def test_legacy_client_still_gets_full_map():
     assert all("delta" not in m for m in messages)
     assert sorted(messages[-1]["nodes"], key=int) == [str(i) for i in range(20)]
     assert all(v["state"] == "finished" for v in messages[-1]["nodes"].values())
+
+
+def test_reconnected_delta_client_gets_a_full_snapshot_first():
+    registry = ProgressRegistry("prompt-1", _DynPrompt())
+    server = _Server({"supports_progress_state_delta": True})
+    handler = WebUIProgressHandler(server)
+    handler.set_registry(registry)
+    registry.register_handler(handler)
+    registry.start_progress("a")
+    registry.update_progress("a", 1, 2)
+    # The client drops while "a" finishes, then reconnects (a new sockets_metadata entry) and negotiates again.
+    server.sockets_metadata.pop("client")
+    registry.finish_progress("a")
+    server.sockets_metadata["client"] = {"feature_flags": {"supports_progress_state_delta": True}}
+    registry.start_progress("b")
+    registry.update_progress("b", 1, 2)
+    messages = [data for event, data in server.sent if event == "progress_state"]
+    resync, after = messages[-2], messages[-1]
+    assert "delta" not in resync
+    assert resync["nodes"]["a"]["state"] == "finished"
+    assert resync["nodes"]["b"]["state"] == "running"
+    assert after["delta"] is True and list(after["nodes"]) == ["b"]

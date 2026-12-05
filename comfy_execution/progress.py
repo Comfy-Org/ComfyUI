@@ -165,9 +165,13 @@ class WebUIProgressHandler(ProgressHandler):
     def __init__(self, server_instance: "ExecutionServer"):
         super().__init__("webui")
         self.server_instance = server_instance
+        # The connection (its sockets_metadata entry) that last got a full map. Deltas are sent only after a full map
+        # on the same connection, so a client that reconnects mid-run is resynced instead of missing finished nodes.
+        self._snapshot_connection = None
 
     def set_registry(self, registry: "ProgressRegistry"):
         self.registry = registry
+        self._snapshot_connection = None
 
     def _node_payload(self, node_id: str, state: NodeProgressState, prompt_id: str) -> dict:
         return {
@@ -191,8 +195,8 @@ class WebUIProgressHandler(ProgressHandler):
     def _send_progress_state(self, prompt_id: str, nodes: Dict[str, NodeProgressState], changed_node_id: str | None = None):
         """Send the current progress state to the client.
 
-        Clients that announce ``supports_progress_state_delta`` only get the
-        node that changed (``"delta": True``; a node that goes back to pending
+        Clients that announce ``supports_progress_state_delta`` get the full map
+        once per run and per connection, then only the node that changed (``"delta": True``; a node that goes back to pending
         is sent with state ``"pending"`` so the client can drop it). Other
         clients get the full map of non-pending nodes, as before. The full map
         grows with every finished node, so resending it on every event makes
@@ -201,7 +205,9 @@ class WebUIProgressHandler(ProgressHandler):
         if self.server_instance is None:
             return
 
-        if changed_node_id is not None and changed_node_id in nodes and self._client_supports_delta():
+        connection = getattr(self.server_instance, "sockets_metadata", {}).get(self.server_instance.client_id)
+        if (changed_node_id is not None and changed_node_id in nodes and self._client_supports_delta()
+                and connection is self._snapshot_connection):
             self.server_instance.send_sync(
                 "progress_state",
                 {
@@ -225,6 +231,8 @@ class WebUIProgressHandler(ProgressHandler):
         self.server_instance.send_sync(
             "progress_state", {"prompt_id": prompt_id, "nodes": active_nodes}, self.server_instance.client_id
         )
+        if connection is not None and self._client_supports_delta():
+            self._snapshot_connection = connection
 
     @override
     def start_handler(self, node_id: str, state: NodeProgressState, prompt_id: str):
