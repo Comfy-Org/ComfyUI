@@ -188,18 +188,20 @@ class Quantize(io.ComfyNode):
 class Sharpen(io.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = io.MatchType.Template("input_type", [io.Image, io.Mask])
         return io.Schema(
             node_id="ImageSharpen",
-            display_name="Sharpen Image",
+            display_name="Sharpen Image/Mask",
+            search_aliases=["sharpen mask"],
             category="image/filters",
             inputs=[
-                io.Image.Input("image"),
+                io.MatchType.Input("image", template=template, display_name="image or mask"),
                 io.Int.Input("sharpen_radius", default=1, min=1, max=31, step=1, advanced=True),
                 io.Float.Input("sigma", default=1.0, min=0.1, max=10.0, step=0.01, advanced=True),
                 io.Float.Input("alpha", default=1.0, min=0.0, max=5.0, step=0.01, advanced=True),
             ],
             outputs=[
-                io.Image.Output(),
+                io.MatchType.Output(template=template, display_name="sharpened"),
             ],
         )
 
@@ -208,8 +210,9 @@ class Sharpen(io.ComfyNode):
         if sharpen_radius == 0:
             return io.NodeOutput(image)
 
-        batch_size, height, width, channels = image.shape
-        image = image.to(comfy.model_management.get_torch_device())
+        is_type_image = is_image(image)
+        image = init_image_mask_input(image, is_type_image).to(comfy.model_management.get_torch_device())
+        channels = image.shape[1]
 
         kernel_size = sharpen_radius * 2 + 1
         kernel = gaussian_kernel(kernel_size, sigma, device=image.device, dtype=image.dtype) * -(alpha*10)
@@ -218,10 +221,9 @@ class Sharpen(io.ComfyNode):
         kernel[center, center] = kernel[center, center] - kernel.sum() + 1.0
         kernel = kernel.repeat(channels, 1, 1).unsqueeze(1)
 
-        tensor_image = image.permute(0, 3, 1, 2) # Torch wants (B, C, H, W) we use (B, H, W, C)
-        tensor_image = F.pad(tensor_image, (sharpen_radius,sharpen_radius,sharpen_radius,sharpen_radius), 'reflect')
-        sharpened = F.conv2d(tensor_image, kernel, padding=center, groups=channels)[:,:,sharpen_radius:-sharpen_radius, sharpen_radius:-sharpen_radius]
-        sharpened = sharpened.permute(0, 2, 3, 1)
+        padded_image = F.pad(image, (sharpen_radius,) * 4, 'reflect')
+        sharpened = F.conv2d(padded_image, kernel, padding=center, groups=channels)[:,:,sharpen_radius:-sharpen_radius, sharpen_radius:-sharpen_radius]
+        sharpened = finalize_image_mask_input(sharpened, is_type_image)
 
         result = torch.clamp(sharpened, 0, 1)
 

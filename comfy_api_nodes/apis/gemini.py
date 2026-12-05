@@ -161,6 +161,49 @@ class GeminiGenerateContentRequest(BaseModel):
     videoMetadata: GeminiVideoMetadata | None = Field(None)
 
 
+class GeminiSpeechMetadata(BaseModel):
+    speaker: str | None = Field(None)
+    style: str | None = Field(None)
+
+
+class GeminiSpeechPart(BaseModel):
+    text: str = Field(...)
+    speechMetadata: GeminiSpeechMetadata | None = Field(None)
+
+
+class GeminiSpeechContent(BaseModel):
+    role: GeminiRole = Field(...)
+    parts: list[GeminiSpeechPart] = Field(...)
+
+
+class GeminiVoiceConfig(BaseModel):
+    voice: str = Field(...)
+
+
+class GeminiSpeakerVoiceConfig(BaseModel):
+    speaker: str = Field(...)
+    voiceConfig: GeminiVoiceConfig = Field(...)
+
+
+class GeminiMultiSpeakerVoiceConfig(BaseModel):
+    speakerVoiceConfigs: list[GeminiSpeakerVoiceConfig] = Field(...)
+
+
+class GeminiSpeechConfig(BaseModel):
+    voiceConfig: GeminiVoiceConfig | None = Field(None)
+    multiSpeakerVoiceConfig: GeminiMultiSpeakerVoiceConfig | None = Field(None)
+
+
+class GeminiSpeechGenerationConfig(BaseModel):
+    responseModalities: list[str] = Field(...)
+    speechConfig: GeminiSpeechConfig = Field(...)
+
+
+class GeminiSpeechRequest(BaseModel):
+    contents: list[GeminiSpeechContent] = Field(...)
+    generationConfig: GeminiSpeechGenerationConfig = Field(...)
+
+
 class Modality(str, Enum):
     MODALITY_UNSPECIFIED = "MODALITY_UNSPECIFIED"
     TEXT = "TEXT"
