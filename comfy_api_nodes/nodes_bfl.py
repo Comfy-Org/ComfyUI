@@ -11,13 +11,11 @@ from comfy_api_nodes.apis.bfl import (
     BFLFluxExpandImageRequest,
     BFLFluxFillImageRequest,
     BFLFluxKontextProGenerateRequest,
-    BFLFluxProGenerateResponse,
     BFLFluxProUltraGenerateRequest,
     BFLFluxStatusResponse,
     BFLFluxVideoEditRequest,
     BFLFluxVideoUpscaleRequest,
     BFLFluxVTORequest,
-    BFLStatus,
     Flux2ProGenerateRequest,
     Flux31ImageRequest,
     Flux3ImageRequest,
@@ -39,6 +37,7 @@ from comfy_api_nodes.util import (
     get_number_of_images,
     poll_op,
     resize_mask_to_image,
+    router_op,
     sync_op,
     tensor_to_base64_string,
     upload_image_to_comfyapi,
@@ -138,10 +137,10 @@ class FluxProUltraImageNode(IO.ComfyNode):
     ) -> IO.NodeOutput:
         if image_prompt is None:
             validate_string(prompt, strip_whitespace=False)
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/flux-pro-1.1-ultra/generate", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-pro-1.1-ultra",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxProUltraGenerateRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -151,21 +150,6 @@ class FluxProUltraImageNode(IO.ComfyNode):
                 image_prompt=(image_prompt if image_prompt is None else tensor_to_base64_string(image_prompt)),
                 image_prompt_strength=(None if image_prompt is None else round(image_prompt_strength, 2)),
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -234,7 +218,7 @@ class FluxKontextProImageNode(IO.ComfyNode):
             is_api_node=True,
         )
 
-    BFL_PATH = "/proxy/bfl/flux-kontext-pro/generate"
+    MODEL = "bfl/flux-kontext-pro"
     NODE_ID = "FluxKontextProImageNode"
     DISPLAY_NAME = "Flux.1 Kontext [pro] Image"
 
@@ -252,10 +236,10 @@ class FluxKontextProImageNode(IO.ComfyNode):
         validate_aspect_ratio_string(aspect_ratio, (1, 4), (4, 1))
         if input_image is None:
             validate_string(prompt, strip_whitespace=False)
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=cls.BFL_PATH, method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            cls.MODEL,
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxKontextProGenerateRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -266,28 +250,13 @@ class FluxKontextProImageNode(IO.ComfyNode):
                 input_image=(input_image if input_image is None else tensor_to_base64_string(input_image)),
             ),
         )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
-        )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
 class FluxKontextMaxImageNode(FluxKontextProImageNode):
 
     DESCRIPTION = "Edits images using Flux.1 Kontext [max] via api based on prompt and aspect ratio."
-    BFL_PATH = "/proxy/bfl/flux-kontext-max/generate"
+    MODEL = "bfl/flux-kontext-max"
     NODE_ID = "FluxKontextMaxImageNode"
     DISPLAY_NAME = "Flux.1 Kontext [max] Image"
 
@@ -394,10 +363,10 @@ class FluxProExpandNode(IO.ComfyNode):
         guidance: float,
         seed=0,
     ) -> IO.NodeOutput:
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/flux-pro-1.0-expand/generate", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-pro-1.0-expand",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxExpandImageRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -410,21 +379,6 @@ class FluxProExpandNode(IO.ComfyNode):
                 seed=seed,
                 image=tensor_to_base64_string(image),
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -504,10 +458,10 @@ class FluxProFillNode(IO.ComfyNode):
         # prepare mask
         mask = resize_mask_to_image(mask, image)
         mask = tensor_to_base64_string(convert_mask_to_image(mask))
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/flux-pro-1.0-fill/generate", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-pro-1.0-fill",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxFillImageRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -517,21 +471,6 @@ class FluxProFillNode(IO.ComfyNode):
                 image=tensor_to_base64_string(image[:, :, :, :3]),  # make sure image will have alpha channel removed
                 mask=mask,
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -589,32 +528,16 @@ class FluxEraseNode(IO.ComfyNode):
         validate_image_dimensions(image, min_width=256, min_height=256)
         mask = resize_mask_to_image(mask, image)
         mask = tensor_to_base64_string(convert_mask_to_image(mask))
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/v1/flux-tools/erase-v1", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/erase-v1",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxEraseRequest(
                 image=tensor_to_base64_string(image[:, :, :, :3]),  # make sure image will have alpha channel removed
                 mask=mask,
                 dilate_pixels=dilate_pixels,
                 seed=seed,
             ),
-        )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -666,32 +589,16 @@ class FluxVTONode(IO.ComfyNode):
         prompt: str = "",
         seed: int = 0,
     ) -> IO.NodeOutput:
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/v1/flux-tools/vto-v1", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/vto-v1",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxVTORequest(
                 prompt=prompt,
                 person=tensor_to_base64_string(person[:, :, :, :3]),
                 garment=tensor_to_base64_string(garment[:, :, :, :3]),
                 seed=seed,
             ),
-        )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -700,7 +607,7 @@ class Flux2ProImageNode(IO.ComfyNode):
 
     NODE_ID = "Flux2ProImageNode"
     DISPLAY_NAME = "Flux.2 [pro] Image"
-    API_ENDPOINT = "/proxy/bfl/flux-2-pro/generate"
+    MODEL = "bfl/flux-2-pro"
     PRICE_BADGE_EXPR = """
     (
       $MP := 1024 * 1024;
@@ -793,10 +700,10 @@ class Flux2ProImageNode(IO.ComfyNode):
             for image_index in range(images.shape[0]):
                 key_name = f"input_image_{image_index + 1}" if image_index else "input_image"
                 reference_images[key_name] = tensor_to_base64_string(images[image_index], total_pixels=2048 * 2048)
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=cls.API_ENDPOINT, method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            cls.MODEL,
+            response_model=BFLFluxStatusResponse,
             data=Flux2ProGenerateRequest(
                 prompt=prompt,
                 width=width,
@@ -806,22 +713,6 @@ class Flux2ProImageNode(IO.ComfyNode):
                 **reference_images,
             ),
         )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
-        )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
@@ -829,7 +720,7 @@ class Flux2MaxImageNode(Flux2ProImageNode):
 
     NODE_ID = "Flux2MaxImageNode"
     DISPLAY_NAME = "Flux.2 [max] Image"
-    API_ENDPOINT = "/proxy/bfl/flux-2-max/generate"
+    MODEL = "bfl/flux-2-max"
     PRICE_BADGE_EXPR = """
     (
       $MP := 1024 * 1024;
@@ -848,9 +739,9 @@ class Flux2MaxImageNode(Flux2ProImageNode):
     """
 
 
-_FLUX2_MODEL_ENDPOINTS = {
-    "Flux.2 [pro]": "/proxy/bfl/flux-2-pro/generate",
-    "Flux.2 [max]": "/proxy/bfl/flux-2-max/generate",
+_FLUX2_MODELS = {
+    "Flux.2 [pro]": "bfl/flux-2-pro",
+    "Flux.2 [max]": "bfl/flux-2-max",
 }
 
 
@@ -960,7 +851,7 @@ class Flux2ImageNode(IO.ComfyNode):
         seed: int,
     ) -> IO.NodeOutput:
         model_choice = model["model"]
-        endpoint = _FLUX2_MODEL_ENDPOINTS[model_choice]
+        model_id = _FLUX2_MODELS[model_choice]
         width = model["width"]
         height = model["height"]
         images_dict = model.get("images") or {}
@@ -982,10 +873,10 @@ class Flux2ImageNode(IO.ComfyNode):
             key_name = f"input_image_{idx + 1}" if idx else "input_image"
             reference_images[key_name] = tensor_to_base64_string(tensor, total_pixels=2048 * 2048)
 
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=endpoint, method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            model_id,
+            response_model=BFLFluxStatusResponse,
             data=Flux2ProGenerateRequest(
                 prompt=prompt,
                 width=width,
@@ -993,22 +884,6 @@ class Flux2ImageNode(IO.ComfyNode):
                 seed=seed,
                 **reference_images,
             ),
-        )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -1161,40 +1036,8 @@ class Flux3VideoNodeBase(IO.ComfyNode):
         )
 
 
-_FLUX3_VIDEO_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-3-video", method="POST")
-_FLUX_VIDEO_UPSCALE_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-tools/video-upscale-v1", method="POST")
-_FLUX_VIDEO_EDIT_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-tools/video-edit-v1", method="POST")
-_BFL_POLL_PROXY_PATH = "/proxy/bfl/v1/get_result"
-
-
-async def _bfl_video_execute(
-    cls: type[IO.ComfyNode], endpoint: ApiEndpoint, request: BaseModel, poll_via_proxy: bool = False
-) -> IO.NodeOutput:
-    initial_response = await sync_op(cls, endpoint, response_model=BFLFluxProGenerateResponse, data=request)
-    poll_endpoint = (
-        ApiEndpoint(path=_BFL_POLL_PROXY_PATH, query_params={"polling_url": initial_response.polling_url})
-        if poll_via_proxy
-        else ApiEndpoint(initial_response.polling_url)
-    )
-    response = await poll_op(
-        cls,
-        poll_endpoint,
-        response_model=BFLFluxStatusResponse,
-        status_extractor=lambda r: r.status,
-        progress_extractor=lambda r: r.progress,
-        completed_statuses=[BFLStatus.ready],
-        failed_statuses=[
-            BFLStatus.request_moderated,
-            BFLStatus.content_moderated,
-            BFLStatus.error,
-            BFLStatus.task_not_found,
-        ],
-        queued_statuses=[BFLStatus.pending],
-        poll_interval=8.0,
-        # a failed task answers the poll with a retryable-class HTTP 5xx (500 and 503 observed);
-        # a small retry budget surfaces real failures quickly
-        max_retries_per_poll=3,
-    )
+async def _bfl_video_execute(cls: type[IO.ComfyNode], model: str, request: BaseModel) -> IO.NodeOutput:
+    response = await router_op(cls, model, response_model=BFLFluxStatusResponse, data=request)
     return IO.NodeOutput(await download_url_to_video_output(response.result["sample"]))
 
 
@@ -1242,7 +1085,7 @@ class Flux3TextToVideoNode(Flux3VideoNodeBase):
         request = Flux3TextToVideoRequest(
             **cls.common_fields(prompt, aspect_ratio, duration, resolution, generate_audio, safety_tolerance)
         )
-        return await _bfl_video_execute(cls, _FLUX3_VIDEO_ENDPOINT, request)
+        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
 
 
 class Flux3ImageToVideoNode(Flux3VideoNodeBase):
@@ -1339,7 +1182,7 @@ class Flux3ImageToVideoNode(Flux3VideoNodeBase):
             keyframes=list(zip(times, urls)) if times is not None else urls,
             **fields,
         )
-        return await _bfl_video_execute(cls, _FLUX3_VIDEO_ENDPOINT, request)
+        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
 
 
 class Flux3VideoContinuationNode(Flux3VideoNodeBase):
@@ -1393,7 +1236,7 @@ class Flux3VideoContinuationNode(Flux3VideoNodeBase):
         video = downscale_video_to_max_pixels(video, _FLUX3_MAX_START_VIDEO_PIXELS)
         url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
         request = Flux3VideoContinuationRequest(start_video=url, **fields)
-        return await _bfl_video_execute(cls, _FLUX3_VIDEO_ENDPOINT, request)
+        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
 
 
 _FLUX_VIDEO_UPSCALE_MODES = {"creative": 1, "precise": 0}
@@ -1448,7 +1291,7 @@ async def _flux_video_upscale(
         prompt=prompt.strip() or None,
         safety_tolerance=safety_tolerance,
     )
-    return await _bfl_video_execute(cls, _FLUX_VIDEO_UPSCALE_ENDPOINT, request, poll_via_proxy=True)
+    return await _bfl_video_execute(cls, "bfl/video-upscale-v1", request)
 
 
 class FluxVideoUpscaleNode(IO.ComfyNode):
@@ -1783,10 +1626,9 @@ class FluxVideoEditNode(IO.ComfyNode):
             prompt=prompt.strip(),
             safety_tolerance=safety_tolerance,
         )
-        return await _bfl_video_execute(cls, _FLUX_VIDEO_EDIT_ENDPOINT, request, poll_via_proxy=True)
+        return await _bfl_video_execute(cls, "bfl/video-edit-v1", request)
 
 
-_FLUX3_IMAGE_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-3-image", method="POST")
 _FLUX3_IMAGE_ASPECT_RATIOS = [
     "auto", "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2", "9:21"
 ]
@@ -1924,10 +1766,10 @@ class Flux3ImageNode(IO.ComfyNode):
             image_urls = await upload_images_to_comfyapi(
                 cls, reference_images, max_images=_FLUX3_MAX_IMAGES, wait_label="Uploading references"
             )
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            _FLUX3_IMAGE_ENDPOINT,
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-3-image",
+            response_model=BFLFluxStatusResponse,
             data=Flux3ImageRequest(
                 prompt=prompt,
                 images=image_urls,
@@ -1937,26 +1779,9 @@ class Flux3ImageNode(IO.ComfyNode):
                 safety_tolerance=safety_tolerance,
             ),
         )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=_BFL_POLL_PROXY_PATH, query_params={"polling_url": initial_response.polling_url}),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[BFLStatus.pending],
-            max_retries_per_poll=3,
-        )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
-_FLUX31_IMAGE_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-3.1-image", method="POST")
 _FLUX31_MATCH_IMAGE = "match image 1"
 _FLUX31_IMAGE_RESOLUTIONS = {
     "1K": "1MP",
@@ -2191,10 +2016,10 @@ class Flux31ImageNode(IO.ComfyNode):
         width = height = None
         if resolution == _FLUX31_MATCH_IMAGE:
             width, height = _flux31_match_size(reference_images[0], aspect_ratio)
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            _FLUX31_IMAGE_ENDPOINT,
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-3.1-image",
+            response_model=BFLFluxStatusResponse,
             data=Flux31ImageRequest(
                 prompt=prompt,
                 images=image_urls,
@@ -2209,23 +2034,6 @@ class Flux31ImageNode(IO.ComfyNode):
                 safety_tolerance=safety_tolerance,
                 output_format="png",
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=_BFL_POLL_PROXY_PATH, query_params={"polling_url": initial_response.polling_url}),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[BFLStatus.pending],
-            poll_interval=1.0,
-            max_retries_per_poll=3,
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 

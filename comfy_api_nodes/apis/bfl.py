@@ -112,12 +112,6 @@ class BFLFluxProUltraGenerateRequest(BaseModel):
     image_prompt_strength: float | None = Field(None)
 
 
-class BFLFluxProGenerateResponse(BaseModel):
-    id: str = Field(...)
-    polling_url: str = Field(...)
-    cost: float | None = Field(None, description="Price in cents")
-
-
 class BFLStatus(str, Enum):
     task_not_found = "Task not found"
     pending = "Pending"
