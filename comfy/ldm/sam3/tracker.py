@@ -1665,14 +1665,14 @@ class SAM31Tracker(nn.Module):
         last_occluded = torch.empty(0, device=device, dtype=torch.long)  # per-object last occluded frame
 
         # Prefetch next frame's backbone on a separate CUDA stream
-        prefetch = False
         backbone_stream = None
         if comfy.model_management.is_device_cuda(device):
             try:
-                backbone_stream = torch.cuda.Stream(device=device)
-                prefetch = True
+                stream_device = torch.cuda.current_stream(device).device
+                backbone_stream = comfy.model_management.get_data_stream(stream_device, require_async_offload=False)
             except RuntimeError:
                 pass
+        prefetch = backbone_stream is not None
         cur_bb = self._compute_backbone_frame(backbone_fn, _prep_frame(images, slice(0, 1), device, dt, size), frame_idx=0)
 
         for frame_idx in tqdm(range(N), desc="tracking"):
