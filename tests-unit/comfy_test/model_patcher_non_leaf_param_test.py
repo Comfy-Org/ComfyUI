@@ -47,7 +47,9 @@ def test_patches_on_non_leaf_module_params_are_applied_and_restored(lowvram_mode
 
 def test_non_leaf_module_param_patch_is_not_applied_twice():
     mp = _patcher()
-    mp.patch_model(torch.device("cpu"), lowvram_model_memory=0)
+    # A low-VRAM first load makes partially_load() reach load() a second time.
+    mp.patch_model(torch.device("cpu"), lowvram_model_memory=1)
+    assert mp.model.model_lowvram
     mp.partially_load(torch.device("cpu"), extra_memory=1e32)
     assert torch.equal(mp.model.block.modulation, torch.ones(1, 6, 8))
     mp.unpatch_model(torch.device("cpu"))
