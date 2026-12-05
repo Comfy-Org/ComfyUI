@@ -2,7 +2,6 @@ import json
 import struct
 
 import pytest
-import safetensors.torch
 import torch
 
 from comfy.cli_args import args as cli_args
@@ -26,11 +25,10 @@ def _write_raw(path, dtype, shape, data):
 
 @pytest.mark.skipif(not hasattr(torch, "float8_e8m0fnu"), reason="torch has no float8_e8m0fnu")
 def test_load_safetensors_float8_e8m0(tmp_path):
-    path = str(tmp_path / "e8m0.safetensors")
+    # Written by hand: older safetensors writers (>=0.4.2 is allowed) cannot serialize float8_e8m0fnu.
     expected = torch.tensor([[0.5, 1.0], [2.0, 4.0]]).to(torch.float8_e8m0fnu)
-    safetensors.torch.save_file({"w": expected}, path)
-
-    sd, _ = comfy.utils.load_safetensors(path)
+    data = bytes(expected.view(torch.uint8).flatten().tolist())
+    sd, _ = comfy.utils.load_safetensors(_write_raw(tmp_path / "e8m0.safetensors", "F8_E8M0", [2, 2], data))
     assert sd["w"].dtype == torch.float8_e8m0fnu
     assert torch.equal(sd["w"].view(torch.uint8), expected.view(torch.uint8))
 
