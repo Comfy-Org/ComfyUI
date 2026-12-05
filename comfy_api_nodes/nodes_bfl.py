@@ -137,6 +137,8 @@ class FluxProUltraImageNode(IO.ComfyNode):
     ) -> IO.NodeOutput:
         if image_prompt is None:
             validate_string(prompt, strip_whitespace=False)
+        else:
+            validate_image_dimensions(image_prompt, min_width=256, min_height=256)
         response = await router_op(
             cls,
             "bfl/flux-pro-1.1-ultra",
@@ -363,6 +365,7 @@ class FluxProExpandNode(IO.ComfyNode):
         guidance: float,
         seed=0,
     ) -> IO.NodeOutput:
+        validate_image_dimensions(image, min_width=256, min_height=256)
         response = await router_op(
             cls,
             "bfl/flux-pro-1.0-expand",
@@ -455,6 +458,7 @@ class FluxProFillNode(IO.ComfyNode):
         guidance: float,
         seed=0,
     ) -> IO.NodeOutput:
+        validate_image_dimensions(image, min_width=256, min_height=256)
         # prepare mask
         mask = resize_mask_to_image(mask, image)
         mask = tensor_to_base64_string(convert_mask_to_image(mask))
@@ -891,6 +895,7 @@ class Flux2ImageNode(IO.ComfyNode):
 _FLUX3_ASPECT_RATIOS = ["auto", "21:9", "2:1", "16:9", "4:3", "1:1", "3:4", "9:16"]
 _FLUX3_MIN_DURATION = 5
 _FLUX3_MAX_DURATION = 20
+_FLUX3_MAX_CONTINUATION_DURATION = 15
 _FLUX3_DURATIONS = ["auto"] + [str(i) for i in range(_FLUX3_MIN_DURATION, _FLUX3_MAX_DURATION + 1)]
 _FLUX3_RESOLUTIONS = {"720p": "hd", "1080p": "fhd", "1440p": "qhd", "2160p": "uhd"}
 _FLUX3_MAX_IMAGES = 10
@@ -939,8 +944,8 @@ def _flux3_parse_times(value: str, image_count: int, duration: int | str) -> lis
         raise ValueError(f"Keyframe times must be numbers in seconds, comma-separated; got '{value}'.") from exc
     if not all(math.isfinite(time) for time in times):
         raise ValueError(f"Keyframe times must be finite numbers in seconds; got '{value}'.")
-    if any(later <= earlier for earlier, later in zip(times, times[1:])):
-        raise ValueError(f"Keyframe times must increase; got {times}.")
+    if any(later - earlier < 1 / 24 for earlier, later in zip(times, times[1:])):
+        raise ValueError(f"Keyframe times must increase by at least 1/24 s (one frame); got {times}.")
     if times[0] < 0:
         raise ValueError(f"Keyframe times cannot be negative; got {times[0]}.")
     cap = _FLUX3_MAX_DURATION if duration == "auto" else int(duration)
@@ -1233,6 +1238,11 @@ class Flux3VideoContinuationNode(Flux3VideoNodeBase):
         seed: int,
     ) -> IO.NodeOutput:
         fields = cls.common_fields(prompt, aspect_ratio, duration, resolution, generate_audio, safety_tolerance)
+        if fields["duration"] != "auto" and fields["duration"] > _FLUX3_MAX_CONTINUATION_DURATION:
+            raise ValueError(
+                f"Video continuation supports at most {_FLUX3_MAX_CONTINUATION_DURATION} seconds, "
+                f"got {fields['duration']}. Pick a shorter duration or auto."
+            )
         video = downscale_video_to_max_pixels(video, _FLUX3_MAX_START_VIDEO_PIXELS)
         url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
         request = Flux3VideoContinuationRequest(start_video=url, **fields)
