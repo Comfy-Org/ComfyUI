@@ -1,7 +1,8 @@
 import torch
 import torch.nn as nn
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Any, Tuple
+import contextlib
 import math
 from tqdm import tqdm
 import comfy.utils
@@ -16,6 +17,7 @@ import comfy.ldm.common_dit
 import comfy.clip_model
 
 from . import qwen_vl
+from .token_stream import report_generated_tokens
 
 # widest speculative verify (draft chain or tree rows) the decode caches serve in one step
 SPEC_ROWS = 8
@@ -28,6 +30,33 @@ class FixedKV:
     index: int
     position: torch.Tensor
     seqlen: torch.Tensor
+    storage: Any = field(default=None, init=False)
+
+    def state_tensors(self):
+        return {"key": (self, "key"), "value": (self, "value")}
+
+    def checkpoint_state(self):
+        return {"index": self.index}
+
+    def restore_state(self, state):
+        self.index = state["index"]
+
+    @contextlib.contextmanager
+    def cast(self, device):
+        if self.storage is None:
+            yield
+            return
+        fields = self.state_tensors()
+        originals = {key: getattr(owner, name) for key, (owner, name) in fields.items()}
+        with contextlib.ExitStack() as stack:
+            try:
+                for key, (owner, name) in fields.items():
+                    value, _ = stack.enter_context(self.storage[key].access(device))
+                    setattr(owner, name, value)
+                yield
+            finally:
+                for key, (owner, name) in fields.items():
+                    setattr(owner, name, originals[key])
 
     def prepare(self, num_tokens):
         self.position.copy_(self.seqlen)
@@ -43,6 +72,10 @@ class FixedKV:
 @dataclass
 class FixedKVState(FixedKV):
     tracker: dict = None
+
+    def restore_state(self, state):
+        super().restore_state(state)
+        self.tracker["step"] = None
 
     def prepare(self, num_tokens):
         tree = self.tracker["tree"]
@@ -112,6 +145,9 @@ class FixedKVCache(FixedKVState):
 
 class Int8FixedKVCache(FixedKVState):
     # INT8 prefix with a bounded BF16 window for page updates and speculative commits.
+    def state_tensors(self):
+        return {**super().state_tensors(), **{"packed_" + name: (self.packed, name) for name in ("key", "value", "key_scale", "value_scale")}}
+
     @classmethod
     def zeros(cls, batch, kv_heads, capacity, head_dim, device, dtype, shared):
         packed = Int8DecodeCache(batch, kv_heads, capacity, device)
@@ -120,7 +156,7 @@ class Int8FixedKVCache(FixedKVState):
         key = torch.zeros((batch, kv_heads, window, head_dim), device=device, dtype=dtype)
         cache = cls(key, torch.zeros_like(key), 0, *shared)
         cache.packed = packed
-        cache.chain_mask = torch.tensor([(1 << (r + 1)) - 1 for r in range(SPEC_ROWS)], dtype=torch.int32, device=device)
+        cache.chain_mask = torch.tensor([(1 << (r + 1)) - 1 for r in range(SPEC_ROWS)], dtype=torch.int32, device=cache.position.device)
         return cache
 
     def append(self, xk, xv):
@@ -147,6 +183,37 @@ class Int8FixedKVCache(FixedKVState):
         tree = self.tracker["tree"]
         mask = tree.mask if tree is not None else self.chain_mask[:seq]
         return comfy_kitchen.flash_attention_decode_tree_merge(out, lse, xq, xk, xv, mask, torch.empty_like(out))
+
+class KVCacheModel(nn.Module):
+    comfy_writable = True
+
+    def __init__(self, caches, extra_caches=()):
+        super().__init__()
+        self.caches = caches
+        self.extra_caches = list(extra_caches)
+        self.layers = nn.ModuleList()
+        for cache in self.caches + self.extra_caches:
+            layer = nn.ModuleDict({key: comfy.ops.WritableWeight(getattr(owner, name).shape, getattr(owner, name).dtype)
+                                  for key, (owner, name) in cache.state_tensors().items()})
+            self.layers.append(layer)
+            cache.storage = layer
+
+    def get_dynamic_vram__units(self):
+        return self.layers, []
+
+    def load(self, state, device):
+        model = state.load(self, device)
+        model.caches, model.extra_caches = self.caches, self.extra_caches
+        for cache, layer in zip(model.caches + model.extra_caches, model.layers, strict=True):
+            cache.storage = layer
+        return model
+
+    def checkpoint_state(self):
+        return [cache.checkpoint_state() for cache in self.caches + self.extra_caches]
+
+    def restore_state(self, state):
+        for cache, saved in zip(self.caches + self.extra_caches, state, strict=True):
+            cache.restore_state(saved)
 
 @dataclass
 class Llama2Config:
@@ -405,6 +472,14 @@ class Qwen3VL_4BConfig(Qwen3VL_8BConfig):
     lm_head: bool = False  # 4B ties word embeddings
 
 @dataclass
+class Qwen3VL_2BConfig(Qwen3VL_8BConfig):
+    hidden_size: int = 2048
+    intermediate_size: int = 6144
+    num_hidden_layers: int = 28
+    num_attention_heads: int = 16
+    lm_head: bool = False  # 2B ties word embeddings
+
+@dataclass
 class Qwen3VL_32BConfig(Qwen3VL_8BConfig):
     # MiniMax H3 conditioning checkpoint: truncated to the first 50 of 64 layers,
     # consumed as the unnormalized hidden state after layer 50 (no final norm, no lm_head)
@@ -437,6 +512,7 @@ class Ovis25_2BConfig:
     rope_scale = None
     final_norm: bool = True
     lm_head: bool = False
+    stop_tokens = [151643, 151645]
 
 @dataclass
 class Qwen25_7BVLI_Config:
@@ -677,6 +753,7 @@ class Attention(nn.Module):
             self.q_proj = ops.Linear(config.hidden_size, self.inner_size, bias=config.qkv_bias, device=device, dtype=dtype)
             self.k_proj = ops.Linear(config.hidden_size, self.kv_size, bias=config.qkv_bias, device=device, dtype=dtype)
             self.v_proj = ops.Linear(config.hidden_size, self.kv_size, bias=config.qkv_bias, device=device, dtype=dtype)
+            self.combined_qkv = comfy.ops.CombinedLinear((self.q_proj, self.k_proj, self.v_proj))
         self.o_proj = ops.Linear(self.inner_size, config.hidden_size, bias=False, device=device, dtype=dtype)
 
         self.q_norm = None
@@ -701,9 +778,13 @@ class Attention(nn.Module):
         if self.merged_qkv:
             xq, xk, xv = self.qkv_proj(hidden_states).split((self.inner_size, self.kv_size, self.kv_size), dim=-1)
         else:
-            xq = self.q_proj(hidden_states)
-            xk = self.k_proj(hidden_states)
-            xv = self.v_proj(hidden_states)
+            qkv = self.combined_qkv.forward(hidden_states)
+            if qkv is NotImplemented:
+                xq = self.q_proj(hidden_states)
+                xk = self.k_proj(hidden_states)
+                xv = self.v_proj(hidden_states)
+            else:
+                xq, xk, xv = qkv.split((self.inner_size, self.kv_size, self.kv_size), dim=-1)
 
         xq = xq.view(batch_size, seq_length, self.num_heads, self.head_dim).transpose(1, 2)
         xk = xk.view(batch_size, seq_length, self.num_kv_heads, self.head_dim).transpose(1, 2)
@@ -783,6 +864,7 @@ class MLP(nn.Module):
         else:
             self.gate_proj = ops.Linear(config.hidden_size, intermediate_size, bias=False, device=device, dtype=dtype)
             self.up_proj = ops.Linear(config.hidden_size, intermediate_size, bias=False, device=device, dtype=dtype)
+            self.combined_gate_up = comfy.ops.CombinedLinear((self.gate_proj, self.up_proj))
         self.down_proj = ops.Linear(intermediate_size, config.hidden_size, bias=False, device=device, dtype=dtype)
         if config.mlp_activation == "silu":
             self.activation = torch.nn.functional.silu
@@ -793,14 +875,15 @@ class MLP(nn.Module):
 
     def forward(self, x, norm=None):
         # norm: the block's pre-norm, folded into the merged projection's input quantizer where supported
-        if self.merged_mlp:
-            if norm is not None:
-                x = comfy.ops.linear_input_act(self.gate_up_proj, x, "rms_norm", norm.scale(), norm.eps)
-            else:
-                x = self.gate_up_proj(x)
+        gate_up = self.gate_up_proj if self.merged_mlp else self.combined_gate_up
+        if norm is not None:
+            combined = comfy.ops.linear_input_act(gate_up, x, "rms_norm", norm.scale(), norm.eps)
+        else:
+            combined = comfy.ops.linear_input_act(gate_up, x, None)
+        if combined is not NotImplemented:
             if self.merged_input_act is not None:
-                return comfy.ops.linear_input_act(self.down_proj, x, self.merged_input_act)
-            gate, up = x.chunk(2, dim=-1)
+                return comfy.ops.linear_input_act(self.down_proj, combined, self.merged_input_act)
+            gate, up = combined.chunk(2, dim=-1)
             return self.down_proj(self.activation(gate) * up)
         if norm is not None:
             x = norm(x)
@@ -1048,7 +1131,8 @@ class Llama2_(nn.Module):
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
 
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None})
+        prefetch_modules = [(layer, kv.storage) if kv.storage is not None else layer for layer, kv in zip(self.layers, past_key_values)] if fixed_kv else list(self.layers)
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None})
         next_key_values = list(past_key_values) if past_key_values is not None else []
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
@@ -1067,13 +1151,14 @@ class Llama2_(nn.Module):
                 # Plain FixedKV shares GPU counters; prepare once, eager or graph-replayed.
                 if i == 0 and type(past_kv) is FixedKV:
                     past_kv.prepare(seq_len)
-                output, current_kv = layer(
-                    x=x,
-                    attention_mask=mask,
-                    freqs_cis=freqs_cis,
-                    optimized_attention=optimized_attention,
-                    past_key_value=past_kv,
-                )
+                with past_kv.cast(x.device) if fixed_kv else contextlib.nullcontext():
+                    output, current_kv = layer(
+                        x=x,
+                        attention_mask=mask,
+                        freqs_cis=freqs_cis,
+                        optimized_attention=optimized_attention,
+                        past_key_value=past_kv,
+                    )
                 if enable_graph:
                     x.copy_(output)
                 else:
@@ -1175,6 +1260,11 @@ def apply_penalty(logits, repetition_penalty, presence_penalty):
     return logits
 
 
+def generate_dtype(device):
+    # the dtype generation and its multimodal preprocessing run in
+    return torch.bfloat16 if comfy.model_management.should_use_bf16(device) else torch.float32
+
+
 class BaseGenerate:
     def logits(self, x):
         input = x[:, -1:]
@@ -1191,26 +1281,48 @@ class BaseGenerate:
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype):
         return self.model.init_kv_cache(batch, max_cache_len, device, execution_dtype)
 
-    def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, initial_tokens=[], execution_dtype=None, min_tokens=0, presence_penalty=0.0, initial_input_ids=None, position_ids=None, deepstack_embeds=None, visual_pos_masks=None, embeds_info=None):
+    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
+        return self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+
+    def cache_capacity(self, needed, state):
+        """The cache length for a generation that needs this many tokens on top of the state's."""
+        return needed
+
+    def restore_generation_state(self, state, cache, generator):
+        if "caches" in state:
+            cache.restore_state(state["caches"])
+        if generator is not None and "rng" in state:
+            generator.set_state(torch.tensor(state["rng"], dtype=torch.uint8))
+
+    def save_generation_state(self, state, cache, ids, generator, capacity, position):
+        # pending is the last sampled token, fed at position on the next turn
+        state.update(length=cache.caches[0].index, capacity=capacity, pending=ids[-1:], position=position, caches=cache.checkpoint_state(),
+                     penalty_tokens=sorted(set(state.get("penalty_tokens", []) + ids)))
+        if generator is not None:
+            state["rng"] = generator.get_state().tolist()
+
+    def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, initial_tokens=[], execution_dtype=None, min_tokens=0, presence_penalty=0.0, initial_input_ids=None, position_ids=None, deepstack_embeds=None, visual_pos_masks=None, embeds_info=None, model_state=None):
         device = embeds.device
 
         if stop_tokens is None:
             stop_tokens = self.model.config.stop_tokens
 
         if execution_dtype is None:
-            if comfy.model_management.should_use_bf16(device):
-                execution_dtype = torch.bfloat16
-            else:
-                execution_dtype = torch.float32
+            execution_dtype = generate_dtype(device)
         embeds = embeds.to(execution_dtype)
 
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
-        max_cache_len = embeds.shape[1] + max_length
-        past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
-
+        state = {} if model_state is None else model_state.metadata
+        max_cache_len = self.cache_capacity(state.get("length", 0) + embeds.shape[1] + max_length, state)
+        initial_tokens = state.get("penalty_tokens", initial_tokens)
         generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
+        cache = past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
+        if isinstance(cache, KVCacheModel):
+            cache = cache.load(model_state, device)
+            self.restore_generation_state(state, cache, generator)
+            past_key_values = cache.caches
 
         generated_token_ids = []
         pbar = comfy.utils.ProgressBar(max_length)
@@ -1225,9 +1337,9 @@ class BaseGenerate:
             if init_decode_buffers is not None:
                 decode_buffers = init_decode_buffers(embeds.shape[0], device, execution_dtype)
         decode_tokens = torch.empty((embeds.shape[0], 1), dtype=torch.long, device=device)
-        # Precompute decode RoPE once; explicit MRoPE positions keep their existing path.
+        # Precompute decode RoPE once; MRoPE decode positions (t = h = w) index it from next_pos.
         rope = None
-        if decode_buffers is not None and next_pos is None:
+        if decode_buffers is not None:
             rope = rope_matrix(self.model.compute_freqs_cis(torch.arange(max_cache_len, device=device, dtype=torch.float).unsqueeze(0), device))
         penalize = penalty_active(repetition_penalty, presence_penalty)
         penalty_mask = None
@@ -1244,21 +1356,24 @@ class BaseGenerate:
                     else:
                         embeds = embed(decode_tokens).to(execution_dtype)
                     current_input_ids = decode_tokens if initial_input_ids is not None else None
-                    position_ids = torch.tensor([[next_pos]], device=device) if next_pos is not None else None
+                    position_ids = torch.tensor([[next_pos]], device=device) if next_pos is not None and rope is None else None
 
                 # DeepStack visual features are injected on the prefill only; gemma4's forward lacks these kwargs.
                 extra = {}
                 if decode_buffers is not None:
                     extra["decode_buffers"] = decode_buffers
                     if rope is not None and step > 0:
-                        past_len = self.model.get_past_len(past_key_values)
-                        extra["freqs_cis"] = rope[:, :, past_len:past_len + 1]
+                        pos = next_pos if next_pos is not None else self.model.get_past_len(past_key_values)
+                        extra["freqs_cis"] = rope[:, :, pos:pos + 1]
                 if step == 0 and deepstack_embeds is not None:
                     extra["deepstack_embeds"] = deepstack_embeds
                     extra["visual_pos_masks"] = visual_pos_masks
-                x, _, past_key_values = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, input_ids=current_input_ids, position_ids=position_ids, **extra, embeds_info=(embeds_info if step == 0 else None))
+                if step == 0:
+                    x, _, past_key_values = self.prefill(embeds, past_key_values, position_ids=position_ids, input_ids=current_input_ids, **extra, embeds_info=embeds_info)
+                else:
+                    x, _, past_key_values = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, input_ids=current_input_ids, position_ids=position_ids, **extra, embeds_info=None)
                 logits = self.logits(x)[:, -1]
-                if penalty_mask is None and do_sample and penalize:
+                if penalty_mask is None and penalize:
                     # allocated on the (unbracketed) first step; later steps only index_fill_ it
                     penalty_mask = torch.zeros((logits.shape[-1],), dtype=torch.bool, device=device)
                     if len(initial_tokens) > 0:
@@ -1274,6 +1389,7 @@ class BaseGenerate:
 
                 token_id = decode_tokens[0].item()
                 generated_token_ids.append(token_id)
+                report_generated_tokens(generated_token_ids)
 
                 if step == 0 and hasattr(self.model.embed_tokens, "_v"):
                     # prefill's transients can evict body pages and lower the VBAR watermark: let the decode fault them back
@@ -1290,17 +1406,12 @@ class BaseGenerate:
         finally:
             comfy.model_prefetch.cleanup_prefetch_queues()
 
+        if isinstance(cache, KVCacheModel):
+            self.save_generation_state(state, cache, generated_token_ids, generator, max_cache_len, cache.caches[0].index if next_pos is None else next_pos)
         return generated_token_ids
 
-    def processed_probs(self, logits, temperature, top_k, top_p, min_p, repetition_penalty, token_history, presence_penalty=0.0, penalty_mask=None):
-        # returns (probs, indices); penalty_mask [vocab] bool stands in for token_history
-        if penalty_active(repetition_penalty, presence_penalty):
-            if penalty_mask is not None:
-                logits = torch.where(penalty_mask.unsqueeze(0), apply_penalty(logits, repetition_penalty, presence_penalty), logits)
-            elif len(token_history) > 0:
-                token_ids = torch.tensor(list(set(token_history)), device=logits.device)
-                logits[:, token_ids] = apply_penalty(logits[:, token_ids], repetition_penalty, presence_penalty)
-
+    def processed_probs(self, logits, temperature, top_k, top_p, min_p):
+        # returns (probs, indices)
         if temperature != 1.0:
             logits = logits / temperature
 
@@ -1329,11 +1440,18 @@ class BaseGenerate:
         return torch.nn.functional.softmax(logits, dim=-1), top_indices
 
     def sample_token(self, logits, temperature, top_k, top_p, min_p, repetition_penalty, token_history, generator, do_sample=True, presence_penalty=0.0, penalty_mask=None):
+        # penalty_mask [vocab] bool stands in for token_history
+        if penalty_active(repetition_penalty, presence_penalty):
+            if penalty_mask is not None:
+                logits = torch.where(penalty_mask.unsqueeze(0), apply_penalty(logits, repetition_penalty, presence_penalty), logits)
+            elif len(token_history) > 0:
+                token_ids = torch.tensor(list(set(token_history)), device=logits.device)
+                logits[:, token_ids] = apply_penalty(logits[:, token_ids], repetition_penalty, presence_penalty)
 
         if not do_sample or temperature == 0.0:
             return torch.argmax(logits, dim=-1, keepdim=True)
 
-        probs, top_indices = self.processed_probs(logits, temperature, top_k, top_p, min_p, repetition_penalty, token_history, presence_penalty=presence_penalty, penalty_mask=penalty_mask)
+        probs, top_indices = self.processed_probs(logits, temperature, top_k, top_p, min_p)
         next_token = torch.multinomial(probs, num_samples=1, generator=generator)
         if top_indices is not None:
             return top_indices.gather(1, next_token)
@@ -1448,7 +1566,7 @@ class Qwen3_8B(BaseLlama, BaseQwen3, BaseGenerate, torch.nn.Module):
         self.model = Llama2_(config, device=device, dtype=dtype, ops=operations)
         self.dtype = dtype
 
-class Ovis25_2B(BaseLlama, torch.nn.Module):
+class Ovis25_2B(BaseLlama, BaseGenerate, torch.nn.Module):
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
         config = Ovis25_2BConfig(**config_dict)

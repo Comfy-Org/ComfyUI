@@ -5,6 +5,7 @@ See: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/infer
 
 import base64
 import os
+import re
 from fnmatch import fnmatch
 from io import BytesIO
 from typing import Any, Literal
@@ -17,6 +18,12 @@ import folder_paths
 from comfy_api.latest import IO, ComfyExtension, Input, InputImpl, Types
 from comfy_api_nodes.apis.gemini import (
     GeminiContent,
+    GeminiDecisionAnswer,
+    GeminiDecisionChoiceQuestion,
+    GeminiDecisionNoulQuestion,
+    GeminiDecisionRequest,
+    GeminiDecisionResponse,
+    GeminiDecisionScoreQuestion,
     GeminiFile,
     GeminiFileData,
     GeminiGenerateContentRequest,
@@ -34,14 +41,25 @@ from comfy_api_nodes.apis.gemini import (
     GeminiInteractionTextPart,
     GeminiInteractionVideoConfig,
     GeminiMimeType,
+    GeminiMultiSpeakerVoiceConfig,
     GeminiPart,
     GeminiRole,
+    GeminiSpeakerVoiceConfig,
+    GeminiSpeechConfig,
+    GeminiSpeechContent,
+    GeminiSpeechGenerationConfig,
+    GeminiSpeechMetadata,
+    GeminiSpeechPart,
+    GeminiSpeechRequest,
     GeminiSystemInstructionContent,
     GeminiTextPart,
     GeminiThinkingConfig,
+    GeminiVoiceConfig,
 )
+from comfy_api_nodes.apis.gemini_voices import GEMINI_TTS_VOICES
 from comfy_api_nodes.util import (
     ApiEndpoint,
+    audio_bytes_to_audio_input,
     audio_to_base64_string,
     bytesio_to_image_tensor,
     download_url_to_image_tensor,
@@ -49,6 +67,7 @@ from comfy_api_nodes.util import (
     get_number_of_images,
     pad_images_to_common_channels,
     poll_op,
+    router_op,
     sync_op,
     sync_op_raw,
     tensor_to_base64_string,
@@ -60,9 +79,11 @@ from comfy_api_nodes.util import (
     validate_video_duration,
     video_to_base64_string,
 )
+from server import PromptServer
 
 GEMINI_BASE_ENDPOINT = "/proxy/vertexai/gemini"
 GEMINI_INTERACTIONS_ENDPOINT = "/proxy/gemini-interactions"
+GEMINI_DECISIONS_ENDPOINT = "/proxy/gemini-decisions"
 GEMINI_MAX_INPUT_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
 GEMINI_URL_INPUT_BUDGET = 10
 GEMINI_MAX_INLINE_BYTES = 18 * 1024 * 1024
@@ -288,11 +309,12 @@ async def download_interaction_video(uri: str, cls: type[IO.ComfyNode] | None = 
     name = uri.split("?", 1)[0].rsplit("/files/", 1)[-1].split(":", 1)[0]
     await poll_op(
         cls,
-        ApiEndpoint(path=f"{GEMINI_INTERACTIONS_ENDPOINT}/files/{name}"),
+        ApiEndpoint(path=f"{GEMINI_INTERACTIONS_ENDPOINT}/files/{name}", query_params={"fields": "state"}),
         response_model=GeminiFile,
         status_extractor=lambda file: file.state,
-        completed_statuses=["ACTIVE"],
-        failed_statuses=["FAILED"],
+        # Google may mark a finished output FAILED; its video still downloads
+        completed_statuses=["ACTIVE", "FAILED"],
+        failed_statuses=[],
         queued_statuses=["PROCESSING"],
         poll_interval=3.0,
         max_poll_attempts=200,
@@ -638,7 +660,17 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
         "usd": [0.00025, 0.0015],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
       }
-      : ($contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
+      : $contains($m, "neon") ? {
+        "type": "list_usd",
+        "usd": [0.00429, 0.02145],
+        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
+      }
+      : ($contains($m, "argon") or $contains($m, "carbon")) ? {
+        "type": "list_usd",
+        "usd": [0.00572, 0.0286],
+        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
+      }
+      : ($contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
         "type": "list_usd",
         "usd": [0.002145, 0.010725],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
@@ -659,6 +691,10 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
+    "Gemini 4 Neon": "gemini-4-neon",
+    "Gemini 4 Hydrogen": "gemini-4-hydrogen",
+    "Gemini 4 Argon": "gemini-4-argon",
+    "Gemini 4 Carbon": "gemini-4-carbon",
     "Gemini 3.8 Flash": "gemini-3.8-flash",
     "Gemini 3.7 Flash": "gemini-3.7-flash",
     "Gemini 3.1 Pro": "gemini-3.1-pro-preview",
@@ -744,12 +780,12 @@ def _gemini_sampling_inputs(sampling: bool) -> list[Input]:
     ]
 
 
-def _gemini_max_output_tokens_input() -> Input:
+def _gemini_max_output_tokens_input(max_output_tokens: int) -> Input:
     return IO.Int.Input(
         "max_output_tokens",
         default=32768,
         min=16,
-        max=65536,
+        max=max_output_tokens,
         tooltip="Maximum tokens to generate, including the model's internal thinking. "
         "With thinking_level HIGH, a low value can leave no room for the answer; raise this if "
         "responses come back empty or truncated. The model stops early when finished, so a higher "
@@ -769,7 +805,7 @@ def _gemini_text_model_inputs(
         _gemini_files_input(),
         _gemini_thinking_input(thinking_default, thinking_options),
         *_gemini_sampling_inputs(sampling),
-        _gemini_max_output_tokens_input(),
+        _gemini_max_output_tokens_input(65536),
     ]
 
 
@@ -777,6 +813,7 @@ def _gemini_v3_model_inputs(
     thinking_default: str,
     thinking_options: list[str] | None = None,
     *,
+    max_output_tokens: int,
     sampling: bool = True,
     agentic_video: bool = False,
 ) -> list[Input]:
@@ -807,7 +844,7 @@ def _gemini_v3_model_inputs(
         _gemini_files_input(),
         _gemini_thinking_input(thinking_default, thinking_options),
         *_gemini_sampling_inputs(sampling),
-        _gemini_max_output_tokens_input(),
+        _gemini_max_output_tokens_input(max_output_tokens),
         IO.Int.Input(
             "seed",
             default=42,
@@ -991,21 +1028,71 @@ class GeminiNodeV3(IO.ComfyNode):
                     "model",
                     options=[
                         IO.DynamicCombo.Option(
+                            "Gemini 4 Neon",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Gemini 4 Hydrogen",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Gemini 4 Argon",
+                            _gemini_v3_model_inputs(
+                                "MEDIUM",
+                                ["LOW", "MEDIUM", "HIGH"],
+                                max_output_tokens=32768,
+                                sampling=False,
+                                agentic_video=True,
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Gemini 4 Carbon",
+                            _gemini_v3_model_inputs(
+                                "MEDIUM",
+                                ["LOW", "MEDIUM", "HIGH"],
+                                max_output_tokens=32768,
+                                sampling=False,
+                                agentic_video=True,
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
                             "Gemini 3.8 Flash",
                             _gemini_v3_model_inputs(
-                                "MEDIUM", ["LOW", "MEDIUM", "HIGH"], sampling=False, agentic_video=True
+                                "MEDIUM",
+                                ["LOW", "MEDIUM", "HIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
                             ),
                         ),
                         IO.DynamicCombo.Option(
                             "Gemini 3.7 Flash",
-                            _gemini_v3_model_inputs("MEDIUM", ["LOW", "MEDIUM", "HIGH"]),
+                            _gemini_v3_model_inputs("MEDIUM", ["LOW", "MEDIUM", "HIGH"], max_output_tokens=65536),
                         ),
                         IO.DynamicCombo.Option(
                             "Gemini 3.5 Flash",
-                            _gemini_v3_model_inputs("MEDIUM", ["MINIMAL", "LOW", "MEDIUM", "HIGH"]),
+                            _gemini_v3_model_inputs(
+                                "MEDIUM", ["MINIMAL", "LOW", "MEDIUM", "HIGH"], max_output_tokens=65536
+                            ),
                         ),
-                        IO.DynamicCombo.Option("Gemini 3.1 Pro", _gemini_v3_model_inputs("HIGH")),
-                        IO.DynamicCombo.Option("Gemini 3.1 Flash-Lite", _gemini_v3_model_inputs("LOW")),
+                        IO.DynamicCombo.Option(
+                            "Gemini 3.1 Pro", _gemini_v3_model_inputs("HIGH", max_output_tokens=65536)
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Gemini 3.1 Flash-Lite", _gemini_v3_model_inputs("LOW", max_output_tokens=65536)
+                        ),
                     ],
                     tooltip="The Gemini model used to generate the response.",
                 ),
@@ -1819,6 +1906,7 @@ OMNI_URI_DELIVERY_RESOLUTIONS = ("1080p", "4k")
 OMNI_MODELS: dict[str, str] = {
     "Omni Flash": "gemini-omni-flash-preview",
     "Omni Flash 1.1": "gemini-omni-1.1-flash",
+    "Omni Flash 1.2": "gemini-omni-1.2-flash",
 }
 
 
@@ -2106,6 +2194,56 @@ def _omni_v2_flash_1_1_inputs() -> list[Input]:
     ]
 
 
+def _omni_v2_flash_1_2_inputs() -> list[Input]:
+    return [
+        IO.String.Input(
+            "prompt",
+            multiline=True,
+            default="",
+            tooltip="Describe the video to generate, or the edit to apply to an attached video. Specify the "
+            'length directly in the prompt, e.g. "a 6-second clip" or, for the \'extend\' task, "extend by 5 seconds"; '
+            "the generated length may be 3-15 seconds, and 'extend' adds at most 10 seconds.",
+        ),
+        IO.Combo.Input(
+            "resolution",
+            options=["360p", "720p", "1080p", "4k"],
+            default="720p",
+            tooltip="Output resolution.",
+        ),
+        IO.Combo.Input(
+            "aspect_ratio",
+            options=["16:9", "9:16"],
+            default="16:9",
+            tooltip="Output aspect ratio: 16:9 (landscape) or 9:16 (portrait). "
+            "The 'edit' and 'extend' tasks keep the aspect ratio of the input video instead.",
+        ),
+        _omni_task_input(with_extend=True),
+        IO.Autogrow.Input(
+            "images",
+            template=IO.Autogrow.TemplateNames(
+                IO.Image.Input("image"),
+                names=[f"image_{i}" for i in range(1, OMNI_MAX_IMAGES + 1)],
+                min=0,
+            ),
+            tooltip=f"Optional reference image(s) to guide or animate the video. Up to {OMNI_MAX_IMAGES} images; "
+            "with the 'image_to_video' task the first one is the starting frame and an optional second one "
+            "is the ending frame.",
+        ),
+        IO.Autogrow.Input(
+            "videos",
+            template=IO.Autogrow.TemplateNames(
+                IO.Video.Input("video"),
+                names=[f"video_{i}" for i in range(1, OMNI_MAX_VIDEOS + 1)],
+                min=0,
+            ),
+            tooltip=f"Optional reference video(s) to guide or edit. Up to {OMNI_MAX_VIDEOS} videos, "
+            "each up to 15 seconds long. The 'extend' task accepts up to 25 seconds, "
+            "and its result can be at most 30 seconds.",
+        ),
+        _omni_seed_input(),
+    ]
+
+
 
 class GeminiVideoOmniV2(IO.ComfyNode):
 
@@ -2118,11 +2256,12 @@ class GeminiVideoOmniV2(IO.ComfyNode):
             essentials_category="Video Generation",
             description="Generate a video with audio from a text prompt using Google's Gemini Omni Flash models. "
             "Optionally provide reference images and/or videos to guide or edit the result. Describe the desired "
-            "length (3-10s) directly in the prompt.",
+            "length directly in the prompt (3-15s for Omni Flash 1.2, 3-10s for older models).",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option("Omni Flash 1.2", _omni_v2_flash_1_2_inputs()),
                         IO.DynamicCombo.Option("Omni Flash 1.1", _omni_v2_flash_1_1_inputs()),
                         IO.DynamicCombo.Option("Omni Flash", _omni_v2_flash_inputs()),
                     ],
@@ -2143,9 +2282,11 @@ class GeminiVideoOmniV2(IO.ComfyNode):
                 depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution"]),
                 expr="""
                 (
-                  $prices := {"360p": 0.0483, "720p": 0.1449, "1080p": 0.2174, "4k": 0.4349};
+                  $prices := widgets.model = "omni flash 1.2"
+                    ? {"360p": 0.0331, "720p": 0.0994, "1080p": 0.1491, "4k": 0.2982}
+                    : {"360p": 0.0483, "720p": 0.1449, "1080p": 0.2174, "4k": 0.4349};
                   $r := $lookup(widgets, "model.resolution");
-                  {"type":"usd","usd": $r ? $lookup($prices, $r) : 0.1449,
+                  {"type":"usd","usd": $lookup($prices, $r ? $r : "720p"),
                    "format":{"suffix":"/second","approximate":true}}
                 )
                 """,
@@ -2166,8 +2307,11 @@ class GeminiVideoOmniV2(IO.ComfyNode):
             raise ValueError(f"The current maximum number of supported images is {OMNI_MAX_IMAGES}.")
         if len(videos) > OMNI_MAX_VIDEOS:
             raise ValueError(f"The current maximum number of supported videos is {OMNI_MAX_VIDEOS}.")
+        max_video_duration = 10.1
+        if model["model"] == "Omni Flash 1.2":
+            max_video_duration = 25.1 if task == "extend" else 15.1
         for video in videos:
-            validate_video_duration(video, max_duration=10.1)
+            validate_video_duration(video, max_duration=max_video_duration)
         if task == "text_to_video" and (images or videos):
             raise ValueError("The 'text_to_video' task generates from the prompt alone; detach the reference media.")
         if task == "image_to_video" and videos:
@@ -2233,6 +2377,592 @@ class GeminiVideoOmniV2(IO.ComfyNode):
         )
 
 
+GEMINI_DECISION_PRICE_BADGE = IO.PriceBadge(
+    expr="""{"type":"usd","usd":0.143,"format":{"approximate":true,"suffix":" per 1M tokens"}}""",
+)
+
+
+def _decision_inputs() -> list[Input]:
+    return [
+        *_gemini_media_inputs(),
+        IO.String.Input(
+            "text",
+            multiline=True,
+            force_input=True,
+            optional=True,
+            tooltip="The text the question is about, such as a prompt or an LLM response.",
+        ),
+    ]
+
+
+def _decision_labels(items: dict[str, Any], count: int, unit: str) -> list[str]:
+    labels = []
+    for name, item in items.items():
+        n = count(item)
+        labels.extend([name] if n == 1 else [f"{name}, {unit} {i}" for i in range(1, n + 1)])
+    return labels
+
+
+async def _decision_input(
+    cls: type[IO.ComfyNode],
+    text: str,
+    images: dict[str, Input.Image],
+    audio: dict[str, Input.Audio],
+    video: dict[str, Input.Video],
+) -> list[GeminiInteractionTextPart | GeminiInteractionMediaPart]:
+    images = {name: image for name, image in images.items() if image is not None}
+    audio = {name: clip for name, clip in audio.items() if clip is not None}
+    video = {name: clip for name, clip in video.items() if clip is not None}
+    blocks: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = []
+    if text.strip():
+        blocks.append(GeminiInteractionTextPart(text=f"text:\n{text}\n"))
+    labels = (
+        list(video)
+        + _decision_labels(audio, lambda clip: clip["waveform"].shape[0], "clip")
+        + _decision_labels(images, get_number_of_images, "frame")
+    )
+    if labels:
+        parts = await build_gemini_media_parts(cls, list(images.values()), list(audio.values()), list(video.values()))
+        for label, part in zip(labels, parts):
+            blocks.append(GeminiInteractionTextPart(text=f"{label}:\n"))
+            blocks.append(to_interaction_media_part(part))
+    if not blocks:
+        raise ValueError("Connect text, an image, audio or video for the question to be about.")
+    return blocks
+
+
+async def _run_gemini_decision(
+    cls: type[IO.ComfyNode],
+    model: str,
+    question: GeminiDecisionNoulQuestion | GeminiDecisionChoiceQuestion | GeminiDecisionScoreQuestion,
+    blocks: list[GeminiInteractionTextPart | GeminiInteractionMediaPart],
+) -> GeminiDecisionAnswer:
+    response = await sync_op(
+        cls,
+        ApiEndpoint(path=GEMINI_DECISIONS_ENDPOINT, method="POST"),
+        response_model=GeminiDecisionResponse,
+        data=GeminiDecisionRequest(model=model, input=blocks, questions={"answer": question}),
+    )
+    return response.answers["answer"]
+
+
+def _parse_decision_options(options: str) -> list[str]:
+    names: list[str] = []
+    for number, line in enumerate(options.splitlines(), 1):
+        name = line.strip()
+        if not name:
+            continue
+        if len(name) > 128:
+            raise ValueError(f"The option on line {number} is longer than 128 characters.")
+        if not name.isprintable():
+            raise ValueError(f"The option on line {number} contains an invisible or control character.")
+        if list(map(str.casefold, name)) in (list(map(str.casefold, n)) for n in names):
+            raise ValueError(f"The option '{name}' is listed twice. Options must differ by more than letter case.")
+        names.append(name)
+    if not 2 <= len(names) <= 255:
+        raise ValueError(f"Give 2 to 255 options, one per line. Got {len(names)}.")
+    return names
+
+
+class GeminiDecisionYesNo(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiDecisionYesNo",
+            display_name="Google Gemini Decision (Yes/No)",
+            category="partner/text/Gemini",
+            description="Ask a yes/no question about text, images, audio or video. "
+            "Connect `result` to an If/Else Switch node to choose between two paths.",
+            search_aliases=["if", "condition", "check", "filter", "classify", "verify", "yes no", "boolean"],
+            inputs=[
+                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.String.Input(
+                    "question",
+                    multiline=True,
+                    default="Is there a person in the image?",
+                    tooltip="A question with a yes or no answer about what is connected. "
+                    "Ask it so that yes is the case you act on. With several inputs, use the socket names, "
+                    "for example 'Does image_2 show the same person as image_1?'",
+                ),
+                IO.Float.Input(
+                    "threshold",
+                    default=0.5,
+                    min=0.01,
+                    max=0.99,
+                    step=0.01,
+                    tooltip="The answer is yes when the probability of yes is at least this value. "
+                    "Clear yes answers score about 0.85 to 0.92, so 0.9 or more rejects many of them.",
+                ),
+                *_decision_inputs(),
+            ],
+            outputs=[
+                IO.Boolean.Output(display_name="result"),
+                IO.String.Output(display_name="answer"),
+                IO.Float.Output(display_name="probability"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_DECISION_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str,
+        question: str,
+        threshold: float,
+        images: IO.Autogrow.Type,
+        audio: IO.Autogrow.Type,
+        video: IO.Autogrow.Type,
+        text: str = "",
+    ) -> IO.NodeOutput:
+        validate_string(question, field_name="question", min_length=1, max_length=5000)
+        validate_string(text, field_name="text", max_length=20000)
+        blocks = await _decision_input(cls, text, images, audio, video)
+        answer = await _run_gemini_decision(cls, model, GeminiDecisionNoulQuestion(instructions=question), blocks)
+        result = answer.noul >= threshold
+        verdict = "yes" if result else "no"
+        PromptServer.instance.send_progress_text(f"{verdict} · {answer.noul:.2f}", cls.hidden.unique_id)
+        return IO.NodeOutput(result, verdict, answer.noul)
+
+
+class GeminiDecisionChoice(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiDecisionChoice",
+            display_name="Google Gemini Decision (Choice)",
+            category="partner/text/Gemini",
+            description="Pick one of your options for text, images, audio or video. "
+            "Connect `choice` to a Branch node whose inputs carry the option names, or use `option_index`.",
+            search_aliases=["classify", "category", "route", "select", "label", "choose"],
+            inputs=[
+                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.String.Input(
+                    "question",
+                    multiline=True,
+                    default="What style is the image?",
+                    tooltip="The question the options answer. With several inputs, use the socket names, "
+                    "for example 'Which season is shown in image_1?'",
+                ),
+                IO.String.Input(
+                    "options",
+                    multiline=True,
+                    default="photo\nillustration\n3d render\nanime\nsketch\nother",
+                    tooltip="One option per line, used exactly as typed. "
+                    "Add an option such as `other` for inputs that fit none of them.",
+                ),
+                *_decision_inputs(),
+            ],
+            outputs=[
+                IO.String.Output(display_name="choice"),
+                IO.Int.Output(
+                    display_name="option_index",
+                    tooltip="Position of the chosen option in the options list, starting at 0.",
+                ),
+                IO.Float.Output(display_name="confidence"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_DECISION_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str,
+        question: str,
+        options: str,
+        images: IO.Autogrow.Type,
+        audio: IO.Autogrow.Type,
+        video: IO.Autogrow.Type,
+        text: str = "",
+    ) -> IO.NodeOutput:
+        validate_string(question, field_name="question", min_length=1, max_length=5000)
+        validate_string(text, field_name="text", max_length=20000)
+        names = _parse_decision_options(options)
+        blocks = await _decision_input(cls, text, images, audio, video)
+        answer = await _run_gemini_decision(
+            cls,
+            model,
+            GeminiDecisionChoiceQuestion(instructions=question, criteria={name: "" for name in names}),
+            blocks,
+        )
+        PromptServer.instance.send_progress_text(f"{answer.choice} · {answer.confidence:.2f}", cls.hidden.unique_id)
+        return IO.NodeOutput(answer.choice, names.index(answer.choice), answer.confidence)
+
+
+class GeminiDecisionPickImage(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiDecisionPickImage",
+            display_name="Google Gemini Decision (Pick Image)",
+            category="partner/text/Gemini",
+            description="Pick one image from a batch. Connect `index` to Get Image from Batch to keep the picked image.",
+            search_aliases=["pick best", "best image", "select image", "best of", "rank images"],
+            inputs=[
+                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.String.Input(
+                    "question",
+                    multiline=True,
+                    default="Which image best matches the prompt in text? "
+                    "If there is no text, which image has the best quality?",
+                    tooltip="Which image to pick. Connect the prompt to `text` to pick the image that matches it best.",
+                ),
+                IO.Image.Input("images", tooltip="The images to choose from, 2 to 64."),
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    force_input=True,
+                    optional=True,
+                    tooltip="The text the question is about, such as the prompt the images were made from.",
+                ),
+            ],
+            outputs=[
+                IO.Int.Output(display_name="index"),
+                IO.Float.Output(display_name="confidence"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_DECISION_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str,
+        question: str,
+        images: Input.Image,
+        text: str = "",
+    ) -> IO.NodeOutput:
+        validate_string(question, field_name="question", min_length=1, max_length=5000)
+        validate_string(text, field_name="text", max_length=20000)
+        count = get_number_of_images(images)
+        if not 2 <= count <= 64:
+            raise ValueError(f"Pick Image takes 2 to 64 images, got {count}.")
+        names = [f"images, frame {i}" for i in range(1, count + 1)]
+        blocks = await _decision_input(cls, text, {"images": images}, {}, {})
+        answer = await _run_gemini_decision(
+            cls,
+            model,
+            GeminiDecisionChoiceQuestion(instructions=question, criteria={name: "" for name in names}),
+            blocks,
+        )
+        index = names.index(answer.choice)
+        PromptServer.instance.send_progress_text(
+            f"image {index + 1} of {count} · {answer.confidence:.2f}", cls.hidden.unique_id
+        )
+        return IO.NodeOutput(index, answer.confidence)
+
+
+class GeminiDecisionScore(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiDecisionScore",
+            display_name="Google Gemini Decision (Score)",
+            category="partner/text/Gemini",
+            description="Rate text, images, audio or video from 1 to 10. "
+            "Connect `result` to an If/Else Switch node to act on the score.",
+            search_aliases=["rate", "rating", "quality", "grade", "judge", "evaluate"],
+            inputs=[
+                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.String.Input(
+                    "question",
+                    multiline=True,
+                    default="Rate the technical quality of the image from 1 (worst) to 10 (best).",
+                    tooltip="What to rate, on a scale from 1 to 10. Say what 1 and 10 mean, as in the example.",
+                ),
+                IO.Float.Input(
+                    "threshold",
+                    default=6.0,
+                    min=1.0,
+                    max=10.0,
+                    step=0.1,
+                    tooltip="`result` is true when the score is at least this value. "
+                    "Clean, sharp images score about 7 to 8, badly damaged ones about 3 to 5.",
+                ),
+                *_decision_inputs(),
+            ],
+            outputs=[
+                IO.Boolean.Output(display_name="result"),
+                IO.Float.Output(display_name="score"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_DECISION_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str,
+        question: str,
+        threshold: float,
+        images: IO.Autogrow.Type,
+        audio: IO.Autogrow.Type,
+        video: IO.Autogrow.Type,
+        text: str = "",
+    ) -> IO.NodeOutput:
+        validate_string(question, field_name="question", min_length=1, max_length=5000)
+        validate_string(text, field_name="text", max_length=20000)
+        blocks = await _decision_input(cls, text, images, audio, video)
+        answer = await _run_gemini_decision(
+            cls,
+            model,
+            GeminiDecisionScoreQuestion(instructions=question, criteria=[str(i) for i in range(1, 11)]),
+            blocks,
+        )
+        score = answer.score + 1
+        result = score >= threshold
+        PromptServer.instance.send_progress_text(
+            f"{score:.1f} / 10 · {'pass' if result else 'fail'}", cls.hidden.unique_id
+        )
+        return IO.NodeOutput(result, score)
+
+
+GEMINI_TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
+GEMINI_TTS_PRICE_BADGE = IO.PriceBadge(
+    depends_on=IO.PriceBadgeDepends(widgets=["model"]),
+    expr="""{"type":"usd","usd":widgets.model = "gemini-3.8-flash-lite-tts" ? 0.02574 : 0.03861,"format":{"suffix":"/minute","approximate":true}}""",
+)
+
+
+def _gemini_tts_model_input() -> Input:
+    return IO.Combo.Input(
+        "model",
+        options=GEMINI_TTS_MODELS,
+        default="gemini-3.8-flash-tts",
+        tooltip="Flash-Lite is faster and cheaper but can skip the end of long Chinese or Japanese text "
+        "and misread long lists of numbers.",
+    )
+
+
+def _gemini_tts_voice_input(name: str, default_voice: str) -> Input:
+    return IO.DynamicCombo.Input(
+        name,
+        options=[
+            IO.DynamicCombo.Option(
+                language,
+                [
+                    IO.Combo.Input(
+                        "voice",
+                        options=list(voices),
+                        default=default_voice if default_voice in voices else next(iter(voices)),
+                    )
+                ],
+            )
+            for language, voices in GEMINI_TTS_VOICES.items()
+        ],
+        tooltip="Any voice can speak other languages; this list groups voices by their native accent.",
+    )
+
+
+def _gemini_tts_voice_id(picked: dict, key: str) -> str:
+    return GEMINI_TTS_VOICES[picked[key]][picked["voice"]]
+
+
+async def _run_gemini_tts(
+    cls: type[IO.ComfyNode], model: str, parts: list[GeminiSpeechPart], speech_config: GeminiSpeechConfig
+) -> Input.Audio:
+    response = await router_op(
+        cls,
+        f"vertexai/{model}",
+        response_model=GeminiGenerateContentResponse,
+        data=GeminiSpeechRequest(
+            contents=[GeminiSpeechContent(role=GeminiRole.user, parts=parts)],
+            generationConfig=GeminiSpeechGenerationConfig(responseModalities=["AUDIO"], speechConfig=speech_config),
+        ),
+    )
+    for candidate in response.candidates or []:
+        for part in (candidate.content.parts if candidate.content else None) or []:
+            if part.inlineData and part.inlineData.data:
+                return audio_bytes_to_audio_input(base64.b64decode(part.inlineData.data))
+    feedback = response.promptFeedback
+    if feedback and feedback.blockReason:
+        raise ValueError(f"Gemini blocked the request: {feedback.blockReasonMessage or feedback.blockReason}.")
+    reasons = [c.finishReason for c in response.candidates or [] if c.finishReason]
+    raise ValueError(f"Gemini returned no audio (finish reason: {', '.join(reasons) or 'none'}).")
+
+
+def _parse_gemini_dialog(text: str, names: list[str], styles: list[str]) -> list[GeminiSpeechPart]:
+    pattern = re.compile(
+        rf"^(?:({re.escape(names[0])})|{re.escape(names[1])})\s*(?:\(([^)]*)\))?\s*:\s*(.*)$", re.IGNORECASE
+    )
+    turns: list[list[str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = pattern.match(line)
+        if match:
+            index = 0 if match.group(1) is not None else 1
+            turns.append([names[index], (match.group(2) or "").strip() or styles[index], match.group(3).strip()])
+        elif turns:
+            turns[-1][2] = f"{turns[-1][2]}\n{line}".strip()
+        else:
+            raise ValueError(f'Start the text with "{names[0]}:" or "{names[1]}:" (the speaker names set below).')
+    parts = [
+        GeminiSpeechPart(text=line, speechMetadata=GeminiSpeechMetadata(speaker=speaker, style=style or None))
+        for speaker, style, line in turns
+        if line
+    ]
+    if not parts:
+        raise ValueError("Write at least one line after a speaker name.")
+    return parts
+
+
+class GeminiTextToSpeech(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiTextToSpeech",
+            display_name="Google Gemini Text to Speech",
+            category="partner/audio/Gemini",
+            description="Turn text into speech with Google's Gemini 3.8 TTS models, "
+            "in voices grouped by language and accent.",
+            inputs=[
+                _gemini_tts_model_input(),
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    default="Welcome to ComfyUI. Today we will build a simple workflow together, one node at a time.",
+                    tooltip="Spoken word for word, up to 5,000 characters. Tags such as <laugh>, <sigh> or "
+                    "<short pause> are performed; directions like 'cheerfully' belong in style, "
+                    "otherwise they are read aloud.",
+                ),
+                _gemini_tts_voice_input("language", "Kore (female, firm)"),
+                IO.String.Input(
+                    "style",
+                    default="",
+                    tooltip="How to speak, e.g. 'warm and calm' or 'whispering'. "
+                    "Leave empty for the voice's natural delivery.",
+                ),
+                _omni_seed_input(),
+            ],
+            outputs=[IO.Audio.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_TTS_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(cls, model: str, text: str, language: dict, style: str, seed: int) -> IO.NodeOutput:
+        validate_string(text, field_name="text", min_length=1, max_length=5000)
+        style = style.strip()
+        part = GeminiSpeechPart(text=text, speechMetadata=GeminiSpeechMetadata(style=style) if style else None)
+        voice = GeminiVoiceConfig(voice=_gemini_tts_voice_id(language, "language"))
+        return IO.NodeOutput(await _run_gemini_tts(cls, model, [part], GeminiSpeechConfig(voiceConfig=voice)))
+
+
+class GeminiTextToDialog(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiTextToDialog",
+            display_name="Google Gemini Text to Dialog",
+            category="partner/audio/Gemini",
+            description="Turn a two-person script into one dialog track with Google's Gemini 3.8 TTS models. "
+            "Write one line per turn as 'Name: text'.",
+            inputs=[
+                _gemini_tts_model_input(),
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    default="Speaker 1: Hi! Did you see the new workflow?\nSpeaker 2: I did. It renders twice as fast.",
+                    tooltip="One line per turn as 'Name: text', using the speaker names below, up to 5,000 "
+                    "characters. 'Name (whispering): text' sets a style for that line. "
+                    "Lines without a name continue the previous turn.",
+                ),
+                IO.String.Input("speaker_1_name", default="Speaker 1"),
+                _gemini_tts_voice_input("speaker_1_language", "Kore (female, firm)"),
+                IO.String.Input(
+                    "speaker_1_style",
+                    default="",
+                    tooltip="Applied to all of this speaker's lines unless a line sets its own (style).",
+                ),
+                IO.String.Input("speaker_2_name", default="Speaker 2"),
+                _gemini_tts_voice_input("speaker_2_language", "Charon (male, informative)"),
+                IO.String.Input(
+                    "speaker_2_style",
+                    default="",
+                    tooltip="Applied to all of this speaker's lines unless a line sets its own (style).",
+                ),
+                _omni_seed_input(),
+            ],
+            outputs=[IO.Audio.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_TTS_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str,
+        text: str,
+        speaker_1_name: str,
+        speaker_1_language: dict,
+        speaker_1_style: str,
+        speaker_2_name: str,
+        speaker_2_language: dict,
+        speaker_2_style: str,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_string(text, field_name="text", min_length=1, max_length=5000)
+        names = [speaker_1_name.strip(), speaker_2_name.strip()]
+        for name in names:
+            if not name or any(c in name for c in ":()"):
+                raise ValueError("Speaker names must not be empty or contain ':', '(' or ')'.")
+        if re.fullmatch(re.escape(names[0]), names[1], re.IGNORECASE):
+            raise ValueError("The two speaker names must be different.")
+        parts = _parse_gemini_dialog(text, names, [speaker_1_style.strip(), speaker_2_style.strip()])
+        voices = [
+            _gemini_tts_voice_id(speaker_1_language, "speaker_1_language"),
+            _gemini_tts_voice_id(speaker_2_language, "speaker_2_language"),
+        ]
+        speech_config = GeminiSpeechConfig(
+            multiSpeakerVoiceConfig=GeminiMultiSpeakerVoiceConfig(
+                speakerVoiceConfigs=[
+                    GeminiSpeakerVoiceConfig(speaker=name, voiceConfig=GeminiVoiceConfig(voice=voice))
+                    for name, voice in zip(names, voices)
+                ]
+            )
+        )
+        return IO.NodeOutput(await _run_gemini_tts(cls, model, parts, speech_config))
+
+
 class GeminiExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -2247,6 +2977,12 @@ class GeminiExtension(ComfyExtension):
             GeminiVideoOmni,
             GeminiVideoOmniV2,
             GeminiInputFiles,
+            GeminiDecisionYesNo,
+            GeminiDecisionChoice,
+            GeminiDecisionPickImage,
+            GeminiDecisionScore,
+            GeminiTextToSpeech,
+            GeminiTextToDialog,
         ]
 
 

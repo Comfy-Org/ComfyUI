@@ -6,6 +6,7 @@ import subprocess
 import sys
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from threading import Event
 from textwrap import dedent
@@ -80,6 +81,17 @@ def mock_provider(mock_releases, mock_github):
 
 
 @pytest.fixture(autouse=True)
+def no_network():
+    """Fail any GitHub request a test did not mock, so the unit tests never hit the network."""
+
+    def refuse(url, *args, **kwargs):
+        raise AssertionError(f"unexpected network request to {url}")
+
+    with patch("app.frontend_management.requests.get", side_effect=refuse):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def clear_cache():
     import utils.install_util
     import app.frontend_management
@@ -114,6 +126,85 @@ def test_get_release_rate_limited(mock_provider):
     mock_get.assert_called_once()
 
 
+def _release_page(releases, next_url=None):
+    return SimpleNamespace(
+        status_code=200,
+        json=lambda: releases,
+        raise_for_status=lambda: None,
+        links={"next": {"url": next_url}} if next_url else {},
+    )
+
+
+def _prerelease(tag):
+    return Release(
+        id=3,
+        tag_name=tag,
+        name=tag,
+        prerelease=True,
+        created_at="2022-03-01T00:00:00Z",
+        published_at="2022-03-01T00:00:00Z",
+        body="",
+    )
+
+
+def test_get_release_prerelease_stops_at_first_page(mock_releases):
+    provider = FrontEndProvider(owner="test-owner", repo="test-repo")
+    first_page = [_prerelease("v3.0.0-rc1"), *mock_releases, _prerelease("v2.5.0-rc1")]
+    # side_effect with one page: a second request raises StopIteration instead of looping forever.
+    with patch(
+        "app.frontend_management.requests.get",
+        side_effect=[_release_page(first_page, next_url=f"{provider.release_url}?page=2")],
+    ) as mock_get:
+        release = provider.get_release("prerelease")
+
+    assert release["tag_name"] == "v3.0.0-rc1"
+    assert [call.args[0] for call in mock_get.call_args_list] == [provider.release_url]
+
+
+def test_get_release_prerelease_pages_until_found(mock_releases):
+    provider = FrontEndProvider(owner="test-owner", repo="test-repo")
+    page2_url = f"{provider.release_url}?page=2"
+    pages = {
+        provider.release_url: _release_page(mock_releases, next_url=page2_url),
+        page2_url: _release_page([_prerelease("v1.5.0-rc1")], next_url=f"{provider.release_url}?page=3"),
+    }
+    def fake_get(url, timeout=None):
+        assert url in pages, f"unexpected request to {url}"
+        return pages[url]
+
+    with patch("app.frontend_management.requests.get", side_effect=fake_get) as mock_get:
+        release = provider.get_release("prerelease")
+
+    assert release["tag_name"] == "v1.5.0-rc1"
+    assert [call.args[0] for call in mock_get.call_args_list] == [provider.release_url, page2_url]
+
+
+def test_get_release_prerelease_none_found(mock_releases):
+    provider = FrontEndProvider(owner="test-owner", repo="test-repo")
+    with patch("app.frontend_management.requests.get", return_value=_release_page(mock_releases)):
+        with pytest.raises(ValueError, match="No pre-releases found"):
+            provider.get_release("prerelease")
+
+
+def test_get_release_prerelease_reuses_fetched_release_list(mock_releases):
+    provider = FrontEndProvider(owner="test-owner", repo="test-repo")
+    provider.all_releases = [*mock_releases, _prerelease("v1.5.0-rc1")]
+
+    # The autouse no_network guard fails the test if this makes a request.
+    assert provider.get_release("prerelease")["tag_name"] == "v1.5.0-rc1"
+
+
+def test_all_releases_collects_every_page(mock_releases):
+    provider = FrontEndProvider(owner="test-owner", repo="test-repo")
+    page2_url = f"{provider.release_url}?page=2"
+    pages = {
+        provider.release_url: _release_page(mock_releases[:1], next_url=page2_url),
+        page2_url: _release_page(mock_releases[1:]),
+    }
+    with patch("app.frontend_management.requests.get", side_effect=lambda url, timeout=None: pages[url]):
+        assert provider.all_releases == mock_releases
+
+
 def test_get_release_latest(mock_provider, mock_releases):
     version = "latest"
     release = mock_provider.get_release(version)
@@ -140,8 +231,13 @@ def test_init_frontend_invalid_version(mock_github):
 
 def test_init_frontend_invalid_provider():
     version_string = "invalid/invalid@latest"
-    with pytest.raises(HTTPError):
-        FrontendManager.init_frontend_unsafe(version_string)
+    response = Mock(status_code=404)
+    response.raise_for_status.side_effect = HTTPError("404 Not Found")
+    with patch("app.frontend_management.requests.get", return_value=response) as mock_get:
+        with pytest.raises(HTTPError):
+            FrontendManager.init_frontend_unsafe(version_string)
+    mock_get.assert_called_once()
+    assert mock_get.call_args.args[0] == "https://api.github.com/repos/invalid/invalid/releases/latest"
 
 
 def test_failed_download_cleanup(tmp_path, mock_provider):
@@ -581,3 +677,67 @@ def test_template_asset_map_skips_missing_assets():
         asset_map = FrontendManager.template_asset_map()
 
     assert asset_map == {"example.json": "/templates/example.json"}
+
+
+def test_served_version_of_a_downloaded_frontend():
+    root = FrontendManager.CUSTOM_FRONTENDS_ROOT
+    assert FrontendManager.served_version(f"{root}/Comfy-Org_ComfyUI_frontend/1.59.0") == "1.59.0"
+    assert FrontendManager.served_version(f"{root}/comfy-org_comfyui_frontend/1.57.0") == "1.57.0"
+
+
+def test_served_version_ignores_other_downloaded_frontends():
+    root = FrontendManager.CUSTOM_FRONTENDS_ROOT
+    assert FrontendManager.served_version(f"{root}/someone_ComfyUI_frontend/1.2.3") is None
+
+
+def test_served_version_of_the_default_frontend():
+    with patch.object(FrontendManager, "_package_frontend_path", return_value="/site/static"):
+        with patch("app.frontend_management.version", return_value="1.57.6") as installed:
+            assert FrontendManager.served_version("/site/static") == "1.57.6"
+    installed.assert_called_once_with("comfyui-frontend-package")
+
+
+def test_served_version_does_not_exit_without_the_frontend_package():
+    with patch.object(FrontendManager, "_package_frontend_path", return_value=None):
+        with patch.object(FrontendManager, "default_frontend_path", side_effect=SystemExit(-1)):
+            assert FrontendManager.served_version("/some/other/frontend") is None
+
+
+def test_served_version_does_not_exit_when_the_frontend_package_fails_to_import():
+    real_import = __import__
+
+    def broken_import(name, *args, **kwargs):
+        if name == "comfyui_frontend_package":
+            raise ImportError("broken install")
+        return real_import(name, *args, **kwargs)
+
+    with patch("builtins.__import__", side_effect=broken_import):
+        assert FrontendManager.served_version("/some/other/frontend") is None
+
+
+def test_served_version_survives_a_frontend_package_that_raises_on_import():
+    # Not an ImportError: a broken install can raise anything on import.
+    with patch.object(FrontendManager, "_package_frontend_path", side_effect=SyntaxError("broken install")):
+        assert FrontendManager.served_version("/some/other/frontend") is None
+
+
+def test_served_version_is_unknown_when_the_package_metadata_is_missing():
+    with patch.object(FrontendManager, "_package_frontend_path", return_value="/site/static"):
+        with patch("app.frontend_management.version", side_effect=PackageNotFoundError("comfyui-frontend-package")):
+            assert FrontendManager.served_version("/site/static") is None
+
+
+def test_served_version_logs_an_unexpected_metadata_error(caplog):
+    with patch.object(FrontendManager, "_package_frontend_path", return_value="/site/static"):
+        with patch("app.frontend_management.version", side_effect=ValueError("bad metadata")):
+            with caplog.at_level("WARNING"):
+                assert FrontendManager.served_version("/site/static") is None
+    assert "bad metadata" in caplog.text
+
+
+def test_serves_bundled_only_for_the_package_frontend():
+    with patch.object(FrontendManager, "_package_frontend_path", return_value="/site/static"):
+        assert FrontendManager.serves_bundled("/site/static") is True
+        assert FrontendManager.serves_bundled(f"{FrontendManager.CUSTOM_FRONTENDS_ROOT}/Comfy-Org_ComfyUI_frontend/1.59.0") is False
+    with patch.object(FrontendManager, "_package_frontend_path", side_effect=SyntaxError("broken install")):
+        assert FrontendManager.serves_bundled("/site/static") is False

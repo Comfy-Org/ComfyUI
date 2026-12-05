@@ -14,7 +14,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
-from aiohttp.client_exceptions import ClientError, ContentTypeError
+from aiohttp.client_exceptions import ClientConnectorError, ClientError, ContentTypeError
 from pydantic import BaseModel
 
 from comfy import utils
@@ -42,6 +42,10 @@ from .common_exceptions import ApiServerError, LocalNetworkError, ProcessingInte
 from .download_helpers import download_url_to_bytesio
 
 M = TypeVar("M", bound=BaseModel)
+
+
+class PollingTimeoutError(Exception):
+    """The polling budget ended before the provider task reached a terminal state."""
 
 
 class ApiEndpoint:
@@ -577,11 +581,11 @@ async def poll_op_raw(
                 consumed_attempts += 1
 
         await _cancel()
-        raise Exception(
-            f"Polling timed out after {max_poll_attempts} non-queued attempts "
+        raise PollingTimeoutError(
+            f"Polling aborted due to error: Polling timed out after {max_poll_attempts} non-queued attempts "
             f"(~{int(max_poll_attempts * (max_poll_interval or poll_interval))}s of active polling)."
         )
-    except ProcessingInterrupted:
+    except (ProcessingInterrupted, PollingTimeoutError):
         raise
     except asyncio.CancelledError:
         await _cancel()
@@ -642,6 +646,19 @@ async def router_op(
     data: dict[str, Any] | BaseModel,
 ) -> M:
     return _validate_or_raise(response_model, await router_op_raw(cls, model, data=data))
+
+
+async def router_sync_op(
+    cls: type[IO.ComfyNode],
+    model: str,
+    *,
+    response_model: type[M],
+    data: dict[str, Any] | BaseModel,
+) -> M:
+    return _validate_or_raise(
+        response_model,
+        await sync_op_raw(cls, ApiEndpoint(path=f"/v2/models/{model}", method="POST"), data=data),
+    )
 
 
 def _display_text(
@@ -794,6 +811,9 @@ def _response_detail(body: Any) -> str:
     if isinstance(body, dict):
         for key in ("detail", "message"):
             if isinstance(body.get(key), str) and body[key]:
+                upstream = body.get("upstream_detail")
+                if isinstance(upstream, str) and upstream:
+                    return f"{body[key].rstrip('.')}: {upstream}"
                 return body[key]
         if isinstance(body.get("detail"), list):
             return "; ".join(
@@ -828,6 +848,11 @@ def _friendly_http_message(status: int, body: Any) -> str:
     if status == 401:
         return "Unauthorized: Please login first to use this node."
     if status == 402:
+        if isinstance(body, dict) and body.get("error_type") == "budget_exceeded":
+            for key in ("detail", "message"):
+                if isinstance(body.get(key), str) and body[key]:
+                    return body[key]
+            return "Payment Required: a workspace budget has been reached."
         return "Payment Required: Please add credits to your account to use this node."
     if status == 409 and not (isinstance(body, dict) and body.get("error_type")):
         return "There is a problem with your account. Please contact support@comfy.org."
@@ -1310,6 +1335,14 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 request_data=request_body_log,
                 error_message=f"ApiServerError: {str(e)}",
             )
+            if rate_limit_attempts and isinstance(e, ClientConnectorError):
+                throttling_host = urlparse(url)
+                raise ApiServerError(
+                    f"Rate Limit Exceeded: The server at {throttling_host.scheme}://{throttling_host.netloc} "
+                    f"rate-limited this request, then the connection to it failed. "
+                    f"Too many API requests are probably running at once. "
+                    f"Run fewer API nodes at the same time, wait a minute, and try again."
+                ) from e
             raise ApiServerError(
                 f"The API server at {default_base_url()} is currently unreachable. "
                 f"The service may be experiencing issues."

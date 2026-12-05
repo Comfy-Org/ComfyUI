@@ -9,8 +9,16 @@ from comfy.cli_args import args as cli_args
 if not torch.cuda.is_available():
     cli_args.cpu = True
 
+import comfy.lora  # noqa: E402
+import comfy.model_management  # noqa: E402
+import comfy.model_patcher  # noqa: E402
+import comfy.model_prefetch  # noqa: E402
+import comfy.model_state  # noqa: E402
 import comfy.ops  # noqa: E402
+from comfy.model_patcher import ModelPatcher  # noqa: E402
+from comfy.quant_ops import QuantizedTensor  # noqa: E402
 from comfy.text_encoders.llama import MLP, RMSNorm  # noqa: E402
+from comfy.text_encoders.token_stream import stream_generated_tokens  # noqa: E402
 
 
 def _mlp(merged):
@@ -32,9 +40,122 @@ def test_mlp_folded_norm_matches_eager_norm():
     x = torch.randn(1, 3, 16)
     for merged in (False, True):
         mlp = _mlp(merged)
+        assert set(mlp.state_dict()) == (
+            {"gate_up_proj.weight", "down_proj.weight"} if merged else
+            {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}
+        )
         for add in (False, True):
             norm = _norm(add)
             assert torch.equal(mlp(x, norm=norm), mlp(norm(x)))
+
+
+def test_combined_gate_up_declines_without_running_split_or_activation():
+    mlp = _mlp(False)
+    combined = mlp.combined_gate_up
+    x = torch.randn(2, 16)
+    original = x.clone()
+    assert combined.forward(x) is NotImplemented
+    # An unsupported request must escape to the model, not enter the eager
+    # activation fallback (which would reject this activation name).
+    assert comfy.ops.linear_input_act(combined, x, "model_owned_activation") is NotImplemented
+    assert torch.equal(x, original)
+    assert [name for name, _ in mlp.named_modules()] == ["", "gate_proj", "up_proj", "down_proj"]
+
+
+def test_w6a8_packed_and_combined_on_hit_including_lora():
+    if not comfy.memory_management.aimdo_enabled or not torch.cuda.is_available():
+        pytest.skip("requires initialized CUDA DynamicVRAM")
+
+    torch.manual_seed(53)
+    device = torch.device("cuda:0")
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=torch.bfloat16)
+
+    class Projections(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = ops.Linear(512, 96, bias=False)
+            self.b = ops.Linear(512, 160, bias=False)
+            self.c = ops.Linear(512, 128, bias=False)
+            for layer in (self.a, self.b, self.c):
+                weight = QuantizedTensor.from_float(
+                    torch.randn(layer.out_features, 512, dtype=torch.bfloat16) * 0.03,
+                    "AsymW4A8Int8Layout", bits=6, convrot_groupsize=256,
+                )
+                layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+                layer.quant_format = "w6a8_int8"
+                layer.layout_type = weight.layout_cls
+                layer.comfy_gemv_optimized = True
+            self.combined = comfy.ops.CombinedLinear((self.a, self.b))
+            self.combined.comfy_gemv_optimized = True
+
+        def get_dynamic_vram__units(self):
+            return [self], []
+
+        def forward(self, x):
+            ab = self.combined.forward(x)
+            if ab is NotImplemented:
+                ab = torch.cat((self.a(x), self.b(x)), dim=-1)
+            return torch.cat((ab, self.c(x)), dim=-1)
+
+    model = Projections()
+    members = (model.a, model.b, model.c)
+    canonical = [s.weight.dequantize().to(device) for s in members]
+    base = comfy.model_patcher.ModelPatcherDynamic(model, device, torch.device("cpu"))
+    tensors = {}
+    for name in ("a", "c"):
+        tensors[f"{name}.lora_up.weight"] = torch.randn(getattr(model, name).out_features, 4) * 0.1
+        tensors[f"{name}.lora_down.weight"] = torch.randn(4, 512) * 0.1
+    patches = comfy.lora.load_lora(tensors, {"a": "a.weight", "c": "c.weight"})
+    lora = base.clone()
+    assert set(lora.add_patches(patches, strength_patch=0.75)) == {"a.weight", "c.weight"}
+    x = torch.randn(3, 512, device=device, dtype=torch.bfloat16)
+
+    def step(packed, expected=None):
+        comfy.model_prefetch.pin_modules(members, device, x.dtype)
+        try:
+            assert (model.combined._v_weight is not None) == packed
+            out = model(x)
+            if packed:
+                # Combined members give up their own weights; the combined weight and c pack.
+                assert model.a._v_weight is None and model.b._v_weight is None
+                assert model.combined._v_weight.params.mma_packed and model.c._v_weight.params.mma_packed
+                if expected:
+                    # Un-rotation on dequantize is a batched matmul whose rounding depends on the row count.
+                    torch.testing.assert_close(model.combined._v_weight.dequantize(), torch.cat(expected[:2]))
+                    torch.testing.assert_close(model.c._v_weight.dequantize(), expected[2])
+            else:
+                assert not any(s._v_weight.params.mma_packed for s in members)
+            return out.clone()
+        finally:
+            comfy.model_prefetch.cleanup_prefetched_modules(model, members)
+
+    def check(split, packed):
+        # The packed GEMM shares the int8 grid and int32 accumulation; only the fp32 epilogue order differs.
+        torch.testing.assert_close(packed.float(), split.float(), atol=2e-2, rtol=1e-2)
+
+    try:
+        # An unprefetched forward runs the canonical layout; the first pin after a
+        # load misses, resolves, packs and combines in the same pin.
+        base.partially_load(device)
+        split = model(x).clone()
+        packed = [step(True, canonical), step(True, canonical)]
+        assert torch.equal(packed[0], packed[1])
+        check(split, packed[0])
+
+        # The baked patch is what gets packed and combined. A reload dirties the members but
+        # not the group; the pin that precedes every block forward drops the stale group on
+        # the members' miss, so the unprefetched canonical reference drops it here.
+        lora.partially_load(device)
+        model.combined._v_weight = None
+        patched = [model(x).clone(), step(True)]
+        assert not torch.equal(split, patched[0])
+        check(*patched)
+
+        base.partially_load(device)
+        assert torch.equal(packed[0], step(True, canonical))
+    finally:
+        torch.cuda.synchronize()
+        base.unpatch_model(unpatch_weights=True)
 
 
 def test_rms_norm_scale_adds_one_without_caching():
@@ -337,6 +458,17 @@ def _tiny_model(monkeypatch, layers=4, head_dim=64):
     for name, p in model.named_parameters():
         p.data = torch.randn_like(p) * (0.05 if "norm" in name else 0.3)
     model.model.lm_head.weight.data[:8] *= 4  # a few likely tokens, so some drafts survive
+
+    # Generation loads its KV cache into a model state, as CLIP.generate does; each test ends its node.
+    monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
+    generate = model.generate
+
+    def generate_with_cache(*args, model_state=None, **kwargs):
+        if model_state is None:
+            model_state = comfy.model_state.ModelState()
+        comfy.model_management.register_ephemeral_model(model_state)
+        return generate(*args, model_state=model_state, **kwargs)
+    model.generate = generate_with_cache
     return model
 
 
@@ -357,7 +489,11 @@ def test_greedy_mtp_matches_plain_greedy(monkeypatch, image_prompt):
     plain = model.generate(embeds.clone(), do_sample=False, max_length=40, mtp=False, position_ids=positions)
     for mtp in (True, "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"):
         discards.clear()
-        assert model.generate(embeds.clone(), do_sample=False, max_length=40, mtp=mtp, position_ids=positions) == plain
+        prefixes = []
+        with stream_generated_tokens(lambda ids: prefixes.append(ids.copy())):
+            assert model.generate(embeds.clone(), do_sample=False, max_length=40, mtp=mtp, position_ids=positions) == plain
+        assert prefixes[0] == plain[:1] and prefixes[-1] == plain
+        assert all(ids == plain[:len(ids)] for ids in prefixes)
         assert discards and min(discards) < max(discards)  # partial acceptance happened
 
 
@@ -408,6 +544,32 @@ def test_adaptive_switch_preserves_sequential_output(monkeypatch, sampled):
     expected = model.generate(embeds.clone(), mtp=False, **settings)
     assert model.generate(embeds.clone(), mtp=True, **settings) == expected
     assert len(set(switches)) == 4, switches
+    assert model.generate(embeds.clone(), mtp=False, **{**settings, "repetition_penalty": 1.0, "presence_penalty": 0.0}) != expected
+
+
+@pytest.mark.parametrize("mtp", [False, "3", "tree2s2"])
+@pytest.mark.parametrize("penalized", [False, True])
+def test_continuation_from_model_state_matches_uninterrupted_generation(monkeypatch, tmp_path, mtp, penalized):
+    model = _tiny_model(monkeypatch)
+    embeds = torch.randn(1, 5, 64)
+    penalties = dict(repetition_penalty=1.2, presence_penalty=0.8) if penalized else {}
+    expected = model.generate(embeds.clone(), do_sample=False, max_length=20, mtp=False, **penalties)
+    for cutoff in (2, 4, 7, 9):
+        path = str(tmp_path / f"{cutoff}.safetensors")
+        state = comfy.model_state.ModelState.open(path)
+        first = model.generate(embeds.clone(), do_sample=False, max_length=cutoff, mtp=mtp, model_state=state, **penalties)
+        assert state.metadata["length"] == embeds.shape[1] + cutoff - 1
+        assert state.metadata["pending"] == first[-1:]
+        state.flush()
+        state.save(path)
+
+        # The next turn reopens the saved file, as a later prompt would.
+        saved = comfy.model_state.ModelState.open(path, create="never")
+        pending = model.model.embed_tokens(torch.tensor([saved.metadata["pending"]]))
+        rest = model.generate(pending, do_sample=False, max_length=20 - cutoff, mtp=mtp, model_state=saved,
+                              position_ids=torch.tensor([[saved.metadata["position"]]]), **penalties)
+        saved.release()
+        assert first + rest == expected
 
 
 class _FakePacked:
@@ -508,8 +670,6 @@ def _attention_config(config):
 def test_checkpoint_and_lora_attention_select_each_kv_layer(monkeypatch):
     import comfy.ldm.modules.attention as attention
     import comfy.lora
-    from comfy.model_patcher import ModelPatcher
-    import comfy.text_encoders.llama as llama
     import comfy.text_encoders.qwen35 as qwen35
     from comfy.text_encoders.llama import FixedKVCache
 
@@ -517,7 +677,6 @@ def test_checkpoint_and_lora_attention_select_each_kv_layer(monkeypatch):
     monkeypatch.setattr(qwen35.comfy_kitchen, "int8_attention_is_available", lambda device: True)
     monkeypatch.setattr(qwen35.comfy_kitchen, "sol_attn_is_available", lambda device: False)
     monkeypatch.setattr(qwen35, "int8_decode_is_available", lambda device: True)
-    monkeypatch.setattr(llama, "Int8DecodeCache", _FakePacked)
     monkeypatch.setattr(cli_args, "use_ck_attention", False)
     model = _tiny_model(monkeypatch, layers=8, head_dim=256)
     key = "model.layers.3.self_attn.comfy_attention.config"
@@ -532,7 +691,7 @@ def test_checkpoint_and_lora_attention_select_each_kv_layer(monkeypatch):
     def cache_types():
         kv = model.init_kv_cache(1, 32, device, torch.bfloat16)
         draft = model.mtp.layers[0].self_attn.init_kv_cache(1, 32, device, torch.bfloat16, {})
-        return type(kv[3]), type(kv[7]), type(draft)
+        return type(kv.caches[3]), type(kv.caches[7]), type(draft)
 
     assert cache_types() == (qwen35.Int8FixedKVCache, FixedKVCache, qwen35.Int8FixedKVCache)
     monkeypatch.setattr(qwen35.comfy_kitchen, "sol_attn_is_available", lambda device: True)

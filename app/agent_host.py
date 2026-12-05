@@ -22,11 +22,16 @@ import importlib.metadata
 import logging
 import os
 
+from packaging.version import InvalidVersion, Version
+
 import folder_paths
+from comfy.cli_args import DEFAULT_VERSION_STRING
 from comfy_api import feature_flags
 
 ENTRY_POINT_GROUP = "comfyui.agent"
 PROTOCOL = "v1"
+# The first frontend that mounts the agent panel from the `agent` feature flag.
+MIN_FRONTEND_VERSION = "1.58.1"
 
 _host = None
 # Set when loading or starting the host failed, so the flag reports why rather
@@ -34,6 +39,8 @@ _host = None
 _failure = None
 # feature_flag() can be read on every connection; log a raising status() once.
 _status_logged = False
+# Set when the served frontend predates the agent panel. The host keeps running.
+_frontend_outdated = False
 
 
 def emit_event(event, /, **fields) -> None:
@@ -48,14 +55,16 @@ def load() -> bool:
         entry_points = {ep.name: ep for ep in importlib.metadata.entry_points(group=ENTRY_POINT_GROUP)}
         if PROTOCOL not in entry_points:
             # Some comfy-agent is installed (other protocols present) -> "update";
-            # nothing there -> "install".
+            # nothing there -> "install". The file names the package without a
+            # version, so only `-U` moves an old or placeholder install.
+            req = os.path.join(os.path.dirname(os.path.abspath(folder_paths.__file__)), "agent_requirements.txt")
+            install = f'pip install -U -r "{req}"'
             if entry_points:
-                logging.warning(f"The installed comfy-agent offers agent protocols {sorted(entry_points)}; this ComfyUI needs {PROTOCOL}. Update comfy-agent to use the agent.")
+                logging.warning(f"The installed comfy-agent offers agent protocols {sorted(entry_points)}; this ComfyUI needs {PROTOCOL}. Update it with `{install}` to use the agent.")
                 _failure = {"state": "failed", "reason": "outdated"}
                 emit_event("agent_error", reason="outdated")
             else:
-                req = os.path.join(os.path.dirname(os.path.abspath(folder_paths.__file__)), "agent_requirements.txt")
-                logging.warning(f"`--enable-agent` was passed but the comfy-agent package is not installed, so the agent is disabled. Its requirements are in {req}.")
+                logging.warning(f"`--enable-agent` was passed but the comfy-agent package is not installed, so the agent is disabled. Install it with `{install}`.")
                 _failure = {"state": "failed", "reason": "package_missing"}
                 emit_event("package_missing")
             _publish_flag()
@@ -72,6 +81,41 @@ def load() -> bool:
         return False
     _publish_flag()  # reads status(), which disables a host that exits
     return _failure is None
+
+
+def check_frontend(served: str | None, pinned: str | None, front_end_root: str | None = None, bundled: bool | None = None) -> None:
+    """Report a frontend too old to show the agent panel, so a page with no Agent
+    button isn't the only sign of it. `served` is None when the version is unknown;
+    `pinned` is the --front-end-version argument and `front_end_root` the
+    --front-end-root one. `bundled` says whether the served frontend is the one in
+    comfyui-frontend-package (a pin that fell back to it did not load); None means
+    unknown. A custom root has no version to compare. The host's state
+    is left alone: it describes the host, and a newer frontend can still use it."""
+    global _frontend_outdated
+    if _failure is not None or _host is None or served is None or front_end_root is not None:
+        return
+    if pinned == DEFAULT_VERSION_STRING:
+        pinned = None
+    try:
+        if Version(served) >= Version(MIN_FRONTEND_VERSION):
+            return
+    except InvalidVersion:
+        return
+    selector = pinned.rpartition("@")[2] if pinned else ""
+    is_selector = selector in ("latest", "prerelease")
+    loaded = (not bundled) if bundled is not None else (is_selector or selector.lstrip("v") == served)
+    if not pinned:
+        cause = "update comfyui-frontend-package"
+    elif loaded and is_selector:
+        cause = f"{pinned} gave {served}, so pin {MIN_FRONTEND_VERSION} or newer instead"
+    elif loaded:
+        cause = f"pin a newer version than {pinned}"
+    else:
+        cause = f"check the log above for why {pinned} did not load"
+    logging.warning(f"Frontend {served} is too old for the agent panel, which needs {MIN_FRONTEND_VERSION} or newer, so it won't appear: {cause}.")
+    _frontend_outdated = True
+    emit_event("frontend_outdated", served=served, pinned=pinned)
+    _publish_flag()
 
 
 def register(app) -> None:
@@ -163,6 +207,8 @@ def feature_flag():
         flag = {"state": status["state"]}
         if status.get("reason"):
             flag["reason"] = status["reason"]
+        if _frontend_outdated:
+            flag["frontend_outdated"] = True
         return flag
     except SystemExit:  # a wheel that exits is broken, not briefly unhealthy, so disable it
         logging.exception("The local agent's status could not be read; it is disabled.")
