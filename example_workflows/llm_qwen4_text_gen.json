@@ -1,0 +1,322 @@
+{
+  "id": "e4c8d1f2-6b90-4a7e-9c12-400000000004",
+  "revision": 0,
+  "last_node_id": 6,
+  "last_link_id": 4,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "CLIPLoader",
+      "pos": [
+        -820,
+        200
+      ],
+      "size": [
+        430,
+        150
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "showAdvanced": false,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            1
+          ]
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.47.0",
+        "Node name for S&R": "CLIPLoader",
+        "models": [
+          {
+            "name": "qwen_4_35b_a3b.safetensors",
+            "url": "",
+            "directory": "text_encoders"
+          }
+        ]
+      },
+      "widgets_values": [
+        "qwen_4_35b_a3b.safetensors",
+        "stable_diffusion",
+        "default"
+      ]
+    },
+    {
+      "id": 2,
+      "type": "LoadImage",
+      "pos": [
+        -820,
+        420
+      ],
+      "size": [
+        430,
+        370
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": [
+            2
+          ]
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.47.0",
+        "Node name for S&R": "LoadImage"
+      },
+      "widgets_values": [
+        "example.png",
+        "image"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "TextGenerateV2",
+      "pos": [
+        -320,
+        200
+      ],
+      "size": [
+        440,
+        540
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 1
+        },
+        {
+          "name": "images.image1",
+          "type": "IMAGE",
+          "link": 2
+        },
+        {
+          "name": "images.image2",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "videos.video1",
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "audios.audio1",
+          "type": "AUDIO",
+          "link": null
+        },
+        {
+          "name": "system_prompt",
+          "type": "STRING",
+          "link": null
+        },
+        {
+          "name": "model_state",
+          "type": "MODEL_STATE",
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "generated_text",
+          "type": "STRING",
+          "links": [
+            3
+          ]
+        },
+        {
+          "name": "thinking",
+          "type": "STRING",
+          "links": [
+            4
+          ]
+        },
+        {
+          "name": "model_state",
+          "type": "MODEL_STATE",
+          "links": null
+        }
+      ],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.47.0",
+        "Node name for S&R": "TextGenerateV2"
+      },
+      "widgets_values": [
+        "Describe this image in detail, including subject appearance, pose, setting, lighting, composition, color palette, and overall style. Write a concise, vivid prompt suitable for image generation.",
+        512,
+        "on",
+        0.7,
+        64,
+        0.95,
+        0.05,
+        1.05,
+        0,
+        0,
+        false,
+        true,
+        "auto",
+        "default"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "PreviewAny",
+      "title": "Generated Text",
+      "pos": [
+        180,
+        200
+      ],
+      "size": [
+        480,
+        320
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 3
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.47.0",
+        "Node name for S&R": "PreviewAny"
+      },
+      "widgets_values": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": 5,
+      "type": "PreviewAny",
+      "title": "Thinking",
+      "pos": [
+        180,
+        560
+      ],
+      "size": [
+        480,
+        230
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "source",
+          "type": "*",
+          "link": 4
+        }
+      ],
+      "outputs": [],
+      "properties": {
+        "cnr_id": "comfy-core",
+        "ver": "0.47.0",
+        "Node name for S&R": "PreviewAny"
+      },
+      "widgets_values": [
+        null,
+        null,
+        null
+      ]
+    },
+    {
+      "id": 6,
+      "type": "MarkdownNote",
+      "pos": [
+        -1420,
+        200
+      ],
+      "size": [
+        540,
+        590
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "properties": {},
+      "widgets_values": [
+        "# Qwen 4: Text & Multimodal Generation\n\nThis workflow uses **Qwen 4** (Hyper-Connections, Sigmoid GatedDeltaNet, Qwen Sparse Attention, MoE/Dense, optional PLE & Vision) via `CLIPLoader` + `TextGenerateV2`.\n\n## Model Storage Location\n\nPlace your Qwen 4 `.safetensors` checkpoint (e.g. `qwen_4_35b_a3b.safetensors` or any Qwen 4 MoE/Dense/VLM checkpoint) in:\n\n```\nComfyUI/\n└── models/\n    └── text_encoders/\n        └── qwen_4_35b_a3b.safetensors\n```\n\n`CLIPLoader` (`type = stable_diffusion`) automatically detects Qwen 4 checkpoints and reads embedded `qwen4_config_json` / `qwen4_tokenizer_json` metadata if present.\n\n## Reasoning Effort\n\n- Expand **Advanced** inputs on `Generate Text` to choose `reasoning_effort`: `default`, `off`, `low`, `high`, or `xhigh`.\n- When `reasoning_effort` is `default`, it follows the `thinking` toggle (`false` → `off`, `true` → `high`).\n- Unlink `LoadImage` for pure text-only generation.\n"
+      ],
+      "color": "#222",
+      "bgcolor": "#000"
+    }
+  ],
+  "links": [
+    [
+      1,
+      1,
+      0,
+      3,
+      0,
+      "CLIP"
+    ],
+    [
+      2,
+      2,
+      0,
+      3,
+      1,
+      "IMAGE"
+    ],
+    [
+      3,
+      3,
+      0,
+      4,
+      0,
+      "STRING"
+    ],
+    [
+      4,
+      3,
+      1,
+      5,
+      0,
+      "STRING"
+    ]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.7,
+      "offset": [
+        1500,
+        -100
+      ]
+    },
+    "frontendVersion": "1.61.13"
+  },
+  "version": 0.4
+}
