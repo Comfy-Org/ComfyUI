@@ -933,8 +933,8 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         if past_key_values[0].index == 0:
             return super().prefill(embeds, past_key_values, position_ids, **kwargs)
         if batched:
-            # in equal pieces of at most RESUME_ROWS: one forward over a long resumed part gives one of two results,
-            # run to run, with the model compiler on (cause not yet found)
+            # in equal pieces of at most RESUME_ROWS: one long forward can change which projections stay combined in
+            # VRAM, and CombinedLinear rounds differently from the split path, so its reply would change run to run
             pieces = -(-embeds.shape[1] // RESUME_ROWS)
             bounds = [embeds.shape[1] * k // pieces for k in range(pieces + 1)]
             for a, b in zip(bounds, bounds[1:]):
