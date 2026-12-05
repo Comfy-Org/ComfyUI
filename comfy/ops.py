@@ -460,13 +460,18 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
     if offload_stream is not None and not args.cuda_malloc:
         cast_buffer_size = comfy.memory_management.vram_aligned_size([ s.weight, s.bias ])
         cast_buffer = comfy.model_management.get_cast_buffer(offload_stream, device, cast_buffer_size, s)
-        #The streams can be uneven in buffer capability and reject us. Retry to get the other stream
-        if cast_buffer is None:
+        #The streams can be uneven in buffer capability and reject us. Try the other streams
+        #(with more than two streams the next one may also lack a large enough buffer)
+        for _ in range(comfy.model_management.NUM_STREAMS - 1):
+            if cast_buffer is not None:
+                break
             offload_stream = comfy.model_management.get_offload_stream(device)
             cast_buffer = comfy.model_management.get_cast_buffer(offload_stream, device, cast_buffer_size, s)
-        params = comfy.memory_management.interpret_gathered_like([ s.weight, s.bias ], cast_buffer)
-        weight = params[0]
-        bias = params[1]
+        #No stream accepted the weight: let cast_to allocate it normally
+        if cast_buffer is not None:
+            params = comfy.memory_management.interpret_gathered_like([ s.weight, s.bias ], cast_buffer)
+            weight = params[0]
+            bias = params[1]
 
     weight_has_function = len(s.weight_function) > 0
     bias_has_function = len(s.bias_function) > 0
