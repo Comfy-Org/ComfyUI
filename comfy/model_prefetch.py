@@ -267,21 +267,6 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
             malloc_graph.resume()
             GRAPH_CAPTURE_STREAMS[device] = capture_stream
 
-    prefetch = queue[1]
-    prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
-    blocks = [root._v_block for root in prefetch_modules if getattr(root, "_v_block", None) is not None] if enable_graph else []
-    signatures = None
-    graph_hit = False
-    graph = getattr(module, "_comfy_graph", None) if enable_graph else None
-    if graph is not None:
-        signatures = fault_graph_blocks(module, blocks)
-        if signatures is not None:
-            graph_hit = all(comfy_aimdo.model_vbar.vbar_signature_compare(a, b) for a, b in zip(signatures, graph["signatures"]))
-
-    if malloc_graph is not None and malloc_scope is not None:
-        if malloc_graph.iterate(malloc_scope if module is not None and not graph_hit else None):
-            _malloc_graph_break()
-
     consumed = queue.pop(0)
     if consumed is not None:
         offload_stream, prefetch_state = consumed
@@ -291,8 +276,23 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
         if comfy_modules is not None:
             cleanup_prefetched_modules(prefetched_module, comfy_modules)
 
+    prefetch = queue[0]
+    prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
+    blocks = [root._v_block for root in prefetch_modules if getattr(root, "_v_block", None) is not None] if enable_graph else []
+    signatures = None
+    graph_hit = False
+    graph = getattr(module, "_comfy_graph", None) if enable_graph else None
+    if graph is not None:
+        signatures = fault_graph_blocks(module, blocks)
+        if signatures is not None:
+            queue[0] = (None, (module, []))
+            graph_hit = all(comfy_aimdo.model_vbar.vbar_signature_compare(a, b) for a, b in zip(signatures, graph["signatures"]))
+
+    if malloc_graph is not None and malloc_scope is not None:
+        if malloc_graph.iterate(malloc_scope if module is not None and not graph_hit else None):
+            _malloc_graph_break()
+
     if graph_hit:
-        queue[0] = (None, (module, []))
         graph["graph"].replay()
         return
 
