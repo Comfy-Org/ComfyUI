@@ -64,3 +64,13 @@ def test_deprecated_latent_batch_node_matches():
     mask = per_item_mask(out)
     assert torch.all(mask[0] == 1.0)
     assert torch.all(mask[1] == 0.0)
+
+
+def test_frame_stacked_mask_on_video_latent_keeps_every_frame():
+    frames = torch.tensor([0.0, 1.0, 1.0]).reshape(3, 1, 1, 1).expand(3, 1, 4, 4)  # [T, 1, H, W], as SetLatentNoiseMask stores it
+    video = {"samples": torch.zeros(1, 16, 3, 4, 4), "noise_mask": frames}
+    for out in (batch_latents([video]), batch_latents([video, {"samples": torch.zeros(1, 16, 3, 4, 4)}])):
+        mask = comfy.utils.reshape_mask(out["noise_mask"], out["samples"].shape)
+        assert torch.equal(mask[0, 0, :, 0, 0], torch.tensor([0.0, 1.0, 1.0]))
+    two = batch_latents([video, {"samples": torch.zeros(1, 16, 3, 4, 4)}])
+    assert torch.equal(comfy.utils.reshape_mask(two["noise_mask"], two["samples"].shape)[1], torch.ones(16, 3, 4, 4))

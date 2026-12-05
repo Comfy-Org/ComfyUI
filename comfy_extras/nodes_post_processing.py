@@ -558,6 +558,13 @@ def batch_masks(masks: list[torch.Tensor]) -> torch.Tensor | None:
     # batch the masks in the format [b, h, w]
     return torch.cat(resized_masks, dim=0)
 
+def _noise_mask_layout(mask: torch.Tensor | None, samples: torch.Tensor) -> torch.Tensor | None:
+    """A 4D or 3D mask on a 5D (video) latent stacks frames on its leading dimension, as the sampler reads it. Move them
+    to the time axis ([1, 1, T, H, W], the layout comfy.utils.reshape_mask uses) so batching does not drop frames."""
+    if mask is None or samples.ndim != 5 or mask.ndim >= 5:
+        return mask
+    return mask.reshape((1, 1, -1, mask.shape[-2], mask.shape[-1]))
+
 def batch_noise_masks(latents: list[dict[str, torch.Tensor]]) -> torch.Tensor | None:
     """Build one noise_mask entry per batch item, or None if no input has a noise_mask.
 
@@ -565,7 +572,7 @@ def batch_noise_masks(latents: list[dict[str, torch.Tensor]]) -> torch.Tensor | 
     resized to the first mask's size and repeated to its own latent's batch size, so each item
     keeps its own mask.
     """
-    masks = [latent.get("noise_mask") for latent in latents]
+    masks = [_noise_mask_layout(latent.get("noise_mask"), latent["samples"]) for latent in latents]
     reference = next((m for m in masks if m is not None), None)
     if reference is None:
         return None
