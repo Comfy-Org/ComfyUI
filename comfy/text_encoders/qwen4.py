@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizerFast
 
 import comfy.ldm.common_dit
 import comfy.model_management
+import comfy.model_prefetch
 import comfy.ops
 import comfy.utils
 from comfy import sd1_clip
@@ -1437,6 +1438,23 @@ class Qwen4Transformer(nn.Module):
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
 
+        prefetch_modules = []
+        for i, layer in enumerate(self.layers):
+            if fixed_kv:
+                mods = [layer]
+                if past_key_values[i].storage is not None:
+                    mods.append(past_key_values[i].storage)
+                if layer.has_ple and ple_state is not None and ple_state.storage is not None:
+                    mods.append(ple_state.storage)
+                prefetch_modules.append(tuple(mods) if len(mods) > 1 else layer)
+            else:
+                prefetch_modules.append(layer)
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
+            prefetch_modules,
+            res_hc.device,
+            {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and fixed_kv},
+        )
+
         next_key_values = list(past_key_values) if past_key_values is not None else []
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None and (only_layers is None or i in only_layers):
@@ -1447,8 +1465,14 @@ class Qwen4Transformer(nn.Module):
             layer_ple = ple_state if layer.has_ple else None
 
             if fixed_kv:
-                with past_kv.cast(res_hc.device), (layer_ple.cast(res_hc.device) if layer_ple is not None else _nullcontext()):
-                    res_hc, current_kv = layer(
+                past_kv.prepare(seq_len)
+
+            def core():
+                nonlocal res_hc
+                with (past_kv.cast(res_hc.device) if fixed_kv else _nullcontext()), (
+                    layer_ple.cast(res_hc.device) if (fixed_kv and layer_ple is not None) else _nullcontext()
+                ):
+                    out_hc, current_kv = layer(
                         res_hc,
                         attention_mask=mask,
                         freqs_cis=freqs_cis,
@@ -1458,27 +1482,31 @@ class Qwen4Transformer(nn.Module):
                         input_ids=input_ids,
                         ple_state=layer_ple,
                     )
-                next_key_values[i] = current_kv
+                res_hc = out_hc
+                if next_key_values:
+                    next_key_values[i] = current_kv
+
+            comfy.model_prefetch.prefetch_queue_pop(
+                prefetch_queue,
+                res_hc.device,
+                layer,
+                res_hc.dtype,
+                core=core,
+                enable_graph=False,
+                malloc_scope="block",
+            )
+            if fixed_kv:
                 next_key_values[i].advance(seq_len)
                 if layer_ple is not None:
                     layer_ple.advance(seq_len)
-            else:
-                res_hc, current_kv = layer(
-                    res_hc,
-                    attention_mask=mask,
-                    freqs_cis=freqs_cis,
-                    optimized_attention=optimized_attention,
-                    past_key_value=past_kv,
-                    position_ids=position_ids,
-                    input_ids=input_ids,
-                    ple_state=layer_ple,
-                )
-                if next_key_values:
-                    next_key_values[i] = current_kv
 
             if i == intermediate_output:
                 intermediate, _ = self.hyper_connection_mixer.pre_mix(res_hc)
                 intermediate = intermediate.clone()
+
+        comfy.model_prefetch.prefetch_queue_pop(
+            prefetch_queue, res_hc.device, None, malloc_scope="block"
+        )
 
         out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
 
