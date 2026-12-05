@@ -58,3 +58,59 @@ def test_largest_weight_cast_with_many_offload_streams(legacy_streams, num_strea
             assert weight.shape == m.weight.shape
             assert bias.shape == m.bias.shape
             assert weight.device == device
+
+
+def _scripted_buffers(monkeypatch, num_streams, accept_at):
+    """Stream i refuses the cast buffer unless i == accept_at; record every lookup and cast_to's buffer."""
+    mm = comfy.model_management
+    monkeypatch.setattr(args, "cuda_malloc", False)
+    monkeypatch.setattr(mm, "NUM_STREAMS", num_streams)
+    monkeypatch.setattr(mm, "sync_stream", lambda device, stream: None)
+    streams = [_DummyStream() for _ in range(num_streams)]
+    order = iter(streams)
+    monkeypatch.setattr(mm, "get_offload_stream", lambda device: next(order))
+    lookups, accepted, cast_r = [], [], []
+
+    def get_cast_buffer(stream, device, size, ref):
+        lookups.append(streams.index(stream))
+        if lookups[-1] == accept_at:
+            buf = torch.empty(size, dtype=torch.uint8, device=device)
+            accepted.append(buf)
+            return buf
+        return None
+
+    real_cast_to = mm.cast_to
+
+    def cast_to(weight, *a, r=None, **kw):
+        cast_r.append(r)
+        return real_cast_to(weight, *a, r=r, **kw)
+
+    monkeypatch.setattr(mm, "get_cast_buffer", get_cast_buffer)
+    monkeypatch.setattr(mm, "cast_to", cast_to)
+    return lookups, accepted, cast_r
+
+
+def _cast(m):
+    m.comfy_cast_weights = True
+    return comfy.ops.cast_bias_weight(m, None, dtype=torch.float32, device=torch.device("meta"),
+                                      bias_dtype=torch.float32, offloadable=True)
+
+
+def test_two_rejections_then_accepted_buffer_is_used(monkeypatch):
+    lookups, accepted, cast_r = _scripted_buffers(monkeypatch, num_streams=4, accept_at=2)
+    weight, bias, _ = _cast(comfy.ops.disable_weight_init.Linear(64, 64))
+    assert lookups == [0, 1, 2]
+    assert len(accepted) == 1
+    # weight and bias were cast into views of the accepted buffer, not fresh allocations
+    assert all(r is not None for r in cast_r)
+    assert all(r.untyped_storage().data_ptr() == accepted[0].untyped_storage().data_ptr() for r in cast_r)
+    assert weight.shape == (64, 64) and bias.shape == (64,)
+
+
+def test_all_streams_reject_falls_back_to_normal_allocation(monkeypatch):
+    lookups, accepted, cast_r = _scripted_buffers(monkeypatch, num_streams=3, accept_at=None)
+    weight, bias, _ = _cast(comfy.ops.disable_weight_init.Linear(64, 64))
+    assert lookups == [0, 1, 2]
+    assert accepted == []
+    assert cast_r == [None, None]
+    assert weight.shape == (64, 64) and bias.shape == (64,)
