@@ -716,7 +716,7 @@ class VideoFromFile(VideoInput):
         with av.open(self.__file, mode='r') as container:
             return container.format.name
 
-    def _decode_frames(self, container, video_stream, audio_stream, audio_frames, alphas):
+    def _decode_frames(self, container, video_stream, audio_stream, audio_frames, alphas, frames=None):
         start_time, duration = self.get_active_trim_window()
 
         start_pts = int(start_time / video_stream.time_base)
@@ -777,7 +777,9 @@ class VideoFromFile(VideoInput):
                             if frame.format.name not in ("yuvj420p", "yuvj422p", "yuvj444p", "rgb24", "rgba", "pal8"):
                                 align_unaligned_width = True
                             if all(comp.bits <= 8 for comp in frame.format.components):
-                                if isinstance(alphas, HostFrames):  # it holds float32; blocks keep 8 bits until tensor()
+                                # Host buffers hold float32; blocks keep 8 bits until tensor(). The image and alpha stores
+                                # can differ when one reservation fails, so convert if either is a host buffer.
+                                if isinstance(alphas, HostFrames) or isinstance(frames, HostFrames):
                                     process_image_format = lambda a: np.divide(a, 255.0, dtype=np.float32)
                                 if alpha_channel:
                                     image_format = 'rgba'
@@ -880,7 +882,7 @@ class VideoFromFile(VideoInput):
         frames = frame_store()
         alphas = frame_store()
 
-        images = frames_to_tensor(self._decode_frames(container, video_stream, audio_stream, audio_frames, alphas), frames)
+        images = frames_to_tensor(self._decode_frames(container, video_stream, audio_stream, audio_frames, alphas, frames), frames)
         if isinstance(alphas, HostFrames):
             alphas = alphas.tensor() if alphas.count > 0 else None
         else:
