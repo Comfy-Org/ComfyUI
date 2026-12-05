@@ -77,6 +77,17 @@
 - Local-only behavior is allowed when it stays on the user's machine and does
   not add network access, tracking, persistent identification, or data
   collection behavior.
+- Requests to Comfy-Org's own services, such as the Comfy Content Catalog, are
+  the one exception. They are allowed only when all of these hold:
+  - `--offline` turns them off.
+  - The host is fixed by `--comfy-api-base` (see `app/comfy_api_env.py`) and
+    is never taken from a request, a setting, or downloaded data.
+  - They send nothing about the user or the machine: no telemetry, tracking,
+    persistent identification, or uploads.
+  - Downloaded content is checked before it is stored or used, for example
+    against a SHA-256 the service publishes.
+  - ComfyUI keeps working without the service: it falls back to the bundled
+    behavior when the service cannot be reached.
 
 ## State Ownership
 
