@@ -1934,6 +1934,20 @@ class Qwen4Tokenizer(sd1_clip.SDTokenizer):
         vocab = self.tokenizer.get_vocab()
         self.pad_token = vocab.get("<|endoftext|>", vocab.get("<|im_end|>", 0))
 
+    def decode(self, token_ids, skip_special_tokens=True):
+        if skip_special_tokens:
+            vocab = self.tokenizer.get_vocab()
+            keep = {vocab[t] for t in ("<think>", "</think>") if t in vocab}
+            special_ids = set(getattr(self.tokenizer, "all_special_ids", ()))
+            for tid, added in getattr(self.tokenizer, "added_tokens_decoder", {}).items():
+                if getattr(added, "special", False):
+                    special_ids.add(tid)
+            special_ids -= keep
+            if special_ids:
+                token_ids = [t for t in token_ids if t not in special_ids]
+            return self.tokenizer.decode(token_ids, skip_special_tokens=False)
+        return self.tokenizer.decode(token_ids, skip_special_tokens=False)
+
 
 VALID_REASONING_EFFORTS = ("xhigh", "high", "low", "off")
 

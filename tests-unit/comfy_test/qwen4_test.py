@@ -408,7 +408,16 @@ def test_tokenizer_ignore_merges_and_chat_template():
     dec_cont = img_tok.qwen4.tokenizer.decode([t[0] for t in t_cont], skip_special_tokens=False)
     assert "Reasoning effort" not in dec_cont
 
-    # 3. TextGenerateV2 schema includes optional reasoning_effort combo
+    # 3. decode(skip_special_tokens=True) preserves <think>/</think> even when marked special=True, while stripping <|im_end|>
+    raw_tj = json.loads(_make_ignore_merges_tokenizer_json(True))
+    for at in raw_tj.get("added_tokens", []):
+        if at["content"] in ("<think>", "</think>"):
+            at["special"] = True
+    tok_sp = qwen4.Qwen4Tokenizer(tokenizer_data={"qwen4_tokenizer_json": json.dumps(raw_tj)})
+    decoded = tok_sp.decode([19, 9, 20, 10, 14], skip_special_tokens=True)
+    assert decoded == "<think>hello</think>world"
+
+    # 4. TextGenerateV2 schema includes optional reasoning_effort combo
     schema = TextGenerateV2.GET_SCHEMA()
     re_input = next(i for i in schema.inputs if i.id == "reasoning_effort")
     assert re_input.optional and re_input.options == ["default", "off", "low", "high", "xhigh"]
