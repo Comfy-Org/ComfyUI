@@ -40,7 +40,8 @@ from comfy_api_nodes.util import (
     router_op,
     sync_op,
     tensor_to_base64_string,
-    upload_image_to_comfyapi,
+    tensor_to_bytesio,
+    upload_file_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
     validate_aspect_ratio_string,
@@ -1805,6 +1806,7 @@ _FLUX31_MAX_IMAGES = 10
 _FLUX31_MAX_BOXES = 32
 _FLUX31_MAX_PROMPT_LENGTH = 32768
 _FLUX31_FIRST_IMAGE_PIXELS = 4096 * 4096
+_FLUX31_MAX_IMAGE_BYTES = 20_000_000
 _FLUX31_CLICK_BOX_SIZE = 0.1
 
 
@@ -1872,6 +1874,15 @@ def _flux31_match_size(image: torch.Tensor, aspect_ratio: str) -> tuple[int, int
         ratio_width, ratio_height = aspect_ratio.split(":")
         ratio = int(ratio_width) / int(ratio_height)
     return round(math.sqrt(pixels * ratio)), round(math.sqrt(pixels / ratio))
+
+
+async def _flux31_upload_full_size(cls: type[IO.ComfyNode], image: torch.Tensor, wait_label: str) -> str:
+    pixels = min(image.shape[0] * image.shape[1], _FLUX31_FIRST_IMAGE_PIXELS)
+    data = tensor_to_bytesio(image, total_pixels=pixels)
+    while data.getbuffer().nbytes > _FLUX31_MAX_IMAGE_BYTES:
+        pixels = int(pixels * 0.9 * _FLUX31_MAX_IMAGE_BYTES / data.getbuffer().nbytes)
+        data = tensor_to_bytesio(image, total_pixels=pixels)
+    return await upload_file_to_comfyapi(cls, data, data.name, "image/png", wait_label)
 
 
 class Flux31ImageNode(IO.ComfyNode):
@@ -2003,26 +2014,14 @@ class Flux31ImageNode(IO.ComfyNode):
         )
         image_urls = None
         if reference_images:
-            image_urls = [
-                await upload_image_to_comfyapi(
-                    cls,
-                    reference_images[0],
-                    wait_label="Uploading image 1",
-                    total_pixels=_FLUX31_FIRST_IMAGE_PIXELS,
-                )
-            ]
+            image_urls = [await _flux31_upload_full_size(cls, reference_images[0], "Uploading image 1")]
             if len(reference_images) > 1:
                 image_urls += await upload_images_to_comfyapi(
                     cls, reference_images[1:], max_images=_FLUX31_MAX_IMAGES - 1, wait_label="Uploading references"
                 )
         mask_url = None
         if mask is not None:
-            mask_url = await upload_image_to_comfyapi(
-                cls,
-                convert_mask_to_image(mask[:1]),
-                wait_label="Uploading mask",
-                total_pixels=_FLUX31_FIRST_IMAGE_PIXELS,
-            )
+            mask_url = await _flux31_upload_full_size(cls, convert_mask_to_image(mask[:1])[0], "Uploading mask")
         width = height = None
         if resolution == _FLUX31_MATCH_IMAGE:
             width, height = _flux31_match_size(reference_images[0], aspect_ratio)
