@@ -21,6 +21,12 @@ from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
 
 
+try:
+    from comfy_kitchen import fp32_rms_norm
+except ImportError:
+    fp32_rms_norm = None
+
+
 class RMSNorm(nn.Module):
     """RMSNorm with the reference ``(1 + scale)`` weight convention (scale stored zero-centered)."""
 
@@ -32,6 +38,8 @@ class RMSNorm(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
         weight = comfy.model_management.cast_to(self.scale, dtype=torch.float32, device=x.device) + 1.0
+        if x.is_cuda and x.dtype == torch.float16 and torch.is_inference_mode_enabled() and fp32_rms_norm is not None:
+            return fp32_rms_norm(x, weight, self.eps)
         return F.rms_norm(x.float(), (x.shape[-1],), weight=weight, eps=self.eps).to(dtype)
 
 
@@ -166,6 +174,14 @@ class TextFusionTransformer(nn.Module):
         return x
 
 
+def _modulate(x, scale, shift):
+    scaled = (1 + scale) * x
+    # Hooks can return a shift that promotes or broadcasts the scaled activation.
+    if shift.dtype == scale.dtype and shift.shape == scale.shape:
+        return scaled.add_(shift)
+    return scaled + shift
+
+
 class SingleStreamBlock(nn.Module):
     def __init__(self, features, heads, multiplier, bias=False, kvheads=None, device=None, dtype=None, operations=None):
         super().__init__()
@@ -213,8 +229,8 @@ class SingleStreamBlock(nn.Module):
             del mlp
             return x
 
-        x = x + pregate * self.attn((1 + prescale) * self.prenorm(x) + preshift, freqs, mask, transformer_options=transformer_options)
-        x = x + postgate * self.mlp((1 + postscale) * self.postnorm(x) + postshift)
+        x = x + pregate * self.attn(_modulate(self.prenorm(x), prescale, preshift), freqs, mask, transformer_options=transformer_options)
+        x = x + postgate * self.mlp(_modulate(self.postnorm(x), postscale, postshift))
         return x
 
 
@@ -227,7 +243,7 @@ class LastLayer(nn.Module):
 
     def forward(self, x, tvec):
         scale, shift = self.modulation(tvec)
-        x = (1 + scale) * self.norm(x) + shift
+        x = _modulate(self.norm(x), scale, shift)
         return self.linear(x)
 
 
@@ -303,9 +319,6 @@ class SingleStreamDiT(nn.Module):
         bs, _, h_orig, w_orig = x.shape
         patch = self.patch
 
-        # context arrives as (B, seq, txtlayers*txtdim); reshape to (B, txtlayers, seq, txtdim).
-        context = self._unpack_context(context)
-
         img, imgpos, h_, w_ = self.process_img(x)
         img_tokens = img.shape[1]
         timestep_zero_index = None
@@ -338,7 +351,13 @@ class SingleStreamDiT(nn.Module):
             t0 = self.tmlp(timestep_embedding(torch.zeros_like(timesteps), self.tdim).unsqueeze(1).to(img.dtype))
             tvec = torch.cat((tvec, self.tproj(t0)), dim=0)
 
-        context = self.txtfusion(context, mask=None, transformer_options=transformer_options)
+        prepared = kwargs.get("krea2_prepared_text")
+        # A combined CFG batch can use different quantization scales from either branch alone.
+        if (prepared is None or context.shape[0] != 1 or transformer_options.get("patches")
+                or transformer_options.get("wrappers") or transformer_options.get("optimized_attention_override")):
+            context = self.preprocess_text_embeds(context, transformer_options)
+        else:
+            context = prepared
         context = self.txtmlp(context)
 
         txtlen = context.shape[1]
@@ -380,6 +399,9 @@ class SingleStreamDiT(nn.Module):
         if temporal:
             out = out.reshape(b5, t5, self.channels, h_orig, w_orig).movedim(1, 2)
         return out
+
+    def preprocess_text_embeds(self, context, transformer_options={}):
+        return self.txtfusion(self._unpack_context(context), mask=None, transformer_options=transformer_options)
 
     def _unpack_context(self, context):
         # context: (B, seq, txtlayers*txtdim) -> (B, seq, txtlayers, txtdim).
