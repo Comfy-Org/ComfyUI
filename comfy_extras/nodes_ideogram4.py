@@ -108,6 +108,9 @@ class Ideogram46MagicPrompt(io.ComfyNode):
                 io.Int.Input("height", default=1024, min=16, max=16384, step=16),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
                 io.Int.Input("max_length", default=2048, min=1, max=32768, advanced=True),
+                io.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.01, advanced=True, tooltip="0 is greedy decoding. The defaults are the LoRA's sampling settings."),
+                io.Int.Input("top_k", default=20, min=0, max=1000, advanced=True),
+                io.Float.Input("top_p", default=0.8, min=0.0, max=1.0, step=0.01, advanced=True),
                 io.Autogrow.Input("images", optional=True, template=io.Autogrow.TemplateNames(io.Image.Input("image"), names=[f"image{i}" for i in range(1, 51)], min=0),
                                   tooltip="Reference images, the first is the image being edited. Same order as the ReferenceLatent chain."),
             ],
@@ -115,12 +118,12 @@ class Ideogram46MagicPrompt(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, clip, prompt, width, height, seed, max_length=2048, images: io.Autogrow.Type = None) -> io.NodeOutput:
+    def execute(cls, clip, prompt, width, height, seed, max_length=2048, temperature=0.7, top_k=20, top_p=0.8, images: io.Autogrow.Type = None) -> io.NodeOutput:
         images = [batch[i:i + 1] for batch in (images or {}).values() if batch is not None for i in range(batch.shape[0])]
 
         def generate(system_prompt, text, references):
             tokens = clip.tokenize(text, images=references, system_prompt=system_prompt, min_length=1)
-            out = clip.decode(clip.generate(tokens, do_sample=True, max_length=max_length, temperature=0.7, top_k=20, top_p=0.8, seed=seed)).strip()
+            out = clip.decode(clip.generate(tokens, do_sample=temperature > 0, max_length=max_length, temperature=temperature, top_k=top_k, top_p=top_p, seed=seed)).strip()
             try:
                 return json.loads(out)
             except json.JSONDecodeError:
