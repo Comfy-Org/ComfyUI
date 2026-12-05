@@ -166,7 +166,7 @@ class Quantize(io.ComfyNode):
         result = torch.zeros_like(rgb)
 
         for b in range(batch_size):
-            im = Image.fromarray((rgb[b] * 255).to(torch.uint8).numpy(), mode='RGB')
+            im = Image.fromarray((rgb[b] * 255).clamp(0, 255).to(torch.uint8).numpy(), mode='RGB')
 
             pal_im = im.quantize(colors=colors) # Required as described in https://github.com/python-pillow/Pillow/issues/5836
 
