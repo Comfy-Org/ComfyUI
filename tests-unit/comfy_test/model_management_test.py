@@ -79,3 +79,23 @@ def test_npu_synchronize(monkeypatch):
     model_management.synchronize()
 
     npu.synchronize.assert_called_once_with()
+
+
+def test_xpu_ur_out_of_resources_is_oom(monkeypatch):
+    monkeypatch.setattr(model_management, "is_intel_xpu", lambda: True)
+
+    err_resources = RuntimeError("level_zero backend failed with error: 40 (UR_RESULT_ERROR_OUT_OF_RESOURCES)")
+    err_dev_mem = RuntimeError("level_zero backend failed with error: 2 (UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY)")
+    err_other = RuntimeError("level_zero backend failed with error: 1 (UR_RESULT_ERROR_INVALID_ARGUMENT)")
+
+    assert model_management.is_oom(err_resources)
+    assert model_management.is_oom(err_dev_mem)
+    assert not model_management.is_oom(err_other)
+
+
+def test_xpu_ur_out_of_resources_ignored_when_not_xpu(monkeypatch):
+    monkeypatch.setattr(model_management, "is_intel_xpu", lambda: False)
+
+    err_resources = RuntimeError("level_zero backend failed with error: 40 (UR_RESULT_ERROR_OUT_OF_RESOURCES)")
+
+    assert not model_management.is_oom(err_resources)
