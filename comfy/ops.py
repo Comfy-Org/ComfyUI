@@ -883,7 +883,7 @@ class disable_weight_init:
 
         def host_rows(self, input, out_dtype=None):
             # table not resident: gather the rows from the host copy instead of streaming the table
-            x = self.weight[input.reshape(-1).cpu()].to(input.device)
+            x = self.weight[input.reshape(-1).to(self.weight.device)].to(input.device)
             x = x.view(*input.shape, x.shape[-1])
             return x if out_dtype is None else x.to(dtype=out_dtype)
 

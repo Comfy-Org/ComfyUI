@@ -1098,8 +1098,9 @@ class ShardedHostEmbedding(nn.Module):
             total = shard_sizes[0] if shard_sizes else 1
             self.weight_table = ops.Embedding(total, head_dim, device=device, dtype=dtype)
         else:
+            shard_dtype = torch.float8_e4m3fn if fp8 else dtype
             for s, rows in enumerate(self.shard_sizes):
-                setattr(self, f"shard_{s}", ops.Embedding(rows, head_dim, device=device, dtype=dtype))
+                setattr(self, f"shard_{s}", ops.Embedding(rows, head_dim, device=device, dtype=shard_dtype))
             if fp8:
                 self.weight_scale = nn.Parameter(torch.ones(1, device=device, dtype=torch.float32), requires_grad=False)
             else:
