@@ -1,3 +1,4 @@
+import json
 import math
 
 import torch
@@ -31,7 +32,6 @@ from comfy_api_nodes.apis.bria import (
     BriaReplaceObjectRequest,
     BriaReseasonRequest,
     BriaRestoreRequest,
-    BriaStatusResponse,
     BriaUpscaleExactRequest,
     BriaVideoEraseRequest,
     BriaVideoGreenScreenRequest,
@@ -40,7 +40,6 @@ from comfy_api_nodes.apis.bria import (
     InputModerationSettings,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     convert_mask_to_image,
     download_url_to_image_tensor,
     download_url_to_video_output,
@@ -48,9 +47,7 @@ from comfy_api_nodes.util import (
     downscale_image_tensor_by_max_side,
     get_image_dimensions,
     get_number_of_images,
-    poll_op,
     router_op,
-    sync_op,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
@@ -195,6 +192,8 @@ class BriaImageEditNode(IO.ComfyNode):
             raise ValueError("One of prompt or structured_prompt is required to be non-empty.")
         if prompt and structured_prompt:
             raise ValueError("Use either prompt or structured_prompt, not both.")
+        if structured_prompt:
+            _validate_structured_prompt(structured_prompt)
         mask_url = None
         if mask is not None:
             if mask.shape[-2:] != image.shape[1:3]:
@@ -203,9 +202,9 @@ class BriaImageEditNode(IO.ComfyNode):
                     f"mask is {mask.shape[-1]}x{mask.shape[-2]}."
                 )
             mask_url = await upload_image_to_comfyapi(cls, _mask_to_binary_image(mask, "edit"), wait_label="Uploading mask")
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="proxy/bria/v2/image/edit", method="POST"),
+            "bria/fibo",
             data=BriaEditImageRequest(
                 instruction=prompt if prompt else None,
                 structured_instruction=structured_prompt if structured_prompt else None,
@@ -220,12 +219,6 @@ class BriaImageEditNode(IO.ComfyNode):
                 visual_input_content_moderation=moderation.get("visual_input_moderation", False),
                 visual_output_content_moderation=moderation.get("visual_output_moderation", False),
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaImageEditResponse,
         )
         return IO.NodeOutput(
@@ -291,9 +284,9 @@ class BriaRemoveImageBackground(IO.ComfyNode):
         seed: int,
         model: str = "RMBG2",
     ) -> IO.NodeOutput:
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/remove_background", method="POST"),
+            "bria/image-edit-remove-background",
             data=BriaRemoveBackgroundRequest(
                 image=await upload_image_to_comfyapi(
                     cls, image, total_pixels=178_000_000, wait_label="Uploading image"
@@ -304,12 +297,6 @@ class BriaRemoveImageBackground(IO.ComfyNode):
                 seed=seed,
                 model=model,
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaRemoveBackgroundResponse,
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
@@ -323,6 +310,23 @@ def _mask_to_binary_image(mask: Input.Image, action: str) -> torch.Tensor:
             f"areas painted at less than half opacity are ignored."
         )
     return convert_mask_to_image(binary)
+
+
+def _validate_mask_not_full(mask: Input.Image, action: str) -> None:
+    if (mask > 0.5).all():
+        raise ValueError(
+            f"The mask covers the whole image, so Bria has no surroundings to {action} from. "
+            "Leave part of the image unmasked."
+        )
+
+
+def _validate_structured_prompt(structured_prompt: str) -> None:
+    try:
+        parsed = json.loads(structured_prompt)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"structured_prompt is not valid JSON: {e}. Use the JSON a Bria FIBO node outputs.") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("structured_prompt must be a JSON object, like the one a Bria FIBO node outputs.")
 
 
 def _validate_mask_aspect_ratio(mask: Input.Image, width: int, height: int, subject: str = "image") -> None:
@@ -414,10 +418,11 @@ class BriaGenFill(IO.ComfyNode):
     ) -> IO.NodeOutput:
         validate_string(prompt, min_length=1)
         _validate_mask_aspect_ratio(mask, image.shape[2], image.shape[1])
+        _validate_mask_not_full(mask, "fill")
         mask_image = _mask_to_binary_image(mask, "fill")
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/gen_fill", method="POST"),
+            "bria/image-edit-gen-fill",
             data=BriaGenFillRequest(
                 image=await upload_image_to_comfyapi(cls, image, total_pixels=None, wait_label="Uploading image"),
                 mask=await upload_image_to_comfyapi(
@@ -431,12 +436,6 @@ class BriaGenFill(IO.ComfyNode):
                 visual_input_content_moderation=moderation.get("visual_input_moderation", False),
                 visual_output_content_moderation=moderation.get("visual_output_moderation", False),
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaImageResultResponse,
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
@@ -501,10 +500,11 @@ class BriaEraser(IO.ComfyNode):
         moderation: dict,
     ) -> IO.NodeOutput:
         _validate_mask_aspect_ratio(mask, image.shape[2], image.shape[1])
+        _validate_mask_not_full(mask, "erase")
         mask_image = _mask_to_binary_image(mask, "erase")
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/erase", method="POST"),
+            "bria/image-edit-erase",
             data=BriaEraseRequest(
                 image=await upload_image_to_comfyapi(cls, image, total_pixels=None, wait_label="Uploading image"),
                 mask=await upload_image_to_comfyapi(
@@ -514,12 +514,6 @@ class BriaEraser(IO.ComfyNode):
                 visual_input_content_moderation=moderation.get("visual_input_moderation", False),
                 visual_output_content_moderation=moderation.get("visual_output_moderation", False),
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaImageResultResponse,
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
@@ -671,6 +665,8 @@ class BriaExpandImage(IO.ComfyNode):
             x, y = original_image_location
             if x <= 0 and y <= 0 and x + original_image_size[0] >= canvas_size[0] and y + original_image_size[1] >= canvas_size[1]:
                 raise ValueError("The image covers the whole canvas, so there is nothing to expand.")
+            if x >= canvas_size[0] or y >= canvas_size[1] or x + original_image_size[0] <= 0 or y + original_image_size[1] <= 0:
+                raise ValueError("The image is placed entirely outside the canvas. Move it so at least part of it is on the canvas.")
         else:
             if mode == "custom_ratio":
                 ratio_width, ratio_height = expand_mode["ratio_width"], expand_mode["ratio_height"]
@@ -694,9 +690,9 @@ class BriaExpandImage(IO.ComfyNode):
                     f"Expanding {width}x{height} to {ratio_width}:{ratio_height} needs a {canvas_width}x{canvas_height} "
                     f"canvas, but Bria allows at most {BRIA_MAX_CANVAS_AREA} pixels. Downscale the image first."
                 )
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/expand", method="POST"),
+            "bria/image-edit-expand",
             data=BriaExpandRequest(
                 image=await upload_image_to_comfyapi(cls, image, total_pixels=None, wait_label="Uploading image"),
                 aspect_ratio=aspect_ratio,
@@ -710,12 +706,6 @@ class BriaExpandImage(IO.ComfyNode):
                 visual_input_content_moderation=moderation.get("visual_input_moderation", False),
                 visual_output_content_moderation=moderation.get("visual_output_moderation", False),
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaExpandResponse,
         )
         return IO.NodeOutput(
@@ -808,21 +798,15 @@ class BriaIncreaseResolution(IO.ComfyNode):
                     )
                 multiplier = shrinkable
                 image = downscale_image_tensor_by_max_side(image, max_side=BRIA_MAX_OUTPUT_SIDE // multiplier)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/increase_resolution", method="POST"),
+            "bria/image-edit-increase-resolution",
             data=BriaIncreaseResolutionRequest(
                 image=await upload_image_to_comfyapi(cls, image, total_pixels=None, wait_label="Uploading image"),
                 desired_increase=multiplier,
                 visual_input_content_moderation=moderation.get("visual_input_moderation", False),
                 visual_output_content_moderation=moderation.get("visual_output_moderation", False),
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaImageResultResponse,
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
@@ -1014,21 +998,15 @@ class BriaRemoveVideoBackground(IO.ComfyNode):
         seed: int,
     ) -> IO.NodeOutput:
         validate_video_duration(video, max_duration=60.0)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/video/edit/remove_background", method="POST"),
+            "bria/video-edit-remove-background",
             data=BriaRemoveVideoBackgroundRequest(
                 video=await upload_video_to_comfyapi(cls, video),
                 background_color=background_color,
                 output_container_and_codec="mp4_h264",
                 seed=seed,
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaRemoveVideoBackgroundResponse,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.result.video_url))
@@ -1082,21 +1060,15 @@ class BriaVideoGreenScreen(IO.ComfyNode):
         seed: int,
     ) -> IO.NodeOutput:
         validate_video_duration(video, max_duration=60.0)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/video/edit/green_screen", method="POST"),
+            "bria/video-edit-green-screen",
             data=BriaVideoGreenScreenRequest(
                 video=await upload_video_to_comfyapi(cls, video),
                 green_shade=green_shade,
                 output_container_and_codec="mp4_h264",
                 seed=seed,
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaRemoveVideoBackgroundResponse,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.result.video_url))
@@ -1169,21 +1141,15 @@ class BriaVideoReplaceBackground(IO.ComfyNode):
             background_url = await upload_image_to_comfyapi(
                 cls, background_image[:, :, :, :3], wait_label="Uploading background"
             )
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/video/edit/replace_background", method="POST"),
+            "bria/video-edit-replace-background",
             data=BriaVideoReplaceBackgroundRequest(
                 video=await upload_video_to_comfyapi(cls, video),
                 background_url=background_url,
                 output_container_and_codec="mp4_h264",
                 seed=seed,
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaRemoveVideoBackgroundResponse,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.result.video_url))
@@ -1235,21 +1201,15 @@ class BriaTransparentVideoBackground(IO.ComfyNode):
         seed: int,
     ) -> IO.NodeOutput:
         validate_video_duration(video, max_duration=60.0)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/video/edit/remove_background", method="POST"),
+            "bria/video-edit-remove-background",
             data=BriaRemoveVideoBackgroundRequest(
                 video=await upload_video_to_comfyapi(cls, video),
                 background_color="Transparent",
                 output_container_and_codec="webm_vp9",
                 seed=seed,
             ),
-            response_model=BriaStatusResponse,
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/bria/v2/status/{response.request_id}"),
-            status_extractor=lambda r: r.status,
             response_model=BriaRemoveVideoBackgroundResponse,
         )
         video_out = await download_url_to_video_output(response.result.video_url)
@@ -1274,7 +1234,6 @@ BRIA_LIGHT_TYPES = [
 ]
 BRIA_LIGHT_DIRECTIONS = ["front", "side", "bottom", "top-down"]
 BRIA_SEASONS = ["spring", "summer", "autumn", "winter"]
-BRIA_FAILED_STATUSES = ["error", "unknown"]
 BRIA_MAX_REFERENCE_IMAGES = 10
 BRIA_MAX_PRODUCT_IMAGES = 3
 BRIA_VIDEO_ERASE_MAX_DURATION = 5.1
@@ -1315,24 +1274,8 @@ def _structured_prompt_output() -> IO.String.Output:
     )
 
 
-async def _poll_bria(cls: type[IO.ComfyNode], request_id: str, response_model: type[BaseModel]):
-    return await poll_op(
-        cls,
-        ApiEndpoint(path=f"/proxy/bria/v2/status/{request_id}"),
-        status_extractor=lambda r: r.status,
-        failed_statuses=BRIA_FAILED_STATUSES,
-        response_model=response_model,
-    )
-
-
-async def _run_fibo_edit(cls: type[IO.ComfyNode], path: str, data: BaseModel) -> IO.NodeOutput:
-    submitted = await sync_op(
-        cls,
-        ApiEndpoint(path=path, method="POST"),
-        data=data,
-        response_model=BriaStatusResponse,
-    )
-    response = await _poll_bria(cls, submitted.request_id, BriaFiboEditResponse)
+async def _run_fibo_edit(cls: type[IO.ComfyNode], model: str, data: BaseModel) -> IO.NodeOutput:
+    response = await router_op(cls, model, response_model=BriaFiboEditResponse, data=data)
     return IO.NodeOutput(
         await download_url_to_image_tensor(response.result.image_url),
         response.result.structured_prompt or "",
@@ -1417,13 +1360,15 @@ class BriaImageGenerate(IO.ComfyNode):
             raise ValueError("Use either a reference image or a structured_prompt, not both.")
         if aspect_ratio in BRIA_FIBO_2_ASPECT_RATIOS and (resolution == "4MP" or bool(prompt) == bool(structured_prompt)):
             raise ValueError(f"Aspect ratio {aspect_ratio} needs 1MP and exactly one of prompt or structured_prompt.")
+        if structured_prompt:
+            _validate_structured_prompt(structured_prompt)
         images = None
         if image is not None:
             images = [await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image")]
         visual_input, visual_output = _visual_moderation(moderation)
         return await _run_fibo_edit(
             cls,
-            "/proxy/bria/v2/image/generate",
+            "bria/image",
             BriaGenerateImageRequest(
                 prompt=prompt or None,
                 structured_prompt=structured_prompt or None,
@@ -1481,7 +1426,7 @@ class BriaEraseByText(IO.ComfyNode):
         visual_input, visual_output = _visual_moderation(moderation)
         return await _run_fibo_edit(
             cls,
-            "/proxy/bria/v2/image/edit/erase_by_text",
+            "bria/image-edit-erase-by-text",
             BriaEraseByTextRequest(
                 image=await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image"),
                 object_name=object_name,
@@ -1544,7 +1489,7 @@ class BriaAddObject(IO.ComfyNode):
         visual_input, visual_output = _visual_moderation(moderation)
         return await _run_fibo_edit(
             cls,
-            "/proxy/bria/v2/image/edit/add_object_by_text",
+            "bria/image-edit-add-object-by-text",
             BriaAddObjectRequest(
                 image=await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image"),
                 instruction=instruction,
@@ -1608,7 +1553,7 @@ class BriaReplaceObject(IO.ComfyNode):
         visual_input, visual_output = _visual_moderation(moderation)
         return await _run_fibo_edit(
             cls,
-            "/proxy/bria/v2/image/edit/replace_object_by_text",
+            "bria/image-edit-replace-object-by-text",
             BriaReplaceObjectRequest(
                 image=await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image"),
                 instruction=instruction,
@@ -1666,7 +1611,7 @@ class BriaRelight(IO.ComfyNode):
         visual_input, visual_output = _visual_moderation(moderation)
         return await _run_fibo_edit(
             cls,
-            "/proxy/bria/v2/image/edit/relight",
+            "bria/image-edit-relight",
             BriaRelightRequest(
                 image=await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image"),
                 light_type=light_type,
@@ -1709,7 +1654,7 @@ class BriaRestorePhoto(IO.ComfyNode):
         visual_input, visual_output = _visual_moderation(moderation)
         return await _run_fibo_edit(
             cls,
-            "/proxy/bria/v2/image/edit/restore",
+            "bria/image-edit-restore",
             BriaRestoreRequest(
                 image=await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image"),
                 visual_input_content_moderation=visual_input,
@@ -1750,7 +1695,7 @@ class BriaReseason(IO.ComfyNode):
         visual_input, visual_output = _visual_moderation(moderation)
         return await _run_fibo_edit(
             cls,
-            "/proxy/bria/v2/image/edit/reseason",
+            "bria/image-edit-reseason",
             BriaReseasonRequest(
                 image=await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image"),
                 season=season,
@@ -1790,17 +1735,16 @@ class BriaEraseForeground(IO.ComfyNode):
     @classmethod
     async def execute(cls, image: Input.Image, moderation: InputModerationSettings) -> IO.NodeOutput:
         visual_input, visual_output = _visual_moderation(moderation)
-        submitted = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/erase_foreground", method="POST"),
+            "bria/image-edit-erase-foreground",
             data=BriaEraseForegroundRequest(
                 image=await upload_image_to_comfyapi(cls, _drop_alpha(image), wait_label="Uploading image"),
                 visual_input_content_moderation=visual_input,
                 visual_output_content_moderation=visual_output,
             ),
-            response_model=BriaStatusResponse,
+            response_model=BriaImageResultResponse,
         )
-        response = await _poll_bria(cls, submitted.request_id, BriaImageResultResponse)
         return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
 
 
@@ -1946,9 +1890,9 @@ class BriaReplaceImageBackground(IO.ComfyNode):
             )
             enhance_ref_images = background["enhance_ref_images"]
         visual_input, visual_output = _visual_moderation(moderation)
-        submitted = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/replace_background", method="POST"),
+            "bria/image-edit-replace-background",
             data=BriaReplaceBackgroundRequest(
                 image=await upload_image_to_comfyapi(
                     cls,
@@ -1967,9 +1911,8 @@ class BriaReplaceImageBackground(IO.ComfyNode):
                 visual_input_content_moderation=visual_input,
                 visual_output_content_moderation=visual_output,
             ),
-            response_model=BriaStatusResponse,
+            response_model=BriaReplaceBackgroundResponse,
         )
-        response = await _poll_bria(cls, submitted.request_id, BriaReplaceBackgroundResponse)
         return IO.NodeOutput(
             await download_url_to_image_tensor(response.result.image_url),
             response.result.refined_prompt or "",
@@ -2027,14 +1970,8 @@ def _product_inputs(subject: str, tooltip: str) -> list:
     ]
 
 
-async def _run_product_edit(cls: type[IO.ComfyNode], path: str, data: BaseModel) -> IO.NodeOutput:
-    submitted = await sync_op(
-        cls,
-        ApiEndpoint(path=path, method="POST"),
-        data=data,
-        response_model=BriaStatusResponse,
-    )
-    response = await _poll_bria(cls, submitted.request_id, BriaImageResultResponse)
+async def _run_product_edit(cls: type[IO.ComfyNode], model: str, data: BaseModel) -> IO.NodeOutput:
+    response = await router_op(cls, model, response_model=BriaImageResultResponse, data=data)
     return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
 
 
@@ -2077,18 +2014,17 @@ class BriaGuidedRemoveBackground(IO.ComfyNode):
     async def execute(cls, image: Input.Image, prompt: str, moderation: InputModerationSettings) -> IO.NodeOutput:
         validate_string(prompt, field_name="prompt", min_length=1)
         visual_input, visual_output = _visual_moderation(moderation)
-        submitted = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/image/edit/remove_background/guided", method="POST"),
+            "bria/image-edit-remove-background-guided",
             data=BriaGuidedRemoveBackgroundRequest(
                 image=await upload_image_to_comfyapi(cls, image, total_pixels=None, wait_label="Uploading image"),
                 prompt=prompt,
                 visual_input_content_moderation=visual_input,
                 visual_output_content_moderation=visual_output,
             ),
-            response_model=BriaStatusResponse,
+            response_model=BriaImageResultResponse,
         )
-        response = await _poll_bria(cls, submitted.request_id, BriaImageResultResponse)
         return IO.NodeOutput(await download_url_to_image_tensor(response.result.image_url))
 
 
@@ -2133,7 +2069,7 @@ class BriaProductHolding(IO.ComfyNode):
         products = _collect_product_images(product_images, "product")
         return await _run_product_edit(
             cls,
-            "/proxy/bria/v2/image/edit/product/holding",
+            "bria/image-edit-product-holding",
             BriaProductHoldingRequest(
                 person_image=await upload_image_to_comfyapi(
                     cls, _drop_alpha(person_image), wait_label="Uploading person image"
@@ -2190,7 +2126,7 @@ class BriaVirtualTryOn(IO.ComfyNode):
         garments = _collect_product_images(garment_images, "garment")
         return await _run_product_edit(
             cls,
-            "/proxy/bria/v2/image/edit/product/virtual-tryon",
+            "bria/image-edit-product-virtual-tryon",
             BriaVirtualTryOnRequest(
                 person_image=await upload_image_to_comfyapi(
                     cls, _drop_alpha(person_image), wait_label="Uploading person image"
@@ -2300,18 +2236,17 @@ class BriaVideoEraser(IO.ComfyNode):
                     f"Bria needs one mask frame per video frame."
                 )
             mask_source = mask_video
-        submitted = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bria/v2/video/edit/erase", method="POST"),
+            "bria/video-edit-erase",
             data=BriaVideoEraseRequest(
                 video=await upload_video_to_comfyapi(cls, video),
                 mask=await upload_video_to_comfyapi(cls, mask_source, wait_label="Uploading mask"),
                 preserve_audio=preserve_audio,
                 output_container_and_codec="mp4_h264",
             ),
-            response_model=BriaStatusResponse,
+            response_model=BriaRemoveVideoBackgroundResponse,
         )
-        response = await _poll_bria(cls, submitted.request_id, BriaRemoveVideoBackgroundResponse)
         return IO.NodeOutput(await download_url_to_video_output(response.result.video_url))
 
 
