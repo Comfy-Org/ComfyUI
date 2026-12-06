@@ -1,0 +1,112 @@
+{
+  "base": "http://100.85.179.0:8188",
+  "ok": true,
+  "evidence": [
+    {
+      "check": "turn_matching_origin_past_auth_or_400",
+      "status": 400,
+      "body": "{\"error\": \"\\uc0ac\\uc6a9 \\uac00\\ub2a5\\ud55c Gemma GGUF \\ubaa8\\ub378\\uc744 \\uc120\\ud0dd\\ud574 \\uc8fc\\uc138\\uc694.\"}"
+    },
+    {
+      "check": "turn_mismatched_origin_403",
+      "status": 403,
+      "body": "같은 ComfyUI 화면에서 요청해 주세요."
+    },
+    {
+      "check": "prepare_vram",
+      "status": 200,
+      "body": "{\"ok\": true}"
+    },
+    {
+      "check": "write_faithful",
+      "style": "faithful",
+      "status": 200,
+      "elapsed_s": 38.3,
+      "peak_used_mb": null,
+      "min_free_mb": null,
+      "n_gpu_layers": 0,
+      "writing_style": "faithful",
+      "error": null,
+      "body_head": "{\"positive_prompt\": \"A woman wearing a white shirt slightly raises her right hand by a window. The background is a bright living room.\", \"writing_style\": \"faithful\", \"n_gpu_layers\": 0}",
+      "prompt_len": 113
+    },
+    {
+      "check": "gemma_after_faithful",
+      "status": 200,
+      "loaded": false,
+      "busy": false,
+      "pid": null
+    },
+    {
+      "check": "write_enriched",
+      "style": "enriched",
+      "status": 200,
+      "elapsed_s": 61.56,
+      "peak_used_mb": null,
+      "min_free_mb": null,
+      "n_gpu_layers": 0,
+      "writing_style": "enriched",
+      "error": null,
+      "body_head": "{\"positive_prompt\": \"A woman wearing a white shirt slightly raises her right hand by a window. The background is a bright living room. The scene is captured in a realistic photographic style with natural sunlight streaming through the window, creating soft textures on the white shirt and a sense of airy spatial depth i",
+      "prompt_len": 324
+    },
+    {
+      "check": "gemma_after_enriched",
+      "status": 200,
+      "loaded": false,
+      "busy": false,
+      "pid": null
+    },
+    {
+      "check": "served_studio_bridge",
+      "status": 200,
+      "has_bridge": true,
+      "no_turn_call": true
+    }
+  ],
+  "results": {
+    "faithful": {
+      "style": "faithful",
+      "status": 200,
+      "elapsed_s": 38.3,
+      "peak_used_mb": null,
+      "min_free_mb": null,
+      "n_gpu_layers": 0,
+      "writing_style": "faithful",
+      "prompt": "A woman wearing a white shirt slightly raises her right hand by a window. The background is a bright living room.",
+      "error": null,
+      "body_head": "{\"positive_prompt\": \"A woman wearing a white shirt slightly raises her right hand by a window. The background is a bright living room.\", \"writing_style\": \"faithful\", \"n_gpu_layers\": 0}",
+      "prompt_len": 113
+    },
+    "enriched": {
+      "style": "enriched",
+      "status": 200,
+      "elapsed_s": 61.56,
+      "peak_used_mb": null,
+      "min_free_mb": null,
+      "n_gpu_layers": 0,
+      "writing_style": "enriched",
+      "prompt": "A woman wearing a white shirt slightly raises her right hand by a window. The background is a bright living room. The scene is captured in a realistic photographic style with natural sunlight streaming through the window, creating soft textures on the white shirt and a sense of airy spatial depth in the bright living room.",
+      "error": null,
+      "body_head": "{\"positive_prompt\": \"A woman wearing a white shirt slightly raises her right hand by a window. The background is a bright living room. The scene is captured in a realistic photographic style with natural sunlight streaming through the window, creating soft textures on the white shirt and a sense of airy spatial depth i",
+      "prompt_len": 324
+    }
+  },
+  "gpu_last_samples": [
+    {
+      "t": 1796163048.2938852,
+      "used_mb": 1239,
+      "free_mb": 15037
+    },
+    {
+      "t": 1796163050.2994766,
+      "used_mb": 1239,
+      "free_mb": 15037
+    },
+    {
+      "t": 1796163052.3031075,
+      "used_mb": 1239,
+      "free_mb": 15037
+    }
+  ]
+}
