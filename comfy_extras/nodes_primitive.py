@@ -93,6 +93,31 @@ class Boolean(io.ComfyNode):
         return io.NodeOutput(value)
 
 
+class Combo(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="PrimitiveCombo",
+            display_name="Combo",
+            category="utilities/primitive",
+            inputs=[
+                io.String.Input("source", default="", optional=True, socketless=True,
+                                tooltip="Node input whose options this combo uses, as NodeClass.input_name."),
+                io.Combo.Input("value", options=[], socketless=True),
+            ],
+            outputs=[io.Combo.Output()],
+        )
+
+    @classmethod
+    def validate_inputs(cls, value) -> bool:
+        # Options come from the source input and the linked combo inputs, which are checked during prompt validation.
+        return True
+
+    @classmethod
+    def execute(cls, value, source="") -> io.NodeOutput:
+        return io.NodeOutput(value)
+
+
 class PrimitivesExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
@@ -102,6 +127,7 @@ class PrimitivesExtension(ComfyExtension):
             Int,
             Float,
             Boolean,
+            Combo,
         ]
 
 async def comfy_entrypoint() -> PrimitivesExtension:
