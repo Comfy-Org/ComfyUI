@@ -351,10 +351,13 @@ def lscm_charts_batch(
             Atb = (At @ rhs[:, :, None])[:, :, 0]
             AtA *= (~con[:, :, None]) & (~con[:, None, :])
             dg = AtA.reshape(B, -1)[:, ::N + 1]
-            # median positive diagonal (see GPU branch): robust to degenerate-face weights
+            # lower median positive diagonal, matching torch.nanmedian in the GPU branch:
+            # np.nanmedian averages the middle pair, which lets one degenerate face's
+            # ~1e19 weight into the scale when the positive count is even
             dpos = np.where(dg > 0, dg, np.nan)
-            with np.errstate(all="ignore"):
-                dsc = 1e-12 * np.nan_to_num(np.nanmedian(dpos, axis=1), nan=1e-8).clip(min=1e-20)
+            npos = np.count_nonzero(dg > 0, axis=1)
+            lo_med = np.sort(dpos, axis=1)[np.arange(B), np.maximum(npos - 1, 0) // 2]  # NaNs sort last
+            dsc = 1e-12 * np.nan_to_num(lo_med, nan=1e-8).clip(min=1e-20)
             dg += np.where(con, 1.0, dsc[:, None])
             Atb2 = np.where(con, cval, Atb)
             x = np.linalg.solve(AtA, Atb2[..., None])[..., 0]
