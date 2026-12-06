@@ -241,6 +241,10 @@ def validate_node_input(
     if IO.AnyType.io_type in received_types or IO.AnyType.io_type in input_types:
         return True
 
+    # A combo value is a string, so a COMBO output can feed a STRING input (not the reverse).
+    if IO.String.io_type in input_types:
+        input_types.add(IO.Combo.io_type)
+
     if strict:
         # In strict mode, all received types must be in the input types
         return received_types.issubset(input_types)

@@ -116,8 +116,13 @@ def test_ne_custom_override():
         (["a"], ["b", "a"], False, True),
         (["a"], "COMBO", False, True),
         (["a"], "COMBO,STRING", True, True),
-        ("COMBO", "STRING", False, False),
-        (["a"], "STRING", False, False),
+        ("COMBO", "STRING", False, True),
+        ("COMBO", "STRING,INT", True, True),
+        (["a"], "STRING", False, True),
+        ("STRING", "COMBO", False, False),
+        ("STRING", ["a"], False, False),
+        ("COMBO,INT", "STRING", True, False),
+        ("COMBO", "INT", False, False),
     ],
 )
 def test_parametrized_cases(received, input_type, strict, expected):
