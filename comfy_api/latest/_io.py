@@ -1888,10 +1888,6 @@ class Schema:
     """
     is_deprecated: bool=False
     """Flags a node as deprecated, indicating to users that they should find alternatives to this node."""
-    superseded_by: str | None = None
-    """node_id of the node that replaces this one. Frontends rank this node below its replacement in search and point users to it, without hiding it like ``is_deprecated`` does."""
-    sunset_date: str | None = None
-    """ISO 8601 date (YYYY-MM-DD) when this node is expected to stop working or be deprecated, e.g. when an upstream API model shuts down."""
     is_experimental: bool=False
     """Flags a node as experimental, informing users that it may change or not work as expected."""
     is_dev_only: bool=False
@@ -1920,6 +1916,10 @@ class Schema:
     """
     loop_boundary: Literal["start", "end"] | None = None
     """Identifies this node as the start or end of a loop for prompt validation."""
+    superseded_by: str | None = None
+    """node_id of the node that replaces this one. Frontends rank this node below its replacement in search and point users to it, without hiding it like ``is_deprecated`` does."""
+    sunset_date: str | None = None
+    """ISO 8601 date (YYYY-MM-DD) when this node is expected to stop working or be deprecated, e.g. when an upstream API model shuts down."""
 
     def validate(self):
         '''Validate the schema:
@@ -1955,8 +1955,10 @@ class Schema:
                 raise ValueError("superseded_by must not reference the node itself.")
         if self.sunset_date is not None:
             try:
-                datetime.date.fromisoformat(self.sunset_date)
+                is_strict_date = datetime.date.fromisoformat(self.sunset_date).isoformat() == self.sunset_date
             except (TypeError, ValueError):
+                is_strict_date = False
+            if not is_strict_date:
                 raise ValueError(f"sunset_date must be an ISO 8601 date (YYYY-MM-DD), got {self.sunset_date!r}.")
 
     def finalize(self):

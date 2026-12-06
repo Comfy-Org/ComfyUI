@@ -38,7 +38,7 @@ def test_superseded_by_and_sunset_date_default_to_none():
     assert info["sunset_date"] is None
 
 
-@pytest.mark.parametrize("sunset_date", ["Feb 10 2027", "2027-13-01", ""])
+@pytest.mark.parametrize("sunset_date", ["Feb 10 2027", "2027-13-01", "", "20270210", "2027-W06-3"])
 def test_invalid_sunset_date_is_rejected(sunset_date):
     with pytest.raises(ValueError, match="sunset_date"):
         _make_node(sunset_date=sunset_date).GET_NODE_INFO_V1()
@@ -48,3 +48,10 @@ def test_invalid_sunset_date_is_rejected(sunset_date):
 def test_invalid_superseded_by_is_rejected(superseded_by):
     with pytest.raises(ValueError, match="superseded_by"):
         _make_node(superseded_by=superseded_by).GET_NODE_INFO_V1()
+
+
+def test_new_fields_do_not_shift_positional_schema_arguments():
+    schema = io.Schema("Legacy", "Legacy", "test", [], [], [], "", [], False, False, False, True)
+
+    assert schema.is_experimental is True
+    assert schema.superseded_by is None
