@@ -10,6 +10,9 @@ import requests
 
 SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>'
 XML_SVG = b'\xef\xbb\xbf<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg"></svg>'
+COMMENT_FIRST_SVG = b"<!-- Generator: Adobe Illustrator -->\n<svg/>"
+DOCTYPE_SUBSET_SVG = b'<?xml version="1.0"?>\n<!DOCTYPE x [ <!ENTITY a "b"> ]>\n<svg/>'
+LONG_PROLOG_SVG = b'<?xml version="1.0"?><!-- ' + b"licence " * 1500 + b"-->\n<svg/>"
 
 
 def _free_port() -> int:
@@ -57,6 +60,9 @@ def server(tmp_path_factory):
         ("renamed.png", SVG, "image/svg+xml"),
         ("renamed.png", SVG, "image/png"),
         ("renamed.png", XML_SVG, "image/png"),
+        ("comment.png", COMMENT_FIRST_SVG, "image/png"),
+        ("subset.png", DOCTYPE_SUBSET_SVG, "image/png"),
+        ("long.png", LONG_PROLOG_SVG, "image/png"),
     ],
 )
 def test_svg_upload_is_rejected(server, filename, content, content_type):
@@ -73,6 +79,9 @@ def test_svg_upload_is_rejected(server, filename, content, content_type):
     [
         ("photo.png", b"\x89PNG\r\n\x1a\nnot-really-a-png", "image/png"),
         ("notes.txt", b"plain text that mentions <svg> later on", "text/plain"),
+        ("data.xml", b'<?xml version="1.0"?><root/>', "application/xml"),
+        ("page.html", b"<!-- note --><!DOCTYPE html><html></html>", "text/html"),
+        ("open.txt", b"<!-- never closed", "text/plain"),
     ],
 )
 def test_non_svg_upload_is_accepted(server, filename, content, content_type):
