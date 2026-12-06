@@ -1,6 +1,7 @@
 import torch
 import numpy as np
 import math
+import os
 from typing_extensions import override
 from comfy_api.latest import ComfyExtension, IO, Types
 import copy
@@ -2842,6 +2843,11 @@ class RemeshMesh(IO.ComfyNode):
         compute_device = comfy.model_management.get_torch_device()
         memory_required = max(resolution ** 3 * 64, _mesh_face_count(mesh) * 512)
         _prepare_gpu_mesh_processing(compute_device, memory_required)
+        # ROCm (gfx1030): narrow-band DC deterministically wedges the gfx ring on real meshes
+        # (3x amdgpu mode1 reset, always in post-DC _filter_components; CPU run: 6 s at 512).
+        # Remesh on CPU by default on HIP builds; PA_REMESH_GPU=1 re-enables GPU.
+        if torch.version.hip and compute_device.type != "cpu" and os.environ.get("PA_REMESH_GPU") != "1":
+            compute_device = torch.device("cpu")
         counts = {"in": 0, "out": 0}
 
         def _fn(v, f, c):
