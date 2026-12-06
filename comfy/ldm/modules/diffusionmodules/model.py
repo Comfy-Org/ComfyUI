@@ -393,9 +393,13 @@ def slice_attention(q, k, v):
     if mem_required > mem_free_total:
         steps = 2**(math.ceil(math.log(mem_required / mem_free_total, 2)))
 
+    if q.device.type == "mps":  # MPS rejects tensors with more than INT_MAX elements, regardless of free memory
+        while steps < q.shape[1] and math.ceil(q.shape[1] / steps) * q.shape[0] * k.shape[2] > 2**31 - 1:
+            steps *= 2
+
     while True:
         try:
-            slice_size = q.shape[1] // steps if (q.shape[1] % steps) == 0 else q.shape[1]
+            slice_size = math.ceil(q.shape[1] / steps)
             for i in range(0, q.shape[1], slice_size):
                 end = i + slice_size
                 s1 = torch.bmm(q[:, i:end], k) * scale
