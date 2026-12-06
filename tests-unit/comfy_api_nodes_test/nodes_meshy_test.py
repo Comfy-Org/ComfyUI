@@ -38,7 +38,7 @@ def _model_options(node) -> list[str]:
 )
 def test_3d_generation_nodes_exclude_retiring_meshy_7(node):
     options = _model_options(node)
-    assert options == ["latest", "meshy-7.1", "meshy-6"]
+    assert options == ["latest", "meshy-7.5", "meshy-7.1", "meshy-6"]
     assert "meshy-7" not in options
 
 
@@ -49,11 +49,12 @@ def test_texture_nodes_keep_meshy_7_texture_model():
 
 def test_validate_ultra_mode():
     nodes_meshy.validate_ultra_mode("latest", True)
+    nodes_meshy.validate_ultra_mode("meshy-7.5", True)
     nodes_meshy.validate_ultra_mode("meshy-7.1", True)
     nodes_meshy.validate_ultra_mode("meshy-6", False)
-    with pytest.raises(ValueError, match="meshy-7.1 or latest"):
+    with pytest.raises(ValueError, match="meshy-7.5, meshy-7.1 or latest"):
         nodes_meshy.validate_ultra_mode("meshy-6", True)
-    with pytest.raises(ValueError, match="meshy-7.1 or latest"):
+    with pytest.raises(ValueError, match="meshy-7.5, meshy-7.1 or latest"):
         nodes_meshy.validate_ultra_mode("meshy-7", True)
 
 
@@ -142,11 +143,12 @@ def test_multi_image_to_model_sends_geometry_resolution_for_ultra(monkeypatch):
             pose_mode="",
             seed=1,
             ultra_mode=True,
+            ultra_resolution="4k",
         )
     )
 
     request = sync.call_args.kwargs["data"]
     assert isinstance(request, MeshyMultiImageToModelRequest)
     assert request.ai_model == "latest"
-    assert request.geometry_resolution == "2k"
+    assert request.geometry_resolution == "4k"
     assert "ultra_mode" not in request.model_dump()
