@@ -17,11 +17,30 @@ from comfy_execution.graph_utils import is_link
 NODE_CLASS_CONTAINS_UNIQUE_ID: Dict[str, bool] = {}
 
 
+def _is_unique_id_value(v) -> bool:
+    """Return True if v represents a UNIQUE_ID hidden input.
+
+    V1 nodes store it as the plain string ``"UNIQUE_ID"``.
+    V3 nodes store it as a one-element tuple ``("UNIQUE_ID",)``
+    (see comfy_api/latest/_io.py where hidden inputs are encoded as
+    ``input.setdefault("hidden", {})[hidden.name] = (hidden.value,)``).
+    Both forms must be recognised so that V3 nodes are keyed by node id
+    in the cache, just as V1 nodes always were.
+    """
+    if v == "UNIQUE_ID":
+        return True
+    if isinstance(v, (tuple, list)) and len(v) >= 1 and v[0] == "UNIQUE_ID":
+        return True
+    return False
+
+
 def include_unique_id_in_input(class_type: str) -> bool:
     if class_type in NODE_CLASS_CONTAINS_UNIQUE_ID:
         return NODE_CLASS_CONTAINS_UNIQUE_ID[class_type]
     class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
-    NODE_CLASS_CONTAINS_UNIQUE_ID[class_type] = "UNIQUE_ID" in class_def.INPUT_TYPES().get("hidden", {}).values()
+    NODE_CLASS_CONTAINS_UNIQUE_ID[class_type] = any(
+        _is_unique_id_value(v) for v in class_def.INPUT_TYPES().get("hidden", {}).values()
+    )
     return NODE_CLASS_CONTAINS_UNIQUE_ID[class_type]
 
 class CacheKeySet(ABC):
