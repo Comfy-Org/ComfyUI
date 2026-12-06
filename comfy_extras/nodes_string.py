@@ -314,12 +314,14 @@ class RegexExtract(io.ComfyNode):
             ],
             outputs=[
                 io.String.Output(),
+                io.String.Output(display_name="matches", is_output_list=True),
             ]
         )
 
     @classmethod
     def execute(cls, string, regex_pattern, mode, case_insensitive, multiline, dotall, group_index):
         join_delimiter = "\n"
+        results = []
 
         flags = 0
         if case_insensitive:
@@ -334,6 +336,7 @@ class RegexExtract(io.ComfyNode):
                 match = re.search(regex_pattern, string, flags)
                 if match:
                     result = match.group(0)
+                    results = [result]
                 else:
                     result = ""
 
@@ -341,9 +344,10 @@ class RegexExtract(io.ComfyNode):
                 matches = re.findall(regex_pattern, string, flags)
                 if matches:
                     if isinstance(matches[0], tuple):
-                        result = join_delimiter.join([m[0] for m in matches])
+                        results = [m[0] for m in matches]
                     else:
-                        result = join_delimiter.join(matches)
+                        results = matches
+                    result = join_delimiter.join(results)
                 else:
                     result = ""
 
@@ -351,6 +355,7 @@ class RegexExtract(io.ComfyNode):
                 match = re.search(regex_pattern, string, flags)
                 if match and len(match.groups()) >= group_index:
                     result = match.group(group_index)
+                    results = [result]
                 else:
                     result = ""
 
@@ -367,7 +372,7 @@ class RegexExtract(io.ComfyNode):
         except re.error:
             result = ""
 
-        return io.NodeOutput(result)
+        return io.NodeOutput(result, results)
 
 
 class RegexReplace(io.ComfyNode):
