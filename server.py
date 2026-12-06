@@ -461,6 +461,24 @@ class PromptServer():
                 return a.hexdigest() == b.hexdigest()
             return False
 
+        def is_svg_upload(image) -> bool:
+            if os.path.splitext(image.filename.rstrip(". "))[1].lower() in (".svg", ".svgz"):
+                return True
+            if (image.content_type or "").split(";", 1)[0].strip().lower() == "image/svg+xml":
+                return True
+            # Mirror FFmpeg's svg_probe over its 1 MiB format probe window: a file it
+            # matches opens as svg_pipe, which has no decoder.
+            head = image.file.read(1 << 20)
+            image.file.seek(0)
+            head = head.removeprefix(b"\xef\xbb\xbf")
+            body = head.lstrip(b" \t\n\v\f\r")
+            if body.startswith(b"<svg"):
+                return True
+            if not head.startswith(b"<?xml") and not body.startswith(b"<!--"):
+                return False
+            lines = head.split(b"\0", 1)[0]
+            return b"\n<svg" in lines or b"\r<svg" in lines
+
         def image_upload(post, image_save_function=None):
             resp, _, _ = store_image_upload(post, image_save_function)
             return resp if isinstance(resp, web.Response) else web.json_response(resp)
@@ -478,6 +496,10 @@ class PromptServer():
                 filename = image.filename
                 if not filename:
                     return web.Response(status=400), None, None
+
+                if is_svg_upload(image):
+                    message = "SVG images are not supported, convert to PNG or JPEG"
+                    return web.Response(status=415, reason=message, text=message), None, None
 
                 subfolder = post.get("subfolder", "")
                 full_output_folder = os.path.join(upload_dir, os.path.normpath(subfolder))
