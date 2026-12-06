@@ -1409,6 +1409,12 @@ class PromptQueue:
             queued = copy.copy(self.queue)
             return (running, queued)
 
+    def get_job_list_snapshot(self, *, include_history: bool):
+        """Snapshot job membership across execution transitions under one lock."""
+        with self.mutex:
+            running, queued = self.get_current_queue_volatile()
+            return running, queued, self.history.copy() if include_history else {}
+
     def interrupt_if_running(self, prompt_id):
         """Interrupt the running prompt with this id, atomically.
 

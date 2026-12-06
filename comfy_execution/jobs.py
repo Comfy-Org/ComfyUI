@@ -28,6 +28,7 @@ class JobStatus:
     FAILED = 'failed'
     CANCELLED = 'cancelled'
 
+    TERMINAL = frozenset({COMPLETED, FAILED, CANCELLED})
     ALL = [PENDING, IN_PROGRESS, COMPLETED, FAILED, CANCELLED]
 
 
@@ -202,21 +203,12 @@ def normalize_queue_item(item: tuple, status: str) -> dict:
     })
 
 
-def normalize_history_item(prompt_id: str, history_item: dict, include_outputs: bool = False) -> dict:
-    """Convert history item dict to unified job dict.
-
-    History items have sensitive data already removed (prompt tuple has 5 elements).
-    """
-    prompt_tuple = history_item['prompt']
-    priority, _, prompt, extra_data, _ = prompt_tuple
+def _normalize_history_metadata(prompt_id: str, history_item: dict) -> dict:
+    priority, _, _, extra_data, _ = history_item['prompt']
     create_time, workflow_id = _extract_job_metadata(extra_data)
 
     status_info = history_item.get('status', {})
     status_str = status_info.get('status_str') if status_info else None
-
-    outputs = history_item.get('outputs', {})
-    outputs_count, preview_output = get_outputs_summary(outputs)
-    previewable_outputs_count = count_previewable_outputs(outputs)
 
     execution_error = None
     execution_start_time = None
@@ -244,7 +236,7 @@ def normalize_history_item(prompt_id: str, history_item: dict, include_outputs: 
     else:
         status = JobStatus.COMPLETED
 
-    job = prune_dict({
+    return prune_dict({
         'id': prompt_id,
         'status': status,
         'priority': priority,
@@ -252,15 +244,28 @@ def normalize_history_item(prompt_id: str, history_item: dict, include_outputs: 
         'execution_start_time': execution_start_time,
         'execution_end_time': execution_end_time,
         'execution_error': execution_error,
-        'outputs_count': outputs_count,
-        'previewable_outputs_count': previewable_outputs_count,
-        'preview_output': preview_output,
         'workflow_id': workflow_id,
     })
 
+
+def _add_history_outputs(job: dict, outputs: dict) -> None:
+    outputs_count, preview_output = get_outputs_summary(outputs)
+    job['outputs_count'] = outputs_count
+    job['previewable_outputs_count'] = count_previewable_outputs(outputs)
+    if preview_output is not None:
+        job['preview_output'] = preview_output
+
+
+def normalize_history_item(prompt_id: str, history_item: dict, include_outputs: bool = False) -> dict:
+    """Convert a history item with sensitive data removed to a unified job dict."""
+    job = _normalize_history_metadata(prompt_id, history_item)
+    outputs = history_item.get('outputs', {})
+    _add_history_outputs(job, outputs)
+
     if include_outputs:
+        _, _, prompt, extra_data, _ = history_item['prompt']
         job['outputs'] = normalize_outputs(outputs)
-        job['execution_status'] = status_info
+        job['execution_status'] = history_item.get('status', {})
         job['execution_meta'] = history_item.get('meta', {})
         job['workflow'] = {
             'prompt': prompt,
@@ -492,12 +497,11 @@ def get_all_jobs(
         for item in queued:
             jobs.append(normalize_queue_item(item, JobStatus.PENDING))
 
-    history_statuses = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
-    requested_history_statuses = history_statuses & set(status_filter)
+    requested_history_statuses = JobStatus.TERMINAL.intersection(status_filter)
     if requested_history_statuses:
         for prompt_id, history_item in history.items():
-            job = normalize_history_item(prompt_id, history_item)
-            if job.get('status') in requested_history_statuses:
+            job = _normalize_history_metadata(prompt_id, history_item)
+            if job['status'] in requested_history_statuses:
                 jobs.append(job)
 
     if workflow_id:
@@ -511,6 +515,10 @@ def get_all_jobs(
         jobs = jobs[offset:]
     if limit is not None:
         jobs = jobs[:limit]
+
+    for job in jobs:
+        if job['status'] in JobStatus.TERMINAL:
+            _add_history_outputs(job, history[job['id']].get('outputs', {}))
 
     return (jobs, total_count)
 
