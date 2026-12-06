@@ -198,8 +198,8 @@
         "E minor",
         true,
         2,
-        null,
-        null,
+        0,
+        "randomize",
         "acestep_v1.5_turbo.safetensors",
         "qwen_0.6b_ace15.safetensors",
         "qwen_4b_ace15.safetensors",
@@ -1502,7 +1502,7 @@
         "extra": {
           "workflowRendererVersion": "LG"
         },
-        "category": "Audio/Music generation",
+        "category": "Audio",
         "description": "Generates audio/music from text prompts using ACE-Step 1.5, a diffusion-based audio generation model."
       }
     ]
