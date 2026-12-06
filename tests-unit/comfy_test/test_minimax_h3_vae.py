@@ -5,8 +5,18 @@ from comfy.cli_args import args
 if not torch.cuda.is_available():
     args.cpu = True
 
+import comfy.ldm.minimax.vae as minimax_vae
+import comfy.ops
 import comfy.quant_ops
-from comfy.ldm.minimax.vae import Attention, MiniMaxH3VideoVAE
+from comfy.ldm.minimax.vae import (
+    Attention,
+    MiniMaxH3ImageVAE,
+    MiniMaxH3VideoVAE,
+    NonCausalViT3DDecoder,
+    PH3ImageVAE,
+    ViT3DDecoder,
+)
+from comfy.ldm.modules.attention import attention_pytorch
 
 
 class _OffloadedScale:
@@ -93,3 +103,70 @@ def test_still_decodes_as_first_latent_of_a_full_clip():
     assert out.shape == (1, 3, 1, 640, 384)
     assert set(seen) == {vae.tokens_chunk_size}
     torch.testing.assert_close(out, torch.full_like(out, vae.frame_pre_padding / 100))
+
+
+def test_vae_layers_use_the_passed_operations():
+    # quantized checkpoints load with mixed-precision ops; a layer built from the
+    # module-level default keeps its checkpoint dtype and never casts at forward
+    for ops in (comfy.ops.manual_cast, comfy.ops.mixed_precision_ops({}, torch.float16)):
+        with torch.device("meta"):
+            models = (
+                PH3ImageVAE(operations=ops, num_layers=1),
+                MiniMaxH3ImageVAE(operations=ops, num_layers=1),
+                MiniMaxH3VideoVAE(operations=ops, num_layers=1),
+                MiniMaxH3VideoVAE(operations=ops, num_layers=1, noncausal_decoder=True),
+            )
+
+        for model in models:
+            for name, module in model.named_modules():
+                if isinstance(module, comfy.ops.CastWeightBiasOp):
+                    assert module.comfy_cast_weights or isinstance(module, comfy.ops.MixedPrecisionOp), (
+                        f"{type(model).__name__}.{name} ({type(module).__name__}) ignores operations"
+                    )
+            assert isinstance(model.decoder.x_embedder, ops.Linear)
+            assert isinstance(model.decoder.proj_out, ops.Linear)
+
+
+def _load_bf16_zeros(module):
+    sd = {}
+    for name, m in module.named_modules():
+        prefix = f"{name}." if name else ""
+        if isinstance(m, comfy.ops.MixedPrecisionOp):
+            sd[f"{prefix}weight"] = torch.zeros(m._orig_shape, dtype=torch.bfloat16)
+        for p_name, p in m.named_parameters(recurse=False):
+            sd[f"{prefix}{p_name}"] = torch.zeros(p.shape, dtype=torch.bfloat16)
+    module.load_state_dict(sd, strict=False, assign=True)
+
+
+def test_vae_mixed_dtype_forward_casts_weights(monkeypatch):
+    monkeypatch.setattr(comfy.quant_ops, "ck", _FakeCK(), raising=False)
+    monkeypatch.setattr(minimax_vae, "optimized_attention", attention_pytorch)
+
+    ops = comfy.ops.mixed_precision_ops({}, torch.bfloat16)
+    encoder_vae = MiniMaxH3VideoVAE(
+        ch=32, ch_mult=(1, 2), num_res_blocks=1, space_down=(2, 1), time_down=(1, 1),
+        tiling=False, decoder=False, operations=ops,
+    )
+    post_quant_conv = ops.Conv3d(4, 4, 1)
+    decoder = ViT3DDecoder(
+        patch_size=2, patch_size_t=1, in_channels=4, out_channels=3,
+        num_layers=1, heads=2, dim_head=8, operations=ops,
+    )
+    noncausal = NonCausalViT3DDecoder(
+        patch_size=2, patch_size_t=1, in_channels=4, out_channels=3,
+        num_layers=1, heads=2, dim_head=8, window=2, block=2, time_shift=1,
+        frames_to_trim=0, operations=ops,
+    )
+    for mod in (encoder_vae, post_quant_conv, decoder, noncausal):
+        _load_bf16_zeros(mod)
+
+    with torch.no_grad():
+        moments = encoder_vae._encode_moments(torch.zeros(1, 3, 2, 8, 8, dtype=torch.float32))
+        pixels = decoder(post_quant_conv(torch.zeros(1, 4, 1, 2, 2, dtype=torch.float32)))
+        noncausal_chunks = list(noncausal.iter_decode(torch.zeros(1, 4, 1, 2, 2, dtype=torch.float32)))
+
+    assert moments.shape == (1, 48, 2, 4, 4) and moments.dtype == torch.float32 and torch.isfinite(moments).all()
+    assert pixels.shape == (1, 3, 1, 4, 4) and pixels.dtype == torch.float32 and torch.isfinite(pixels).all()
+    assert len(noncausal_chunks) == 1
+    assert noncausal_chunks[0][1].shape == (1, 3, 1, 4, 4) and noncausal_chunks[0][1].dtype == torch.float32
+    assert torch.isfinite(noncausal_chunks[0][1]).all()
