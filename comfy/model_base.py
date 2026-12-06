@@ -2855,16 +2855,61 @@ class Ideogram4(BaseModel):
             out['c_crossattn'] = comfy.conds.CONDRegular(cross_attn)
         return out
 
+class Krea2TextCondition(comfy.conds.CONDRegular):
+    """Prepare single-branch text once; combined CFG batches keep their original GEMM shapes."""
+
+    def __init__(self, context, prepare, device, dtype):
+        super().__init__(context)
+        self.prepare = prepare
+        self.device = device
+        self.dtype = dtype
+        self.prepared = None
+
+    def _copy_with(self, cond):
+        return type(self)(cond, self.prepare, self.device, self.dtype)
+
+    def process_cond(self, batch_size, **kwargs):
+        if batch_size == 1:
+            return self
+        return super().process_cond(batch_size, **kwargs)
+
+    def concat(self, others):
+        if others or self.cond.shape[0] != 1:
+            return None
+        if self.prepared is None:
+            self.prepared = self.prepare(self.cond.to(device=self.device, dtype=self.dtype))
+        return self.prepared
+
+
 class Krea2(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.krea2.model.SingleStreamDiT)
         self.memory_usage_factor_conds = ("ref_latents",)
+
+    def can_prepare_text(self, context, cond):
+        patcher = self.current_patcher
+        noise = cond.get("noise")
+        if (not torch.is_inference_mode_enabled() or patcher is None or noise is None
+                or noise.shape[0] != 1 or context.shape[0] != 1 or cond.get("hooks") is not None or cond.get("control") is not None):
+            return False
+        # These can change the conditioning, weights or attention function between steps.
+        if (patcher.hook_patches or patcher.object_patches or patcher.injections or patcher.forced_hooks
+                or any(patcher.wrappers.values()) or any(patcher.callbacks.values())
+                or patcher.get_additional_models_with_key("multigpu")
+                or patcher.model_options.keys() - {"transformer_options"} or patcher.model_options.get("transformer_options")):
+            return False
+        if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
+            return False
+        return not any(m._forward_hooks or m._forward_pre_hooks for m in self.diffusion_model.txtfusion.modules())
 
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
         cross_attn = kwargs.get("cross_attn", None)
         if cross_attn is not None:
             out['c_crossattn'] = comfy.conds.CONDRegular(cross_attn)
+            if self.can_prepare_text(cross_attn, kwargs):
+                out["krea2_prepared_text"] = Krea2TextCondition(
+                    cross_attn, self.diffusion_model.preprocess_text_embeds, kwargs["device"], self.get_dtype_inference())
         ref_latents = kwargs.get("reference_latents", None)
         if ref_latents is not None:
             latents = []
