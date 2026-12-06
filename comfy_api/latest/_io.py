@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import inspect
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -1773,6 +1774,8 @@ class NodeInfoV1:
     api_node: bool=None
     price_badge: dict | None = None
     search_aliases: list[str]=None
+    superseded_by: str=None
+    sunset_date: str=None
     essentials_category: str=None
     has_intermediate_output: bool=None
 
@@ -1885,6 +1888,10 @@ class Schema:
     """
     is_deprecated: bool=False
     """Flags a node as deprecated, indicating to users that they should find alternatives to this node."""
+    superseded_by: str | None = None
+    """node_id of the node that replaces this one. Frontends rank this node below its replacement in search and point users to it, without hiding it like ``is_deprecated`` does."""
+    sunset_date: str | None = None
+    """ISO 8601 date (YYYY-MM-DD) when this node is expected to stop working or be deprecated, e.g. when an upstream API model shuts down."""
     is_experimental: bool=False
     """Flags a node as experimental, informing users that it may change or not work as expected."""
     is_dev_only: bool=False
@@ -1941,6 +1948,16 @@ class Schema:
             output.validate()
         if self.price_badge is not None:
             self.price_badge.validate()
+        if self.superseded_by is not None:
+            if not isinstance(self.superseded_by, str) or not self.superseded_by:
+                raise ValueError("superseded_by must be a non-empty node_id string.")
+            if self.superseded_by == self.node_id:
+                raise ValueError("superseded_by must not reference the node itself.")
+        if self.sunset_date is not None:
+            try:
+                datetime.date.fromisoformat(self.sunset_date)
+            except (TypeError, ValueError):
+                raise ValueError(f"sunset_date must be an ISO 8601 date (YYYY-MM-DD), got {self.sunset_date!r}.")
 
     def finalize(self):
         """Add hidden based on selected schema options, and give outputs without ids default ids."""
@@ -2022,6 +2039,8 @@ class Schema:
             python_module=getattr(cls, "RELATIVE_PYTHON_MODULE", "nodes"),
             price_badge=self.price_badge.as_dict(self.inputs) if self.price_badge is not None else None,
             search_aliases=self.search_aliases if self.search_aliases else None,
+            superseded_by=self.superseded_by,
+            sunset_date=self.sunset_date,
             essentials_category=self.essentials_category,
         )
         return info

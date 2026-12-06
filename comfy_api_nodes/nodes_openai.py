@@ -561,6 +561,8 @@ class OpenAIGPTImageNodeV2(IO.ComfyNode):
             display_name="OpenAI GPT Image",
             category="partner/image/OpenAI",
             description="Generates images via OpenAI's GPT Image endpoint.",
+            superseded_by="OpenAIGPTImageNodeV3",
+            sunset_date="2027-02-10",
             inputs=[
                 IO.String.Input(
                     "prompt",
