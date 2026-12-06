@@ -2229,6 +2229,12 @@ class Hunyuan3Dv2_1(BaseModel):
             out['guidance'] = comfy.conds.CONDRegular(torch.FloatTensor([guidance]))
         return out
 
+class MiniMaxH3Payload(comfy.conds.CONDConstant):
+    def can_concat(self, other):
+        # H3 packs one sample per forward, including when CFG branches share their references.
+        return False
+
+
 class MiniMaxH3(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW_AV, device=None, unet_model=comfy.ldm.minimax.model.MiniMaxH3Model):
         super().__init__(model_config, model_type, device=device, unet_model=unet_model)
@@ -2302,7 +2308,7 @@ class MiniMaxH3(BaseModel):
                 cross_attn.shape[1], vs[2], (vs[3] + 1) // 2 * 2, (vs[4] + 1) // 2 * 2,
                 latent_shapes[1][-1], keyframes=payload.get("keyframes"),
                 refs=payload.get("refs"))
-        out['minimax_payload'] = comfy.conds.CONDConstant(payload)
+        out['minimax_payload'] = MiniMaxH3Payload(payload)
         return out
 
     @staticmethod
