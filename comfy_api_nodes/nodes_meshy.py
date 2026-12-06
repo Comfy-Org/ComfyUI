@@ -233,7 +233,8 @@ class MeshyRefineNode(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "model",
-                    options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"],
+                    options=["latest", "meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6"],
+                    tooltip="meshy-7 runs on meshy-7.1.",
                 ),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
