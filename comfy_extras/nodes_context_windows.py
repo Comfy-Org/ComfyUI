@@ -152,10 +152,10 @@ class MiniMaxH3ContextWindowsNode(ContextWindowsManualNode):
             io.Int.Input("context_length", min=22, max=nodes.MAX_RESOLUTION, step=17, default=124, tooltip="The length of the context window in real frames. Must be 17*n + 5."),
             io.Int.Input("context_overlap", min=5, step=17, default=39, tooltip="The overlap of the context window in real frames. Must be 17*n + 5."),
             io.Combo.Input("fuse_method", options=comfy.context_windows.ContextFuseMethods.LIST_STATIC, default=comfy.context_windows.ContextFuseMethods.PYRAMID, tooltip="The method to use to fuse the context windows."),
-            io.Int.Input("sequential_steps", default=0, min=0, max=10000, tooltip="Steps sampled window by window before the joint finish, each window continuing from the end of the previous one. Keeps long text-to-video shots continuous and replaces FreeNoise; 0 samples every step jointly."),
-            io.Int.Input("carry_frames", default=5, min=5, max=nodes.MAX_RESOLUTION, step=17, tooltip="Frames at the end of the previous window that each window keeps fixed during the sequential steps. Must be 17*n + 5; values at or above the overlap keep the whole overlap."),
             io.Boolean.Input("freenoise", default=True, tooltip="Whether to apply FreeNoise noise shuffling, improves window blending.", advanced=True),
             io.Boolean.Input("split_conds_to_windows", default=False, tooltip="Whether to split multiple conditionings (created by ConditionCombine) to each window based on region index.", advanced=True),
+            io.Int.Input("sequential_steps", optional=True, default=0, min=0, max=10000, tooltip="Steps sampled window by window before the joint finish, each window continuing from the end of the previous one. Keeps long text-to-video shots continuous and replaces FreeNoise; 0 samples every step jointly."),
+            io.Int.Input("carry_frames", optional=True, default=5, min=5, max=nodes.MAX_RESOLUTION, step=17, tooltip="Frames at the end of the previous window that each window keeps fixed during the sequential steps. Must be 17*n + 5; values at or above the overlap keep the whole overlap."),
         ]
         return schema
 
