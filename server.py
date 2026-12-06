@@ -38,6 +38,7 @@ import mimetypes
 from comfy.cli_args import args
 import comfy.utils
 import comfy.model_management
+import comfy.system_memory
 from comfy_api import feature_flags
 from app.comfy_api_env import get_environment_overrides
 from app.deploy_environment import get_deploy_environment
@@ -822,6 +823,9 @@ class PromptServer():
                 },
                 "devices": device_entries
             }
+            cgroup_stats = comfy.system_memory.cgroup_memory_stats()
+            if cgroup_stats is not None:
+                system_stats["system"]["cgroup_memory"] = cgroup_stats
             return web.json_response(system_stats)
 
         @routes.get("/features")
