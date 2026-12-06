@@ -1,0 +1,41 @@
+{
+  "graph": "cup-api.json",
+  "frames": 9,
+  "width": 640,
+  "height": 384,
+  "steps": 8,
+  "seed": 42,
+  "fresh_process_each": true,
+  "os_page_cache_flushed": false,
+  "runs": [
+    {
+      "folder": "q5-control-20261128-084245-0i1fyljl",
+      "request_seconds": 933.08,
+      "latent": "result_00001_.latent",
+      "process_peak_rss_GiB": 39.027,
+      "system_min_available_GiB": 19.634,
+      "sampler_seconds_approx": 597.36,
+      "first_step_s": 79.43,
+      "steps_2_to_8_mean_approx": 73.99000000000001,
+      "video": "experiments/ltx25-prefetch/results/q5-control-20261128-084245-0i1fyljl/base/output/cup_00001_.mp4",
+      "rgb_sha256": "c8762b3f9b83653b56c348c55a646680e89fc28f8d8708ed636cb21fbce3fff5"
+    },
+    {
+      "folder": "q5-profile-20261128-085930-5jsum079",
+      "request_seconds": 815.81,
+      "latent": "result_00001_.latent",
+      "process_peak_rss_GiB": 41.318,
+      "system_min_available_GiB": 18.032,
+      "sampler_seconds_approx": 522.08,
+      "first_step_s": 72.05,
+      "steps_2_to_8_mean_approx": 64.29,
+      "video": "experiments/ltx25-prefetch/results/q5-profile-20261128-085930-5jsum079/base/output/cup_00001_.mp4",
+      "rgb_sha256": "c8762b3f9b83653b56c348c55a646680e89fc28f8d8708ed636cb21fbce3fff5"
+    }
+  ],
+  "latent_exact": true,
+  "latent_max_abs": 0.0,
+  "rgb_exact": true,
+  "sampler_time_reduction_percent": 12.602115976965312,
+  "request_time_reduction_percent": 12.568054186136246
+}

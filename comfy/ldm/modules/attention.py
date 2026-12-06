@@ -1,4 +1,5 @@
 import math
+import os
 import sys
 import inspect
 import json
@@ -56,6 +57,7 @@ except ImportError:
 COMFY_KITCHEN_INT8_ATTENTION_IS_AVAILABLE = comfy_kitchen.int8_attention_is_available()
 
 REGISTERED_ATTENTION_FUNCTIONS = {}
+_IRIS_LONG_ATTENTION_Q96_LOGGED = set()
 def register_attention_function(name: str, func: Callable):
     # avoid replacing existing functions
     if name not in REGISTERED_ATTENTION_FUNCTIONS:
@@ -354,20 +356,58 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
     _, _, k_tokens = key.shape
 
     mem_free_total, _ = model_management.get_free_memory(query.device, True)
-
-    kv_chunk_size_min = None
     kv_chunk_size = None
-    query_chunk_size = None
-
-    for x in [4096, 2048, 1024, 512, 256]:
-        count = mem_free_total / (batch_x_heads * bytes_per_token * x * 4.0)
-        if count >= k_tokens:
-            kv_chunk_size = k_tokens
-            query_chunk_size = x
-            break
-
-    if query_chunk_size is None:
-        query_chunk_size = 512
+    query_chunk_size = 512
+    if query.device.type == "xpu" and os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1":
+        from comfy.system_memory import virtual_memory_available
+        # Shared RAM can exceed the size of a single usable XPU score buffer.
+        # Keep full keys when possible; split queries before splitting softmax over keys.
+        safe_score_budget = min(int(mem_free_total) // 4, int(virtual_memory_available()) // 4)
+        score_bytes = min(safe_score_budget, 256 * 1024**2)
+        tile_elements = max(1, int(score_bytes) // (batch_x_heads * bytes_per_token))
+        kv_chunk_size = min(max(1, k_tokens), tile_elements)
+        query_chunk_size = min(4096, tile_elements // kv_chunk_size)
+        # Experimental, opt-in override for very long unmasked XPU self-attention.
+        # Only grow the source planner's query tile; never shrink it (batch-1
+        # shapes can already have a source tile larger than 96).
+        # The default planner remains unchanged unless the A/B launcher sets this flag.
+        if os.environ.get("LTX25_IRIS_ATTENTION_Q96") == "1":
+            candidate_score_bytes = batch_x_heads * min(96, q_tokens) * k_tokens * bytes_per_token
+            apply_q96 = (
+                q_tokens == k_tokens
+                and q_tokens >= 12000
+                and kv_chunk_size == k_tokens
+                and mask is None
+                and query_chunk_size < 96
+                and candidate_score_bytes <= safe_score_budget
+            )
+            source_query_chunk_size = query_chunk_size
+            if apply_q96:
+                query_chunk_size = 96
+            log_key = (q_tokens, k_tokens, mask is not None, kv_chunk_size, source_query_chunk_size)
+            if log_key not in _IRIS_LONG_ATTENTION_Q96_LOGGED:
+                _IRIS_LONG_ATTENTION_Q96_LOGGED.add(log_key)
+                status = "active" if apply_q96 else "bypassed"
+                logging.info(
+                    "Iris long-attention q96 %s: q_tokens=%d k_tokens=%d mask=%s "
+                    "query_tile=%d->%d threshold=12000 candidate_score_mib=%.1f "
+                    "safe_budget_mib=%.1f",
+                    status,
+                    q_tokens,
+                    k_tokens,
+                    "present" if mask is not None else "none",
+                    source_query_chunk_size,
+                    query_chunk_size,
+                    candidate_score_bytes / 1024**2,
+                    safe_score_budget / 1024**2,
+                )
+    else:
+        for x in [4096, 2048, 1024, 512, 256]:
+            count = mem_free_total / (batch_x_heads * bytes_per_token * x * 4.0)
+            if count >= k_tokens:
+                kv_chunk_size = k_tokens
+                query_chunk_size = x
+                break
 
     if mask is not None:
         if len(mask.shape) == 2:
@@ -382,7 +422,6 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
         value,
         query_chunk_size=query_chunk_size,
         kv_chunk_size=kv_chunk_size,
-        kv_chunk_size_min=kv_chunk_size_min,
         use_checkpoint=False,
         upcast_attention=upcast_attention,
         mask=mask,
