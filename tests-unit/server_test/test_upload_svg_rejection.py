@@ -71,6 +71,7 @@ def server(tmp_path_factory):
         ("formfeed.png", b"\x0c<svg></svg>", "image/png"),
         ("vtab.png", b"\x0b<svg></svg>", "image/png"),
         ("padded.bin", WHITESPACE_PADDED_SVG, "application/octet-stream"),
+        ("vector.svg.", b'<?xml version="1.0"?><svg/>', "image/png"),
     ],
 )
 def test_svg_upload_is_rejected(server, filename, content, content_type):
@@ -79,6 +80,7 @@ def test_svg_upload_is_rejected(server, filename, content, content_type):
 
     assert resp.status_code == 415
     assert "SVG" in resp.reason
+    assert "SVG" in resp.text
     assert not (input_dir / filename).exists()
 
 

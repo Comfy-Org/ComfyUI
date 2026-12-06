@@ -462,7 +462,7 @@ class PromptServer():
             return False
 
         def is_svg_upload(image) -> bool:
-            if os.path.splitext(image.filename)[1].lower() in (".svg", ".svgz"):
+            if os.path.splitext(image.filename.rstrip(". "))[1].lower() in (".svg", ".svgz"):
                 return True
             if (image.content_type or "").split(";", 1)[0].strip().lower() == "image/svg+xml":
                 return True
@@ -498,7 +498,8 @@ class PromptServer():
                     return web.Response(status=400), None, None
 
                 if is_svg_upload(image):
-                    return web.Response(status=415, reason="SVG images are not supported, convert to PNG or JPEG"), None, None
+                    message = "SVG images are not supported, convert to PNG or JPEG"
+                    return web.Response(status=415, reason=message, text=message), None, None
 
                 subfolder = post.get("subfolder", "")
                 full_output_folder = os.path.join(upload_dir, os.path.normpath(subfolder))
