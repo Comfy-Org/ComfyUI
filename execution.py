@@ -93,7 +93,7 @@ class IsChangedCache:
             return self.is_changed[node_id]
 
         # Intentionally do not use cached outputs here. We only want constants in IS_CHANGED
-        input_data_all, _, v3_data = get_input_data(node["inputs"], class_def, node_id, None)
+        input_data_all, _, v3_data = get_input_data(node["inputs"], class_def, node_id, None, self.dynprompt)
         try:
             is_changed = await _async_map_node_over_list(self.prompt_id, node_id, class_def, input_data_all, is_changed_name, v3_data=v3_data)
             is_changed = await resolve_map_node_over_list_results(is_changed)
@@ -170,9 +170,25 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
         valid_inputs, hidden, v3_data = _io.get_finalized_class_inputs(valid_inputs, inputs)
     input_data_all = {}
     missing_keys = {}
+    # validate_inputs() unwraps __value__ wrappers only for the inputs it
+    # visits. Ephemeral nodes (graph expansions) are added after validation, so
+    # their inputs were never unwrapped before #17294 either; read those
+    # exactly as submitted.
+    unwrap_value_wrappers = dynprompt is None or unique_id not in dynprompt.ephemeral_prompt
     for x in inputs:
         input_data = inputs[x]
         _, input_category, input_info = get_input_info(class_def, x, valid_inputs)
+        if (
+            unwrap_value_wrappers
+            and input_category in ("required", "optional")
+            and isinstance(input_data, dict)
+            and "__value__" in input_data
+        ):
+            # Matches the unwrapping validate_inputs() applied in place before
+            # #17294, without modifying the stored prompt: inputs validation
+            # reads (required/optional) keep their execution semantics, while
+            # inputs it never visits are read exactly as submitted.
+            input_data = input_data["__value__"]
         def mark_missing():
             missing_keys[x] = True
             input_data_all[x] = (None,)
@@ -1031,11 +1047,13 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                 # Unwraps values wrapped in __value__ key or typed wrapper.
                 # This is used to pass list widget values to execution,
                 # as by default list value is reserved to represent the
-                # connection between nodes.
+                # connection between nodes. The prompt itself is left
+                # untouched so the submitted form is what gets stored in
+                # history and PNG metadata; get_input_data() unwraps the
+                # same way when execution reads the inputs.
                 if isinstance(val, dict):
                     if "__value__" in val:
                         val = val["__value__"]
-                        inputs[x] = val
 
                 if input_type == "INT":
                     val = int(val)
