@@ -461,6 +461,18 @@ class PromptServer():
                 return a.hexdigest() == b.hexdigest()
             return False
 
+        def is_svg_upload(image) -> bool:
+            if os.path.splitext(image.filename)[1].lower() in (".svg", ".svgz"):
+                return True
+            if (image.content_type or "").split(";", 1)[0].strip().lower() == "image/svg+xml":
+                return True
+            head = image.file.read(1024)
+            image.file.seek(0)
+            head = head.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+            if head.startswith(b"<svg"):
+                return True
+            return (head.startswith(b"<?xml") or head.startswith(b"<!doctype svg")) and b"<svg" in head
+
         def image_upload(post, image_save_function=None):
             resp, _, _ = store_image_upload(post, image_save_function)
             return resp if isinstance(resp, web.Response) else web.json_response(resp)
@@ -478,6 +490,9 @@ class PromptServer():
                 filename = image.filename
                 if not filename:
                     return web.Response(status=400), None, None
+
+                if is_svg_upload(image):
+                    return web.Response(status=415, reason="SVG images are not supported, convert to PNG or JPEG"), None, None
 
                 subfolder = post.get("subfolder", "")
                 full_output_folder = os.path.join(upload_dir, os.path.normpath(subfolder))
