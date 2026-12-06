@@ -83,7 +83,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Python 3.12 to 3.14 are recommended. Python 3.15 works but there may be dependency and custom nodes issues. torch 2.7 is minimally supported and cu130 or above is required on Nvidia 20 series and above; if your pytorch is more than 6 months old, please update it.
+ComfyUI's minimum Python version is 3.10. Python 3.12 to 3.14 are recommended. Python 3.15 works but there may be dependency and custom nodes issues. torch 2.7 is minimally supported and cu130 or above is required on Nvidia 20 series and above; if your pytorch is more than 6 months old, please update it.
 
 Put your checkpoints in `models/checkpoints` and your VAE in `models/vae`.
 
