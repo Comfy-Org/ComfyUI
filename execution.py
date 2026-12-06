@@ -1450,6 +1450,26 @@ class PromptQueue:
                     return True
         return False
 
+    def set_pending_priority(self, prompt_id, priority):
+        """Return the updated item, or None for an unknown ID. Raise ValueError on conflict."""
+        with self.mutex:
+            matches = [i for i, item in enumerate(self.queue) if item[1] == prompt_id]
+            if len(matches) > 1 or prompt_id in self.history or any(
+                item[1] == prompt_id for item in self.currently_running.values()
+            ):
+                raise ValueError("Job ID must match exactly one pending job")
+            if not matches:
+                return None
+
+            index = matches[0]
+            item = self.queue[index]
+            if item[0] != priority:
+                item = (priority, *item[1:])
+                self.queue[index] = item
+                heapq.heapify(self.queue)
+                self.server.queue_updated()
+            return item
+
     def get_history(self, prompt_id=None, max_items=None, offset=-1, map_function=None):
         with self.mutex:
             if prompt_id is None:

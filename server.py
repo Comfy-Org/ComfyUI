@@ -13,6 +13,7 @@ from comfy_execution.jobs import (
     get_job,
     get_all_jobs,
     get_job_create_times,
+    normalize_queue_item,
     validate_job_id,
     cancel_job,
     CANCEL_PENDING,
@@ -1032,6 +1033,29 @@ class PromptServer():
                 )
 
             return web.json_response(job)
+
+        @routes.patch("/api/jobs/{job_id}")
+        async def update_job(request):
+            try:
+                data = await request.json()
+            except ValueError:
+                return web.json_response({"error": "Request body must be valid JSON"}, status=400)
+
+            if not isinstance(data, dict) or data.keys() != {"priority"}:
+                return web.json_response({"error": "Request body must contain only priority"}, status=400)
+            priority = data["priority"]
+            if type(priority) not in (int, float) or not -sys.float_info.max <= priority <= sys.float_info.max:
+                return web.json_response({"error": "priority must be a finite number"}, status=400)
+
+            job_id = request.match_info["job_id"]
+            try:
+                item = self.prompt_queue.set_pending_priority(job_id, float(priority))
+            except ValueError as error:
+                return web.json_response({"error": str(error)}, status=409)
+            if item is None:
+                return web.json_response({"error": "Job not found"}, status=404)
+
+            return web.json_response(normalize_queue_item(item[:5], JobStatus.PENDING))
 
         def _cancel_job_by_id(job_id):
             """Cancel a single job by id using the queue's existing mechanics.
