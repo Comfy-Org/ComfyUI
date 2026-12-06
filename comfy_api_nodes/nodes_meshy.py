@@ -217,7 +217,7 @@ class MeshyRefineNode(IO.ComfyNode):
             category="partner/3d/Meshy",
             description="Refine a previously created draft model.",
             inputs=[
-                IO.Combo.Input("model", options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"]),
+                IO.Combo.Input("model", options=["latest", "meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6"]),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_pbr",

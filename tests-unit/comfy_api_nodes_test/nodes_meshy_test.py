@@ -31,7 +31,6 @@ def _model_options(node) -> list[str]:
     "node",
     [
         nodes_meshy.MeshyTextToModelNode,
-        nodes_meshy.MeshyRefineNode,
         nodes_meshy.MeshyImageToModelNode,
         nodes_meshy.MeshyMultiImageToModelNode,
     ],
@@ -42,7 +41,8 @@ def test_3d_generation_nodes_exclude_retiring_meshy_7(node):
     assert "meshy-7" not in options
 
 
-def test_texture_nodes_keep_meshy_7_texture_model():
+def test_texture_and_refine_nodes_keep_meshy_7_texture_model():
+    assert _model_options(nodes_meshy.MeshyRefineNode) == ["latest", "meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6"]
     assert _model_options(nodes_meshy.MeshyTextureNode) == ["latest", "meshy-7", "meshy-6"]
     assert _model_options(nodes_meshy.MeshyTextureMultiViewNode) == ["meshy-7"]
 
