@@ -319,6 +319,10 @@ async def _async_map_node_over_list(prompt_id, unique_id, obj, input_data_all, f
 
     if input_is_list:
         await process_inputs(input_data_all, 0, input_is_list=input_is_list)
+    elif any(len(x) == 0 for x in input_data_all.values()):
+        # An input received an empty list (e.g. a loop with 0 iterations): there is nothing
+        # to map over. Slicing would raise IndexError, or call the node with no arguments.
+        pass
     elif max_len_input == 0:
         await process_inputs({})
     else:
@@ -411,6 +415,9 @@ def get_output_from_returns(return_values, obj):
         output = subgraph_results
     elif len(results) > 0:
         output = merge_result_data(results, obj)
+    elif len(return_values) == 0:
+        # The node was mapped over an empty list: every output is an empty list too.
+        output = [[] for _ in obj.RETURN_TYPES]
     else:
         output = []
     ui = dict()
