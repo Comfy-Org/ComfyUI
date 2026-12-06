@@ -551,6 +551,12 @@ def _process_latents_bucket_mode(latents):
     return bucket_latents
 
 
+def _require_training_tensor(samples):
+    if not isinstance(samples, torch.Tensor):
+        raise TypeError(f"TrainLoraNode expects torch.Tensor samples, got {type(samples).__name__}")
+    return samples
+
+
 def _process_latents_standard_mode(latents):
     """Process latents for standard (non-bucket) mode training.
 
@@ -565,7 +571,7 @@ def _process_latents_standard_mode(latents):
 
     latent_list = []
     for latent in latents:
-        latent = latent["samples"]
+        latent = _require_training_tensor(latent["samples"])
         bs = latent.shape[0]
         if bs != 1:
             for sub_latent in latent:
@@ -608,9 +614,11 @@ def _prepare_latents_and_count(latents, dtype, bucket_mode):
     Returns:
         tuple: (processed_latents, num_images, multi_res)
     """
+    if isinstance(latents, list):
+        latents = [_require_training_tensor(t).to(dtype) for t in latents]
+
     if bucket_mode:
         # In bucket mode, latents is list of tensors (Bi, C, Hi, Wi)
-        latents = [t.to(dtype) for t in latents]
         num_buckets = len(latents)
         num_images = sum(t.shape[0] for t in latents)
         multi_res = False  # Not using multi_res path in bucket mode
@@ -623,7 +631,6 @@ def _prepare_latents_and_count(latents, dtype, bucket_mode):
     # Non-bucket mode
     if isinstance(latents, list):
         all_shapes = set()
-        latents = [t.to(dtype) for t in latents]
         for latent in latents:
             all_shapes.add(latent.shape)
         logging.debug(f"Latent shapes: {all_shapes}")
@@ -633,13 +640,9 @@ def _prepare_latents_and_count(latents, dtype, bucket_mode):
             multi_res = False
             latents = torch.cat(latents, dim=0)
         num_images = len(latents)
-    elif isinstance(latents, torch.Tensor):
-        latents = latents.to(dtype)
-        num_images = latents.shape[0]
-        multi_res = False
     else:
-        logging.error(f"Invalid latents type: {type(latents)}")
-        num_images = 0
+        latents = _require_training_tensor(latents).to(dtype)
+        num_images = latents.shape[0]
         multi_res = False
 
     return latents, num_images, multi_res
