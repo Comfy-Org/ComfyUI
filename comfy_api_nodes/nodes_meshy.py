@@ -41,13 +41,11 @@ from comfy_api_nodes.util import (
 RELIEF_FORMATS = ("glb", "stl", "obj", "fbx", "usdz", "3mf")
 
 
-def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str) -> None:
+def validate_ultra_mode(model: str, ultra_mode: bool) -> None:
     if not ultra_mode:
         return
-    if model not in ("meshy-7.5", "meshy-7.1", "meshy-7", "latest"):
-        raise ValueError("ultra_mode requires the meshy-7.5, meshy-7.1, meshy-7 or latest model")
-    if ultra_resolution == "4k" and model not in ("meshy-7.5", "meshy-7.1", "latest"):
-        raise ValueError("4k ultra_resolution requires the meshy-7.5, meshy-7.1 or latest model")
+    if model not in ("meshy-7.5", "meshy-7.1", "latest"):
+        raise ValueError("ultra_mode requires the meshy-7.5, meshy-7.1 or latest model")
 
 
 def depth_map_to_tensor(data: BytesIO) -> torch.Tensor:
@@ -83,7 +81,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
             display_name="Meshy: Text to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"]),
                 IO.String.Input("prompt", multiline=True, default=""),
                 IO.Combo.Input("style", options=["realistic"]),
                 IO.DynamicCombo.Input(
@@ -154,7 +152,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                 expr="""
                 (
                   $credits := 20
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -175,7 +173,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
         ultra_resolution: str = "2k",
     ) -> IO.NodeOutput:
         validate_string(prompt, field_name="prompt", min_length=1, max_length=600)
-        validate_ultra_mode(model, ultra_mode, ultra_resolution)
+        validate_ultra_mode(model, ultra_mode)
         response = await sync_op(
             cls,
             ApiEndpoint(path="/proxy/meshy/openapi/v2/text-to-3d", method="POST"),
@@ -189,8 +187,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                 should_remesh=should_remesh["should_remesh"] == "true",
                 symmetry_mode=symmetry_mode,
                 pose_mode=pose_mode.lower(),
-                ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution=ultra_resolution if ultra_mode and model != "meshy-7" else None,
+                geometry_resolution=ultra_resolution if ultra_mode else None,
                 seed=seed,
             ),
         )
@@ -220,7 +217,7 @@ class MeshyRefineNode(IO.ComfyNode):
             category="partner/3d/Meshy",
             description="Refine a previously created draft model.",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"]),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_pbr",
@@ -325,7 +322,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"]),
                 IO.Image.Input("image"),
                 IO.DynamicCombo.Input(
                     "should_remesh",
@@ -438,7 +435,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -458,7 +455,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
         ultra_mode: bool,
         ultra_resolution: str = "2k",
     ) -> IO.NodeOutput:
-        validate_ultra_mode(model, ultra_mode, ultra_resolution)
+        validate_ultra_mode(model, ultra_mode)
         texture = should_texture["should_texture"] == "true"
         texture_image_url = texture_prompt = None
         if texture:
@@ -488,8 +485,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                 enable_pbr=should_texture.get("enable_pbr", None),
                 texture_resolution=should_texture.get("texture_resolution", None),
                 pose_mode=pose_mode.lower(),
-                ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution=ultra_resolution if ultra_mode and model != "meshy-7" else None,
+                geometry_resolution=ultra_resolution if ultra_mode else None,
                 texture_prompt=texture_prompt,
                 texture_image_url=texture_image_url,
                 seed=seed,
@@ -520,7 +516,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Multi-Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"]),
                 IO.Autogrow.Input(
                     "images",
                     template=IO.Autogrow.TemplatePrefix(IO.Image.Input("image"), prefix="image", min=2, max=4),
@@ -637,7 +633,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -659,7 +655,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
     ) -> IO.NodeOutput:
         if ultra_mode and ultra_resolution == "4k" and model not in ("meshy-7.5", "latest"):
             raise ValueError("4k ultra_resolution with multiple images requires the meshy-7.5 or latest model")
-        validate_ultra_mode(model, ultra_mode, ultra_resolution)
+        validate_ultra_mode(model, ultra_mode)
         texture = should_texture["should_texture"] == "true"
         texture_image_url = texture_prompt = None
         if texture:
@@ -691,8 +687,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                 enable_pbr=should_texture.get("enable_pbr", None),
                 texture_resolution=should_texture.get("texture_resolution", None),
                 pose_mode=pose_mode.lower(),
-                ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution=ultra_resolution if ultra_mode and model != "meshy-7" else None,
+                geometry_resolution=ultra_resolution if ultra_mode else None,
                 texture_prompt=texture_prompt,
                 texture_image_url=texture_image_url,
                 seed=seed,
@@ -1096,7 +1091,7 @@ class MeshyTextureNode(IO.ComfyNode):
             display_name="Meshy: Texture Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["latest", "meshy-7", "meshy-6"]),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_original_uv",
