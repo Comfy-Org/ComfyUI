@@ -1043,7 +1043,9 @@ class PromptServer():
             Returns True when a cancel was actually dispatched (running or
             pending job), False when the call was a no-op (terminal/unknown id).
             """
-            running, queued = self.prompt_queue.get_current_queue()
+            # Shallow snapshot: only ids are read here, so there is no need to
+            # deep-copy every pending prompt (and its workflow) under the mutex.
+            running, queued = self.prompt_queue.get_current_queue_volatile()
             history = self.prompt_queue.get_history()
 
             def interrupt(prompt_id):
@@ -1269,19 +1271,11 @@ class PromptServer():
             # Check if a specific prompt_id was provided for targeted interruption
             prompt_id = json_data.get('prompt_id')
             if prompt_id:
-                currently_running, _ = self.prompt_queue.get_current_queue()
-
-                # Check if the prompt_id matches any currently running prompt
-                should_interrupt = False
-                for item in currently_running:
-                    # item structure: (number, prompt_id, prompt, extra_data, outputs_to_execute)
-                    if item[1] == prompt_id:
-                        logging.info(f"Interrupting prompt {prompt_id}")
-                        should_interrupt = True
-                        break
-
-                if should_interrupt:
-                    nodes.interrupt_processing()
+                # Atomic check-and-interrupt under the queue mutex: no deep copy
+                # of the pending queue, and no gap in which the worker can move
+                # on to a different prompt.
+                if self.prompt_queue.interrupt_if_running(prompt_id):
+                    logging.info(f"Interrupting prompt {prompt_id}")
                 else:
                     logging.info(f"Prompt {prompt_id} is not currently running, skipping interrupt")
             else:
