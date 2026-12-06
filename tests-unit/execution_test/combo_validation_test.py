@@ -102,11 +102,23 @@ class AnyTarget(io.ComfyNode):
         return io.NodeOutput()
 
 
+class StringTarget(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="StringTarget", inputs=[io.String.Input("text")], outputs=[], is_output_node=True)
+
+    @classmethod
+    def execute(cls, text):
+        return io.NodeOutput()
+
+
 @pytest.mark.parametrize("source,value,target,error_suffixes", [
     pytest.param("V1Target.sampler_name", "heun", "AnyTarget", [], id="bound-valid"),
     pytest.param("V1Target.sampler_name", "bogus", "AnyTarget", [" of V1Target.sampler_name"], id="bound-invalid-into-any"),
     pytest.param("V1Target.sampler_name", "heun", "V3Target", [" of V3Target t input 'choice'"], id="bound-valid-but-target-rejects"),
     pytest.param("V1Target.sampler_name", "bogus", "V3Target", [" of V1Target.sampler_name"], id="bound-rejects-first"),
+    pytest.param("V1Target.sampler_name", "heun", "StringTarget", [], id="bound-valid-into-string"),
+    pytest.param("V1Target.sampler_name", "bogus", "StringTarget", [" of V1Target.sampler_name"], id="bound-invalid-into-string"),
     pytest.param("Missing.sampler_name", "bogus", "AnyTarget", [], id="source-not-installed"),
     pytest.param("V1Target.nope", "bogus", "AnyTarget", [], id="source-input-missing"),
     pytest.param("OptOutTarget.choice", "bogus", "AnyTarget", [], id="source-validates-itself"),
@@ -114,7 +126,8 @@ class AnyTarget(io.ComfyNode):
 ])
 async def test_primitive_combo_source_binding(monkeypatch, source, value, target, error_suffixes):
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "AnyTarget", AnyTarget)
-    input_name = "choice" if target == "V3Target" else "anything"
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "StringTarget", StringTarget)
+    input_name = {"V3Target": "choice", "StringTarget": "text"}.get(target, "anything")
     prompt = {
         "src": {"class_type": "PrimitiveCombo", "inputs": {"source": source, "value": value}},
         "t": {"class_type": target, "inputs": {input_name: ["src", 0]}},
