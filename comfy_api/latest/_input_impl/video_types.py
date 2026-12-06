@@ -545,6 +545,8 @@ class VideoFromFile(VideoInput):
             for stream in container.streams:
                 if stream.type == 'video':
                     assert isinstance(stream, av.VideoStream)
+                    if stream.codec_context is None:
+                        raise ValueError(f"Unsupported file format '{container.format.name}': no decoder is available for '{self.__file}'")
                     width, height = stream.width, stream.height
                     try:
                         frame = next(container.decode(stream), None)

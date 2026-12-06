@@ -1701,3 +1701,5 @@ def test_video_from_file_without_decoder_raises_instead_of_decoding(tmp_path):
 
     with pytest.raises(ValueError, match="no decoder is available"):
         VideoFromFile(str(svg_path)).get_components()
+    with pytest.raises(ValueError, match="no decoder is available"):
+        VideoFromFile(str(svg_path))._get_display_dimensions()
