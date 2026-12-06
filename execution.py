@@ -1,3 +1,4 @@
+import uuid
 import copy
 import heapq
 import inspect
@@ -1343,6 +1344,7 @@ class PromptQueue:
         self.mutex = threading.RLock()
         self.not_empty = threading.Condition(self.mutex)
         self.task_counter = 0
+        self.output_revision_namespace = uuid.uuid4().hex
         self.queue = []
         self.currently_running = {}
         self.history = {}
@@ -1389,6 +1391,7 @@ class PromptQueue:
             self.history[prompt[1]] = {
                 "prompt": prompt,
                 "outputs": {},
+                "output_revision": f"{self.output_revision_namespace}:{item_id}",
                 'status': status_dict,
             }
             self.history[prompt[1]].update(history_result)
@@ -1449,6 +1452,18 @@ class PromptQueue:
                     self.server.queue_updated()
                     return True
         return False
+
+    def get_job_outputs_snapshot(self, prompt_id):
+        """Read a job's published outputs and their revision under the queue lock."""
+        with self.mutex:
+            if any(item[1] == prompt_id for item in self.currently_running.values()):
+                return {}, None
+            if any(item[1] == prompt_id for item in self.queue):
+                return {}, None
+            item = self.history.get(prompt_id)
+            if item is not None:
+                return item.get('outputs', {}), item.get('output_revision')
+            return None
 
     def get_history(self, prompt_id=None, max_items=None, offset=-1, map_function=None):
         with self.mutex:
