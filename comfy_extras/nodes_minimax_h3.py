@@ -9,6 +9,7 @@ sampling runs on the flat pack with any stock sampler (the model handles the
 audio stream's shifted schedule internally).
 """
 
+import logging
 import math
 import re
 
@@ -17,6 +18,7 @@ import torch.nn.functional as F
 import comfy.audio
 
 import nodes
+import comfy.model_base
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.model_sampling
@@ -649,6 +651,11 @@ class MiniMaxH3FunControlNetApply(io.ComfyNode):
                 control_video=None, mask=None, source_video=None) -> io.NodeOutput:
         if strength == 0 or (control_video is None and mask is None):
             return io.NodeOutput(model)
+
+        if isinstance(model.model, comfy.model_base.MiniMaxH3Image):
+            logging.warning(
+                "Apply MiniMax H3 Fun ControlNet is intended for MiniMax H3 video models, not MiniMax H3 Image."
+            )
 
         model_patched = model.clone()
         model_sampling = model.get_model_object("model_sampling")
