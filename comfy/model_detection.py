@@ -1,5 +1,6 @@
 import json
 import comfy.memory_management
+from comfy.ldm.kandinsky5.imagesr import BAKED_TIMESTEPS
 import comfy.supported_models
 import comfy.supported_models_base
 import comfy.utils
@@ -1088,6 +1089,40 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["txtlayers"] = state_dict['{}txtfusion.projector.weight'.format(key_prefix)].shape[1]
         dit_config["txtdim"] = state_dict['{}txtfusion.layerwise_blocks.0.prenorm.scale'.format(key_prefix)].shape[0]
         return dit_config
+
+    imagesr_keys = (
+        "time_embed_table",
+        "visual_transformer_blocks.0.xattn_bias_table",
+        "visual_transformer_blocks.0.visual_modulation_table",
+        "visual_transformer_blocks.0.feed_forward.in_layer.weight",
+    )
+    if key_prefix + imagesr_keys[0] in state_dict or key_prefix + imagesr_keys[1] in state_dict:
+        time_table, bias_table, modulation_table, ff_weight = (state_dict.get(key_prefix + name) for name in imagesr_keys)
+        timesteps = len(BAKED_TIMESTEPS)
+        if (any(t is None or t.ndim != 2 or t.numel() == 0 for t in (time_table, bias_table, modulation_table, ff_weight))
+                or time_table.shape[0] != timesteps or bias_table.shape[0] != timesteps
+                or bias_table.shape[1] % 128 or modulation_table.shape != (timesteps, 6 * bias_table.shape[1])):
+            raise ValueError("Invalid baked modulation tables or feed-forward weights in Kandinsky ImageSR checkpoint.")
+
+        config_json = (metadata or {}).get("kandinsky-imagesr.transformer_config")
+        if config_json is not None:
+            config = json.loads(config_json)
+            if (not isinstance(config, dict) or config.get("baked_visual_modulation") is not True
+                    or config.get("baked_timesteps") != list(BAKED_TIMESTEPS)):
+                raise ValueError("Kandinsky ImageSR checkpoint uses unsupported baked modulation metadata.")
+
+        block_prefix = key_prefix + "visual_transformer_blocks."
+        block_indices = {key[len(block_prefix):].split(".", 1)[0] for key in state_dict_keys if key.startswith(block_prefix)}
+        if block_indices != {str(index) for index in range(len(block_indices))}:
+            raise ValueError("Kandinsky ImageSR checkpoint has non-contiguous transformer block indices.")
+
+        return {
+            "image_model": "kandinsky_imagesr",
+            "model_dim": bias_table.shape[1],
+            "time_dim": time_table.shape[1],
+            "ff_dim": ff_weight.shape[0],
+            "num_visual_blocks": len(block_indices),
+        }
 
     if '{}visual_transformer_blocks.0.cross_attention.key_norm.weight'.format(key_prefix) in state_dict_keys: # Kandinsky 5
         dit_config = {}

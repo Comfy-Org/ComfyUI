@@ -71,6 +71,7 @@ import comfy.ldm.mage_flow.model
 import comfy.ldm.joyimage.model
 import comfy.ldm.ideogram4.model
 import comfy.ldm.krea2.model
+import comfy.ldm.kandinsky5.imagesr
 import comfy.ldm.kandinsky5.model
 import comfy.ldm.anima.model
 import comfy.ldm.trellis2.model
@@ -3160,6 +3161,11 @@ class Kandinsky5Image(Kandinsky5):
 
     def concat_cond(self, **kwargs):
         return None
+
+class KandinskyImageSR(BaseModel):
+    def __init__(self, model_config, device=None):
+        super().__init__(model_config, ModelType.FLOW, device=device, unet_model=comfy.ldm.kandinsky5.imagesr.KandinskyImageSR)
+
 
 class RT_DETR_v4(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
