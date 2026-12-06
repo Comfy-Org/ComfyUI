@@ -13,6 +13,9 @@ XML_SVG = b'\xef\xbb\xbf<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/200
 COMMENT_FIRST_SVG = b"<!-- Generator: Adobe Illustrator -->\n<svg/>"
 DOCTYPE_SUBSET_SVG = b'<?xml version="1.0"?>\n<!DOCTYPE x [ <!ENTITY a "b"> ]>\n<svg/>'
 LONG_PROLOG_SVG = b'<?xml version="1.0"?><!-- ' + b"licence " * 1500 + b"-->\n<svg/>"
+LATER_LINE_SVG = b'<?xml version="1.0"?>\n<html>\n<svg width="8" height="8"></svg>\n'
+COMMENT_THEN_TEXT_SVG = b"<!-- c -->\nhello\n<svg></svg>\n"
+WHITESPACE_PADDED_SVG = b" " * 9000 + b"<svg></svg>"
 
 
 def _free_port() -> int:
@@ -63,6 +66,11 @@ def server(tmp_path_factory):
         ("comment.png", COMMENT_FIRST_SVG, "image/png"),
         ("subset.png", DOCTYPE_SUBSET_SVG, "image/png"),
         ("long.png", LONG_PROLOG_SVG, "image/png"),
+        ("later.png", LATER_LINE_SVG, "image/png"),
+        ("text.png", COMMENT_THEN_TEXT_SVG, "image/png"),
+        ("formfeed.png", b"\x0c<svg></svg>", "image/png"),
+        ("vtab.png", b"\x0b<svg></svg>", "image/png"),
+        ("padded.bin", WHITESPACE_PADDED_SVG, "application/octet-stream"),
     ],
 )
 def test_svg_upload_is_rejected(server, filename, content, content_type):
@@ -82,6 +90,8 @@ def test_svg_upload_is_rejected(server, filename, content, content_type):
         ("data.xml", b'<?xml version="1.0"?><root/>', "application/xml"),
         ("page.html", b"<!-- note --><!DOCTYPE html><html></html>", "text/html"),
         ("open.txt", b"<!-- never closed", "text/plain"),
+        ("big.xml", b'<?xml version="1.0"?><!-- ' + b"x" * 9000 + b" --><root/>", "application/xml"),
+        ("inline.txt", b"<?xml version=\"1.0\"?><root>text <svg/> inline</root>", "text/plain"),
     ],
 )
 def test_non_svg_upload_is_accepted(server, filename, content, content_type):

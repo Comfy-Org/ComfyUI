@@ -466,32 +466,18 @@ class PromptServer():
                 return True
             if (image.content_type or "").split(";", 1)[0].strip().lower() == "image/svg+xml":
                 return True
-            sniff_len = 8192
-            head = image.file.read(sniff_len + 1)
+            # Mirror FFmpeg's svg_probe over its 1 MiB format probe window: a file it
+            # matches opens as svg_pipe, which has no decoder.
+            head = image.file.read(1 << 20)
             image.file.seek(0)
-            truncated = len(head) > sniff_len
-            b = head[:sniff_len].removeprefix(b"\xef\xbb\xbf")
-            # Skip the XML prolog and check that the first element is <svg>, so
-            # text that merely mentions <svg passes. A prolog still open at the
-            # end of a truncated window counts as SVG: FFmpeg probes further.
-            while True:
-                b = b.lstrip(b" \t\r\n")
-                lower = b[:16].lower()
-                if lower.startswith(b"<?"):
-                    end = b"?>"
-                elif lower.startswith(b"<!--"):
-                    end = b"-->"
-                elif lower.startswith(b"<!doctype"):
-                    if lower.startswith(b"<!doctype svg"):
-                        return True
-                    bracket, gt = b.find(b"["), b.find(b">")
-                    end = b"]>" if bracket >= 0 and (gt < 0 or bracket < gt) else b">"
-                else:
-                    return lower.startswith(b"<svg")
-                i = b.find(end)
-                if i < 0:
-                    return truncated
-                b = b[i + len(end):]
+            head = head.removeprefix(b"\xef\xbb\xbf")
+            body = head.lstrip(b" \t\n\v\f\r")
+            if body.startswith(b"<svg"):
+                return True
+            if not head.startswith(b"<?xml") and not body.startswith(b"<!--"):
+                return False
+            lines = head.split(b"\0", 1)[0]
+            return b"\n<svg" in lines or b"\r<svg" in lines
 
         def image_upload(post, image_save_function=None):
             resp, _, _ = store_image_upload(post, image_save_function)
