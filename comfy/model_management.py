@@ -636,6 +636,9 @@ EPHEMERAL_MODELS = []
 DIRTY_MMAPS = set()
 
 PIN_PRESSURE_HYSTERESIS = 256 * 1024 * 1024
+# Pinned host memory cannot be paged out, so pinning must leave the OS enough RAM for
+# page cache and file mappings.
+PIN_RAM_RESERVE = 0
 
 #Freeing registerables on pressure does imply a GPU sync, so go big on
 #the hysteresis so each expensive sync gives us back a good chunk.
@@ -746,7 +749,8 @@ def should_free_pins_for_ram_pressure(shortfall):
 def ensure_pin_budget(size, evict_active=False, loaded=False):
     if args.high_ram:
         return True
-    shortfall = size + max(comfy.memory_management.RAM_CACHE_HEADROOM / 2, 2048 * 1024 ** 2) - comfy.system_memory.virtual_memory_available()
+    reserve = max(comfy.memory_management.RAM_CACHE_HEADROOM / 2, PIN_RAM_RESERVE, 2048 * 1024 ** 2)
+    shortfall = size + reserve - comfy.system_memory.virtual_memory_available()
     if shortfall <= 0:
         return True
 
@@ -1708,7 +1712,8 @@ if not DISABLE_PINNED_MEMORY:
         else:
             swap = 0 if comfy.system_memory.cgroup_memory_limit() is not None else get_disk_swap_total()
             MAX_PINNED_MEMORY = max(ram * 0.40, min(ram * 0.90, ram - 4 * 1024 ** 3, ram + swap - 16 * 1024 ** 3))
-        logging.info("Enabled pinned memory {}".format(MAX_PINNED_MEMORY // (1024 * 1024)))
+        PIN_RAM_RESERVE = min(ram * 0.20, 6144 * 1024 ** 2)
+        logging.info("Enabled pinned memory {} (reserve {})".format(MAX_PINNED_MEMORY // (1024 * 1024), PIN_RAM_RESERVE // (1024 * 1024)))
 
 PINNING_ALLOWED_TYPES = set(["Tensor", "Parameter", "QuantizedTensor"])
 
