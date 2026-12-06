@@ -560,6 +560,36 @@ def batch_masks(masks: list[torch.Tensor]) -> torch.Tensor | None:
     # batch the masks in the format [b, h, w]
     return torch.cat(resized_masks, dim=0)
 
+def _noise_mask_layout(mask: torch.Tensor | None, samples: torch.Tensor) -> torch.Tensor | None:
+    """A 4D or 3D mask on a 5D (video) latent stacks frames on its leading dimension, as the sampler reads it. Move them
+    to the time axis ([1, 1, T, H, W], the layout comfy.utils.reshape_mask uses) so batching does not drop frames."""
+    if mask is None or samples.ndim != 5 or mask.ndim >= 5:
+        return mask
+    return mask.reshape((1, 1, -1, mask.shape[-2], mask.shape[-1]))
+
+def batch_noise_masks(latents: list[dict[str, torch.Tensor]]) -> torch.Tensor | None:
+    """Build one noise_mask entry per batch item, or None if no input has a noise_mask.
+
+    Inputs without a noise_mask are fully denoised, so they get a mask of ones. Every mask is
+    resized to the first mask's size and repeated to its own latent's batch size, so each item
+    keeps its own mask.
+    """
+    masks = [_noise_mask_layout(latent.get("noise_mask"), latent["samples"]) for latent in latents]
+    reference = next((m for m in masks if m is not None), None)
+    if reference is None:
+        return None
+    out: list[torch.Tensor] = []
+    for latent, mask in zip(latents, masks):
+        batch_size = latent["samples"].shape[0]
+        if mask is None:
+            mask = torch.ones((1,) + tuple(reference.shape[1:]), dtype=reference.dtype, device=reference.device)
+        else:
+            mask = mask.to(dtype=reference.dtype, device=reference.device)
+            if mask.shape[1:] != reference.shape[1:]:
+                mask = comfy.utils.reshape_mask(mask, (mask.shape[0],) + tuple(reference.shape[1:]))
+        out.append(comfy.utils.repeat_to_batch_size(mask, batch_size))
+    return torch.cat(out, dim=0)
+
 def batch_latents(latents: list[dict[str, torch.Tensor]]) -> dict[str, torch.Tensor] | None:
     if len(latents) == 0:
         return None
@@ -573,6 +603,10 @@ def batch_latents(latents: list[dict[str, torch.Tensor]]) -> dict[str, torch.Ten
         # next, deal with batch_index
         samples_out["batch_index"].extend(latent.get("batch_index", [x for x in range(0, latent["samples"].shape[0])]))
     samples_out["samples"] = torch.cat(tensors, dim=0)
+    # each input keeps its own noise_mask (inputs without one are fully denoised)
+    noise_mask = batch_noise_masks(latents)
+    if noise_mask is not None:
+        samples_out["noise_mask"] = noise_mask
     return samples_out
 
 class BatchImagesNode(io.ComfyNode):
