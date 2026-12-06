@@ -561,6 +561,7 @@ class OpenAIGPTImageNodeV2(IO.ComfyNode):
             display_name="OpenAI GPT Image",
             category="partner/image/OpenAI",
             description="Generates images via OpenAI's GPT Image endpoint.",
+            is_deprecated=True,
             inputs=[
                 IO.String.Input(
                     "prompt",
