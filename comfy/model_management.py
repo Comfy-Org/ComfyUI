@@ -2306,8 +2306,8 @@ def synchronize():
     if cpu_mode():
         return
     if is_vulkan():
-        torchvulkan.synchronize()
-    if is_intel_xpu():
+        torchvulkan.synchronize(get_torch_device())  # the current device is per thread
+    elif is_intel_xpu():
         torch.xpu.synchronize()
     elif is_ascend_npu():
         torch.npu.synchronize()
