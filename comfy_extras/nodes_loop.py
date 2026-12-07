@@ -227,7 +227,7 @@ class StartLoop(io.ComfyNode):
                 del close_inputs[name]
         execution_list.add_node(close_id)
         execution_list.add_external_block(close_id)
-        execution_list.inhibit_nodes(body)
+        execution_list.inhibit_nodes(body, restore_inputs=bool(values))
         dynprompt.override_node(close_id, {"class_type": close["class_type"], "inputs": close_inputs})
         PromptServer.instance.send_progress_text(f"Iteration 0 / {len(values)}", unique_id)
         return io.NodeOutput(None, False, not values, None, None, expand=graph)
