@@ -1,11 +1,16 @@
 import torch
 import torch.nn as nn
 
-import comfy.lora
-import comfy.model_management
-import comfy.model_patcher
-import comfy.sd
-from comfy.patcher_extension import PatcherInjection
+from comfy.cli_args import args
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
+import comfy.lora  # noqa: E402
+import comfy.model_management  # noqa: E402
+import comfy.model_patcher  # noqa: E402
+import comfy.sd  # noqa: E402
+from comfy.patcher_extension import PatcherInjection  # noqa: E402
 
 
 class _TinyDiffusionModel(nn.Module):
