@@ -28,6 +28,7 @@ import platform
 import weakref
 import gc
 import os
+import time
 from contextlib import contextmanager, nullcontext
 import comfy.memory_management
 import comfy.system_memory
@@ -117,6 +118,7 @@ if args.vulkan is not None:
     default_vulkan_device = torch.device(f"vulkan:{args.vulkan}")
     torch.set_default_device(default_vulkan_device)
     torchvulkan.set_device(default_vulkan_device)
+    vulkan_on_amdgpu = sys.platform == "linux" and torchvulkan.get_device_properties(default_vulkan_device).vendor_id == 0x1002
     logging.info("Using vulkan with device: {}".format(args.vulkan))
     lowvram_available = False # not quite ready yet.
 
@@ -2321,8 +2323,14 @@ def soft_empty_cache(force=False):
     if cpu_state == CPUState.MPS:
         torch.mps.empty_cache()
     elif is_vulkan():
-        torchvulkan.synchronize()
+        device = get_torch_device()
+        torchvulkan.synchronize(device)  # the current device is per thread
+        reserved = torchvulkan.memory_reserved(device)
         torchvulkan.empty_cache()
+        if vulkan_on_amdgpu and torchvulkan.memory_reserved(device) < reserved:
+            # amdgpu releases freed VRAM ~40 ms later; an allocation made before that lands in system memory and stays
+            # there (drm/amd#6269). Placeholder until the kernel handles it.
+            time.sleep(0.1)
     elif is_intel_xpu():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
