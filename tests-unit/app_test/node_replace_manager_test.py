@@ -26,6 +26,12 @@ def NodeReplaceManager(monkeypatch):
     sys.modules.pop("app.node_replace_manager", None)
 
 
+class FakeNode:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"value": ("STRING", {})}, "optional": {"count": ("INT", {"min": -10, "max": 10})}}
+
+
 class FakeNodeReplace:
     """Lightweight stand-in for comfy_api.latest._io.NodeReplace."""
     def __init__(self, new_node_id, old_node_id, old_widget_ids=None,
@@ -118,7 +124,7 @@ def test_select_replacement_matches_node_pack(NodeReplaceManager, entry_packs, n
 
 def test_apply_replacements_selects_by_prompt_pack(NodeReplaceManager):
     nodes = sys.modules["nodes"]
-    nodes.NODE_CLASS_MAPPINGS = {"NewA": object, "NewB": object}
+    nodes.NODE_CLASS_MAPPINGS = {"NewA": FakeNode, "NewB": FakeNode}
     manager = NodeReplaceManager()
     manager.register(FakeNodeReplace(new_node_id="NewA", old_node_id="Old", old_pack="pack-a",
                                      input_mapping=[{"new_id": "value", "old_id": "string"}]))
@@ -132,3 +138,14 @@ def test_apply_replacements_selects_by_prompt_pack(NodeReplaceManager):
     assert prompt["1"]["class_type"] == "NewB"
     assert prompt["2"]["class_type"] == "Old"
     assert prompt["1"]["inputs"] == {"value": "hi"}
+
+
+@pytest.mark.parametrize("count, expected", [(10, "New"), (-10, "New"), (11, "Old"), (-11, "Old")])
+def test_apply_replacements_skips_values_outside_new_range(NodeReplaceManager, count, expected):
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS = {"New": FakeNode}
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="New", old_node_id="Old",
+                                     input_mapping=[{"new_id": "count", "old_id": "n"}]))
+    prompt = {"1": {"class_type": "Old", "inputs": {"n": count}}}
+    manager.apply_replacements(prompt)
+    assert prompt["1"]["class_type"] == expected

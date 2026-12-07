@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, TypedDict
 if TYPE_CHECKING:
     from comfy_api.latest._io_public import NodeReplace
 
+from comfy_execution.graph import get_input_info
 from comfy_execution.graph_utils import is_link
 import nodes
 
@@ -109,6 +110,18 @@ class NodeReplaceManager:
                         new_node_struct["inputs"][input_map["new_id"]] = input_map["set_value"]
                     elif "old_id" in input_map and input_map["old_id"] in node_struct["inputs"]:
                         new_node_struct["inputs"][input_map["new_id"]] = node_struct["inputs"][input_map["old_id"]]
+            # leave the node missing rather than swap in a value the new node's range would reject
+            class_def = nodes.NODE_CLASS_MAPPINGS[new_node_id]
+            valid_inputs = class_def.INPUT_TYPES()
+            out_of_range = []
+            for name, value in new_node_struct["inputs"].items():
+                info = get_input_info(class_def, name, valid_inputs)[2] or {}
+                if isinstance(value, (int, float)) and (value < info.get("min", value) or value > info.get("max", value)):
+                    out_of_range.append(name)
+            if out_of_range:
+                logging.warning("Not replacing %s node %s with %s: %s outside the allowed range.",
+                                class_type, node_number, new_node_id, ", ".join(out_of_range))
+                continue
             # finalize input replacement
             prompt[node_number] = new_node_struct
             # third, replace outputs

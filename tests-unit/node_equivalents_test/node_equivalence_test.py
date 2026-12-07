@@ -20,6 +20,8 @@ from comfy_extras import nodes_primitive, nodes_replacements
 SNAPSHOTS = Path(__file__).parent / "snapshots"
 WIDGET_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
 CONTROL_SLOT = "control_after_generate"
+# Widget values are JavaScript numbers, so a saved INT beyond this is not exact on either side.
+MAX_SAFE_INT = 2**53 - 1
 
 
 def spec_options(spec: list) -> dict:
@@ -71,9 +73,12 @@ def input_problems(old_id: str, new_id: str, old_spec: list, new_spec: list) -> 
     old, new = spec_options(old_spec), spec_options(new_spec)
     problems = []
     if old_spec[0] in ("INT", "FLOAT"):
-        if "min" in new and old.get("min", -math.inf) < new["min"]:
+        old_min, old_max = old.get("min", -math.inf), old.get("max", math.inf)
+        if old_spec[0] == "INT":
+            old_min, old_max = max(old_min, -MAX_SAFE_INT), min(old_max, MAX_SAFE_INT)
+        if "min" in new and old_min < new["min"]:
             problems.append(f"input {old_id!r} allows values below {new_id!r} min {new['min']}")
-        if "max" in new and old.get("max", math.inf) > new["max"]:
+        if "max" in new and old_max > new["max"]:
             problems.append(f"input {old_id!r} allows values above {new_id!r} max {new['max']}")
     if old_spec[0] == "FLOAT" and float_rounding(new) > float_rounding(old):
         problems.append(f"input {old_id!r} rounds to {float_rounding(old)} but {new_id!r} rounds to {float_rounding(new)}")
@@ -180,11 +185,6 @@ def kjnodes(old_node_id: str, new_node_id: str, old_widget_ids: list[str], renam
         id="unmapped-widget",
     ),
     pytest.param(
-        kjnodes("INTConstant", "PrimitiveInt", ["value"], {"value": "value"}),
-        ["allows values below 'value' min", "allows values above 'value' max"],
-        id="int-range-wider-than-core",
-    ),
-    pytest.param(
         kjnodes("FloatConstant", "PrimitiveFloat", ["value"], {"value": "value"}),
         ["rounds to 1e-05 but 'value' rounds to 0.1"],
         id="float-rounding-coarser-than-pack",
@@ -236,6 +236,11 @@ def node(required: dict, optional: dict | None = None, is_list: bool = False) ->
     pytest.param(node({"a": ["STRING", {}], "b": ["STRING", {}]}), node({"value": ["STRING", {}]}),
                  {"a": "value", "b": "value"}, ["several inputs map to 'value', so all but one value would be lost"],
                  id="two-inputs-into-one"),
+    pytest.param(node({"mode": ["INT", {"min": -(2**64 - 1), "max": 2**64 - 1}]}),
+                 node({"mode": ["INT", {"min": -(2**63 - 1), "max": 2**63 - 1}]}),
+                 {"mode": "mode"}, [], id="int-ranges-equal-within-js-safe-integers"),
+    pytest.param(node({"mode": ["INT", {"min": 0, "max": 2**64 - 1}]}), node({"mode": ["INT", {"min": 0, "max": 2**32}]}),
+                 {"mode": "mode"}, ["input 'mode' allows values above 'mode' max 4294967296"], id="int-target-narrower-than-js-safe"),
     pytest.param(node({"seed": ["INT", {}]}), node({"value": ["INT", {}]}),
                  {"seed": "value"}, ["control_after_generate has no mapped destination, so the saved control mode would be lost"],
                  id="control-mode-without-destination"),
