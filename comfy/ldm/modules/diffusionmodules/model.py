@@ -397,6 +397,8 @@ def slice_attention(q, k, v):
         while steps < q.shape[1] and math.ceil(q.shape[1] / steps) * q.shape[0] * k.shape[2] > 2**31 - 1:
             steps *= 2
 
+    max_steps = max(128, steps * 2)  # always allow at least one OOM retry
+
     while True:
         try:
             slice_size = math.ceil(q.shape[1] / steps)
@@ -414,7 +416,7 @@ def slice_attention(q, k, v):
             model_management.raise_non_oom(e)
             model_management.soft_empty_cache(True)
             steps *= 2
-            if steps > 128:
+            if steps > max_steps:
                 raise e
             logging.warning("out of memory error, increasing steps and trying again {}".format(steps))
 
