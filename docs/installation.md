@@ -25,6 +25,7 @@ translations.
   - [Huawei Ascend NPUs](#huawei-ascend-npus)
   - [Cambricon MLUs](#cambricon-mlus)
   - [Iluvatar Corex](#iluvatar-corex)
+  - [Vulkan (torchvulkan)](#vulkan-torchvulkan)
   - [Dependencies](#dependencies)
 - [Windows Portable](#windows-portable)
 - [ComfyUI-Manager](#comfyui-manager)
@@ -212,6 +213,22 @@ tailored to your platform and installation method:
 1. Install the Iluvatar Corex Toolkit by adhering to the platform-specific instructions on
    the [Installation](https://support.iluvatar.com/#/DocumentCentre?id=1&nameCenter=2&productId=520117912052801536) page.
 2. Launch ComfyUI by running `python main.py`.
+
+### Vulkan (torchvulkan)
+
+[torchvulkan](https://github.com/zainsharief/torchvulkan) runs PyTorch on any GPU with a Vulkan driver, including
+ones ROCm doesn't support. It needs version 0.3.0 or later and the CPU build of PyTorch, which this installs with it:
+
+```
+pip install torchvulkan torchvision --extra-index-url https://download.pytorch.org/whl/cpu
+```
+
+Then install the [dependencies](#dependencies) and launch ComfyUI with `python main.py --vulkan`. With more than one GPU,
+`--vulkan N` uses device N; this lists them in order:
+
+```
+python -c "import torchvulkan; print([torchvulkan.get_device_name(i) for i in range(torchvulkan.device_count())])"
+```
 
 ### Dependencies
 
