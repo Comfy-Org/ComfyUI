@@ -1,0 +1,28 @@
+{
+  "name": "BOOLConstant",
+  "input": {
+    "required": {
+      "value": [
+        "BOOLEAN",
+        {
+          "default": true
+        }
+      ]
+    }
+  },
+  "input_order": {
+    "required": [
+      "value"
+    ]
+  },
+  "output": [
+    "BOOLEAN"
+  ],
+  "output_name": [
+    "value"
+  ],
+  "output_is_list": [
+    false
+  ],
+  "pack_commit": "aa2b5ea5e7f61b51f5d26d726f23c1d74e951016"
+}
