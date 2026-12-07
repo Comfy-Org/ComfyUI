@@ -22,23 +22,18 @@ from comfy_api_nodes.apis.bfl import (
     Flux3ImageToVideoRequest,
     Flux3MaxKeyframe,
     Flux3MaxResult,
-    Flux3MaxStatusResponse,
-    Flux3MaxSubmitResponse,
     Flux3MaxVideoRequest,
     Flux3TextToVideoRequest,
     Flux3VideoContinuationRequest,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     convert_mask_to_image,
     download_url_to_image_tensor,
     downscale_video_to_max_pixels,
     download_url_to_video_output,
     get_number_of_images,
-    poll_op,
     resize_mask_to_image,
     router_op,
-    sync_op,
     tensor_to_base64_string,
     tensor_to_bytesio,
     upload_file_to_comfyapi,
@@ -2051,7 +2046,6 @@ class Flux31ImageNode(IO.ComfyNode):
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
-_FLUX3MAX_ENDPOINT = "/proxy/fal/blackforestlabs/flux-3-max"
 _FLUX3MAX_FPS = 24
 _FLUX3MAX_MAX_PROMPT_LENGTH = 50000
 
@@ -2140,28 +2134,8 @@ class Flux3MaxVideoNodeBase(IO.ComfyNode):
         )
 
 
-async def _flux3max_execute(
-    cls: type[IO.ComfyNode], route: str, request: Flux3MaxVideoRequest
-) -> IO.NodeOutput:
-    submit = await sync_op(
-        cls,
-        ApiEndpoint(path=f"{_FLUX3MAX_ENDPOINT}/{route}", method="POST"),
-        response_model=Flux3MaxSubmitResponse,
-        data=request,
-    )
-    await poll_op(
-        cls,
-        ApiEndpoint(path=f"{_FLUX3MAX_ENDPOINT}/requests/{submit.request_id}/status"),
-        response_model=Flux3MaxStatusResponse,
-        status_extractor=lambda r: r.status,
-        completed_statuses=["COMPLETED"],
-        queued_statuses=["IN_QUEUE"],
-    )
-    result = await sync_op(
-        cls,
-        ApiEndpoint(path=f"{_FLUX3MAX_ENDPOINT}/requests/{submit.request_id}"),
-        response_model=Flux3MaxResult,
-    )
+async def _flux3max_execute(cls: type[IO.ComfyNode], model: str, request: Flux3MaxVideoRequest) -> IO.NodeOutput:
+    result = await router_op(cls, model, response_model=Flux3MaxResult, data=request)
     return IO.NodeOutput(await download_url_to_video_output(result.video.url))
 
 
@@ -2208,7 +2182,7 @@ class Flux3MaxTextToVideoNode(Flux3MaxVideoNodeBase):
         request = Flux3MaxVideoRequest(
             **cls.common_fields(prompt, aspect_ratio, duration, resolution, reasoning_level, generate_audio, seed)
         )
-        return await _flux3max_execute(cls, "text-to-video", request)
+        return await _flux3max_execute(cls, "fal/flux-3-max", request)
 
 
 class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
@@ -2304,7 +2278,7 @@ class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
             request = Flux3MaxVideoRequest(
                 image_url=urls[0], end_image_url=urls[1] if len(urls) == 2 else None, **fields
             )
-            return await _flux3max_execute(cls, "image-to-video", request)
+            return await _flux3max_execute(cls, "fal/flux-3-max-i2v", request)
         if times is None:
             last_frame = fields["duration"] * _FLUX3MAX_FPS
             frames = [round(i * last_frame / (len(urls) - 1)) for i in range(len(urls))]
@@ -2314,7 +2288,7 @@ class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
             keyframes=[Flux3MaxKeyframe(image_url=url, frame_index=frame) for url, frame in zip(urls, frames)],
             **fields,
         )
-        return await _flux3max_execute(cls, "keyframes-to-video", request)
+        return await _flux3max_execute(cls, "fal/flux-3-max-keyframes", request)
 
 
 class BFLExtension(ComfyExtension):

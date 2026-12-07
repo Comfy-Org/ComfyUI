@@ -228,14 +228,6 @@ class Flux3MaxVideoRequest(BaseModel):
     keyframes: list[Flux3MaxKeyframe] | None = Field(None)
 
 
-class Flux3MaxSubmitResponse(BaseModel):
-    request_id: str = Field(...)
-
-
-class Flux3MaxStatusResponse(BaseModel):
-    status: str | None = Field(None)
-
-
 class Flux3MaxVideo(BaseModel):
     url: str = Field(...)
 
