@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import aiohttp
@@ -15,6 +16,7 @@ from app.template_catalog import (
     ListMedia,
     TemplateCatalogRoutes,
     TemplateCatalogService,
+    cache_directory,
     media_key,
     register_routes,
 )
@@ -62,6 +64,9 @@ class FakeCcc:
         self.list_delay = 0.0
         self.media_status = 200
         self.media_type = "image/webp"
+        self.media_delay = 0.0
+        self.media_at_once = 0
+        self.most_media_at_once = 0
         self.error_type = None
         self.full_list_override = None
         self.requests = []
@@ -115,6 +120,12 @@ class FakeCcc:
 
     async def get_media(self, request):
         self.requests.append(SimpleNamespace(kind="media", query=request.path, headers=request.headers))
+        self.media_at_once += 1
+        self.most_media_at_once = max(self.most_media_at_once, self.media_at_once)
+        try:
+            await asyncio.sleep(self.media_delay)
+        finally:
+            self.media_at_once -= 1
         if self.media_status != 200:
             return web.Response(status=self.media_status)
         if request.path not in self.files:
@@ -732,13 +743,58 @@ async def test_full_list_answers_304_to_its_etag_and_names_its_snapshot(make, fa
     assert again.status == 304
 
 
-async def test_a_file_larger_than_the_limit_is_still_served(make, fake_ccc):
-    _, client = await make(media_cache_limit=1)
+async def test_a_file_larger_than_the_whole_cache_is_refused_while_streaming(make, fake_ccc, tmp_path):
+    _, client = await make(media_cache_limit=len(INPUT) - 1)
 
     response = await client.get(media("flux_simple-i"))
 
-    assert response.status == 200
-    assert await response.read() == INPUT
+    assert response.status == 502
+    assert list((tmp_path / "cache" / "media").iterdir()) == []
+
+
+async def test_downloads_abandoned_by_a_stopped_server_are_removed_on_start(make, fake_ccc, tmp_path):
+    media_dir = tmp_path / "cache" / "media"
+    media_dir.mkdir(parents=True)
+    (media_dir / ".tmp-abandoned").write_bytes(b"partial")
+    (tmp_path / "cache" / ".tmp-index").write_bytes(b"partial")
+
+    await make()
+
+    assert list(media_dir.iterdir()) == []
+    assert not (tmp_path / "cache" / ".tmp-index").exists()
+
+
+async def test_callers_expecting_different_bytes_do_not_share_a_download(make, fake_ccc):
+    service, _ = await make()
+    path = media("flux_simple-i")
+    fake_ccc.files[path] = WORKFLOW
+
+    results = await asyncio.gather(service._download(path, sha(INPUT)), service._download(path, sha(WORKFLOW)))
+
+    assert results == [502, 200]
+
+
+async def test_media_downloads_run_at_most_eight_at_a_time(make, fake_ccc):
+    fake_ccc.media_delay = 0.05
+    paths = [media(f"t{n}") for n in range(12)]
+    for path in paths:
+        fake_ccc.files[path] = THUMB
+    _, client = await make()
+
+    responses = await asyncio.gather(*(client.get(path) for path in paths))
+
+    assert [r.status for r in responses] == [200] * 12
+    assert fake_ccc.most_media_at_once == 8
+
+
+async def test_each_catalog_origin_has_its_own_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.template_catalog.folder_paths.base_path", str(tmp_path))
+
+    production = Path(cache_directory("https://cloud.comfy.org"))
+    staging = Path(cache_directory("https://stagingcloud.comfy.org"))
+
+    assert production != staging
+    assert {production.parent, staging.parent} == {tmp_path / "cache" / "workflow_templates"}
 
 
 async def test_media_downloaded_before_any_list_counts_toward_the_limit(make, fake_ccc, clock, tmp_path):
