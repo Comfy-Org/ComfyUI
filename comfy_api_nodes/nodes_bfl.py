@@ -940,7 +940,7 @@ def _flux3_parse_times(value: str, image_count: int, duration: int | str) -> lis
         raise ValueError(f"Keyframe times must be numbers in seconds, comma-separated; got '{value}'.") from exc
     if not all(math.isfinite(time) for time in times):
         raise ValueError(f"Keyframe times must be finite numbers in seconds; got '{value}'.")
-    if any(later - earlier < 1 / 24 for earlier, later in zip(times, times[1:])):
+    if any(later - earlier < 1 / 24 - 1e-9 for earlier, later in zip(times, times[1:])):
         raise ValueError(f"Keyframe times must increase by at least 1/24 s (one frame); got {times}.")
     if times[0] < 0:
         raise ValueError(f"Keyframe times cannot be negative; got {times[0]}.")
@@ -954,6 +954,7 @@ class Flux3VideoNodeBase(IO.ComfyNode):
     """Shared widgets, request plumbing and polling for the FLUX 3 generation modes."""
 
     RATES: dict[str, float]
+    DURATIONS = _FLUX3_DURATIONS
 
     @classmethod
     def common_inputs(cls) -> list:
@@ -966,7 +967,7 @@ class Flux3VideoNodeBase(IO.ComfyNode):
             ),
             IO.Combo.Input(
                 "duration",
-                options=_FLUX3_DURATIONS,
+                options=cls.DURATIONS,
                 default="auto",
                 tooltip="Clip length in seconds. 'auto' fits the length to the content.",
             ),
@@ -1188,6 +1189,7 @@ class Flux3ImageToVideoNode(Flux3VideoNodeBase):
 
 class Flux3VideoContinuationNode(Flux3VideoNodeBase):
     RATES = {"720p": 0.5863, "1080p": 0.7579, "1440p": 0.9295, "2160p": 1.3585}
+    DURATIONS = ["auto"] + [str(i) for i in range(_FLUX3_MIN_DURATION, _FLUX3_MAX_CONTINUATION_DURATION + 1)]
 
     @classmethod
     def define_schema(cls) -> IO.Schema:
@@ -1234,11 +1236,6 @@ class Flux3VideoContinuationNode(Flux3VideoNodeBase):
         seed: int,
     ) -> IO.NodeOutput:
         fields = cls.common_fields(prompt, aspect_ratio, duration, resolution, generate_audio, safety_tolerance)
-        if fields["duration"] != "auto" and fields["duration"] > _FLUX3_MAX_CONTINUATION_DURATION:
-            raise ValueError(
-                f"Video continuation supports at most {_FLUX3_MAX_CONTINUATION_DURATION} seconds, "
-                f"got {fields['duration']}. Pick a shorter duration or auto."
-            )
         video = downscale_video_to_max_pixels(video, _FLUX3_MAX_START_VIDEO_PIXELS)
         url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
         request = Flux3VideoContinuationRequest(start_video=url, **fields)
