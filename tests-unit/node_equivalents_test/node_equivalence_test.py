@@ -93,6 +93,9 @@ def find_equivalence_problems(replacement: NodeReplace, old_info: dict, new_info
     mapping = replacement.input_mapping or []
     mapped_from = {m["old_id"]: m["new_id"] for m in mapping if "old_id" in m}
     set_targets = {m["new_id"] for m in mapping if "set_value" in m}
+    targets = list(mapped_from.values())
+    for new_id in {t for t in targets if targets.count(t) > 1}:
+        problems.append(f"several inputs map to {new_id!r}, so all but one value would be lost")
 
     for old_id, old_spec in old_inputs.items():
         new_id = mapped_from.get(old_id)
@@ -103,8 +106,8 @@ def find_equivalence_problems(replacement: NodeReplace, old_info: dict, new_info
         else:
             problems += input_problems(old_id, new_id, old_spec, new_inputs[new_id])
 
-    if CONTROL_SLOT in old_slots and CONTROL_SLOT in new_slots and mapped_from.get(CONTROL_SLOT) != CONTROL_SLOT:
-        problems.append("control_after_generate is not mapped, so the saved control mode would reset")
+    if CONTROL_SLOT in old_slots and (CONTROL_SLOT not in new_slots or mapped_from.get(CONTROL_SLOT) != CONTROL_SLOT):
+        problems.append("control_after_generate has no mapped destination, so the saved control mode would be lost")
 
     for new_id in set_targets:
         if new_id in mapped_from.values():
@@ -128,6 +131,8 @@ def find_equivalence_problems(replacement: NodeReplace, old_info: dict, new_info
             problems.append(f"output {old_idx} ({old_type}) is not mapped, so its links would drop")
         elif new_outputs[new_idx] != old_type:
             problems.append(f"output {old_idx} is {old_type} but new output {new_idx} is {new_outputs[new_idx]}")
+        elif old_info["output_is_list"][old_idx] != new_info["output_is_list"][new_idx]:
+            problems.append(f"output {old_idx} and new output {new_idx} disagree on output_is_list")
     return problems
 
 
@@ -153,7 +158,7 @@ def test_registered_equivalents_are_lossless(core_schemas, monkeypatch):
     monkeypatch.setattr(nodes_replacements, "api", SimpleNamespace(node_replacement=SimpleNamespace(register=register)))
     asyncio.run(nodes_replacements.register_replacements())
     assert registered
-    problems = {r.old_node_id: problems_for(r, core_schemas) for r in registered if r.kind == "equivalent"}
+    problems = {(r.old_pack, r.old_node_id, r.new_node_id): problems_for(r, core_schemas) for r in registered if r.kind == "equivalent"}
     assert not any(problems.values()), problems
 
 
@@ -220,23 +225,32 @@ def test_rejects_lossy_kjnodes_entries(core_schemas, replacement, expected):
         assert any(message in p for p in problems), problems
 
 
-def node(required: dict, optional: dict | None = None) -> dict:
+def node(required: dict, optional: dict | None = None, is_list: bool = False) -> dict:
     optional = optional or {}
     return {"input": {"required": required, "optional": optional},
-            "input_order": {"required": list(required), "optional": list(optional)}, "output": ["INT"]}
+            "input_order": {"required": list(required), "optional": list(optional)},
+            "output": ["INT"], "output_is_list": [is_list]}
 
 
-@pytest.mark.parametrize("old_info, new_info, expected", [
+@pytest.mark.parametrize("old_info, new_info, renames, expected", [
     pytest.param(node({"mode": [["a", "b"], {}]}), node({"mode": ["COMBO", {"options": ["a", "b", "c"]}]}),
-                 [], id="legacy-combo-into-wider-v3-combo"),
+                 {"mode": "mode"}, [], id="legacy-combo-into-wider-v3-combo"),
     pytest.param(node({"mode": ["COMBO", {"options": ["a", "b"]}]}), node({"mode": [["a"], {}]}),
-                 ["combo input 'mode' has options missing from 'mode'"], id="v3-combo-into-narrower-combo"),
+                 {"mode": "mode"}, ["combo input 'mode' has options missing from 'mode'"], id="v3-combo-into-narrower-combo"),
     pytest.param(node({}, {"mode": ["IMAGE", {}]}), node({"mode": ["IMAGE", {}]}),
-                 ["required input 'mode' of New would be missing"], id="optional-link-into-required"),
+                 {"mode": "mode"}, ["required input 'mode' of New would be missing"], id="optional-link-into-required"),
+    pytest.param(node({"a": ["STRING", {}], "b": ["STRING", {}]}), node({"value": ["STRING", {}]}),
+                 {"a": "value", "b": "value"}, ["several inputs map to 'value', so all but one value would be lost"],
+                 id="two-inputs-into-one"),
+    pytest.param(node({"seed": ["INT", {}]}), node({"value": ["INT", {}]}),
+                 {"seed": "value"}, ["control_after_generate has no mapped destination, so the saved control mode would be lost"],
+                 id="control-mode-without-destination"),
+    pytest.param(node({"mode": ["INT", {}]}, is_list=True), node({"mode": ["INT", {}]}),
+                 {"mode": "mode"}, ["output 0 and new output 0 disagree on output_is_list"], id="output-list-mismatch"),
 ])
-def test_input_rules(old_info, new_info, expected):
+def test_input_rules(old_info, new_info, renames, expected):
     replacement = NodeReplace("New", "Old", old_pack="pack", kind="equivalent", old_widget_ids=widget_slots(old_info),
-                              input_mapping=[{"new_id": "mode", "old_id": "mode"}])
+                              input_mapping=[{"new_id": new, "old_id": old} for old, new in renames.items()])
     assert find_equivalence_problems(replacement, old_info, new_info) == expected
 
 
