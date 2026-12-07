@@ -444,6 +444,8 @@ class PromptServer():
                 type_dir = folder_paths.get_temp_directory()
             elif dir_type == "output":
                 type_dir = folder_paths.get_output_directory()
+            else:
+                raise web.HTTPBadRequest(text=f"Invalid directory type: {dir_type}")
 
             return type_dir, dir_type
 
@@ -480,10 +482,19 @@ class PromptServer():
                     return web.Response(status=400), None, None
 
                 subfolder = post.get("subfolder", "")
-                full_output_folder = os.path.join(upload_dir, os.path.normpath(subfolder))
+                upload_dir_abs = os.path.abspath(upload_dir)
+                full_output_folder = os.path.abspath(
+                    os.path.join(upload_dir_abs, os.path.normpath(subfolder))
+                )
                 filepath = os.path.abspath(os.path.join(full_output_folder, filename))
 
-                if os.path.commonpath((upload_dir, filepath)) != upload_dir:
+                try:
+                    if (
+                        os.path.commonpath((upload_dir_abs, full_output_folder)) != upload_dir_abs
+                        or os.path.commonpath((upload_dir_abs, filepath)) != upload_dir_abs
+                    ):
+                        return web.Response(status=400), None, None
+                except ValueError:
                     return web.Response(status=400), None, None
 
                 if not os.path.exists(full_output_folder):
