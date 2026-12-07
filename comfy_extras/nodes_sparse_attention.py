@@ -22,6 +22,7 @@ BLOCK_SIZE = 64
 PRODUCER_CHUNK = 4096
 VSA_CUBE = (4, 4, 4)
 VSA_PLAN_CACHE = 4
+JOINT_PLAN_CACHE = 4
 
 
 def parse_block_list(text):
@@ -41,7 +42,7 @@ class SparseAttnPatch:
     resets the state when the sampling run ends."""
 
     def __init__(self, tau, topk_ratio, vsa, spark_attn, sigma_start, sigma_end, min_tokens,
-                 dense_blocks, sink_conditioning, extra_tokens, verbose):
+                 dense_blocks, sink_conditioning, extra_tokens, verbose, sparse_scope="joint-video"):
         self.tau = tau
         self.topk_ratio = topk_ratio
         self.extra_tokens = extra_tokens
@@ -52,6 +53,8 @@ class SparseAttnPatch:
         self.min_tokens = min_tokens
         self.dense_blocks = dense_blocks
         self.sink_conditioning = sink_conditioning
+        self.joint_enabled = (spark_attn and not vsa and sparse_scope == "joint-video"
+                              and sink_conditioning != "off")
         self.verbose = verbose
         self.installed = set()    # the override closures this patch has put on the hook
         self.reset()
@@ -60,6 +63,8 @@ class SparseAttnPatch:
         self.pooled = {}          # (block, rows) -> (kmean, vscale) from the previous step
         self.vsa_plans = {}       # small LRU of tiling plans
         self.vsa_rope = None
+        self.joint_plans = {}
+        self.joint_rope = None
         self._logged = set()
 
     def log_once(self, key, message):
@@ -122,6 +127,77 @@ class SparseAttnPatch:
         if audio is None or self.spark_attn:
             return blocks, blocks
         return blocks, (audio[0] // BLOCK_SIZE, blocks[1])
+
+    def joint_plan(self, transformer_options, tokens, device=None):
+        """H3's outside rows, reference videos, then target video; no padding.
+        Returns original/joint/dense. PackedLayout is immutable during sampling;
+        identity, not its shape-only signature, separates conditioning layouts.
+        """
+        if not self.joint_enabled:
+            return "original", None
+        layout = transformer_options.get("minimax_h3_layout")
+        if layout is None or layout.seq_len != tokens:
+            return "dense", None
+        key = id(layout)
+        hit = self.joint_plans.get(key)
+        if hit is None or hit["owner"]() is not layout:
+            pos = layout.position_ids
+            valid = (pos.device.type == "cpu" and pos.shape == (tokens, 3)
+                     and bool(torch.isfinite(pos).all()))
+            outside, refs, target = [], [], []
+            end = 0
+            for a, b, kind in layout.segments:
+                if not valid or a != end or not 0 <= a <= b <= tokens:
+                    valid = False
+                    break
+                end = b
+                if kind == "video":
+                    valid = b == tokens and b > a and not target
+                    target.append((a, b))
+                elif kind == "ref_img" and b > a and bool((pos[a:b, 0] != pos[a, 0]).any()):
+                    refs.append((a, b))
+                else:
+                    outside.append((a, b))
+            valid = valid and end == tokens and len(target) == 1
+            mode, plan = "dense", None
+            if valid and not refs:
+                mode = "original"
+            elif valid:
+                prefix = sum(b - a for a, b in outside)
+                group_from = (prefix + BLOCK_SIZE - 1) // BLOCK_SIZE * BLOCK_SIZE
+                # Spark needs more than one full block after the fixed prefix.
+                if tokens // BLOCK_SIZE * BLOCK_SIZE - group_from > BLOCK_SIZE:
+                    src = torch.cat([torch.arange(a, b, dtype=torch.long) for a, b in outside + refs + target])
+                    inv = torch.empty_like(src)
+                    inv[src] = torch.arange(tokens)
+                    chunk_slices = [slice(int(chunk[0]), int(chunk[-1]) + 1)
+                                    if bool((chunk[1:] == chunk[:-1] + 1).all()) else None
+                                    for chunk in src.split(PRODUCER_CHUNK)]
+                    plan = {"src_cpu": src, "inv_cpu": inv, "outside": prefix, "group_from": group_from,
+                            "target_start": target[0][0], "chunk_slices": chunk_slices,
+                            "cache_token": object(), "device": None}
+                    mode = "joint"
+            while len(self.joint_plans) >= JOINT_PLAN_CACHE:
+                del self.joint_plans[next(iter(self.joint_plans))]
+            hit = {"owner": weakref.ref(layout), "mode": mode, "plan": plan}
+            self.joint_plans[key] = hit
+        plan = hit["plan"]
+        if plan is not None and device is not None:
+            device = torch.device(device)
+            if plan["device"] != device:
+                plan["src"] = plan["src_cpu"].to(device)
+                plan["inv"] = plan["inv_cpu"].to(device)
+                plan["device"] = device
+                self.joint_rope = None
+        return hit["mode"], plan
+
+    def joint_rope_freqs(self, rope_freqs, plan):
+        hit = self.joint_rope
+        if hit is not None and hit[0]() is rope_freqs and hit[1] is plan:
+            return hit[2]
+        freqs = rope_freqs.index_select(1, plan["src"])
+        self.joint_rope = (weakref.ref(rope_freqs), plan, freqs)
+        return freqs
 
     def vsa_plan(self, layout, device):
         """Padded tile order: prefix segments in their own zero-padded 64-row
@@ -213,6 +289,10 @@ def make_attention_override(patch: SparseAttnPatch, previous):
         if reason is not None:
             patch.log_once(("dense", tokens, reason), f"dense ({tokens} tokens): {reason}")
             return dense()
+        if patch.joint_plan(transformer_options, tokens)[0] != "original":
+            # Only the H3 producer can consume the joint order. Do not sparsify
+            # original-order Q/K/V if that producer declined the call.
+            return dense()
         if skip_reshape:
             b, _, _, dim_head = q.shape                      # BHND
             qs, ks, vs = (t.transpose(1, 2) for t in (q, k, v))
@@ -263,6 +343,9 @@ def h3_eligible(attn, x, rope_freqs, transformer_options, patch: SparseAttnPatch
     if reason is not None:
         patch.log_once(("dense", n_tokens, reason), f"dense ({n_tokens} tokens): {reason}")
         return False
+    if patch.joint_plan(transformer_options, n_tokens)[0] == "dense":
+        patch.log_once(("joint_layout", n_tokens), "joint-video needs a valid layout and more than one full video block; running dense")
+        return False
     if patch.vsa:
         layout = transformer_options.get("minimax_h3_layout")
         if layout is None or layout.seq_len != n_tokens:
@@ -286,8 +369,19 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
             n = plan["n"]
             freqs = patch.vsa_rope_freqs(rope_freqs, plan)
     key = (block_index, n, tuple(transformer_options.get("uuids", ())))   # statistics per conditioning branch
+    joint = None
+    if patch.joint_enabled:
+        with comfy.model_prefetch.pause_malloc_graph():
+            _, joint = patch.joint_plan(transformer_options, n_tokens, x.device)
+            if joint is not None:
+                freqs = patch.joint_rope_freqs(rope_freqs, joint)
+                key += ("joint-video", joint["cache_token"], str(x.device), x.dtype)
 
-    if patch.vsa:
+    if joint is not None:
+        sink = (0, joint["group_from"] // BLOCK_SIZE)
+        sink_q = sink if patch.sink_conditioning == "exact_kv_and_rows" else (0, 0)
+        extra = {"key_order_from": joint["group_from"]}
+    elif patch.vsa:
         sink = sink_q = (0, plan["n_prefix"])
         extra = {"tail": False, "block_len": plan["block_len"]}
         gate = attn.to_gate_compress
@@ -300,6 +394,10 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
 
     def chunks():
         for i in range(0, n, PRODUCER_CHUNK):
+            if joint is not None:
+                selection = joint["chunk_slices"][i // PRODUCER_CHUNK]
+                yield attn.qkv_proj(x[selection] if selection is not None else x.index_select(0, joint["src"][i:i + PRODUCER_CHUNK]))
+                continue
             if plan is None:
                 yield attn.qkv_proj(x[i:i + PRODUCER_CHUNK])
                 continue
@@ -314,9 +412,16 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
     mode = f"VSA tiles ({n} padded rows, {sink[1]} prefix tiles)" if plan is not None else f"sinks {sink}/{sink_q}"
     if patch.spark_attn:
         mode += f", key-grouped from row {extra['key_order_from']}"
-    patch.log_once(("producer", n), f"sparse producer path: {n_tokens} tokens, {mode}")
+    if joint is not None:
+        mode += ", joint-video"
+    log_key = ("producer", n, "joint-video") if joint is not None else ("producer", n)
+    patch.log_once(log_key, f"sparse producer path: {n_tokens} tokens, {mode}")
     out = out.view(n, heads * head_dim)
-    if plan is not None:
+    if joint is not None:
+        # Kitchen owns this output; materialize the inverse prefix before overwriting it.
+        target_start = joint["target_start"]
+        out[:target_start].copy_(out.index_select(0, joint["inv"][:target_start]))
+    elif plan is not None:
         out = out[plan["inv"]]
     return attn.out_proj(out)
 
@@ -356,8 +461,9 @@ def make_chunked_override(patch: SparseAttnPatch):
 
 
 def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, start_percent, end_percent, min_tokens,
-                                 dense_blocks, sink_conditioning, extra_tokens, verbose):
+                                 dense_blocks, sink_conditioning, extra_tokens, verbose, sparse_scope="joint-video"):
     model_sampling = model.get_model_object("model_sampling")
+    diffusion_model = model.get_model_object("diffusion_model")
     if vsa and extra_tokens:
         # VSA weights were trained against their sparse pattern, don't pull the attention toward dense
         logging.info("VSA: extra_tokens ignored (the trained sparse pattern is the target)")
@@ -368,7 +474,8 @@ def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, sta
                             sigma_start=float(model_sampling.percent_to_sigma(start_percent)),
                             sigma_end=float(model_sampling.percent_to_sigma(end_percent)),
                             min_tokens=min_tokens, dense_blocks=dense_blocks,
-                            sink_conditioning=sink_conditioning, extra_tokens=extra_tokens, verbose=verbose)
+                            sink_conditioning=sink_conditioning, extra_tokens=extra_tokens, verbose=verbose,
+                            sparse_scope=sparse_scope if isinstance(diffusion_model, MiniMaxH3Model) else "target-video")
     m = model.clone()
     install_override(patch, m.model_options["transformer_options"])
     m.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_PREPARE_STATE, "block_sparse_attention",
@@ -376,7 +483,6 @@ def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, sta
     m.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLEANUP,
                             "block_sparse_attention", lambda model_patcher: patch.reset())
 
-    diffusion_model = model.get_model_object("diffusion_model")
     if isinstance(diffusion_model, MiniMaxH3Model):
         for i, block in enumerate(diffusion_model.blocks):
             m.set_model_patch_replace(make_h3_block_patch(block, i, patch), "dit", "double_block", i)
@@ -453,13 +559,19 @@ class BlockSparseAttention(io.ComfyNode):
                                        "spark-attn, every conditioning row."),
                 io.Boolean.Input("verbose", default=False, advanced=True,
                                  tooltip="Logs whether each attention shape used sparse attention or why it stayed dense."),
+                io.Combo.Input("sparse_scope", options=["joint-video", "target-video"],
+                               default="joint-video", optional=True, advanced=True,
+                               tooltip="MiniMax-H3 only. joint-video: with spark-attn, moves reference "
+                                       "videos from conditioning into the target-video sparse domain. "
+                                       "target-video: keeps the original sparse domain. Other methods, "
+                                       "or sink_conditioning=off, keep the original behavior."),
             ],
             outputs=[io.Model.Output(display_name="model", tooltip="The model with block-sparse attention applied.")],
         )
 
     @classmethod
     def execute(cls, model, selection, start_percent, end_percent, dense_blocks="", min_tokens=12288,
-                extra_tokens=0, sink_conditioning="exact_kv_and_rows", verbose=False) -> io.NodeOutput:
+                extra_tokens=0, sink_conditioning="exact_kv_and_rows", verbose=False, sparse_scope="joint-video") -> io.NodeOutput:
         mode = selection["selection"]
         patched_model = apply_block_sparse_attention(
             model,
@@ -474,6 +586,7 @@ class BlockSparseAttention(io.ComfyNode):
             sink_conditioning=sink_conditioning,
             extra_tokens=extra_tokens,
             verbose=verbose,
+            sparse_scope=sparse_scope,
         )
         return io.NodeOutput(patched_model)
 
