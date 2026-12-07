@@ -662,7 +662,7 @@ class PromptServer():
                             buffer.seek(0)
 
                             return web.Response(body=buffer.read(), content_type=f'image/{image_format}',
-                                                headers={"Content-Disposition": f"filename=\"{filename}\""})
+                                                headers={"Content-Disposition": folder_paths.build_content_disposition(filename)})
 
                     if 'channel' not in request.rel_url.query:
                         channel = 'rgba'
@@ -682,7 +682,7 @@ class PromptServer():
                             buffer.seek(0)
 
                             return web.Response(body=buffer.read(), content_type='image/png',
-                                                headers={"Content-Disposition": f"filename=\"{filename}\""})
+                                                headers={"Content-Disposition": folder_paths.build_content_disposition(filename)})
 
                     elif channel == 'a':
                         with Image.open(file) as img:
@@ -699,7 +699,7 @@ class PromptServer():
                             alpha_buffer.seek(0)
 
                             return web.Response(body=alpha_buffer.read(), content_type='image/png',
-                                                headers={"Content-Disposition": f"filename=\"{filename}\""})
+                                                headers={"Content-Disposition": folder_paths.build_content_disposition(filename)})
                     else:
                         # Use the content type from asset resolution if available,
                         # otherwise guess from the filename.
@@ -714,16 +714,11 @@ class PromptServer():
                         # and execute in the page origin) to download instead of
                         # displaying inline, preventing stored XSS. SVG loaded
                         # into an <img> is exempt, see renders_safely_as_image.
-                        # The attachment disposition is the load-bearing guard: a
-                        # bare filename= hint does not force a download per
-                        # RFC 6266, so we only attach it on the dangerous branch
-                        # to avoid breaking inline display of legitimate images.
-                        # Escape backslash/quote per RFC 6266 quoted-string so a
-                        # filename containing a double quote (which passes the
-                        # ".."/leading-slash filter above) can't break out of the
-                        # header's quoted-string and malform the disposition.
-                        safe_filename = filename.replace("\\", "\\\\").replace('"', '\\"')
-                        disposition = f"filename=\"{safe_filename}\""
+                        # The attachment disposition is the load-bearing guard:
+                        # benign files use an explicit inline disposition per
+                        # RFC 2183 / RFC 6266 so strict parsers accept the header
+                        # without breaking inline display of legitimate images.
+                        disposition_type = "inline"
                         headers = {"X-Content-Type-Options": "nosniff"}
                         sec_fetch_dest = request.headers.get('Sec-Fetch-Dest')
                         if folder_paths.is_dangerous_content_type(content_type):
@@ -740,9 +735,11 @@ class PromptServer():
                             headers["Cache-Control"] = "no-store"
                             if not folder_paths.renders_safely_as_image(content_type, sec_fetch_dest):
                                 content_type = 'application/octet-stream'
-                                disposition = f"attachment; filename=\"{safe_filename}\""
+                                disposition_type = "attachment"
 
-                        headers["Content-Disposition"] = disposition
+                        headers["Content-Disposition"] = folder_paths.build_content_disposition(
+                            filename, disposition=disposition_type
+                        )
                         headers["Content-Type"] = content_type
                         return web.FileResponse(file, headers=headers)
 

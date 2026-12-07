@@ -2,6 +2,7 @@ import os
 import time
 import mimetypes
 import logging
+import urllib.parse
 from typing import Literal, List
 from collections.abc import Collection
 
@@ -330,6 +331,29 @@ def renders_safely_as_image(content_type: str | None, sec_fetch_dest: str | None
     if sec_fetch_dest != 'image':
         return False
     return (content_type or '').split(';', 1)[0].strip().lower() == 'image/svg+xml'
+
+
+def build_content_disposition(filename: str, disposition: Literal["inline", "attachment"] = "inline") -> str:
+    """Build an RFC 2183 / RFC 6266 compliant Content-Disposition header value.
+
+    Always emits an explicit disposition type (``inline`` or ``attachment``) so
+    strict parsers (such as Go's ``mime.ParseMediaType``) accept the header,
+    strips ASCII control characters, escapes ``\\`` and ``"`` inside the
+    quoted-string ``filename`` parameter, and appends an RFC 5987 ``filename*``
+    parameter whenever the filename contains non-ASCII characters.
+    """
+    if disposition not in ("inline", "attachment"):
+        raise ValueError(f"Unsupported Content-Disposition type: {disposition!r}")
+
+    cleaned = "".join(ch for ch in filename if ord(ch) >= 0x20 and ord(ch) != 0x7F)
+    is_ascii = cleaned.isascii()
+    ascii_name = cleaned if is_ascii else cleaned.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    escaped = ascii_name.replace("\\", "\\\\").replace('"', '\\"')
+    header = f'{disposition}; filename="{escaped}"'
+    if not is_ascii:
+        encoded = urllib.parse.quote(cleaned, safe="")
+        header += f"; filename*=UTF-8''{encoded}"
+    return header
 
 
 def is_within_directory(directory: str, target: str) -> bool:
