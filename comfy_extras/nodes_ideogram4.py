@@ -104,8 +104,9 @@ class Ideogram46MagicPrompt(io.ComfyNode):
             inputs=[
                 io.Clip.Input("clip", tooltip="Qwen3-VL-8B with the magic prompt LoRA applied. Encode the caption with the text encoder without the LoRA."),
                 io.String.Input("prompt", multiline=True, dynamic_prompts=True, default=""),
-                io.Int.Input("width", default=1024, min=16, max=16384, step=16, tooltip="Output size, only its aspect ratio is used and only without reference images."),
-                io.Int.Input("height", default=1024, min=16, max=16384, step=16),
+                io.Int.Input("width", min=16, max=16384, step=16, optional=True, force_input=True,
+                             tooltip="Output size, only its aspect ratio is used and only without reference images. Without width and height the magic prompt picks the framing itself, so changing the output size doesn't rerun it."),
+                io.Int.Input("height", min=16, max=16384, step=16, optional=True, force_input=True),
                 io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
                 io.Int.Input("max_length", default=2048, min=1, max=32768, advanced=True),
                 io.Float.Input("temperature", default=0.7, min=0.0, max=2.0, step=0.01, advanced=True, tooltip="0 is greedy decoding. The defaults are the LoRA's sampling settings."),
@@ -118,7 +119,7 @@ class Ideogram46MagicPrompt(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, clip, prompt, width, height, seed, max_length=2048, temperature=0.7, top_k=20, top_p=0.8, images: io.Autogrow.Type = None) -> io.NodeOutput:
+    def execute(cls, clip, prompt, seed, width=None, height=None, max_length=2048, temperature=0.7, top_k=20, top_p=0.8, images: io.Autogrow.Type = None) -> io.NodeOutput:
         images = [batch[i:i + 1] for batch in (images or {}).values() if batch is not None for i in range(batch.shape[0])]
 
         def generate(system_prompt, text, references):
@@ -136,7 +137,7 @@ class Ideogram46MagicPrompt(io.ComfyNode):
             caption = {"instruction_caption": {k: [{e: entry[e] for e in ("type", "desc") if e in entry} for entry in instruction[k]] if isinstance(instruction[k], list) else instruction[k]
                                                for k in INSTRUCTION_KEYS if k in instruction}}
         else:
-            ratio = magic_prompt_aspect_ratio(width, height)
+            ratio = "auto" if width is None or height is None else magic_prompt_aspect_ratio(width, height)
             brief = generate(MAGIC_PROMPT_T2I_BRIEF, "Aspect ratio: {}\nPrompt: {}".format(ratio, prompt), [])["prompt"]
             caption = generate(MAGIC_PROMPT_T2I_CAPTION, "Aspect ratio: {}\nPrompt: {}".format(ratio, brief), [])
             caption.pop("aspect_ratio", None)
