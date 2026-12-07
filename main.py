@@ -637,9 +637,11 @@ def start_comfyui(asyncio_loop=None):
     if args.auto_launch:
         def startup_server(scheme, address, port):
             import webbrowser
-            # 0.0.0.0 is a bind-only wildcard, not a usable browser destination.
+            # Bind-only wildcards are not usable browser destinations.
             if address == '0.0.0.0':
                 address = '127.0.0.1'
+            elif address == '::':
+                address = '::1'
             if ':' in address:
                 address = "[{}]".format(address)
             webbrowser.open(f"{scheme}://{address}:{port}")
