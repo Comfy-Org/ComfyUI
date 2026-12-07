@@ -267,6 +267,19 @@ class ExecutionList(TopologicalSort):
         super().add_strong_link(from_node_id, from_socket, to_node_id)
         self.cache_link(from_node_id, to_node_id, from_socket)
 
+    def add_node(self, node_unique_id, include_lazy=False, subgraph_nodes=None):
+        if node_unique_id in self.pendingNodes:
+            return
+        if self.force_rerun is None:
+            cached = self.output_cache.get_local(node_unique_id)
+            if cached is not None:
+                self.pendingNodes[node_unique_id] = True
+                self.blockCount[node_unique_id] = 0
+                self.blocking[node_unique_id] = {}
+                self.execution_cache.setdefault(node_unique_id, {})[node_unique_id] = cached
+                return
+        super().add_node(node_unique_id, include_lazy=include_lazy, subgraph_nodes=subgraph_nodes)
+
     def inhibit_nodes(self, node_ids):
         """Remove pending nodes selected by the currently executing control node."""
         assert self.staged_node_id is not None, "Nodes may only be inhibited while a control node is staged"
