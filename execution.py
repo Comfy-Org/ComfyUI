@@ -538,8 +538,10 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
                 if len(required_inputs) > 0:
                     for i in required_inputs:
                         execution_list.make_input_strong_link(unique_id, i)
+                    get_progress_state().pending_progress(unique_id)
                     return (ExecutionResult.PENDING, None, None)
                 if execution_list.is_staged_node_blocked():
+                    get_progress_state().pending_progress(unique_id)
                     return (ExecutionResult.PENDING, None, None)
 
             def execution_block_cb(block):
@@ -572,7 +574,11 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
                         comfy_aimdo.control.analyze()
                     comfy.model_prefetch.cleanup_prefetch_queues()
                     comfy.model_management.reset_cast_buffers()
+                    for model in comfy.model_management.loaded_models():
+                        if model is not None and model.is_dynamic():
+                            model.model.dynamic_pins[model.load_device]["active"] = False
                     comfy_aimdo.model_vbar.vbars_reset_watermark_limits()
+                comfy.model_management.cleanup_ephemeral_models()
 
             if has_pending_tasks:
                 pending_async_nodes[unique_id] = output_data

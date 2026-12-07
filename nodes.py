@@ -2212,14 +2212,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ImageInvert": "Invert Image Colors",
     "ImagePadForOutpaint": "Pad Image for Outpainting",
     "ImageBatch": "Batch Images (DEPRECATED)",
-    "ImageCrop": "Crop Image",
-    "ImageStitch": "Stitch Images",
-    "ImageBlend": "Blend Images",
-    "ImageBlur": "Blur Image",
-    "ImageQuantize": "Quantize Image",
-    "ImageSharpen": "Sharpen Image",
-    "ImageScaleToTotalPixels": "Scale Image to Total Pixels",
-    "GetImageSize": "Get Image Size",
     "VAEDecodeTiled": "VAE Decode (Tiled)",
     "VAEEncodeTiled": "VAE Encode (Tiled)",
 }
@@ -2368,7 +2360,11 @@ async def init_external_custom_nodes():
     node_paths = folder_paths.get_folder_paths("custom_nodes")
     node_import_times = []
     for custom_node_path in node_paths:
-        possible_modules = os.listdir(os.path.realpath(custom_node_path))
+        try:
+            possible_modules = os.listdir(os.path.realpath(custom_node_path))
+        except FileNotFoundError:
+            logging.warning("Skipping missing custom nodes directory: %s", custom_node_path)
+            continue
         if "__pycache__" in possible_modules:
             possible_modules.remove("__pycache__")
 
@@ -2527,6 +2523,7 @@ async def init_builtin_extra_nodes():
         "nodes_glsl.py",
         "nodes_lora_debug.py",
         "nodes_textgen.py",
+        "nodes_model_state.py",
         "nodes_text_overlay.py",
         "nodes_color.py",
         "nodes_toolkit.py",

@@ -5,6 +5,7 @@ See: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/infer
 
 import base64
 import os
+import re
 from fnmatch import fnmatch
 from io import BytesIO
 from typing import Any, Literal
@@ -40,14 +41,25 @@ from comfy_api_nodes.apis.gemini import (
     GeminiInteractionTextPart,
     GeminiInteractionVideoConfig,
     GeminiMimeType,
+    GeminiMultiSpeakerVoiceConfig,
     GeminiPart,
     GeminiRole,
+    GeminiSpeakerVoiceConfig,
+    GeminiSpeechConfig,
+    GeminiSpeechContent,
+    GeminiSpeechGenerationConfig,
+    GeminiSpeechMetadata,
+    GeminiSpeechPart,
+    GeminiSpeechRequest,
     GeminiSystemInstructionContent,
     GeminiTextPart,
     GeminiThinkingConfig,
+    GeminiVoiceConfig,
 )
+from comfy_api_nodes.apis.gemini_voices import GEMINI_TTS_VOICES
 from comfy_api_nodes.util import (
     ApiEndpoint,
+    audio_bytes_to_audio_input,
     audio_to_base64_string,
     bytesio_to_image_tensor,
     download_url_to_image_tensor,
@@ -55,6 +67,7 @@ from comfy_api_nodes.util import (
     get_number_of_images,
     pad_images_to_common_channels,
     poll_op,
+    router_op,
     sync_op,
     sync_op_raw,
     tensor_to_base64_string,
@@ -647,6 +660,11 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
         "usd": [0.00025, 0.0015],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
       }
+      : $contains($m, "neon") ? {
+        "type": "list_usd",
+        "usd": [0.00429, 0.02145],
+        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
+      }
       : ($contains($m, "argon") or $contains($m, "carbon")) ? {
         "type": "list_usd",
         "usd": [0.00572, 0.0286],
@@ -673,6 +691,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
+    "Gemini 4 Neon": "gemini-4-neon",
     "Gemini 4 Hydrogen": "gemini-4-hydrogen",
     "Gemini 4 Argon": "gemini-4-argon",
     "Gemini 4 Carbon": "gemini-4-carbon",
@@ -1008,6 +1027,16 @@ class GeminiNodeV3(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Gemini 4 Neon",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Gemini 4 Hydrogen",
                             _gemini_v3_model_inputs(
@@ -2427,8 +2456,8 @@ def _parse_decision_options(options: str) -> list[str]:
             raise ValueError(f"The option on line {number} is longer than 128 characters.")
         if not name.isprintable():
             raise ValueError(f"The option on line {number} contains an invisible or control character.")
-        if name in names:
-            raise ValueError(f"The option '{name}' is listed twice.")
+        if list(map(str.casefold, name)) in (list(map(str.casefold, n)) for n in names):
+            raise ValueError(f"The option '{name}' is listed twice. Options must differ by more than letter case.")
         names.append(name)
     if not 2 <= len(names) <= 255:
         raise ValueError(f"Give 2 to 255 options, one per line. Got {len(names)}.")
@@ -2713,6 +2742,227 @@ class GeminiDecisionScore(IO.ComfyNode):
         return IO.NodeOutput(result, score)
 
 
+GEMINI_TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
+GEMINI_TTS_PRICE_BADGE = IO.PriceBadge(
+    depends_on=IO.PriceBadgeDepends(widgets=["model"]),
+    expr="""{"type":"usd","usd":widgets.model = "gemini-3.8-flash-lite-tts" ? 0.02574 : 0.03861,"format":{"suffix":"/minute","approximate":true}}""",
+)
+
+
+def _gemini_tts_model_input() -> Input:
+    return IO.Combo.Input(
+        "model",
+        options=GEMINI_TTS_MODELS,
+        default="gemini-3.8-flash-tts",
+        tooltip="Flash-Lite is faster and cheaper but can skip the end of long Chinese or Japanese text "
+        "and misread long lists of numbers.",
+    )
+
+
+def _gemini_tts_voice_input(name: str, default_voice: str) -> Input:
+    return IO.DynamicCombo.Input(
+        name,
+        options=[
+            IO.DynamicCombo.Option(
+                language,
+                [
+                    IO.Combo.Input(
+                        "voice",
+                        options=list(voices),
+                        default=default_voice if default_voice in voices else next(iter(voices)),
+                    )
+                ],
+            )
+            for language, voices in GEMINI_TTS_VOICES.items()
+        ],
+        tooltip="Any voice can speak other languages; this list groups voices by their native accent.",
+    )
+
+
+def _gemini_tts_voice_id(picked: dict, key: str) -> str:
+    return GEMINI_TTS_VOICES[picked[key]][picked["voice"]]
+
+
+async def _run_gemini_tts(
+    cls: type[IO.ComfyNode], model: str, parts: list[GeminiSpeechPart], speech_config: GeminiSpeechConfig
+) -> Input.Audio:
+    response = await router_op(
+        cls,
+        f"vertexai/{model}",
+        response_model=GeminiGenerateContentResponse,
+        data=GeminiSpeechRequest(
+            contents=[GeminiSpeechContent(role=GeminiRole.user, parts=parts)],
+            generationConfig=GeminiSpeechGenerationConfig(responseModalities=["AUDIO"], speechConfig=speech_config),
+        ),
+    )
+    for candidate in response.candidates or []:
+        for part in (candidate.content.parts if candidate.content else None) or []:
+            if part.inlineData and part.inlineData.data:
+                return audio_bytes_to_audio_input(base64.b64decode(part.inlineData.data))
+    feedback = response.promptFeedback
+    if feedback and feedback.blockReason:
+        raise ValueError(f"Gemini blocked the request: {feedback.blockReasonMessage or feedback.blockReason}.")
+    reasons = [c.finishReason for c in response.candidates or [] if c.finishReason]
+    raise ValueError(f"Gemini returned no audio (finish reason: {', '.join(reasons) or 'none'}).")
+
+
+def _parse_gemini_dialog(text: str, names: list[str], styles: list[str]) -> list[GeminiSpeechPart]:
+    pattern = re.compile(
+        rf"^(?:({re.escape(names[0])})|{re.escape(names[1])})\s*(?:\(([^)]*)\))?\s*:\s*(.*)$", re.IGNORECASE
+    )
+    turns: list[list[str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = pattern.match(line)
+        if match:
+            index = 0 if match.group(1) is not None else 1
+            turns.append([names[index], (match.group(2) or "").strip() or styles[index], match.group(3).strip()])
+        elif turns:
+            turns[-1][2] = f"{turns[-1][2]}\n{line}".strip()
+        else:
+            raise ValueError(f'Start the text with "{names[0]}:" or "{names[1]}:" (the speaker names set below).')
+    parts = [
+        GeminiSpeechPart(text=line, speechMetadata=GeminiSpeechMetadata(speaker=speaker, style=style or None))
+        for speaker, style, line in turns
+        if line
+    ]
+    if not parts:
+        raise ValueError("Write at least one line after a speaker name.")
+    return parts
+
+
+class GeminiTextToSpeech(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiTextToSpeech",
+            display_name="Google Gemini Text to Speech",
+            category="partner/audio/Gemini",
+            description="Turn text into speech with Google's Gemini 3.8 TTS models, "
+            "in voices grouped by language and accent.",
+            inputs=[
+                _gemini_tts_model_input(),
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    default="Welcome to ComfyUI. Today we will build a simple workflow together, one node at a time.",
+                    tooltip="Spoken word for word, up to 5,000 characters. Tags such as <laugh>, <sigh> or "
+                    "<short pause> are performed; directions like 'cheerfully' belong in style, "
+                    "otherwise they are read aloud.",
+                ),
+                _gemini_tts_voice_input("language", "Kore (female, firm)"),
+                IO.String.Input(
+                    "style",
+                    default="",
+                    tooltip="How to speak, e.g. 'warm and calm' or 'whispering'. "
+                    "Leave empty for the voice's natural delivery.",
+                ),
+                _omni_seed_input(),
+            ],
+            outputs=[IO.Audio.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_TTS_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(cls, model: str, text: str, language: dict, style: str, seed: int) -> IO.NodeOutput:
+        validate_string(text, field_name="text", min_length=1, max_length=5000)
+        style = style.strip()
+        part = GeminiSpeechPart(text=text, speechMetadata=GeminiSpeechMetadata(style=style) if style else None)
+        voice = GeminiVoiceConfig(voice=_gemini_tts_voice_id(language, "language"))
+        return IO.NodeOutput(await _run_gemini_tts(cls, model, [part], GeminiSpeechConfig(voiceConfig=voice)))
+
+
+class GeminiTextToDialog(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiTextToDialog",
+            display_name="Google Gemini Text to Dialog",
+            category="partner/audio/Gemini",
+            description="Turn a two-person script into one dialog track with Google's Gemini 3.8 TTS models. "
+            "Write one line per turn as 'Name: text'.",
+            inputs=[
+                _gemini_tts_model_input(),
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    default="Speaker 1: Hi! Did you see the new workflow?\nSpeaker 2: I did. It renders twice as fast.",
+                    tooltip="One line per turn as 'Name: text', using the speaker names below, up to 5,000 "
+                    "characters. 'Name (whispering): text' sets a style for that line. "
+                    "Lines without a name continue the previous turn.",
+                ),
+                IO.String.Input("speaker_1_name", default="Speaker 1"),
+                _gemini_tts_voice_input("speaker_1_language", "Kore (female, firm)"),
+                IO.String.Input(
+                    "speaker_1_style",
+                    default="",
+                    tooltip="Applied to all of this speaker's lines unless a line sets its own (style).",
+                ),
+                IO.String.Input("speaker_2_name", default="Speaker 2"),
+                _gemini_tts_voice_input("speaker_2_language", "Charon (male, informative)"),
+                IO.String.Input(
+                    "speaker_2_style",
+                    default="",
+                    tooltip="Applied to all of this speaker's lines unless a line sets its own (style).",
+                ),
+                _omni_seed_input(),
+            ],
+            outputs=[IO.Audio.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_TTS_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str,
+        text: str,
+        speaker_1_name: str,
+        speaker_1_language: dict,
+        speaker_1_style: str,
+        speaker_2_name: str,
+        speaker_2_language: dict,
+        speaker_2_style: str,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_string(text, field_name="text", min_length=1, max_length=5000)
+        names = [speaker_1_name.strip(), speaker_2_name.strip()]
+        for name in names:
+            if not name or any(c in name for c in ":()"):
+                raise ValueError("Speaker names must not be empty or contain ':', '(' or ')'.")
+        if re.fullmatch(re.escape(names[0]), names[1], re.IGNORECASE):
+            raise ValueError("The two speaker names must be different.")
+        parts = _parse_gemini_dialog(text, names, [speaker_1_style.strip(), speaker_2_style.strip()])
+        voices = [
+            _gemini_tts_voice_id(speaker_1_language, "speaker_1_language"),
+            _gemini_tts_voice_id(speaker_2_language, "speaker_2_language"),
+        ]
+        speech_config = GeminiSpeechConfig(
+            multiSpeakerVoiceConfig=GeminiMultiSpeakerVoiceConfig(
+                speakerVoiceConfigs=[
+                    GeminiSpeakerVoiceConfig(speaker=name, voiceConfig=GeminiVoiceConfig(voice=voice))
+                    for name, voice in zip(names, voices)
+                ]
+            )
+        )
+        return IO.NodeOutput(await _run_gemini_tts(cls, model, parts, speech_config))
+
+
 class GeminiExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -2731,6 +2981,8 @@ class GeminiExtension(ComfyExtension):
             GeminiDecisionChoice,
             GeminiDecisionPickImage,
             GeminiDecisionScore,
+            GeminiTextToSpeech,
+            GeminiTextToDialog,
         ]
 
 

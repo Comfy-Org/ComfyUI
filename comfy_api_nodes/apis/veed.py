@@ -7,6 +7,13 @@ class VeedFabricRequest(BaseModel):
     resolution: str = Field(...)
 
 
+class VeedFabricH3Request(BaseModel):
+    image_url: str = Field(...)
+    audio_url: str = Field(...)
+    prompt: str | None = Field(None)
+    resolution: str = Field(...)
+
+
 class VeedLipsyncRequest(BaseModel):
     video_url: str = Field(...)
     audio_url: str = Field(...)

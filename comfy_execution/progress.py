@@ -63,6 +63,10 @@ class ProgressHandler(ABC):
         """Called when a node finishes processing"""
         pass
 
+    def pending_handler(self, node_id: str, state: NodeProgressState, prompt_id: str):
+        """Called when a started node goes back to waiting for its inputs"""
+        pass
+
     def reset(self):
         """Called when the progress registry is reset"""
         pass
@@ -137,6 +141,13 @@ class CLIProgressHandler(ProgressHandler):
                 self.progress_bars[node_id].update(remaining)
             self.progress_bars[node_id].close()
             del self.progress_bars[node_id]
+
+    @override
+    def pending_handler(self, node_id: str, state: NodeProgressState, prompt_id: str):
+        # The node will start again once its inputs are ready
+        bar = self.progress_bars.pop(node_id, None)
+        if bar is not None:
+            bar.close()
 
     @override
     def reset(self):
@@ -234,6 +245,12 @@ class WebUIProgressHandler(ProgressHandler):
         if self.registry:
             self._send_progress_state(prompt_id, self.registry.nodes)
 
+    @override
+    def pending_handler(self, node_id: str, state: NodeProgressState, prompt_id: str):
+        # Send progress state of all nodes (the pending node drops out of it)
+        if self.registry:
+            self._send_progress_state(prompt_id, self.registry.nodes)
+
 class ProgressRegistry:
     """
     Registry that maintains node progress state and notifies registered handlers.
@@ -312,6 +329,25 @@ class ProgressRegistry:
         for handler in self.handlers.values():
             if handler.enabled:
                 handler.finish_handler(node_id, entry, self.prompt_id)
+
+    def pending_progress(self, node_id: str) -> None:
+        """Move a started node back to pending.
+
+        Used when a node started executing but has to wait for inputs it
+        requested lazily. Leaving it as running would report it as active
+        while the nodes it waits on are the ones doing the work.
+        """
+        entry = self.nodes.get(node_id)
+        if entry is None or entry["state"] != NodeState.Running:
+            return
+        entry["state"] = NodeState.Pending
+        entry["value"] = 0.0
+        entry["max"] = 1.0
+
+        # Notify all enabled handlers
+        for handler in self.handlers.values():
+            if handler.enabled:
+                handler.pending_handler(node_id, entry, self.prompt_id)
 
     def reset_handlers(self) -> None:
         """Reset all handlers"""

@@ -980,15 +980,9 @@ class HeyGenReferenceToVideoNode(IO.ComfyNode):
                   $imgs := $imgsRaw ? $imgsRaw : 0;
                   $vidsRaw := $lookup(inputGroups, "model.reference_videos");
                   $vids := $vidsRaw ? $vidsRaw : 0;
-                  $promo := $now() < "2026-12-01T00:00:00.000Z";
-                  $rate := $lookup($promo
-                    ? {"480p": 0.0143, "768p": 0.02574, "1080p": 0.0572, "2k": 0.0715}
-                    : {"480p": 0.0286, "768p": 0.05148, "1080p": 0.1144, "2k": 0.143}, $res);
-                  $longRate := $lookup({"480p": 0.06435, "768p": 0.10725, "1080p": 0.15015, "2k": 0.15015}, $res);
-                  $refRate := $lookup($promo
-                    ? {"480p": 0.05005, "768p": 0.0715, "1080p": 0.1287, "2k": 0.1287}
-                    : {"480p": 0.1001, "768p": 0.143, "1080p": 0.2574, "2k": 0.2574}, $res);
-                  $extraImgs := $imgs > 2 ? ($imgs - 2) * ($promo ? 0.0286 : 0.0572) : 0;
+                  $rate := $lookup({"480p": 0.0286, "768p": 0.05005, "1080p": 0.10725, "2k": 0.10725}, $res);
+                  $refRate := $lookup({"480p": 0.03575, "768p": 0.0715, "1080p": 0.1144, "2k": 0.13585}, $res);
+                  $extraImgs := $imgs > 2 ? ($imgs - 2) * 0.0572 : 0;
                   ($imgs + $vids) > 0
                     ? (
                         ($auto or $vids > 0)
@@ -1001,8 +995,8 @@ class HeyGenReferenceToVideoNode(IO.ComfyNode):
                       )
                     : (
                         $auto
-                          ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $longRate * 30}
-                          : {"type":"usd","usd": ($dur > 15 ? $longRate : $rate) * $dur}
+                          ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $rate * 30}
+                          : {"type":"usd","usd": $rate * $dur}
                       )
                 )
                 """,
@@ -1147,13 +1141,10 @@ class HeyGenImageToVideoNode(IO.ComfyNode):
                 (
                   $dur := $lookup(widgets, "model.duration");
                   $res := $lookup(widgets, "model.resolution");
-                  $rate := $lookup($now() < "2026-12-01T00:00:00.000Z"
-                    ? {"480p": 0.0143, "768p": 0.02574, "1080p": 0.0572, "2k": 0.0715}
-                    : {"480p": 0.0286, "768p": 0.05148, "1080p": 0.1144, "2k": 0.143}, $res);
-                  $longRate := $lookup({"480p": 0.06435, "768p": 0.10725, "1080p": 0.15015, "2k": 0.15015}, $res);
+                  $rate := $lookup({"480p": 0.0286, "768p": 0.05005, "1080p": 0.10725, "2k": 0.10725}, $res);
                   $lookup(widgets, "model.auto_duration") = "enabled"
-                    ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $longRate * 30}
-                    : {"type":"usd","usd": ($dur > 15 ? $longRate : $rate) * $dur}
+                    ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $rate * 30}
+                    : {"type":"usd","usd": $rate * $dur}
                 )
                 """,
             ),
@@ -1913,7 +1904,7 @@ class HeyGenDecisionYesNo(IO.ComfyNode):
 
 def _parse_decision_options(options: str) -> list[str]:
     names: list[str] = []
-    folded: dict[str, str] = {}
+    folded: dict[tuple[str, ...], str] = {}
     for number, line in enumerate(options.splitlines(), 1):
         name = line.strip()
         if not name:
@@ -1924,9 +1915,10 @@ def _parse_decision_options(options: str) -> list[str]:
             raise ValueError(f"The option on line {number} contains an invisible or control character.")
         if name in names:
             raise ValueError(f"The option '{name}' is listed twice.")
-        if name.casefold() in folded:
-            raise ValueError(f"The options '{folded[name.casefold()]}' and '{name}' differ only in letter case.")
-        folded[name.casefold()] = name
+        key = tuple(map(str.casefold, name))
+        if key in folded:
+            raise ValueError(f"The options '{folded[key]}' and '{name}' differ only in letter case.")
+        folded[key] = name
         names.append(name)
     if not 2 <= len(names) <= 255:
         raise ValueError(f"Give 2 to 255 options, one per line. Got {len(names)}.")
