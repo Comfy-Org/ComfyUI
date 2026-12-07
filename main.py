@@ -424,8 +424,10 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 need_gc = True
                 task.result()
 
-            await e.wait_for_start()
-            queue_item = q.get(timeout=0)
+            queue_item = None
+            if len(running) < args.max_concurrent_workflows:
+                await e.wait_for_start()
+                queue_item = q.get(timeout=0)
             if queue_item is not None:
                 item, item_id = queue_item
                 asset_manager.pause_background_scan()
