@@ -42,6 +42,7 @@ PREFETCH_CONCURRENCY = 4
 DOWNLOAD_CONCURRENCY = 8
 DOWNLOAD_CHUNK = 64 * 1024
 MEDIA_TIMEOUT = aiohttp.ClientTimeout(total=None, connect=QUERY_TIMEOUT, sock_read=30.0)
+ABANDONED_AFTER = 600.0
 
 Locale = Literal["en", "zh", "zh-TW", "ru", "ja", "ko", "fr", "es", "ar", "tr", "pt-BR", "fa", "he", "it"]
 LOCALES = set(get_args(Locale))
@@ -237,10 +238,7 @@ class TemplateCatalogService:
         return self._lists_dir / f"{locale}__{self.comfyui_version}.json"
 
     def _load_cache(self) -> None:
-        for directory in (self.cache_dir, self._lists_dir, self._media_dir):
-            if directory.is_dir():
-                for abandoned in directory.glob(".tmp-*"):
-                    abandoned.unlink(missing_ok=True)
+        self._remove_abandoned_downloads()
         try:
             self._media_index = _MediaIndex.validate_json(self._media_index_path.read_bytes())
         except (OSError, ValidationError):
@@ -268,6 +266,19 @@ class TemplateCatalogService:
                 logging.warning("Ignoring template catalog cache %s: %s", path.name, exc)
                 continue
             self._lists[entry.locale] = entry
+
+    def _remove_abandoned_downloads(self) -> None:
+        """Deletes temporary files no download has written to for ABANDONED_AFTER seconds."""
+        cutoff = time.time() - ABANDONED_AFTER
+        for directory in (self.cache_dir, self._lists_dir, self._media_dir):
+            if not directory.is_dir():
+                continue
+            for tmp in directory.glob(".tmp-*"):
+                try:
+                    if tmp.stat().st_mtime < cutoff:
+                        tmp.unlink()
+                except OSError:
+                    continue
 
     def _save_list(self, entry: FullList) -> None:
         stored = _StoredList(
@@ -542,6 +553,8 @@ class TemplateCatalogService:
         except (aiohttp.ClientError, asyncio.TimeoutError, CatalogError, OSError) as exc:
             logging.info("Could not download template media %s: %s", path, str(exc) or type(exc).__name__)
             return 502
+        if expected is None:
+            expected = self._expected_sha256(path)
         if expected is not None and sha256 != expected:
             os.remove(tmp)
             logging.warning("Template media %s does not match its SHA-256; not stored", path)

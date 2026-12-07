@@ -1,6 +1,8 @@
 import asyncio
 import hashlib
 import json
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +12,7 @@ import pytest_asyncio
 from aiohttp import web
 
 from app.template_catalog import (
+    ABANDONED_AFTER,
     FETCHED_AT_HEADER,
     FULL_MAX_AGE,
     SOURCE_HEADER,
@@ -755,13 +758,32 @@ async def test_a_file_larger_than_the_whole_cache_is_refused_while_streaming(mak
 async def test_downloads_abandoned_by_a_stopped_server_are_removed_on_start(make, fake_ccc, tmp_path):
     media_dir = tmp_path / "cache" / "media"
     media_dir.mkdir(parents=True)
-    (media_dir / ".tmp-abandoned").write_bytes(b"partial")
-    (tmp_path / "cache" / ".tmp-index").write_bytes(b"partial")
+    abandoned = [media_dir / ".tmp-abandoned", tmp_path / "cache" / ".tmp-index"]
+    for path in abandoned:
+        path.write_bytes(b"partial")
+        stale = time.time() - ABANDONED_AFTER - 1
+        os.utime(path, (stale, stale))
+    active = media_dir / ".tmp-active"
+    active.write_bytes(b"partial")
 
     await make()
 
-    assert list(media_dir.iterdir()) == []
-    assert not (tmp_path / "cache" / ".tmp-index").exists()
+    assert not any(path.exists() for path in abandoned)
+    assert active.read_bytes() == b"partial"
+
+
+async def test_a_download_started_before_its_list_is_checked_against_the_list(make, fake_ccc, tmp_path):
+    fake_ccc.media_delay = 0.05
+    graph = media("flux_simple-w")
+    fake_ccc.files[graph] = b"tampered"
+    service, _ = await make()
+
+    download = asyncio.create_task(service._download(graph))
+    await asyncio.sleep(0.01)
+    service._staged["en"] = ListMedia(graphs={graph: sha(WORKFLOW)})
+
+    assert await download == 502
+    assert list((tmp_path / "cache" / "media").iterdir()) == []
 
 
 async def test_callers_expecting_different_bytes_do_not_share_a_download(make, fake_ccc):
