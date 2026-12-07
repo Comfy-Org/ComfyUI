@@ -73,8 +73,10 @@ def test_execute_prestartup_script_keeps_all_timing_entries(monkeypatch, tmp_pat
 
 
 def test_debug_hang_interval_reports_a_waiting_custom_node(tmp_path):
-    pack = tmp_path / "custom_nodes" / "slow_café"
-    pack.mkdir(parents=True)
+    (tmp_path / "custom_nodes" / "slow_café").mkdir(parents=True)
+    # Take the name as the filesystem lists it: HFS+ stores it decomposed, and
+    # the traceback shows that form.
+    (pack,) = (tmp_path / "custom_nodes").iterdir()
     script = pack / "prestartup_script.py"
     script.write_text("import time\ntime.sleep(3)\nraise SystemExit(0)\n")
     main = Path(__file__).resolve().parents[1] / "main.py"
