@@ -19,6 +19,7 @@ from comfy_api_nodes.apis.bfl import (
     BFLFluxVTORequest,
     BFLStatus,
     Flux2ProGenerateRequest,
+    Flux31ImageRequest,
     Flux3ImageRequest,
     Flux3ImageToVideoRequest,
     Flux3MaxKeyframe,
@@ -40,6 +41,7 @@ from comfy_api_nodes.util import (
     resize_mask_to_image,
     sync_op,
     tensor_to_base64_string,
+    upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
     validate_aspect_ratio_string,
@@ -1954,6 +1956,280 @@ class Flux3ImageNode(IO.ComfyNode):
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
+_FLUX31_IMAGE_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-3.1-image", method="POST")
+_FLUX31_MATCH_IMAGE = "match image 1"
+_FLUX31_IMAGE_RESOLUTIONS = {
+    "1K": "1MP",
+    "1.5K": "2MP",
+    "2K": "4MP",
+    "2.5K": "8MP",
+    "3.5K": "12MP",
+    "4K": "16MP",
+}
+_FLUX31_MAX_IMAGES = 10
+_FLUX31_MAX_BOXES = 32
+_FLUX31_MAX_PROMPT_LENGTH = 32768
+_FLUX31_FIRST_IMAGE_PIXELS = 4096 * 4096
+_FLUX31_CLICK_BOX_SIZE = 0.1
+
+
+def _flux31_box_span(start: float, end: float) -> list[float]:
+    if end > start:
+        return [start, end]
+    start = min(max(start - _FLUX31_CLICK_BOX_SIZE / 2, 0.0), 1.0 - _FLUX31_CLICK_BOX_SIZE)
+    return [start, start + _FLUX31_CLICK_BOX_SIZE]
+
+
+def _flux31_box_rows(elements: list) -> list[dict]:
+    rows = _flux3_box_rows(elements)
+    for row in rows:
+        ymin, xmin, ymax, xmax = (float(v) / 1000.0 for v in row["bbox"])
+        top, bottom = _flux31_box_span(ymin, ymax)
+        left, right = _flux31_box_span(xmin, xmax)
+        row["bbox"] = [top, left, bottom, right]
+    return rows
+
+
+def _flux31_validate_inputs(
+    images: list[torch.Tensor], mask: torch.Tensor | None, aspect_ratio: str, resolution: str, box_count: int
+) -> None:
+    if len(images) > _FLUX31_MAX_IMAGES:
+        raise ValueError(f"FLUX 3.1 Image supports at most {_FLUX31_MAX_IMAGES} images, got {len(images)}.")
+    if box_count > _FLUX31_MAX_BOXES:
+        raise ValueError(f"FLUX 3.1 Image supports at most {_FLUX31_MAX_BOXES} bounding boxes, got {box_count}.")
+    match_image = _FLUX31_MATCH_IMAGE in (aspect_ratio, resolution)
+    if not images:
+        if match_image or mask is not None:
+            raise ValueError("Connect image_1: 'match image 1' and the mask apply to it.")
+        return
+    height, width = images[0].shape[0], images[0].shape[1]
+    if match_image and max(width, height) > 8 * min(width, height):
+        raise ValueError(f"'match image 1' supports image_1 up to 8:1, got {width}x{height}.")
+    if resolution == _FLUX31_MATCH_IMAGE and width * height < 250000:
+        raise ValueError(f"resolution 'match image 1' needs image_1 of at least 0.25 megapixels, got {width}x{height}.")
+    if mask is None:
+        return
+    if len(images) > _FLUX31_MAX_IMAGES - 1:
+        raise ValueError(f"With a mask, connect at most {_FLUX31_MAX_IMAGES - 1} images.")
+    if aspect_ratio not in ("auto", _FLUX31_MATCH_IMAGE):
+        raise ValueError(f"With a mask, set aspect_ratio to auto or {_FLUX31_MATCH_IMAGE}.")
+    mask_height, mask_width = mask.shape[-2], mask.shape[-1]
+    if abs(mask_width * height - width * mask_height) > 0.03 * width * mask_height:
+        raise ValueError(
+            f"The mask must have the aspect ratio of image_1 ({width}x{height}), got {mask_width}x{mask_height}."
+        )
+    target = _FLUX31_IMAGE_RESOLUTIONS.get(resolution)
+    if target and int(target[:-2]) * 1_000_000 > 9 * min(width * height, _FLUX31_FIRST_IMAGE_PIXELS):
+        raise ValueError(
+            f"With a mask, the result can be at most 3x the size of image_1 ({width}x{height}). "
+            f"Pick a lower resolution or '{_FLUX31_MATCH_IMAGE}'."
+        )
+
+
+def _flux31_match_size(image: torch.Tensor, aspect_ratio: str) -> tuple[int, int]:
+    height, width = image.shape[0], image.shape[1]
+    pixels = min(width * height, _FLUX31_FIRST_IMAGE_PIXELS)
+    if aspect_ratio in ("auto", _FLUX31_MATCH_IMAGE):
+        if pixels == width * height:
+            return width, height
+        ratio = width / height
+    else:
+        ratio_width, ratio_height = aspect_ratio.split(":")
+        ratio = int(ratio_width) / int(ratio_height)
+    return round(math.sqrt(pixels * ratio)), round(math.sqrt(pixels / ratio))
+
+
+class Flux31ImageNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31ImageNode",
+            display_name="FLUX 3.1 Image",
+            category="partner/image/BFL",
+            description="Generates an image with FLUX 3.1 Image from a prompt, or edits and combines up to 10 "
+            "reference images. Refer to the references in the prompt as image 1, image 2, and so on.",
+            inputs=[
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="What to generate, or the edit to make. Refer to references as image 1, image 2, "
+                    "and to boxes as <box_1>, <box_2>.",
+                ),
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, _FLUX31_MAX_IMAGES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Optional reference images, up to 10 (9 with a mask). "
+                    "The mask and 'match image 1' apply to image 1.",
+                ),
+                IO.Mask.Input(
+                    "mask",
+                    optional=True,
+                    tooltip="White areas of image 1 may change, black areas stay as they are. "
+                    "Must have image 1's aspect ratio.",
+                ),
+                IO.Array.Input(
+                    "bounding_boxes",
+                    optional=True,
+                    tooltip="Optional boxes from Create Bounding Boxes that place objects or text. Positions are "
+                    "relative to the output frame. A click places an object at that point, about 10% of the frame.",
+                ),
+                IO.Combo.Input(
+                    "mode",
+                    options=["fast", "quality"],
+                    default="quality",
+                    tooltip="quality is better at text, many references and fine detail; fast costs less.",
+                ),
+                IO.Combo.Input(
+                    "aspect_ratio",
+                    options=["auto", _FLUX31_MATCH_IMAGE, *_FLUX3_IMAGE_ASPECT_RATIOS[1:]],
+                    default="auto",
+                    tooltip="'auto' picks from the prompt or follows a single reference; "
+                    "'match image 1' keeps image 1's framing.",
+                ),
+                IO.Combo.Input(
+                    "resolution",
+                    options=[*_FLUX31_IMAGE_RESOLUTIONS, _FLUX31_MATCH_IMAGE],
+                    default="2K",
+                    tooltip="'match image 1' keeps image 1's size, up to 4K.",
+                ),
+                IO.Combo.Input(
+                    "grounding",
+                    options=["off", "auto", "force"],
+                    default="auto",
+                    tooltip="Let the model search the web for facts and reference images. "
+                    "'auto' searches when the prompt needs it; 'force' always does.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=0xFFFFFFFF,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+                IO.Int.Input(
+                    "safety_tolerance",
+                    default=4,
+                    min=0,
+                    max=4,
+                    advanced=True,
+                    tooltip="Moderation tolerance, 0 is the strictest.",
+                ),
+            ],
+            outputs=[IO.Image.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["mode", "resolution"]),
+                expr="""
+                (
+                  $prices := {
+                    "fast": {"1k": 0.02145, "1.5k": 0.03432, "2k": 0.0572, "2.5k": 0.09438, "3.5k": 0.12727, "4k": 0.1573},
+                    "quality": {"1k": 0.0429, "1.5k": 0.06006, "2k": 0.0858, "2.5k": 0.1859, "3.5k": 0.29029, "4k": 0.4004}
+                  };
+                  $mode := $lookup($prices, widgets.mode);
+                  $usd := $lookup($mode, widgets.resolution);
+                  $usd ? {"type": "usd", "usd": $usd}
+                       : {"type": "range_usd", "min_usd": $lookup($mode, "1k"), "max_usd": $lookup($mode, "4k")}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        images: IO.Autogrow.Type,
+        mode: str,
+        aspect_ratio: str,
+        resolution: str,
+        grounding: str,
+        seed: int,
+        safety_tolerance: int,
+        mask: Input.Mask | None = None,
+        bounding_boxes: list | None = None,
+    ) -> IO.NodeOutput:
+        validate_string(prompt, field_name="prompt", min_length=1, max_length=_FLUX31_MAX_PROMPT_LENGTH)
+        reference_images = [image for tensor in (images or {}).values() if tensor is not None for image in tensor]
+        _flux31_validate_inputs(
+            reference_images, mask, aspect_ratio, resolution, len(bounding_boxes) if bounding_boxes else 0
+        )
+        image_urls = None
+        if reference_images:
+            image_urls = [
+                await upload_image_to_comfyapi(
+                    cls,
+                    reference_images[0],
+                    wait_label="Uploading image 1",
+                    total_pixels=_FLUX31_FIRST_IMAGE_PIXELS,
+                )
+            ]
+            if len(reference_images) > 1:
+                image_urls += await upload_images_to_comfyapi(
+                    cls, reference_images[1:], max_images=_FLUX31_MAX_IMAGES - 1, wait_label="Uploading references"
+                )
+        mask_url = None
+        if mask is not None:
+            mask_url = await upload_image_to_comfyapi(
+                cls,
+                convert_mask_to_image(mask[:1]),
+                wait_label="Uploading mask",
+                total_pixels=_FLUX31_FIRST_IMAGE_PIXELS,
+            )
+        width = height = None
+        if resolution == _FLUX31_MATCH_IMAGE:
+            width, height = _flux31_match_size(reference_images[0], aspect_ratio)
+        initial_response = await sync_op(
+            cls,
+            _FLUX31_IMAGE_ENDPOINT,
+            response_model=BFLFluxProGenerateResponse,
+            data=Flux31ImageRequest(
+                prompt=prompt,
+                images=image_urls,
+                mask=mask_url,
+                bounding_boxes=_flux31_box_rows(bounding_boxes) if bounding_boxes else None,
+                mode=mode,
+                aspect_ratio="match_first_image" if aspect_ratio == _FLUX31_MATCH_IMAGE else aspect_ratio,
+                resolution=_FLUX31_IMAGE_RESOLUTIONS.get(resolution),
+                width=width,
+                height=height,
+                grounding=grounding,
+                safety_tolerance=safety_tolerance,
+                output_format="png",
+            ),
+        )
+        response = await poll_op(
+            cls,
+            ApiEndpoint(path=_BFL_POLL_PROXY_PATH, query_params={"polling_url": initial_response.polling_url}),
+            response_model=BFLFluxStatusResponse,
+            status_extractor=lambda r: r.status,
+            progress_extractor=lambda r: r.progress,
+            completed_statuses=[BFLStatus.ready],
+            failed_statuses=[
+                BFLStatus.request_moderated,
+                BFLStatus.content_moderated,
+                BFLStatus.error,
+                BFLStatus.task_not_found,
+            ],
+            queued_statuses=[BFLStatus.pending],
+            poll_interval=1.0,
+            max_retries_per_poll=3,
+        )
+        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+
+
 _FLUX3MAX_ENDPOINT = "/proxy/fal/blackforestlabs/flux-3-max"
 _FLUX3MAX_FPS = 24
 _FLUX3MAX_MAX_PROMPT_LENGTH = 50000
@@ -2241,6 +2517,7 @@ class BFLExtension(ComfyExtension):
             FluxVideoUpscaleNodeV2,
             FluxVideoEditNode,
             Flux3ImageNode,
+            Flux31ImageNode,
             Flux3MaxTextToVideoNode,
             Flux3MaxImageToVideoNode,
         ]
