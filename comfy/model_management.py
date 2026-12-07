@@ -108,20 +108,6 @@ if args.deterministic:
     logging.info("Using deterministic algorithms for pytorch")
     torch.use_deterministic_algorithms(True, warn_only=True)
 
-directml_enabled = False
-if args.directml is not None:
-    logging.warning("WARNING: torch-directml barely works, is very slow, has not been updated in over 1 year and might be removed soon, please don't use it, there are better options.")
-    import torch_directml
-    directml_enabled = True
-    device_index = args.directml
-    if device_index < 0:
-        directml_device = torch_directml.device()
-    else:
-        directml_device = torch_directml.device(device_index)
-    logging.info("Using directml with device: {}".format(torch_directml.device_name(device_index)))
-    # torch_directml.disable_tiled_resources(True)
-    lowvram_available = False #TODO: need to find a way to get free memory in directml before this can be enabled by default.
-
 vulkan_enabled = False
 if args.vulkan is not None:
     import torchvulkan
@@ -345,9 +331,6 @@ def get_total_memory(dev=None, torch_total_too=False):
             mem_total_vk = torchvulkan.get_device_properties(dev).total_memory
             mem_total_torch = mem_reserved
             mem_total = mem_total_vk
-        elif directml_enabled:
-            mem_total = 1024 * 1024 * 1024 #TODO
-            mem_total_torch = mem_total
         elif is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)
             mem_reserved = stats['reserved_bytes.all.current']
@@ -1753,7 +1736,6 @@ def get_disk_swap_total():
 
 def is_integrated_gpu():
     device = get_torch_device()
-    print(device.type)
     return device.type == "cuda" and bool(torch.cuda.get_device_properties(device).is_integrated)
 
 DISABLE_PINNED_MEMORY = args.disable_pinned_memory
@@ -2000,10 +1982,7 @@ def get_free_memory(dev=None, torch_free_too=False):
         mem_free_total = comfy.system_memory.virtual_memory_available()
         mem_free_torch = mem_free_total
     else:
-        if directml_enabled:
-            mem_free_total = 1024 * 1024 * 1024 #TODO
-            mem_free_torch = mem_free_total
-        elif is_vulkan():
+        if is_vulkan():
             stats = torchvulkan.memory_stats(dev)
             mem_active = stats['active_bytes.all.current']
             mem_reserved = stats['reserved_bytes.all.current']
