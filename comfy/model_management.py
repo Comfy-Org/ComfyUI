@@ -111,6 +111,8 @@ if args.deterministic:
 vulkan_enabled = False
 if args.vulkan is not None:
     import torchvulkan
+    if tuple(int(v) for v in torchvulkan.__version__.split(".")[:2]) < (0, 3):
+        raise RuntimeError("--vulkan needs torchvulkan 0.3.0 or later, found {}".format(torchvulkan.__version__))
     vulkan_enabled = True
     default_vulkan_device = torch.device(f"vulkan:{args.vulkan}")
     torch.set_default_device(default_vulkan_device)
@@ -647,8 +649,6 @@ def get_torch_device_name(device):
             return "{} {}".format(device, torch.xpu.get_device_name(device))
         else:
             return "{}".format(device.type)
-    elif is_vulkan():
-        return f"Vulkan {device.index}" # versions with get_device_name not yet implemented
     elif is_intel_xpu():
         return "{} {}".format(device, torch.xpu.get_device_name(device))
     elif is_ascend_npu():
@@ -2079,14 +2079,9 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
 
     if cpu_mode():
         return False
-    
+
     if is_vulkan():
-        # Current torchvulkan release does not have dtype checking support.
-        # This feature is implemented, and will be available in future releases.
-        props = torchvulkan.get_device_properties(device if device is not None else get_torch_device())  # the current device is per thread
-        if hasattr(props, "has_fp16"):
-            return props.has_fp16
-        return False
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_fp16  # the current device is per thread
 
     if is_intel_xpu():
         return torch.xpu.get_device_properties(device).has_fp16
@@ -2150,12 +2145,9 @@ def should_use_bf16(device=None, model_params=0, prioritize_performance=True, ma
 
     if cpu_mode():
         return False
-    
+
     if is_vulkan():
-        props = torchvulkan.get_device_properties(device if device is not None else get_torch_device())  # the current device is per thread
-        if hasattr(props, "has_bf16"):
-            return props.has_bf16
-        return False
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_bf16  # the current device is per thread
 
     if is_intel_xpu():
         return torch.xpu.is_bf16_supported()
@@ -2250,13 +2242,10 @@ def supports_mxfp8_compute(device=None):
 def supports_fp64(device=None):
     if (device is not None and is_device_mps(device)) or mps_mode():
         return False
-    
+
     if is_vulkan():
-        props = torchvulkan.get_device_properties(device)
-        if hasattr(props, "has_fp64"):
-            return props.has_fp64
-        return False
-    
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_fp64
+
     if is_intel_xpu():
         return False
 
@@ -2280,13 +2269,10 @@ def supports_int8_compute(device=None):
     # https://github.com/pytorch/pytorch/issues/141287
     if (device is not None and is_device_mps(device)) or mps_mode():
         return False
-    
+
     if is_vulkan():
-        props = torchvulkan.get_device_properties(device)
-        if hasattr(props, "has_int8"):
-            return props.has_int8
-        return False
-    
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_int8
+
     if is_intel_xpu():
         return False
 
