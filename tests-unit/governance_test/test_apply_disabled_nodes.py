@@ -19,7 +19,9 @@ from comfy_api.latest import io
 
 
 class TestNode:
-    pass
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {}
 
 
 @pytest.fixture(autouse=True)
