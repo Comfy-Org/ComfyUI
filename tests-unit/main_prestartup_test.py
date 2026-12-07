@@ -73,7 +73,7 @@ def test_execute_prestartup_script_keeps_all_timing_entries(monkeypatch, tmp_pat
 
 
 def test_debug_hang_interval_reports_a_waiting_custom_node(tmp_path):
-    pack = tmp_path / "custom_nodes" / "slow_start"
+    pack = tmp_path / "custom_nodes" / "slow_café"
     pack.mkdir(parents=True)
     script = pack / "prestartup_script.py"
     script.write_text("import time\ntime.sleep(3)\nraise SystemExit(0)\n")
@@ -84,4 +84,5 @@ def test_debug_hang_interval_reports_a_waiting_custom_node(tmp_path):
         capture_output=True, text=True, timeout=90, check=True,
     )
 
-    assert result.stderr.count(f'File "{script}", line 2') >= 2
+    traceback_path = str(script).encode("ascii", "backslashreplace").decode("ascii")
+    assert result.stderr.count(f'File "{traceback_path}", line 2') >= 2
