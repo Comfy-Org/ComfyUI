@@ -123,6 +123,15 @@ async def register_replacements_kjnodes():
             output_mapping=[{"new_idx": 0, "old_idx": 0}],
         ))
     await api.node_replacement.register(io.NodeReplace(
+            new_node_id="PrimitiveInt",
+            old_node_id="INTConstant",
+            old_pack="comfyui-kjnodes",
+            kind="equivalent",
+            old_widget_ids=["value"],
+            input_mapping=[{"new_id": "value", "old_id": "value"}],
+            output_mapping=[{"new_idx": 0, "old_idx": 0}],
+        ))
+    await api.node_replacement.register(io.NodeReplace(
             new_node_id="PrimitiveBoolean",
             old_node_id="BOOLConstant",
             old_pack="comfyui-kjnodes",
