@@ -1492,7 +1492,6 @@ def get_cast_buffer(offload_stream, device, size, ref):
     return cast_buffer
 
 def get_aimdo_cast_buffer(offload_stream, device):
-    if is_vulkan(): raise NotImplementedError
     cast_buffer = STREAM_AIMDO_CAST_BUFFERS.get(offload_stream, None)
     if cast_buffer is None:
         cast_buffer = comfy_aimdo.vram_buffer.VRAMBuffer(DEFAULT_AIMDO_CAST_BUFFER_RESERVATION_SIZE, device.index)
@@ -1552,7 +1551,6 @@ def cleanup_vbar_casts():
         raise first_error
 
 def reset_cast_buffers():
-    if is_vulkan(): raise NotImplementedError
     global LARGEST_CASTED_WEIGHT
     global LARGEST_AIMDO_CASTED_WEIGHT
 

@@ -336,6 +336,8 @@ else:
     args.fast = set(args.fast)
 
 def enables_dynamic_vram():
+    if args.vulkan is not None:  # comfy-aimdo manages CUDA and HIP devices only
+        return False
     if args.enable_dynamic_vram:
         return True
     return not args.disable_dynamic_vram and not args.highvram and not args.gpu_only and not args.novram and not args.cpu
