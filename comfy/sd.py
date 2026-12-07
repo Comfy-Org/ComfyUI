@@ -211,6 +211,7 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
         if manager.get_hook_count() > 0:
             existing = list(new_modelpatcher.get_injections("bypass_lora") or [])
             new_modelpatcher.set_injections("bypass_lora", existing + injections)
+            new_modelpatcher.is_injected = False
     else:
         new_modelpatcher = None
 
@@ -235,6 +236,7 @@ def load_bypass_lora_for_models(model, clip, lora, strength_model, strength_clip
         if clip_manager.get_hook_count() > 0:
             existing_clip = list(new_clip.patcher.get_injections("bypass_lora") or [])
             new_clip.patcher.set_injections("bypass_lora", existing_clip + clip_injections)
+            new_clip.patcher.is_injected = False
     else:
         new_clip = None
 

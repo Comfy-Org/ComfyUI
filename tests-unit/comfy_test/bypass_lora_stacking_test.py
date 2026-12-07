@@ -1,16 +1,11 @@
-import pytest
 import torch
 import torch.nn as nn
 
-from comfy.cli_args import args
-
-if not torch.cuda.is_available():
-    args.cpu = True
-
-import comfy.lora  # noqa: E402
-import comfy.model_patcher  # noqa: E402
-import comfy.sd  # noqa: E402
-from comfy.patcher_extension import PatcherInjection  # noqa: E402
+import comfy.lora
+import comfy.model_management
+import comfy.model_patcher
+import comfy.sd
+from comfy.patcher_extension import PatcherInjection
 
 
 class _TinyDiffusionModel(nn.Module):
@@ -83,6 +78,7 @@ def test_stacked_bypass_lora_model_preserves_all_loras_and_ejects_cleanly(monkey
     model = _TinyBaseModel()
     base_patcher = comfy.model_patcher.ModelPatcher(model, load_device=cpu, offload_device=cpu)
 
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: cpu)
     monkeypatch.setattr(
         comfy.lora,
         "model_lora_keys_unet",
@@ -131,6 +127,7 @@ def test_stacked_bypass_lora_clip_preserves_all_loras_and_ejects_cleanly(monkeyp
     stage = _TinyClipStage()
     clip = _TinyClip(stage, comfy.model_patcher.ModelPatcher(stage, load_device=cpu, offload_device=cpu))
 
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: cpu)
     monkeypatch.setattr(
         comfy.lora,
         "model_lora_keys_clip",
@@ -157,3 +154,71 @@ def test_stacked_bypass_lora_clip_preserves_all_loras_and_ejects_cleanly(monkeyp
     restored_out = stage.proj(x).clone()
     torch.testing.assert_close(restored_out, base_out, rtol=0, atol=0)
     assert getattr(stage.proj, "comfy_force_forward", False) is False
+
+
+def test_releasing_uninjected_stacked_clone_does_not_eject_active_source(monkeypatch):
+    torch.manual_seed(2)
+    cpu = torch.device("cpu")
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: cpu)
+
+    model = _TinyBaseModel()
+    base_patcher = comfy.model_patcher.ModelPatcher(model, load_device=cpu, offload_device=cpu)
+    monkeypatch.setattr(
+        comfy.lora,
+        "model_lora_keys_unet",
+        lambda _m, key_map=None: {**(key_map or {}), "lora_unet_proj": "diffusion_model.proj.weight"},
+    )
+
+    lora1_sd, d1, u1, a1 = _make_lora_sd("lora_unet_proj", seed=55)
+    lora2_sd, d2, u2, a2 = _make_lora_sd("lora_unet_proj", seed=66)
+    s1, s2 = 0.8, 0.5
+    x = torch.randn(2, 16)
+    base_out = model.diffusion_model.proj(x).clone()
+    delta1 = ((x @ d1.T) @ u1.T) * (a1 / d1.shape[0]) * s1
+    delta2 = ((x @ d2.T) @ u2.T) * (a2 / d2.shape[0]) * s2
+
+    p1, _ = comfy.sd.load_bypass_lora_for_models(base_patcher, None, lora1_sd, s1, 0.0)
+    p1.inject_model()
+    assert p1.is_injected is True
+
+    # Stacking onto an active source creates an uninjected clone; releasing it must not deactivate p1.
+    p2, _ = comfy.sd.load_bypass_lora_for_models(p1, None, lora2_sd, s2, 0.0)
+    assert p2.is_injected is False
+    p2.detach(unpatch_all=False)
+    assert p1.is_injected is True
+    torch.testing.assert_close(model.diffusion_model.proj(x), base_out + delta1, rtol=1e-5, atol=1e-5)
+
+    # Once p1 is ejected, injecting p2 applies both LoRAs rather than short-circuiting on stale is_injected.
+    p1.eject_model()
+    p2.inject_model()
+    torch.testing.assert_close(model.diffusion_model.proj(x), base_out + delta1 + delta2, rtol=1e-5, atol=1e-5)
+    p2.eject_model()
+    torch.testing.assert_close(model.diffusion_model.proj(x), base_out, rtol=0, atol=0)
+
+    # Same lifecycle guarantee for stacked CLIP bypass LoRAs.
+    stage = _TinyClipStage()
+    clip = _TinyClip(stage, comfy.model_patcher.ModelPatcher(stage, load_device=cpu, offload_device=cpu))
+    monkeypatch.setattr(
+        comfy.lora,
+        "model_lora_keys_clip",
+        lambda _m, key_map=None: {**(key_map or {}), "lora_te_proj": "proj.weight"},
+    )
+    clora1_sd, cd1, cu1, ca1 = _make_lora_sd("lora_te_proj", seed=77)
+    clora2_sd, cd2, cu2, ca2 = _make_lora_sd("lora_te_proj", seed=88)
+    cbase = stage.proj(x).clone()
+    cdelta1 = ((x @ cd1.T) @ cu1.T) * (ca1 / cd1.shape[0]) * s1
+    cdelta2 = ((x @ cd2.T) @ cu2.T) * (ca2 / cd2.shape[0]) * s2
+
+    _, c1 = comfy.sd.load_bypass_lora_for_models(None, clip, clora1_sd, 0.0, s1)
+    c1.patcher.inject_model()
+    _, c2 = comfy.sd.load_bypass_lora_for_models(None, c1, clora2_sd, 0.0, s2)
+    assert c2.patcher.is_injected is False
+    c2.patcher.detach(unpatch_all=False)
+    assert c1.patcher.is_injected is True
+    torch.testing.assert_close(stage.proj(x), cbase + cdelta1, rtol=1e-5, atol=1e-5)
+
+    c1.patcher.eject_model()
+    c2.patcher.inject_model()
+    torch.testing.assert_close(stage.proj(x), cbase + cdelta1 + cdelta2, rtol=1e-5, atol=1e-5)
+    c2.patcher.eject_model()
+    torch.testing.assert_close(stage.proj(x), cbase, rtol=0, atol=0)
