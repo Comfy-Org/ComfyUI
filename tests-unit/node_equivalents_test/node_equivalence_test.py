@@ -157,8 +157,8 @@ def test_registered_equivalents_are_lossless(core_schemas, monkeypatch):
 
     monkeypatch.setattr(nodes_replacements, "api", SimpleNamespace(node_replacement=SimpleNamespace(register=register)))
     asyncio.run(nodes_replacements.register_replacements())
-    problems = {(r.old_pack, r.old_node_id, r.new_node_id): problems_for(r, core_schemas) for r in registered if r.kind == "equivalent"}
-    assert problems and not any(problems.values()), problems
+    problems = [(r.old_node_id, r.new_node_id, problems_for(r, core_schemas)) for r in registered if r.kind == "equivalent"]
+    assert problems and not any(p for *_, p in problems), problems
 
 
 def kjnodes(old_node_id: str, new_node_id: str, old_widget_ids: list[str], renames: dict[str, str]) -> NodeReplace:
