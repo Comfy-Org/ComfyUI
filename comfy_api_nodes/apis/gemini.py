@@ -161,6 +161,49 @@ class GeminiGenerateContentRequest(BaseModel):
     videoMetadata: GeminiVideoMetadata | None = Field(None)
 
 
+class GeminiSpeechMetadata(BaseModel):
+    speaker: str | None = Field(None)
+    style: str | None = Field(None)
+
+
+class GeminiSpeechPart(BaseModel):
+    text: str = Field(...)
+    speechMetadata: GeminiSpeechMetadata | None = Field(None)
+
+
+class GeminiSpeechContent(BaseModel):
+    role: GeminiRole = Field(...)
+    parts: list[GeminiSpeechPart] = Field(...)
+
+
+class GeminiVoiceConfig(BaseModel):
+    voice: str = Field(...)
+
+
+class GeminiSpeakerVoiceConfig(BaseModel):
+    speaker: str = Field(...)
+    voiceConfig: GeminiVoiceConfig = Field(...)
+
+
+class GeminiMultiSpeakerVoiceConfig(BaseModel):
+    speakerVoiceConfigs: list[GeminiSpeakerVoiceConfig] = Field(...)
+
+
+class GeminiSpeechConfig(BaseModel):
+    voiceConfig: GeminiVoiceConfig | None = Field(None)
+    multiSpeakerVoiceConfig: GeminiMultiSpeakerVoiceConfig | None = Field(None)
+
+
+class GeminiSpeechGenerationConfig(BaseModel):
+    responseModalities: list[str] = Field(...)
+    speechConfig: GeminiSpeechConfig = Field(...)
+
+
+class GeminiSpeechRequest(BaseModel):
+    contents: list[GeminiSpeechContent] = Field(...)
+    generationConfig: GeminiSpeechGenerationConfig = Field(...)
+
+
 class Modality(str, Enum):
     MODALITY_UNSPECIFIED = "MODALITY_UNSPECIFIED"
     TEXT = "TEXT"
@@ -317,6 +360,43 @@ class GeminiInteraction(BaseModel):
     )
     steps: list[GeminiInteractionStep] | None = Field(None)
     usage: GeminiInteractionUsage | None = Field(None)
+
+
+class GeminiDecisionNoulQuestion(BaseModel):
+    type: Literal["noul"] = "noul"
+    instructions: str = Field(...)
+
+
+class GeminiDecisionChoiceQuestion(BaseModel):
+    type: Literal["choice"] = "choice"
+    instructions: str = Field(...)
+    criteria: dict[str, str] = Field(...)
+
+
+class GeminiDecisionScoreQuestion(BaseModel):
+    type: Literal["score"] = "score"
+    instructions: str = Field(...)
+    criteria: list[str] = Field(...)
+
+
+class GeminiDecisionRequest(BaseModel):
+    model: str = Field(...)
+    input: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = Field(...)
+    questions: dict[str, GeminiDecisionNoulQuestion | GeminiDecisionChoiceQuestion | GeminiDecisionScoreQuestion] = Field(
+        ...
+    )
+
+
+class GeminiDecisionAnswer(BaseModel):
+    type: str = Field(...)
+    confidence: float = Field(...)
+    noul: float | None = Field(None)
+    choice: str | None = Field(None)
+    score: float | None = Field(None)
+
+
+class GeminiDecisionResponse(BaseModel):
+    answers: dict[str, GeminiDecisionAnswer] = Field(...)
 
 
 class GeminiFile(BaseModel):

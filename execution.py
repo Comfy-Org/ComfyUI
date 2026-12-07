@@ -436,6 +436,17 @@ def _is_intermediate_output(dynprompt, node_id):
     return getattr(class_def, 'HAS_INTERMEDIATE_OUTPUT', False)
 
 
+def _should_force_output_rerun(class_def) -> bool:
+    """With --force-output-rerun, an output node re-executes on a cache hit so it
+    writes its files again; its inputs still come from the cache. API nodes keep
+    normal caching because re-running one repeats a paid external call."""
+    if not args.force_output_rerun:
+        return False
+    if not getattr(class_def, "OUTPUT_NODE", False):
+        return False
+    return not getattr(class_def, "API_NODE", False)
+
+
 def _node_meta(dynprompt, unique_id) -> dict:
     return {
         "node_id": unique_id,
@@ -453,7 +464,8 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
     class_type = dynprompt.get_node(unique_id)['class_type']
     class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
     cached = await caches.outputs.get(unique_id)
-    if cached is not None:
+    # A forced output node runs once per prompt; after that its fresh result is reused.
+    if cached is not None and (unique_id in executed or not _should_force_output_rerun(class_def)):
         emit_cached_output(server, unique_id, _node_meta(dynprompt, unique_id), cached, prompt_id, ui_outputs, asset_manager)
         get_progress_state().finish_progress(unique_id)
         execution_list.cache_update(unique_id, cached)
@@ -526,8 +538,10 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
                 if len(required_inputs) > 0:
                     for i in required_inputs:
                         execution_list.make_input_strong_link(unique_id, i)
+                    get_progress_state().pending_progress(unique_id)
                     return (ExecutionResult.PENDING, None, None)
                 if execution_list.is_staged_node_blocked():
+                    get_progress_state().pending_progress(unique_id)
                     return (ExecutionResult.PENDING, None, None)
 
             def execution_block_cb(block):
@@ -560,7 +574,11 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
                         comfy_aimdo.control.analyze()
                     comfy.model_prefetch.cleanup_prefetch_queues()
                     comfy.model_management.reset_cast_buffers()
+                    for model in comfy.model_management.loaded_models():
+                        if model is not None and model.is_dynamic():
+                            model.model.dynamic_pins[model.load_device]["active"] = False
                     comfy_aimdo.model_vbar.vbars_reset_watermark_limits()
+                comfy.model_management.cleanup_ephemeral_models()
 
             if has_pending_tasks:
                 pending_async_nodes[unique_id] = output_data
@@ -769,9 +787,26 @@ class PromptExecutor:
                 cache_results = await asyncio.gather(
                     *(self.caches.outputs.get(node_id) for node_id in node_ids)
                 )
+                executed = set()
+
+                def force_rerun(node_id):
+                    if node_id in executed:
+                        return False
+                    class_type = dynamic_prompt.get_node(node_id)["class_type"]
+                    return _should_force_output_rerun(nodes.NODE_CLASS_MAPPINGS[class_type])
+
+                # A forced output node counts as uncached while planning, so a node
+                # that consumes its result waits for it to run again.
+                execution_list = ExecutionList(dynamic_prompt, self.caches.outputs, self.prompt_model_tracker.add,
+                                               force_rerun=force_rerun if args.force_output_rerun else None)
+                current_outputs = self.caches.outputs.all_node_ids()
+                for node_id in list(execute_outputs):
+                    execution_list.add_node(node_id)
+
                 cached_nodes = [
                     node_id for node_id, result in zip(node_ids, cache_results)
                     if result is not None
+                    and not (node_id in execution_list.pendingNodes and force_rerun(node_id))
                 ]
 
                 comfy.model_management.cleanup_models_gc()
@@ -781,11 +816,6 @@ class PromptExecutor:
                 pending_subgraph_results = {}
                 pending_async_nodes = {} # TODO - Unify this with pending_subgraph_results
                 ui_node_outputs = {}
-                executed = set()
-                execution_list = ExecutionList(dynamic_prompt, self.caches.outputs, self.prompt_model_tracker.add)
-                current_outputs = self.caches.outputs.all_node_ids()
-                for node_id in list(execute_outputs):
-                    execution_list.add_node(node_id)
 
                 while not execution_list.is_empty():
                     node_id, error, ex = await execution_list.stage_node_execution()
