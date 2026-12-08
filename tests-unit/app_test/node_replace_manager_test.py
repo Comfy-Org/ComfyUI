@@ -1,9 +1,15 @@
 """Tests for NodeReplaceManager registration behavior."""
+import asyncio
 import importlib
+import json
 import sys
 import types
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
+
+from comfy_api.latest import io
 
 
 @pytest.fixture
@@ -43,6 +49,11 @@ class FakeNodeReplace:
         self.output_mapping = output_mapping
         self.old_pack = old_pack
         self.kind = kind
+
+    installed_only = io.NodeReplace.installed_only
+
+    def as_dict(self):
+        return {"new_node_id": self.new_node_id, "old_pack": self.old_pack, "kind": self.kind}
 
 
 def test_register_adds_replacement(NodeReplaceManager):
@@ -149,3 +160,61 @@ def test_apply_replacements_skips_values_outside_new_range(NodeReplaceManager, c
     prompt = {"1": {"class_type": "Old", "inputs": {"n": count}}}
     manager.apply_replacements(prompt)
     assert prompt["1"]["class_type"] == expected
+
+
+@pytest.mark.parametrize("kind", ["compatibility", "restore"])
+def test_apply_replacements_never_applies_installed_only_entries(NodeReplaceManager, kind):
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS = {"Compat": FakeNode, "New": FakeNode}
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="Old", old_pack="pack-a", kind=kind))
+    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="OnlyCompat", old_pack="pack-a", kind=kind))
+    manager.register(FakeNodeReplace(new_node_id="New", old_node_id="Old", old_pack="pack-a", kind="equivalent",
+                                     input_mapping=[{"new_id": "value", "old_id": "value"}]))
+    prompt = {
+        "1": {"class_type": "Old", "inputs": {"value": "hi"}, "_meta": {"cnr_id": "pack-a"}},
+        "2": {"class_type": "OnlyCompat", "inputs": {"value": "hi"}, "_meta": {"cnr_id": "pack-a"}},
+        "3": {"class_type": "OnlyCompat", "inputs": {"value": "hi"}},
+        "4": {"class_type": "Old", "inputs": {"value": "hi"}},
+    }
+    manager.apply_replacements(prompt)
+    assert [prompt[node_id]["class_type"] for node_id in "1234"] == ["New", "OnlyCompat", "OnlyCompat", "New"]
+
+
+def test_select_replacement_counts_installed_only_entries_as_pack_evidence(NodeReplaceManager):
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS = {"Compat": FakeNode, "New": FakeNode}
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="Old", old_pack="pack-a", kind="compatibility"))
+    manager.register(FakeNodeReplace(new_node_id="New", old_node_id="Old", old_pack="pack-b", kind="equivalent",
+                                     input_mapping=[{"new_id": "value", "old_id": "value"}]))
+    prompt = {"1": {"class_type": "Old", "inputs": {"value": "hi"}}}
+    manager.apply_replacements(prompt)
+    assert prompt["1"]["class_type"] == "Old"
+
+
+def served(manager, query=""):
+    routes = web.RouteTableDef()
+    manager.add_routes(routes)
+    handler = next(route.handler for route in routes if route.path == "/node_replacements")
+    response = asyncio.run(handler(make_mocked_request("GET", f"/node_replacements{query}")))
+    return {old: [entry["new_node_id"] for entry in entries] for old, entries in json.loads(response.text).items()}
+
+
+@pytest.mark.parametrize("query, expected", [
+    pytest.param("", {"Old": ["New"]}, id="bare-route-serves-todays-kinds-only"),
+    pytest.param("?kinds=compatibility,restored", {"Old": ["New", "Old (Compat)"], "OnlyCompat": ["Only (Compat)"]},
+                 id="requested-kinds-are-added-and-unknown-ones-ignored"),
+    pytest.param("?kinds=restore", {"Old": ["New"], "Old (Compat)": ["Old"]}, id="restore-is-served-on-request"),
+    pytest.param("?kinds=compatibility&kinds=%20restore",
+                 {"Old": ["New", "Old (Compat)"], "OnlyCompat": ["Only (Compat)"], "Old (Compat)": ["Old"]},
+                 id="repeated-and-spaced-kinds-are-read"),
+])
+def test_node_replacements_route_serves_installed_only_entries_only_to_clients_that_ask(NodeReplaceManager, query, expected):
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="New", old_node_id="Old", old_pack="pack-a", kind="equivalent"))
+    manager.register(FakeNodeReplace(new_node_id="Old (Compat)", old_node_id="Old", old_pack="pack-a",
+                                     kind="compatibility"))
+    manager.register(FakeNodeReplace(new_node_id="Only (Compat)", old_node_id="OnlyCompat", old_pack="pack-a",
+                                     kind="compatibility"))
+    manager.register(FakeNodeReplace(new_node_id="Old", old_node_id="Old (Compat)", old_pack="compat-pack",
+                                     kind="restore"))
+    assert served(manager, query) == expected

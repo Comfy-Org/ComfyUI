@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Callable, Literal, TypedDict, TypeVar, TYPE_CHECKING
+from typing import Any, Callable, Literal, TypedDict, TypeVar, TYPE_CHECKING, get_args
 from typing_extensions import NotRequired, final
 
 # used for type hinting
@@ -2571,7 +2571,8 @@ class OutputMap(TypedDict):
     new_idx: int
     old_idx: int
 
-NodeReplaceKind = Literal["deprecated", "equivalent"]
+InstalledOnlyNodeReplaceKind = Literal["compatibility", "restore"]
+NodeReplaceKind = Literal["deprecated", "equivalent", InstalledOnlyNodeReplaceKind]
 
 class NodeReplace:
     """
@@ -2581,7 +2582,7 @@ class NodeReplace:
 
     Args:
         new_node_id: The class name of the new replacement node.
-        old_node_id: The class name of the deprecated node.
+        old_node_id: The class name of the node being replaced.
         old_widget_ids: Ordered list of input IDs for widgets that may not have an input slot
             connected. The workflow JSON stores widget values by their relative position index,
             not by ID. This list maps those positional indexes to input IDs, enabling the
@@ -2591,7 +2592,11 @@ class NodeReplace:
         old_pack: Registry ID (cnr_id) of the pack that defines old_node_id. None for core nodes.
             Entries only apply to old nodes from this pack.
         kind: "deprecated" when the old node is superseded, "equivalent" when a pack node has a
-            lossless core equivalent. Equivalent entries must set old_pack.
+            lossless core equivalent, "compatibility" when another pack provides a node with the same
+            schema that the user may swap an installed old node for, and "restore" for the swap from
+            such a node back to the original. Compatibility and restore entries are never applied to
+            prompts; they describe swaps a client may offer for installed nodes. Every kind but
+            deprecated must set old_pack.
     """
     def __init__(self,
         new_node_id: str,
@@ -2602,10 +2607,10 @@ class NodeReplace:
         old_pack: str | None=None,
         kind: NodeReplaceKind="deprecated",
     ):
-        if kind not in ("deprecated", "equivalent"):
+        if kind not in get_args(NodeReplaceKind):
             raise ValueError(f"Unknown node replacement kind: {kind!r}")
-        if kind == "equivalent" and old_pack is None:
-            raise ValueError(f"Equivalent replacement for {old_node_id!r} must set old_pack")
+        if kind != "deprecated" and old_pack is None:
+            raise ValueError(f"{kind.capitalize()} replacement for {old_node_id!r} must set old_pack")
         self.new_node_id = new_node_id
         self.old_node_id = old_node_id
         self.old_widget_ids = old_widget_ids
@@ -2613,6 +2618,10 @@ class NodeReplace:
         self.output_mapping = output_mapping
         self.old_pack = old_pack
         self.kind = kind
+
+    @property
+    def installed_only(self) -> bool:
+        return self.kind in get_args(InstalledOnlyNodeReplaceKind)
 
     def as_dict(self):
         """Create serializable representation of the node replacement."""
@@ -2742,4 +2751,6 @@ __all__ = [
     "VideoEdit",
     "ResolutionPreview",
     "NodeReplace",
+    "NodeReplaceKind",
+    "InstalledOnlyNodeReplaceKind",
 ]

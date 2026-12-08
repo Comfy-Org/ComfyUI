@@ -11,9 +11,11 @@ import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 
 import pytest
 
+from comfy_api.latest import io
 from comfy_api.latest._io import NodeReplace
 from comfy_extras import nodes_primitive, nodes_replacements
 
@@ -271,6 +273,26 @@ def test_widget_slots_follow_saved_widget_order(info, expected):
     assert widget_slots(info) == expected
 
 
-def test_equivalent_requires_old_pack():
+@pytest.mark.parametrize("kind", [kind for kind in get_args(io.NodeReplaceKind) if kind != "deprecated"])
+def test_pack_kinds_require_old_pack(kind):
     with pytest.raises(ValueError, match="must set old_pack"):
-        NodeReplace(new_node_id="PrimitiveString", old_node_id="StringConstant", kind="equivalent")
+        NodeReplace(new_node_id="PrimitiveString", old_node_id="StringConstant", kind=kind)
+
+
+@pytest.mark.parametrize("kind, old, new, old_pack, installed_only", [
+    ("deprecated", "OldSampler", "NewSampler", None, False),
+    ("equivalent", "StringConstant", "PrimitiveString", "comfyui-kjnodes", False),
+    ("compatibility", "mxSlider", "mxSlider (Compat)", "comfyui-mxtoolkit", True),
+    ("restore", "mxSlider (Compat)", "mxSlider", "comfycompatibilitynodes", True),
+])
+def test_each_kind_is_serialized_and_only_pack_swaps_are_installed_only(
+    kind, old, new, old_pack, installed_only
+):
+    entry = NodeReplace(new_node_id=new, old_node_id=old, old_pack=old_pack, kind=kind)
+    assert (entry.as_dict()["kind"], entry.installed_only) == (kind, installed_only)
+    assert (kind in get_args(io.InstalledOnlyNodeReplaceKind)) == installed_only
+
+
+def test_unknown_kind_is_refused():
+    with pytest.raises(ValueError, match="Unknown node replacement kind"):
+        NodeReplace(new_node_id="New", old_node_id="Old", old_pack="pack-a", kind="swap")

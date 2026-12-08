@@ -3711,7 +3711,21 @@ paths:
             description: |
                 Returns mappings of unsupported node class names to their cloud-installed replacements.
                 Used by the frontend to offer "Quick Fix" when a workflow contains missing nodes.
+                Swaps for installed nodes are included only for the kinds listed in `kinds`.
             operationId: getNodeReplacements
+            parameters:
+                - description: |
+                    Installed-only kinds to include (`compatibility`, `restore`). They are omitted unless
+                    listed, so clients that do not understand them never see them. Other values, including
+                    `deprecated` and `equivalent`, are ignored: those entries are always returned.
+                  explode: false
+                  in: query
+                  name: kinds
+                  schema:
+                    items:
+                        type: string
+                    type: array
+                  style: form
             responses:
                 "200":
                     content:

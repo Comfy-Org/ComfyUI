@@ -4,6 +4,7 @@ import logging
 
 from aiohttp import web
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING, TypedDict
 if TYPE_CHECKING:
     from comfy_api.latest._io_public import NodeReplace
@@ -56,13 +57,16 @@ class NodeReplaceManager:
 
         Prefers an entry for that pack, then an entry with no pack. A node saved without
         pack identity only matches pack entries when every entry names the same pack.
+        Installed-only entries are never selected, but they still count as evidence of which
+        packs define old_node_id.
         """
-        candidates = self._replacements.get(old_node_id, [])
+        entries = self._replacements.get(old_node_id, [])
+        candidates = [entry for entry in entries if not entry.installed_only]
         for pack in (old_pack, None):
             for entry in candidates:
                 if entry.old_pack == pack:
                     return entry
-        if old_pack is None and len({entry.old_pack for entry in candidates}) == 1:
+        if old_pack is None and candidates and len({entry.old_pack for entry in entries}) == 1:
             return candidates[0]
         return None
 
@@ -136,14 +140,16 @@ class NodeReplaceManager:
                                 previous_input = prompt[conn_node_number]["inputs"][conn_input_id]
                                 previous_input[1] = new_output_idx
 
-    def as_dict(self):
-        """Serialize all replacements to dict."""
-        return {
-            k: [v.as_dict() for v in v_list]
+    def as_dict(self, kinds: Collection[str] = ()):
+        """Serialize the replacements, with installed-only entries only for the listed kinds."""
+        serialized = {
+            k: [v.as_dict() for v in v_list if not v.installed_only or v.kind in kinds]
             for k, v_list in self._replacements.items()
         }
+        return {k: v_list for k, v_list in serialized.items() if v_list}
 
     def add_routes(self, routes):
         @routes.get("/node_replacements")
         async def get_node_replacements(request):
-            return web.json_response(self.as_dict())
+            kinds = {kind.strip() for value in request.query.getall("kinds", []) for kind in value.split(",")}
+            return web.json_response(self.as_dict(kinds))
