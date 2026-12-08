@@ -8,6 +8,7 @@ from .mesh_file_read import _srgb_to_linear
 
 BINARY_MAGIC = b"Kaydara FBX Binary"
 ASCII_MAGIC = b"; FBX"
+MAX_PARSE_MEMORY_BYTES = 4 * 1024 ** 3
 
 
 def _reader():
@@ -26,8 +27,11 @@ def _linear_colors(colors: np.ndarray) -> np.ndarray:
 def load_fbx(data: bytes):
     reader = _reader()
     try:
-        scene = reader.load(data)
+        scene = reader.load(data, max_memory_bytes=MAX_PARSE_MEMORY_BYTES)
     except reader.FbxError as e:
+        if "memory limit exceeded" in str(e).lower():
+            limit_gb = MAX_PARSE_MEMORY_BYTES / 1024 ** 3
+            raise ValueError(f"FBX file needs more than {limit_gb:g} GB of memory to parse") from e
         raise ValueError(f"invalid FBX file: {e}") from e
     prims = [
         {

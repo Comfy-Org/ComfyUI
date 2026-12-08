@@ -13,6 +13,7 @@ if not torch.cuda.is_available():
 pytest.importorskip("comfy_ufbx")
 
 from comfy_api.latest import Types  # noqa: E402
+from comfy_extras.mesh3d.fileio import fbx_read  # noqa: E402
 from comfy_extras.nodes_mesh_io import Get3DComponents  # noqa: E402
 
 TEXTURED_QUAD = """; FBX 7.4.0 project file
@@ -157,3 +158,10 @@ def test_texture_outside_the_model_directory_is_not_read(tmp_path):
 def test_invalid_fbx_reports_a_value_error():
     with pytest.raises(ValueError, match="invalid FBX file"):
         mesh_from_stream(b"Kaydara FBX Binary  \x00\x1a\x00" + b"\x00" * 16)
+
+
+def test_file_that_exceeds_the_parser_memory_limit_reports_a_value_error(monkeypatch):
+    monkeypatch.setattr(fbx_read, "MAX_PARSE_MEMORY_BYTES", 1024)
+
+    with pytest.raises(ValueError, match="memory to parse"):
+        mesh_from_stream(fbx_text())
