@@ -189,11 +189,73 @@ def load_safetensors(ckpt):
     return sd, header.get("__metadata__", {}),
 
 
+_PREFETCH_CHUNK = 16 * 1024 * 1024
+
+
+def prefetch_file(path, threads):
+    """Read a file into the OS page cache using several threads.
+
+    Loading a safetensors file through mmap pulls it from disk one page fault at a
+    time, which leaves fast SSDs mostly idle. Reading it up front in parallel
+    chunks fills the page cache at close to the drive's full speed, and the mmap
+    based loading that follows is then served from RAM. Chunks that are already
+    cached are skipped where the OS lets us check cheaply (RWF_NOWAIT on Linux).
+    """
+    size = os.path.getsize(path)
+    if size == 0 or threads <= 0:
+        return
+    try:
+        import psutil
+        if size > psutil.virtual_memory().available * 0.8:
+            logging.debug("Skipping safetensors prefetch of {}: not enough free RAM".format(path))
+            return
+    except Exception:
+        pass
+
+    can_probe = hasattr(os, "preadv") and hasattr(os, "RWF_NOWAIT")
+    offsets = iter(range(0, size, _PREFETCH_CHUNK))
+    lock = threading.Lock()
+    errors = []
+
+    def worker():
+        try:
+            buf = bytearray(_PREFETCH_CHUNK)
+            probe = bytearray(1)
+            with open(path, "rb", buffering=0) as f:
+                fd = f.fileno()
+                while True:
+                    with lock:
+                        offset = next(offsets, None)
+                    if offset is None:
+                        return
+                    if can_probe:
+                        try:
+                            os.preadv(fd, [probe], offset, os.RWF_NOWAIT)
+                            continue  # already in the page cache
+                        except OSError:
+                            pass
+                    f.seek(offset)
+                    f.readinto(buf)
+        except Exception as e:
+            errors.append(e)
+
+    n_chunks = (size + _PREFETCH_CHUNK - 1) // _PREFETCH_CHUNK
+    workers = [threading.Thread(target=worker, daemon=True) for _ in range(min(threads, n_chunks))]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join()
+    if errors:
+        logging.warning("safetensors prefetch of {} failed: {}".format(path, errors[0]))
+
+
 def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
     if device is None:
         device = torch.device("cpu")
     metadata = None
     if ckpt.lower().endswith(".safetensors") or ckpt.lower().endswith(".sft"):
+        if args.parallel_safetensors_prefetch > 0:
+            prefetch_file(ckpt, args.parallel_safetensors_prefetch)
         try:
             if comfy.memory_management.aimdo_enabled:
                 sd, metadata = load_safetensors(ckpt)
