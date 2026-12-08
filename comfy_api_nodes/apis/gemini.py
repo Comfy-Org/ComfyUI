@@ -68,6 +68,7 @@ class GeminiPart(BaseModel):
     fileData: GeminiFileData | None = Field(None)
     text: str | None = Field(None)
     thought: bool | None = Field(None)
+    mediaProcessing: str | None = Field(None)
 
 
 class GeminiTextPart(BaseModel):
@@ -158,6 +159,49 @@ class GeminiGenerateContentRequest(BaseModel):
     systemInstruction: GeminiSystemInstructionContent | None = Field(None)
     tools: list[GeminiTool] | None = Field(None)
     videoMetadata: GeminiVideoMetadata | None = Field(None)
+
+
+class GeminiSpeechMetadata(BaseModel):
+    speaker: str | None = Field(None)
+    style: str | None = Field(None)
+
+
+class GeminiSpeechPart(BaseModel):
+    text: str = Field(...)
+    speechMetadata: GeminiSpeechMetadata | None = Field(None)
+
+
+class GeminiSpeechContent(BaseModel):
+    role: GeminiRole = Field(...)
+    parts: list[GeminiSpeechPart] = Field(...)
+
+
+class GeminiVoiceConfig(BaseModel):
+    voice: str = Field(...)
+
+
+class GeminiSpeakerVoiceConfig(BaseModel):
+    speaker: str = Field(...)
+    voiceConfig: GeminiVoiceConfig = Field(...)
+
+
+class GeminiMultiSpeakerVoiceConfig(BaseModel):
+    speakerVoiceConfigs: list[GeminiSpeakerVoiceConfig] = Field(...)
+
+
+class GeminiSpeechConfig(BaseModel):
+    voiceConfig: GeminiVoiceConfig | None = Field(None)
+    multiSpeakerVoiceConfig: GeminiMultiSpeakerVoiceConfig | None = Field(None)
+
+
+class GeminiSpeechGenerationConfig(BaseModel):
+    responseModalities: list[str] = Field(...)
+    speechConfig: GeminiSpeechConfig = Field(...)
+
+
+class GeminiSpeechRequest(BaseModel):
+    contents: list[GeminiSpeechContent] = Field(...)
+    generationConfig: GeminiSpeechGenerationConfig = Field(...)
 
 
 class Modality(str, Enum):
@@ -256,15 +300,32 @@ class GeminiInteractionMediaPart(BaseModel):
     mime_type: str | None = Field(None)
 
 
+class GeminiInteractionVideoConfig(BaseModel):
+    task: str | None = Field(
+        None, description="One of: text_to_video, image_to_video, reference_to_video, edit, extend."
+    )
+
+
 class GeminiInteractionGenerationConfig(BaseModel):
     temperature: float | None = Field(None, ge=0.0, le=2.0)
     top_p: float | None = Field(None, ge=0.0, le=1.0)
+    video_config: GeminiInteractionVideoConfig | None = Field(None)
+
+
+class GeminiInteractionResponseFormat(BaseModel):
+    type: Literal["video"] = "video"
+    resolution: str | None = Field(None, description="One of: 360p, 720p, 1080p, 4k.")
+    aspect_ratio: str | None = Field(None, description="One of: 16:9, 9:16.")
+    delivery: str | None = Field(
+        None, description="Set to 'uri' to receive a Files API URI instead of inline base64 data."
+    )
 
 
 class GeminiInteractionRequest(BaseModel):
     model: str = Field(...)
     input: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = Field(...)
     generation_config: GeminiInteractionGenerationConfig | None = Field(None)
+    response_format: GeminiInteractionResponseFormat | None = Field(None)
 
 
 class GeminiInteractionModalityTokens(BaseModel):
@@ -299,3 +360,46 @@ class GeminiInteraction(BaseModel):
     )
     steps: list[GeminiInteractionStep] | None = Field(None)
     usage: GeminiInteractionUsage | None = Field(None)
+
+
+class GeminiDecisionNoulQuestion(BaseModel):
+    type: Literal["noul"] = "noul"
+    instructions: str = Field(...)
+
+
+class GeminiDecisionChoiceQuestion(BaseModel):
+    type: Literal["choice"] = "choice"
+    instructions: str = Field(...)
+    criteria: dict[str, str] = Field(...)
+
+
+class GeminiDecisionScoreQuestion(BaseModel):
+    type: Literal["score"] = "score"
+    instructions: str = Field(...)
+    criteria: list[str] = Field(...)
+
+
+class GeminiDecisionRequest(BaseModel):
+    model: str = Field(...)
+    input: list[GeminiInteractionTextPart | GeminiInteractionMediaPart] = Field(...)
+    questions: dict[str, GeminiDecisionNoulQuestion | GeminiDecisionChoiceQuestion | GeminiDecisionScoreQuestion] = Field(
+        ...
+    )
+
+
+class GeminiDecisionAnswer(BaseModel):
+    type: str = Field(...)
+    confidence: float = Field(...)
+    noul: float | None = Field(None)
+    choice: str | None = Field(None)
+    score: float | None = Field(None)
+
+
+class GeminiDecisionResponse(BaseModel):
+    answers: dict[str, GeminiDecisionAnswer] = Field(...)
+
+
+class GeminiFile(BaseModel):
+    name: str | None = Field(None, description="Resource name of the file, in the form 'files/<id>'.")
+    uri: str | None = Field(None)
+    state: str | None = Field(None, description="One of: PROCESSING, ACTIVE, FAILED.")

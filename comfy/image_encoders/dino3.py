@@ -4,6 +4,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import comfy.ops
+import comfy.memory_management
+import comfy.model_prefetch
 from comfy.ldm.modules.attention import optimized_attention_for_device
 from comfy.image_encoders.dino2 import LayerScale as DINOv3ViTLayerScale
 
@@ -65,15 +67,15 @@ def apply_rotary_pos_emb(q, k, cos, sin, **kwargs):
 
 
 class DINOv3ViTAttention(nn.Module):
-    def __init__(self, hidden_size, num_attention_heads, device, dtype, operations):
+    def __init__(self, hidden_size, num_attention_heads, device, dtype, operations, qkv_bias=True):
         super().__init__()
         self.embed_dim = hidden_size
         self.num_heads = num_attention_heads
         self.head_dim = self.embed_dim // self.num_heads
 
         self.k_proj = operations.Linear(self.embed_dim, self.embed_dim, bias=False, device=device, dtype=dtype)  # key_bias = False
-        self.v_proj = operations.Linear(self.embed_dim, self.embed_dim, bias=True, device=device, dtype=dtype)
-        self.q_proj = operations.Linear(self.embed_dim, self.embed_dim, bias=True, device=device, dtype=dtype)
+        self.v_proj = operations.Linear(self.embed_dim, self.embed_dim, bias=qkv_bias, device=device, dtype=dtype)
+        self.q_proj = operations.Linear(self.embed_dim, self.embed_dim, bias=qkv_bias, device=device, dtype=dtype)
         self.o_proj = operations.Linear(self.embed_dim, self.embed_dim, bias=True, device=device, dtype=dtype)
 
     def forward(self, hidden_states, attention_mask=None, position_embeddings=None, **kwargs):
@@ -156,10 +158,11 @@ class DINOv3ViTRopePositionEmbedding(nn.Module):
 
 
 class DINOv3ViTEmbeddings(nn.Module):
-    def __init__(self, hidden_size, num_register_tokens, num_channels, patch_size, dtype, device, operations):
+    def __init__(self, hidden_size, num_register_tokens, num_channels, patch_size, dtype, device, operations, use_mask_token=True):
         super().__init__()
         self.cls_token = nn.Parameter(torch.empty(1, 1, hidden_size, device=device, dtype=dtype))
-        self.mask_token = nn.Parameter(torch.empty(1, 1, hidden_size, device=device, dtype=dtype))
+        self.mask_token = nn.Parameter(torch.empty(1, 1, hidden_size, device=device, dtype=dtype)) if use_mask_token else None
+
         self.register_tokens = nn.Parameter(torch.empty(1, num_register_tokens, hidden_size, device=device, dtype=dtype))
         self.patch_embeddings = operations.Conv2d(
             num_channels, hidden_size, kernel_size=patch_size, stride=patch_size, device=device, dtype=dtype
@@ -183,10 +186,10 @@ class DINOv3ViTEmbeddings(nn.Module):
 
 class DINOv3ViTLayer(nn.Module):
     def __init__(self, hidden_size, layer_norm_eps, use_gated_mlp, mlp_bias, intermediate_size,
-                 num_attention_heads, device, dtype, operations, gated_mlp_act="silu"):
+                 num_attention_heads, device, dtype, operations, gated_mlp_act="silu", qkv_bias=True):
         super().__init__()
         self.norm1 = operations.LayerNorm(hidden_size, eps=layer_norm_eps, device=device, dtype=dtype)
-        self.attention = DINOv3ViTAttention(hidden_size, num_attention_heads, device=device, dtype=dtype, operations=operations)
+        self.attention = DINOv3ViTAttention(hidden_size, num_attention_heads, device=device, dtype=dtype, operations=operations, qkv_bias=qkv_bias)
         self.layer_scale1 = DINOv3ViTLayerScale(hidden_size, device=device, dtype=dtype, operations=None)
 
         self.norm2 = operations.LayerNorm(hidden_size, eps=layer_norm_eps, device=device, dtype=dtype)
@@ -212,7 +215,7 @@ class DINOv3ViTLayer(nn.Module):
 
 
 class DINOv3ViTModel(nn.Module):
-    def __init__(self, config, dtype, device, operations):
+    def __init__(self, config, dtype, device, operations, use_mask_token=True, use_final_norm=True):
         super().__init__()
         num_hidden_layers = config["num_hidden_layers"]
         hidden_size = config["hidden_size"]
@@ -225,10 +228,11 @@ class DINOv3ViTModel(nn.Module):
         rope_theta = config["rope_theta"]
         use_gated_mlp = config.get("use_gated_mlp", False)
         gated_mlp_act = config.get("gated_mlp_act", "silu")
+        qkv_bias = config.get("qkv_bias", True)
 
         self.embeddings = DINOv3ViTEmbeddings(
             hidden_size, num_register_tokens, num_channels=num_channels, patch_size=patch_size,
-            dtype=dtype, device=device, operations=operations
+            dtype=dtype, device=device, operations=operations, use_mask_token=use_mask_token
         )
         self.rope_embeddings = DINOv3ViTRopePositionEmbedding(
             rope_theta, hidden_size, num_attention_heads, patch_size=patch_size, dtype=dtype, device=device
@@ -236,9 +240,13 @@ class DINOv3ViTModel(nn.Module):
         self.layer = nn.ModuleList([
             DINOv3ViTLayer(hidden_size, layer_norm_eps, use_gated_mlp=use_gated_mlp, mlp_bias=True,
                            intermediate_size=intermediate_size, num_attention_heads=num_attention_heads,
-                           dtype=dtype, device=device, operations=operations, gated_mlp_act=gated_mlp_act)
+                           dtype=dtype, device=device, operations=operations, gated_mlp_act=gated_mlp_act, qkv_bias=qkv_bias)
             for _ in range(num_hidden_layers)])
-        self.norm = operations.LayerNorm(hidden_size, eps=layer_norm_eps, dtype=dtype, device=device)
+        self.norm = operations.LayerNorm(hidden_size, eps=layer_norm_eps, dtype=dtype, device=device) if use_final_norm else None
+
+        self.patch_size = patch_size
+        self.embed_dim = self.embed_dims = hidden_size
+        self.num_prefix_tokens = 1 + num_register_tokens  # cls + register
 
     def get_input_embeddings(self):
         return self.embeddings.patch_embeddings
@@ -257,3 +265,30 @@ class DINOv3ViTModel(nn.Module):
             sequence_output = norm(hidden_states)
         pooled_output = sequence_output[:, 0, :]
         return sequence_output, None, pooled_output, None
+
+    def forward_features(self, pixel_values, **kwargs):
+        sequence_output = self.forward(pixel_values, **kwargs)[0]
+        b = pixel_values.shape[0]
+        h = pixel_values.shape[-2] // self.patch_size
+        w = pixel_values.shape[-1] // self.patch_size
+        patches = sequence_output[:, self.num_prefix_tokens:, :]
+        return patches.reshape(b, h, w, self.embed_dim).permute(0, 3, 1, 2).contiguous()
+
+    def forward_intermediates(self, pixel_values, indices):
+        # Un-normed patch tokens of the blocks in indices, copied out of the residual stream, as NCHW maps.
+        hidden_states = self.embeddings(pixel_values)
+        position_embeddings = self.rope_embeddings(pixel_values)
+        b = pixel_values.shape[0]
+        h = pixel_values.shape[-2] // self.patch_size
+        w = pixel_values.shape[-1] // self.patch_size
+        device = hidden_states.device
+
+        out = [torch.empty((b, h, w, self.embed_dim), device=device, dtype=hidden_states.dtype) for _ in indices]
+        queue = comfy.model_prefetch.make_prefetch_queue(list(self.layer), device, {"prefetch_dynamic_vbars": comfy.memory_management.aimdo_enabled})
+        for i, layer_module in enumerate(self.layer):
+            comfy.model_prefetch.prefetch_queue_pop(queue, device, layer_module, hidden_states.dtype)
+            hidden_states = layer_module(hidden_states, position_embeddings=position_embeddings)
+            if i in indices:
+                out[indices.index(i)].copy_(hidden_states[:, self.num_prefix_tokens:].reshape(b, h, w, self.embed_dim))
+        comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
+        return [o.permute(0, 3, 1, 2) for o in out]

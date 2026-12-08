@@ -1,9 +1,13 @@
 import re
+import uuid
+from io import BytesIO
 
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.wan import (
+    HappyWanParametersField,
+    HappyWanTaskCreationRequest,
     Image2ImageInputField,
     Image2ImageParametersField,
     Image2ImageTaskCreationRequest,
@@ -14,7 +18,6 @@ from comfy_api_nodes.apis.wan import (
     Reference2VideoInputField,
     Reference2VideoParametersField,
     Reference2VideoTaskCreationRequest,
-    TaskCreationResponse,
     Text2ImageInputField,
     Text2ImageTaskCreationRequest,
     Text2VideoInputField,
@@ -34,28 +37,60 @@ from comfy_api_nodes.apis.wan import (
     Wan27VideoEditInputField,
     Wan27VideoEditParametersField,
     Wan27VideoEditTaskCreationRequest,
+    Wan3InputField,
+    Wan3MediaItem,
+    Wan3ParametersField,
+    Wan3TaskCreationRequest,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     audio_to_base64_string,
     download_url_to_image_tensor,
     download_url_to_video_output,
     get_number_of_images,
-    poll_op,
-    sync_op,
+    router_op,
     tensor_to_base64_string,
     upload_audio_to_comfyapi,
+    upload_file_to_comfyapi,
     upload_image_to_comfyapi,
     upload_video_to_comfyapi,
     validate_audio_duration,
     validate_image_aspect_ratio,
     validate_image_dimensions,
     validate_string,
+    validate_video_dimensions,
     validate_video_duration,
 )
 
 
 RES_IN_PARENS = re.compile(r"\((\d+)\s*[x×]\s*(\d+)\)")
+
+
+_WAN3_REF_TAG_RE = re.compile(r"@(image|video|audio)(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
+
+
+def _wan3_rewrite_reference_prompt(prompt: str, counts: dict[str, int]) -> str:
+    parts = []
+    pos = 0
+    prev_end = -1
+    for match in _WAN3_REF_TAG_RE.finditer(prompt):
+        start = match.start()
+        before = prompt[start - 1] if start > 0 else ""
+        if (before.isascii() and (before.isalnum() or before == "_")) and start != prev_end:
+            continue
+        kind = match.group(1).lower()
+        idx = int(match.group("idx") or 1)
+        total = counts[kind]
+        if not 1 <= idx <= total:
+            raise ValueError(
+                f"The prompt references @{kind.capitalize()}{idx}, "
+                f"but only {total} reference {kind} inputs are connected."
+            )
+        parts.append(prompt[pos:start])
+        parts.append(f"{kind.capitalize()} {idx}")
+        pos = match.end()
+        prev_end = match.end()
+    parts.append(prompt[pos:])
+    return "".join(parts)
 
 
 class WanTextToImageApi(IO.ComfyNode):
@@ -153,10 +188,10 @@ class WanTextToImageApi(IO.ComfyNode):
         prompt_extend: bool = True,
         watermark: bool = False,
     ):
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/wan/api/v1/services/aigc/text2image/image-synthesis", method="POST"),
-            response_model=TaskCreationResponse,
+            f"wan/{model}",
+            response_model=ImageTaskStatusResponse,
             data=Text2ImageTaskCreationRequest(
                 model=model,
                 input=Text2ImageInputField(prompt=prompt, negative_prompt=negative_prompt),
@@ -167,16 +202,6 @@ class WanTextToImageApi(IO.ComfyNode):
                     watermark=watermark,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=ImageTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            estimated_duration=9,
-            poll_interval=3,
         )
         return IO.NodeOutput(await download_url_to_image_tensor(str(response.output.results[0].url)))
 
@@ -282,10 +307,10 @@ class WanImageToImageApi(IO.ComfyNode):
         images = []
         for i in image:
             images.append("data:image/png;base64," + tensor_to_base64_string(i, total_pixels=4096 * 4096))
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/wan/api/v1/services/aigc/image2image/image-synthesis", method="POST"),
-            response_model=TaskCreationResponse,
+            f"wan/{model}",
+            response_model=ImageTaskStatusResponse,
             data=Image2ImageTaskCreationRequest(
                 model=model,
                 input=Image2ImageInputField(prompt=prompt, negative_prompt=negative_prompt, images=images),
@@ -295,16 +320,6 @@ class WanImageToImageApi(IO.ComfyNode):
                     watermark=watermark,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=ImageTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            estimated_duration=42,
-            poll_interval=4,
         )
         return IO.NodeOutput(await download_url_to_image_tensor(str(response.output.results[0].url)))
 
@@ -461,10 +476,10 @@ class WanTextToVideoApi(IO.ComfyNode):
             validate_audio_duration(audio, 3.0, 29.0)
             audio_url = "data:audio/mp3;base64," + audio_to_base64_string(audio, "mp3", "libmp3lame")
 
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis", method="POST"),
-            response_model=TaskCreationResponse,
+            f"wan/{model}",
+            response_model=VideoTaskStatusResponse,
             data=Text2VideoTaskCreationRequest(
                 model=model,
                 input=Text2VideoInputField(prompt=prompt, negative_prompt=negative_prompt, audio_url=audio_url),
@@ -478,16 +493,6 @@ class WanTextToVideoApi(IO.ComfyNode):
                     shot_type=shot_type,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            estimated_duration=120 * int(duration / 5),
-            poll_interval=6,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -638,10 +643,10 @@ class WanImageToVideoApi(IO.ComfyNode):
         if audio is not None:
             validate_audio_duration(audio, 3.0, 29.0)
             audio_url = "data:audio/mp3;base64," + audio_to_base64_string(audio, "mp3", "libmp3lame")
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis", method="POST"),
-            response_model=TaskCreationResponse,
+            f"wan/{model}",
+            response_model=VideoTaskStatusResponse,
             data=Image2VideoTaskCreationRequest(
                 model=model,
                 input=Image2VideoInputField(
@@ -657,16 +662,6 @@ class WanImageToVideoApi(IO.ComfyNode):
                     shot_type=shot_type,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            estimated_duration=120 * int(duration / 5),
-            poll_interval=6,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -795,10 +790,10 @@ class WanReferenceVideoApi(IO.ComfyNode):
         for i in reference_videos:
             reference_video_urls.append(await upload_video_to_comfyapi(cls, reference_videos[i]))
         width, height = RES_IN_PARENS.search(size).groups()
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis", method="POST"),
-            response_model=TaskCreationResponse,
+            f"wan/{model}",
+            response_model=VideoTaskStatusResponse,
             data=Reference2VideoTaskCreationRequest(
                 model=model,
                 input=Reference2VideoInputField(
@@ -812,15 +807,6 @@ class WanReferenceVideoApi(IO.ComfyNode):
                     seed=seed,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=6,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -942,13 +928,10 @@ class Wan2TextToVideoApi(IO.ComfyNode):
             audio_url = await upload_audio_to_comfyapi(
                 cls, audio, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
             )
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27Text2VideoTaskCreationRequest(
                 model=model["model"],
                 input=Text2VideoInputField(
@@ -965,15 +948,6 @@ class Wan2TextToVideoApi(IO.ComfyNode):
                     watermark=watermark,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -1114,13 +1088,10 @@ class Wan2ImageToVideoApi(IO.ComfyNode):
                 cls, audio, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
             )
             media.append(Wan27MediaItem(type="driving_audio", url=audio_url))
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27ImageToVideoTaskCreationRequest(
                 model=model["model"],
                 input=Wan27ImageToVideoInputField(
@@ -1136,15 +1107,6 @@ class Wan2ImageToVideoApi(IO.ComfyNode):
                     watermark=watermark,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -1281,13 +1243,10 @@ class Wan2VideoContinuationApi(IO.ComfyNode):
                     url=await upload_image_to_comfyapi(cls, image=last_frame),
                 )
             )
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27ImageToVideoTaskCreationRequest(
                 model=model["model"],
                 input=Wan27ImageToVideoInputField(
@@ -1303,15 +1262,6 @@ class Wan2VideoContinuationApi(IO.ComfyNode):
                     watermark=watermark,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -1442,13 +1392,10 @@ class Wan2VideoEditApi(IO.ComfyNode):
                     type="reference_image", url=await upload_image_to_comfyapi(cls, image=reference_images[key])
                 )
             )
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27VideoEditTaskCreationRequest(
                 model=model["model"],
                 input=Wan27VideoEditInputField(prompt=model["prompt"], media=media),
@@ -1461,15 +1408,6 @@ class Wan2VideoEditApi(IO.ComfyNode):
                     seed=seed,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -1613,13 +1551,10 @@ class Wan2ReferenceVideoApi(IO.ComfyNode):
                 f"Too many references ({len(media)}). The maximum total of reference videos and images is 5."
             )
 
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27ReferenceVideoTaskCreationRequest(
                 model=model["model"],
                 input=Wan27ReferenceVideoInputField(
@@ -1636,14 +1571,473 @@ class Wan2ReferenceVideoApi(IO.ComfyNode):
                 ),
             ),
         )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
+        return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
+
+
+class Wan3ReferenceToVideoApi(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="Wan3ReferenceToVideoApi",
+            display_name="Wan 3.0 Reference to Video",
+            category="partner/video/Wan",
+            description="Generates a video from a text prompt and optional reference images, videos, and audio "
+            "using the Wan 3.0 model. Reference media can be combined freely and mentioned in the prompt "
+            "as @Image1, @Video1, @Audio1.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "wan3.0-video",
+                            [
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Prompt describing the elements and visual features. "
+                                    "Supports English and Chinese. Refer to connected reference media "
+                                    "as @Image1, @Video1, @Audio1, numbered per type in input order.",
+                                ),
+                                IO.Combo.Input(
+                                    "resolution",
+                                    options=["1080P", "720P", "480P"],
+                                ),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+                                    tooltip="Aspect ratio of the output video. With 'adaptive', the output "
+                                    "dimensions are derived from the input media.",
+                                ),
+                                IO.Combo.Input(
+                                    "duration",
+                                    options=["auto", *(str(i) for i in range(2, 31))],
+                                    tooltip="Output duration in seconds. With 'auto', the model chooses "
+                                    "a duration that fits the prompt and reference media. The combined "
+                                    "duration of reference videos and output must not exceed 30 seconds.",
+                                ),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Boolean.Input(
+                                    "prompt_extend",
+                                    default=True,
+                                    tooltip="Whether to enhance the prompt with AI assistance.",
+                                    advanced=True,
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_images",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Image.Input("reference_image"),
+                                        names=[f"image{i}" for i in range(1, 11)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_videos",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Video.Input("reference_video"),
+                                        names=[f"video{i}" for i in range(1, 6)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_audios",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Audio.Input("reference_audio"),
+                                        names=[f"audio{i}" for i in range(1, 6)],
+                                        min=0,
+                                    ),
+                                ),
+                            ],
+                        ),
+                        IO.DynamicCombo.Option(
+                            "wan3.0-video-prime",
+                            [
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Prompt describing the elements and visual features. "
+                                    "Supports English and Chinese. Refer to connected reference media "
+                                    "as @Image1, @Video1, @Audio1, numbered per type in input order.",
+                                ),
+                                IO.Combo.Input(
+                                    "resolution",
+                                    options=["1080P", "720P", "480P"],
+                                ),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+                                    tooltip="Aspect ratio of the output video. With 'adaptive', the output "
+                                    "dimensions are derived from the input media.",
+                                ),
+                                IO.Combo.Input(
+                                    "duration",
+                                    options=["auto", *(str(i) for i in range(2, 31))],
+                                    tooltip="Output duration in seconds. With 'auto', the model chooses "
+                                    "a duration that fits the prompt and reference media. The combined "
+                                    "duration of reference videos and output must not exceed 30 seconds.",
+                                ),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Boolean.Input(
+                                    "prompt_extend",
+                                    default=True,
+                                    tooltip="Whether to enhance the prompt with AI assistance.",
+                                    advanced=True,
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_images",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Image.Input("reference_image"),
+                                        names=[f"image{i}" for i in range(1, 11)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_videos",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Video.Input("reference_video"),
+                                        names=[f"video{i}" for i in range(1, 6)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_audios",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Audio.Input("reference_audio"),
+                                        names=[f"audio{i}" for i in range(1, 6)],
+                                        min=0,
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    step=1,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed to use for generation.",
+                ),
+                IO.Boolean.Input(
+                    "watermark",
+                    default=False,
+                    tooltip="Whether to add an AI-generated watermark to the result.",
+                    advanced=True,
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
+                expr="""
+                (
+                  $ppsTable := $contains(widgets.model, "prime")
+                    ? { "480p": 0.09724, "720p": 0.2002, "1080p": 0.4004 }
+                    : { "480p": 0.0715, "720p": 0.143, "1080p": 0.286 };
+                  $pps := $lookup($ppsTable, $lookup(widgets, "model.resolution"));
+                  $dur := $lookup(widgets, "model.duration");
+                  $dur = "auto"
+                    ? { "type": "usd", "usd": $pps, "format": {"suffix": "/second"} }
+                    : (
+                        $minUsd := $number($dur) * $pps;
+                        $maxUsd := $min([$number($dur) + 15, 30]) * $pps;
+                        $minUsd = $maxUsd
+                          ? { "type": "usd", "usd": $minUsd }
+                          : { "type": "range_usd", "min_usd": $minUsd, "max_usd": $maxUsd }
+                      )
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: dict,
+        seed: int,
+        watermark: bool,
+    ):
+        reference_images = model.get("reference_images", {})
+        reference_videos = model.get("reference_videos", {})
+        reference_audios = model.get("reference_audios", {})
+        for key in reference_images:
+            if get_number_of_images(reference_images[key]) != 1:
+                raise ValueError(f"Reference image input '{key}' must contain exactly one image, not a batch.")
+        total_video_seconds = 0.0
+        for key in reference_videos:
+            validate_video_duration(reference_videos[key], max_duration=15)
+            try:
+                total_video_seconds += reference_videos[key].get_duration()
+            except Exception:
+                pass
+        if total_video_seconds > 15.0001:
+            raise ValueError(
+                f"The total duration of reference videos ({total_video_seconds:.2f}s) exceeds the 15s limit."
+            )
+        total_audio_seconds = 0.0
+        for key in reference_audios:
+            validate_audio_duration(reference_audios[key], max_duration=15)
+            total_audio_seconds += reference_audios[key]["waveform"].shape[-1] / int(
+                reference_audios[key]["sample_rate"]
+            )
+        if total_audio_seconds > 15.0001:
+            raise ValueError(
+                f"The total duration of reference audios ({total_audio_seconds:.2f}s) exceeds the 15s limit."
+            )
+        duration = -1 if model["duration"] == "auto" else int(model["duration"])
+        if duration != -1 and total_video_seconds + duration > 30.0001:
+            raise ValueError(
+                f"Reference video duration ({total_video_seconds:.2f}s) plus output duration ({duration}s) "
+                "exceeds the 30s combined limit."
+            )
+        prompt = _wan3_rewrite_reference_prompt(
+            model["prompt"],
+            {"image": len(reference_images), "video": len(reference_videos), "audio": len(reference_audios)},
+        )
+        validate_string(prompt, strip_whitespace=False, max_length=20000)
+        if not prompt.strip() and not (reference_images or reference_videos or reference_audios):
+            raise ValueError("Provide a prompt or at least one reference input.")
+        media = []
+        for key in reference_images:
+            media.append(
+                Wan3MediaItem(type="reference_image", url=await upload_image_to_comfyapi(cls, reference_images[key]))
+            )
+        for key in reference_videos:
+            media.append(
+                Wan3MediaItem(type="reference_video", url=await upload_video_to_comfyapi(cls, reference_videos[key]))
+            )
+        for key in reference_audios:
+            media.append(
+                Wan3MediaItem(
+                    type="reference_audio",
+                    url=await upload_audio_to_comfyapi(
+                        cls,
+                        reference_audios[key],
+                        container_format="mp3",
+                        codec_name="libmp3lame",
+                        mime_type="audio/mpeg",
+                    ),
+                )
+            )
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
+            f"wan/{model['model']}",
             response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
+            data=Wan3TaskCreationRequest(
+                model=model["model"],
+                input=Wan3InputField(prompt=prompt or None, media=media or None),
+                parameters=Wan3ParametersField(
+                    resolution=model["resolution"],
+                    ratio=model["ratio"],
+                    duration=duration,
+                    seed=seed,
+                    audio=model["audio"],
+                    prompt_extend=model["prompt_extend"],
+                    watermark=watermark,
+                ),
+            ),
+        )
+        return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
+
+
+class Wan3ImageToVideoApi(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="Wan3ImageToVideoApi",
+            display_name="Wan 3.0 Image to Video",
+            category="partner/video/Wan",
+            description="Generates a video from a first-frame image, with optional last-frame control, "
+            "using the Wan 3.0 model.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "wan3.0-video",
+                            [
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Prompt describing the elements and visual features. "
+                                    "Supports English and Chinese.",
+                                ),
+                                IO.Combo.Input(
+                                    "resolution",
+                                    options=["1080P", "720P", "480P"],
+                                ),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+                                    tooltip="Aspect ratio of the output video. With 'adaptive', the output "
+                                    "dimensions are derived from the first frame.",
+                                ),
+                                IO.Combo.Input(
+                                    "duration",
+                                    options=["auto", *(str(i) for i in range(2, 31))],
+                                    tooltip="Output duration in seconds. With 'auto', the model chooses "
+                                    "a duration that fits the prompt.",
+                                ),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Boolean.Input(
+                                    "prompt_extend",
+                                    default=True,
+                                    tooltip="Whether to enhance the prompt with AI assistance.",
+                                    advanced=True,
+                                ),
+                            ],
+                        ),
+                        IO.DynamicCombo.Option(
+                            "wan3.0-video-prime",
+                            [
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Prompt describing the elements and visual features. "
+                                    "Supports English and Chinese.",
+                                ),
+                                IO.Combo.Input(
+                                    "resolution",
+                                    options=["1080P", "720P", "480P"],
+                                ),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4"],
+                                    tooltip="Aspect ratio of the output video. With 'adaptive', the output "
+                                    "dimensions are derived from the first frame.",
+                                ),
+                                IO.Combo.Input(
+                                    "duration",
+                                    options=["auto", *(str(i) for i in range(2, 31))],
+                                    tooltip="Output duration in seconds. With 'auto', the model chooses "
+                                    "a duration that fits the prompt.",
+                                ),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Boolean.Input(
+                                    "prompt_extend",
+                                    default=True,
+                                    tooltip="Whether to enhance the prompt with AI assistance.",
+                                    advanced=True,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                IO.Image.Input(
+                    "first_frame",
+                    tooltip="First frame image.",
+                ),
+                IO.Image.Input(
+                    "last_frame",
+                    optional=True,
+                    tooltip="Last frame image. The model generates a video transitioning from first to last frame.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    step=1,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed to use for generation.",
+                ),
+                IO.Boolean.Input(
+                    "watermark",
+                    default=False,
+                    tooltip="Whether to add an AI-generated watermark to the result.",
+                    advanced=True,
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
+                expr="""
+                (
+                  $ppsTable := $contains(widgets.model, "prime")
+                    ? { "480p": 0.09724, "720p": 0.2002, "1080p": 0.4004 }
+                    : { "480p": 0.0715, "720p": 0.143, "1080p": 0.286 };
+                  $pps := $lookup($ppsTable, $lookup(widgets, "model.resolution"));
+                  $dur := $lookup(widgets, "model.duration");
+                  $dur = "auto"
+                    ? { "type": "usd", "usd": $pps, "format": {"suffix": "/second"} }
+                    : { "type": "usd", "usd": $number($dur) * $pps }
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: dict,
+        first_frame: Input.Image,
+        seed: int,
+        watermark: bool,
+        last_frame: Input.Image | None = None,
+    ):
+        if get_number_of_images(first_frame) != 1:
+            raise ValueError("Exactly one first_frame image is required.")
+        if last_frame is not None and get_number_of_images(last_frame) != 1:
+            raise ValueError("Exactly one last_frame image is required.")
+        validate_string(model["prompt"], strip_whitespace=False, max_length=20000)
+        media = [Wan3MediaItem(type="first_frame", url=await upload_image_to_comfyapi(cls, first_frame))]
+        if last_frame is not None:
+            media.append(Wan3MediaItem(type="last_frame", url=await upload_image_to_comfyapi(cls, last_frame)))
+        response = await router_op(
+            cls,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
+            data=Wan3TaskCreationRequest(
+                model=model["model"],
+                input=Wan3InputField(prompt=model["prompt"] or None, media=media),
+                parameters=Wan3ParametersField(
+                    resolution=model["resolution"],
+                    ratio=model["ratio"],
+                    duration=-1 if model["duration"] == "auto" else int(model["duration"]),
+                    seed=seed,
+                    audio=model["audio"],
+                    prompt_extend=model["prompt_extend"],
+                    watermark=watermark,
+                ),
+            ),
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -1778,13 +2172,10 @@ class HappyHorseTextToVideoApi(IO.ComfyNode):
         watermark: bool,
     ):
         validate_string(model["prompt"], strip_whitespace=False, min_length=1)
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27Text2VideoTaskCreationRequest(
                 model=model["model"],
                 input=Text2VideoInputField(
@@ -1799,15 +2190,6 @@ class HappyHorseTextToVideoApi(IO.ComfyNode):
                     watermark=watermark,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -1936,13 +2318,10 @@ class HappyHorseImageToVideoApi(IO.ComfyNode):
                 url=await upload_image_to_comfyapi(cls, image=first_frame),
             )
         ]
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27ImageToVideoTaskCreationRequest(
                 model=model["model"],
                 input=Wan27ImageToVideoInputField(
@@ -1957,15 +2336,6 @@ class HappyHorseImageToVideoApi(IO.ComfyNode):
                     watermark=watermark,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -2080,13 +2450,10 @@ class HappyHorseVideoEditApi(IO.ComfyNode):
                     type="reference_image", url=await upload_image_to_comfyapi(cls, image=reference_images[key])
                 )
             )
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27VideoEditTaskCreationRequest(
                 model=model["model"],
                 input=Wan27VideoEditInputField(prompt=model["prompt"], media=media),
@@ -2098,15 +2465,6 @@ class HappyHorseVideoEditApi(IO.ComfyNode):
                     seed=seed,
                 ),
             ),
-        )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
@@ -2293,13 +2651,10 @@ class HappyHorseReferenceVideoApi(IO.ComfyNode):
         if not media:
             raise ValueError("At least one reference image must be provided.")
 
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(
-                path="/proxy/wan/api/v1/services/aigc/video-generation/video-synthesis",
-                method="POST",
-            ),
-            response_model=TaskCreationResponse,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
             data=Wan27ReferenceVideoTaskCreationRequest(
                 model=model["model"],
                 input=Wan27ReferenceVideoInputField(
@@ -2316,16 +2671,569 @@ class HappyHorseReferenceVideoApi(IO.ComfyNode):
                 ),
             ),
         )
-        if not initial_response.output:
-            raise Exception(f"An unknown error occurred: {initial_response.code} - {initial_response.message}")
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/wan/api/v1/tasks/{initial_response.output.task_id}"),
-            response_model=VideoTaskStatusResponse,
-            status_extractor=lambda x: x.output.task_status,
-            poll_interval=7,
-        )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
+
+
+HAPPYWAN_MODELS = ["happywan", "happywan-prime"]
+
+_HAPPYWAN_BADGE_RATES = """
+  $prime := $contains(widgets.model, "prime");
+  $res := $lookup(widgets, "model.resolution");
+  $std := {"480p": 0.0715, "720p": 0.143, "1080p": 0.286};
+  $out := $lookup($prime ? {"480p": 0.09724, "720p": 0.2002, "1080p": 0.4004} : $std, $res);
+  $in := $lookup($prime ? {"480p": 0.058344, "720p": 0.12012, "1080p": 0.24024} : $std, $res);
+  $perSecond := {"type": "usd", "usd": $out, "format": {"suffix": "/second"}};
+  $withInputVideo := $in = $out
+    ? $perSecond
+    : {"type": "range_usd", "min_usd": $in, "max_usd": $out, "format": {"suffix": "/second"}};
+"""
+
+_HAPPYWAN_SEED_TOOLTIP = "Seed controls whether the node should re-run; results are non-deterministic regardless of seed."
+
+
+def _happywan_validate_image(image: Input.Image, name: str) -> None:
+    if get_number_of_images(image) != 1:
+        raise ValueError(f"Input '{name}' must contain exactly one image, not a batch.")
+    validate_image_dimensions(image, min_width=240, min_height=240)
+    validate_image_aspect_ratio(image, min_ratio=(1, 8), max_ratio=(8, 1), strict=False)
+
+
+def _happywan_validate_videos(videos: list[Input.Video]) -> None:
+    total = 0.0
+    for video in videos:
+        fps = float(video.get_frame_rate())
+        if not 24 <= fps <= 60:
+            raise ValueError(f"Video frame rate must be 24 to 60 fps, got {fps:.2f} fps.")
+        validate_video_duration(video, min_duration=2, max_duration=45)
+        validate_video_dimensions(video, min_width=240, max_width=4096, min_height=240, max_height=4096)
+        width, height = video.get_dimensions()
+        if max(width, height) > 8 * min(width, height):
+            raise ValueError(f"Video aspect ratio must be at most 8:1, got {width}x{height}.")
+        total += video.get_duration()
+    if total > 45.0001:
+        raise ValueError(f"The total duration of input videos ({total:.2f}s) exceeds the 45s limit.")
+
+
+def _happywan_validate_audios(audios: list[Input.Audio]) -> None:
+    total = 0.0
+    for audio in audios:
+        validate_audio_duration(audio, min_duration=2, max_duration=45)
+        total += audio["waveform"].shape[-1] / int(audio["sample_rate"])
+    if total > 45.0001:
+        raise ValueError(f"The total duration of reference audios ({total:.2f}s) exceeds the 45s limit.")
+
+
+async def _happywan_upload_references(
+    cls: type[IO.ComfyNode],
+    images: list[Input.Image],
+    videos: list[Input.Video],
+    audios: list[Input.Audio],
+) -> list[Wan3MediaItem]:
+    encoded = []
+    for video in videos:
+        buf = BytesIO()
+        video.save_to(buf, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
+        size = buf.getbuffer().nbytes
+        if size > 100 * 1024 * 1024:
+            raise ValueError(f"Video size ({size / 1024 / 1024:.1f} MB) exceeds the 100 MB limit.")
+        encoded.append(buf)
+    media = []
+    for buf in encoded:
+        buf.seek(0)
+        url = await upload_file_to_comfyapi(cls, buf, f"{uuid.uuid4()}.mp4", "video/mp4")
+        media.append(Wan3MediaItem(type="reference_video", url=url))
+    for image in images:
+        media.append(Wan3MediaItem(type="reference_image", url=await upload_image_to_comfyapi(cls, image)))
+    for audio in audios:
+        url = await upload_audio_to_comfyapi(
+            cls, audio, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
+        )
+        media.append(Wan3MediaItem(type="reference_audio", url=url))
+    return media
+
+
+async def _happywan_generate(
+    cls: type[IO.ComfyNode],
+    model: dict,
+    prompt: str,
+    media: list[Wan3MediaItem],
+    *,
+    task_type: str,
+    ratio: str,
+    duration: int,
+) -> IO.NodeOutput:
+    response = await router_op(
+        cls,
+        f"wan/{model['model']}",
+        response_model=VideoTaskStatusResponse,
+        data=HappyWanTaskCreationRequest(
+            model=model["model"],
+            input=Wan3InputField(prompt=prompt or None, media=media or None),
+            parameters=HappyWanParametersField(
+                reference_task_type=task_type,
+                resolution=model["resolution"],
+                ratio=ratio,
+                duration=duration,
+                audio=model["audio"],
+                watermark=model["watermark"],
+            ),
+        ),
+    )
+    return IO.NodeOutput(
+        await download_url_to_video_output(response.output.video_url),
+        await download_url_to_image_tensor(response.output.last_frame_url),
+    )
+
+
+class HappyWanReferenceToVideoApi(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="HappyWanReferenceToVideoApi",
+            display_name="HappyWan Reference to Video",
+            category="partner/video/Wan",
+            description="Generates a video from a text prompt and optional reference images, videos, and audio "
+            "using the HappyWan model. Reference media can be combined freely and mentioned in the prompt "
+            "as @Image1, @Video1, @Audio1.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            model_id,
+                            [
+                                IO.Autogrow.Input(
+                                    "reference_images",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Image.Input("reference_image"),
+                                        names=[f"image{i}" for i in range(1, 51)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_videos",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Video.Input("reference_video"),
+                                        names=[f"video{i}" for i in range(1, 11)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_audios",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Audio.Input("reference_audio"),
+                                        names=[f"audio{i}" for i in range(1, 11)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Describe the video. Refer to connected reference media as @Image1, "
+                                    "@Video1, @Audio1, numbered per type in input order.",
+                                ),
+                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+                                    tooltip="With 'adaptive', the output shape is derived from the reference "
+                                    "media (16:9 without references).",
+                                ),
+                                IO.Combo.Input(
+                                    "duration",
+                                    options=["auto", *(str(i) for i in range(2, 46))],
+                                    default="5",
+                                    tooltip="Output duration in seconds. With 'auto', the model chooses the "
+                                    "length (up to 45 seconds).",
+                                ),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Int.Input(
+                                    "seed",
+                                    default=42,
+                                    min=0,
+                                    max=2147483647,
+                                    display_mode=IO.NumberDisplay.number,
+                                    control_after_generate=True,
+                                    tooltip=_HAPPYWAN_SEED_TOOLTIP,
+                                ),
+                                IO.Boolean.Input(
+                                    "watermark",
+                                    default=False,
+                                    tooltip="Whether to add an AI-generated watermark to the result.",
+                                    advanced=True,
+                                ),
+                            ],
+                        )
+                        for model_id in HAPPYWAN_MODELS
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                IO.Image.Output(display_name="last_frame"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(
+                    widgets=["model", "model.resolution", "model.duration"], input_groups=["model.reference_videos"]
+                ),
+                expr="("
+                + _HAPPYWAN_BADGE_RATES
+                + """
+                  $dur := $lookup(widgets, "model.duration");
+                  $lookup(inputGroups, "model.reference_videos") > 0
+                    ? $withInputVideo
+                    : $dur = "auto" ? $perSecond : {"type": "usd", "usd": $number($dur) * $out}
+                )""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        reference_images = model.get("reference_images", {})
+        for key in reference_images:
+            _happywan_validate_image(reference_images[key], key)
+        images = list(reference_images.values())
+        videos = list(model.get("reference_videos", {}).values())
+        audios = list(model.get("reference_audios", {}).values())
+        _happywan_validate_videos(videos)
+        _happywan_validate_audios(audios)
+        prompt = _wan3_rewrite_reference_prompt(
+            model["prompt"], {"image": len(images), "video": len(videos), "audio": len(audios)}
+        )
+        validate_string(prompt, strip_whitespace=False, max_length=25000)
+        if not prompt.strip() and not (images or videos or audios):
+            raise ValueError("Provide a prompt or at least one reference input.")
+        media = await _happywan_upload_references(cls, images, videos, audios)
+        return await _happywan_generate(
+            cls,
+            model,
+            prompt,
+            media,
+            task_type="reference" if media else "auto",
+            ratio=model["ratio"],
+            duration=-1 if model["duration"] == "auto" else int(model["duration"]),
+        )
+
+
+class HappyWanImageToVideoApi(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="HappyWanImageToVideoApi",
+            display_name="HappyWan Image to Video",
+            category="partner/video/Wan",
+            description="Generates a video that starts from a first frame, ends on a last frame, or both, "
+            "using the HappyWan model.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            model_id,
+                            [
+                                IO.Image.Input("first_frame", optional=True),
+                                IO.Image.Input("last_frame", optional=True),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Describe the motion and the scene.",
+                                ),
+                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
+                                    tooltip="With 'adaptive', the output keeps the shape of the first frame "
+                                    "(or the last frame when it is the only one). Other ratios crop the frame.",
+                                ),
+                                IO.Combo.Input(
+                                    "duration",
+                                    options=["auto", *(str(i) for i in range(2, 46))],
+                                    default="5",
+                                    tooltip="Output duration in seconds. With 'auto', the model chooses the "
+                                    "length (up to 45 seconds).",
+                                ),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Int.Input(
+                                    "seed",
+                                    default=42,
+                                    min=0,
+                                    max=2147483647,
+                                    display_mode=IO.NumberDisplay.number,
+                                    control_after_generate=True,
+                                    tooltip=_HAPPYWAN_SEED_TOOLTIP,
+                                ),
+                                IO.Boolean.Input(
+                                    "watermark",
+                                    default=False,
+                                    tooltip="Whether to add an AI-generated watermark to the result.",
+                                    advanced=True,
+                                ),
+                            ],
+                        )
+                        for model_id in HAPPYWAN_MODELS
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                IO.Image.Output(display_name="last_frame"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
+                expr="("
+                + _HAPPYWAN_BADGE_RATES
+                + """
+                  $dur := $lookup(widgets, "model.duration");
+                  $dur = "auto" ? $perSecond : {"type": "usd", "usd": $number($dur) * $out}
+                )""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        first_frame = model.get("first_frame")
+        last_frame = model.get("last_frame")
+        if first_frame is None and last_frame is None:
+            raise ValueError("Connect first_frame, last_frame, or both.")
+        validate_string(model["prompt"], strip_whitespace=False, max_length=25000)
+        media = []
+        if first_frame is not None:
+            _happywan_validate_image(first_frame, "first_frame")
+            media.append(Wan3MediaItem(type="first_frame", url=await upload_image_to_comfyapi(cls, first_frame)))
+        if last_frame is not None:
+            _happywan_validate_image(last_frame, "last_frame")
+            media.append(Wan3MediaItem(type="last_frame", url=await upload_image_to_comfyapi(cls, last_frame)))
+        return await _happywan_generate(
+            cls,
+            model,
+            model["prompt"],
+            media,
+            task_type="auto",
+            ratio=model["ratio"],
+            duration=-1 if model["duration"] == "auto" else int(model["duration"]),
+        )
+
+
+class HappyWanVideoEditApi(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="HappyWanVideoEditApi",
+            display_name="HappyWan Video Edit",
+            category="partner/video/Wan",
+            description="Edits a video with text instructions and optional reference images, videos, and audio "
+            "using the HappyWan model. The output keeps the length and shape of the input video.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            model_id,
+                            [
+                                IO.Video.Input("video", tooltip="The video to edit."),
+                                IO.Autogrow.Input(
+                                    "reference_images",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Image.Input("reference_image"),
+                                        names=[f"image{i}" for i in range(1, 51)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_videos",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Video.Input("reference_video"),
+                                        names=[f"video{i}" for i in range(2, 11)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.Autogrow.Input(
+                                    "reference_audios",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Audio.Input("reference_audio"),
+                                        names=[f"audio{i}" for i in range(1, 11)],
+                                        min=0,
+                                    ),
+                                ),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Describe the edit. The video to edit is @Video1; refer to other "
+                                    "connected media as @Image1, @Video2, @Audio1.",
+                                ),
+                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Int.Input(
+                                    "seed",
+                                    default=42,
+                                    min=0,
+                                    max=2147483647,
+                                    display_mode=IO.NumberDisplay.number,
+                                    control_after_generate=True,
+                                    tooltip=_HAPPYWAN_SEED_TOOLTIP,
+                                ),
+                                IO.Boolean.Input(
+                                    "watermark",
+                                    default=False,
+                                    tooltip="Whether to add an AI-generated watermark to the result.",
+                                    advanced=True,
+                                ),
+                            ],
+                        )
+                        for model_id in HAPPYWAN_MODELS
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                IO.Image.Output(display_name="last_frame"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution"]),
+                expr="(" + _HAPPYWAN_BADGE_RATES + "$withInputVideo)",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        reference_images = model.get("reference_images", {})
+        for key in reference_images:
+            _happywan_validate_image(reference_images[key], key)
+        images = list(reference_images.values())
+        videos = [model["video"], *model.get("reference_videos", {}).values()]
+        audios = list(model.get("reference_audios", {}).values())
+        _happywan_validate_videos(videos)
+        _happywan_validate_audios(audios)
+        prompt = _wan3_rewrite_reference_prompt(
+            model["prompt"], {"image": len(images), "video": len(videos), "audio": len(audios)}
+        )
+        validate_string(prompt, strip_whitespace=False, max_length=25000)
+        media = await _happywan_upload_references(cls, images, videos, audios)
+        return await _happywan_generate(cls, model, prompt, media, task_type="edit", ratio="adaptive", duration=-1)
+
+
+class HappyWanVideoExtendApi(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="HappyWanVideoExtendApi",
+            display_name="HappyWan Video Extend",
+            category="partner/video/Wan",
+            description="Extends a video forward or backward using the HappyWan model. The output contains only "
+            "the new part; join it with the original using Concatenate Video.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            model_id,
+                            [
+                                IO.Video.Input("video", tooltip="The video to extend."),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Describe what happens after the video. To extend backward, describe "
+                                    "what happens before it, for example 'Before this clip, ...'.",
+                                ),
+                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Combo.Input(
+                                    "duration",
+                                    options=["auto", *(str(i) for i in range(2, 46))],
+                                    default="5",
+                                    tooltip="Duration of the new part in seconds. With 'auto', the model chooses "
+                                    "the length (up to 45 seconds).",
+                                ),
+                                IO.Boolean.Input(
+                                    "audio",
+                                    default=True,
+                                    tooltip="Whether the output video contains an audio track.",
+                                ),
+                                IO.Int.Input(
+                                    "seed",
+                                    default=42,
+                                    min=0,
+                                    max=2147483647,
+                                    display_mode=IO.NumberDisplay.number,
+                                    control_after_generate=True,
+                                    tooltip=_HAPPYWAN_SEED_TOOLTIP,
+                                ),
+                                IO.Boolean.Input(
+                                    "watermark",
+                                    default=False,
+                                    tooltip="Whether to add an AI-generated watermark to the result.",
+                                    advanced=True,
+                                ),
+                            ],
+                        )
+                        for model_id in HAPPYWAN_MODELS
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                IO.Image.Output(display_name="last_frame"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution"]),
+                expr="(" + _HAPPYWAN_BADGE_RATES + "$withInputVideo)",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        _happywan_validate_videos([model["video"]])
+        prompt = _wan3_rewrite_reference_prompt(model["prompt"], {"image": 0, "video": 1, "audio": 0})
+        validate_string(prompt, strip_whitespace=False, max_length=25000)
+        media = await _happywan_upload_references(cls, [], [model["video"]], [])
+        return await _happywan_generate(
+            cls,
+            model,
+            prompt,
+            media,
+            task_type="extend",
+            ratio="adaptive",
+            duration=-1 if model["duration"] == "auto" else int(model["duration"]),
+        )
 
 
 class WanApiExtension(ComfyExtension):
@@ -2342,10 +3250,16 @@ class WanApiExtension(ComfyExtension):
             Wan2VideoContinuationApi,
             Wan2VideoEditApi,
             Wan2ReferenceVideoApi,
+            Wan3ReferenceToVideoApi,
+            Wan3ImageToVideoApi,
             HappyHorseTextToVideoApi,
             HappyHorseImageToVideoApi,
             HappyHorseVideoEditApi,
             HappyHorseReferenceVideoApi,
+            HappyWanReferenceToVideoApi,
+            HappyWanImageToVideoApi,
+            HappyWanVideoEditApi,
+            HappyWanVideoExtendApi,
         ]
 
 

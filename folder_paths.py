@@ -68,6 +68,7 @@ folder_names_and_paths["detection"] = ([os.path.join(models_dir, "detection")], 
 
 output_directory = os.path.join(base_path, "output")
 temp_directory = os.path.join(base_path, "temp")
+previews_directory = os.path.join(base_path, "previews")
 input_directory = os.path.join(base_path, "input")
 user_directory = os.path.join(base_path, "user")
 
@@ -131,6 +132,10 @@ def set_input_directory(input_dir: str) -> None:
     global input_directory
     input_directory = input_dir
 
+def set_previews_directory(previews_dir: str) -> None:
+    global previews_directory
+    previews_directory = previews_dir
+
 def get_output_directory() -> str:
     global output_directory
     return output_directory
@@ -142,6 +147,10 @@ def get_temp_directory() -> str:
 def get_input_directory() -> str:
     global input_directory
     return input_directory
+
+def get_previews_directory() -> str:
+    """Where generated asset previews are stored. Not served by type through /view."""
+    return previews_directory
 
 def get_user_directory() -> str:
     return user_directory
@@ -549,11 +558,10 @@ def get_save_image_path(filename_prefix: str, output_dir: str, image_width=0, im
 
     full_output_folder = os.path.join(output_dir, subfolder)
 
-    if os.path.commonpath((output_dir, os.path.abspath(full_output_folder))) != output_dir:
+    if not is_within_directory(output_dir, full_output_folder):
         err = "**** ERROR: Saving image outside the output folder is not allowed." + \
               "\n full_output_folder: " + os.path.abspath(full_output_folder) + \
-              "\n         output_dir: " + output_dir + \
-              "\n         commonpath: " + os.path.commonpath((output_dir, os.path.abspath(full_output_folder)))
+              "\n         output_dir: " + output_dir
         logging.error(err)
         raise Exception(err)
 

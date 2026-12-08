@@ -15,12 +15,13 @@ import math
 import logging
 import comfy.sampler_helpers
 import comfy.model_patcher
+import comfy.model_state
 import comfy.patcher_extension
 import comfy.hooks
 import comfy.context_windows
 import comfy.multigpu
 import comfy.utils
-from comfy.logging import detail
+from comfy.internal_logging import detail
 import scipy.stats
 import numpy
 
@@ -74,9 +75,11 @@ def get_area_and_mult(conds, x_in, timestep_in):
 
         mask = mask * mask_strength
         mask = mask.unsqueeze(1).repeat((input_x.shape[0] // mask.shape[0], input_x.shape[1]) + (1, ) * (mask.ndim - 1))
+        mult = mask * strength
+    elif area is None:
+        mult = strength  # uniform weight over the whole input, no latent sized tensor needed
     else:
-        mask = torch.ones_like(input_x)
-    mult = mask * strength
+        mult = torch.ones_like(input_x) * strength
 
     if 'mask' not in conds and area is not None:
         fuzz = 8
@@ -224,17 +227,14 @@ def _calc_cond_batch(model: BaseModel, conds: list[list[dict]], x_in: torch.Tens
     # aggregation) is duplicated there with per-device scheduling layered on top.
     if 'multigpu_clones' in model_options:
         return _calc_cond_batch_multigpu(model, conds, x_in, timestep, model_options)
-    out_conds = []
-    out_counts = []
+    out_conds = [None] * len(conds)
+    out_counts = [None] * len(conds)
     # separate conds by matching hooks
     hooked_to_run: dict[comfy.hooks.HookGroup,list[tuple[tuple,int]]] = {}
     default_conds = []
     has_default_conds = False
 
     for i in range(len(conds)):
-        out_conds.append(torch.zeros_like(x_in))
-        out_counts.append(torch.ones_like(x_in) * 1e-37)
-
         cond = conds[i]
         default_c = []
         if cond is not None:
@@ -337,6 +337,13 @@ def _calc_cond_batch(model: BaseModel, conds: list[list[dict]], x_in: torch.Tens
             for o in range(batch_chunks):
                 cond_index = cond_or_uncond[o]
                 a = area[o]
+                if out_conds[cond_index] is None:
+                    # allocated after the model call instead of up front so the latent sized buffers don't add to its peak memory
+                    out_conds[cond_index] = torch.zeros_like(x_in)
+                    out_counts[cond_index] = x_in.new_full((), 1e-37)
+                if torch.is_tensor(mult[o]) and out_counts[cond_index].ndim == 0:
+                    # area and mask weights vary over the input, so the count needs the full shape
+                    out_counts[cond_index] = out_counts[cond_index].expand_as(x_in).clone()
                 if a is None:
                     out_conds[cond_index] += output[o] * mult[o]
                     out_counts[cond_index] += mult[o]
@@ -349,9 +356,13 @@ def _calc_cond_batch(model: BaseModel, conds: list[list[dict]], x_in: torch.Tens
                         out_cts = out_cts.narrow(i + 2, a[i + dims], a[i])
                     out_c += output[o] * mult[o]
                     out_cts += mult[o]
+            del output  # not kept alive through the next model call when the conds run in separate batches
 
     for i in range(len(out_conds)):
-        out_conds[i] /= out_counts[i]
+        if out_conds[i] is None:  # no output for this cond, e.g. outside its timestep range
+            out_conds[i] = torch.zeros_like(x_in)
+        else:
+            out_conds[i] /= out_counts[i]
 
     return out_conds
 
@@ -636,7 +647,7 @@ class KSamplerX0Inpaint:
             if "denoise_mask_function" in model_options:
                 denoise_mask = model_options["denoise_mask_function"](sigma, denoise_mask, extra_options={"model": self.inner_model, "sigmas": self.sigmas})
             latent_mask = 1. - denoise_mask
-            x = x * denoise_mask + self.inner_model.inner_model.scale_latent_inpaint(x=x, sigma=sigma, noise=self.noise, latent_image=self.latent_image) * latent_mask
+            x = x * denoise_mask + self.inner_model.inner_model.scale_latent_inpaint(x=x, sigma=sigma, noise=self.noise, latent_image=self.latent_image, denoise_mask=denoise_mask) * latent_mask
         out = self.inner_model(x, sigma, model_options=model_options, seed=seed)
         if denoise_mask is not None:
             out = out * denoise_mask + self.latent_image * latent_mask
@@ -971,7 +982,7 @@ class Sampler:
 KSAMPLER_NAMES = ["euler", "euler_cfg_pp", "euler_ancestral", "euler_ancestral_cfg_pp", "heun", "heunpp2", "exp_heun_2_x0", "exp_heun_2_x0_sde", "dpm_2", "dpm_2_ancestral",
                   "lms", "dpm_fast", "dpm_adaptive", "dpmpp_2s_ancestral", "dpmpp_2s_ancestral_cfg_pp", "dpmpp_sde", "dpmpp_sde_gpu",
                   "dpmpp_2m", "dpmpp_2m_cfg_pp", "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_2m_sde_heun", "dpmpp_2m_sde_heun_gpu", "dpmpp_3m_sde", "dpmpp_3m_sde_gpu", "ddpm", "lcm",
-                  "ipndm", "ipndm_v", "deis", "res_multistep", "res_multistep_cfg_pp", "res_multistep_ancestral", "res_multistep_ancestral_cfg_pp",
+                  "ipndm", "ipndm_v", "deis", "cfgpp_ud10_ab", "res_multistep", "res_multistep_cfg_pp", "res_multistep_ancestral", "res_multistep_ancestral_cfg_pp",
                   "gradient_estimation", "gradient_estimation_cfg_pp", "er_sde", "seeds_2", "seeds_3", "sa_solver", "sa_solver_pece"]
 
 class KSAMPLER(Sampler):
@@ -1218,6 +1229,8 @@ class CFGGuider:
         return sampling_function(self.inner_model, x, timestep, self.conds.get("negative", None), self.conds.get("positive", None), self.cfg, model_options=model_options, seed=seed)
 
     def inner_sample(self, noise, latent_image, device, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=None):
+        self.inner_model.latent_shapes = latent_shapes
+
         if latent_image is not None and torch.count_nonzero(latent_image) > 0: #Don't shift the empty latent image.
             latent_image = self.inner_model.process_latent_in(latent_image)
 
@@ -1232,6 +1245,13 @@ class CFGGuider:
             sampler,
             comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE, extra_args["model_options"], is_model_options=True)
         )
+        for patcher in [self.model_patcher] + self.model_patcher.get_additional_models_with_key("multigpu"):
+            model = patcher.model.get_writable_model(self.conds, noise.shape, self.model_options, patcher.load_device)
+            if model is not None:
+                with comfy.model_management.cuda_device_context(patcher.load_device):
+                    state = comfy.model_state.ModelState()
+                    state.load(model, patcher.load_device)
+                    comfy.model_management.register_ephemeral_model(state)
         samples = executor.execute(self, sigmas, extra_args, callback, noise, latent_image, denoise_mask, disable_pbar)
         return self.inner_model.process_latent_out(samples.to(torch.float32))
 
@@ -1283,6 +1303,14 @@ class CFGGuider:
             latent_shapes = [latent_image.shape]
             sampler_shapes = [tuple(latent_image.shape)]
         detail("Sampler: model=%s latent_shapes=%s", self.model_patcher.model.__class__.__name__, sampler_shapes)
+
+        if len(latent_shapes) > 1 and callback is not None:
+            # samplers run on the flat pack, hand callbacks (previews, x0 output) the nested view
+            packed_callback = callback
+            def callback(step, x0, x, total_steps):
+                x0 = comfy.nested_tensor.NestedTensor(comfy.utils.unpack_latents(x0, latent_shapes))
+                x = comfy.nested_tensor.NestedTensor(comfy.utils.unpack_latents(x, latent_shapes))
+                return packed_callback(step, x0, x, total_steps)
 
         if denoise_mask is not None:
             if denoise_mask.is_nested:
