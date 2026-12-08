@@ -66,9 +66,8 @@ class NodeReplaceManager:
         """Pick the replacement for a node of old_node_id saved from the pack with cnr_id old_pack.
 
         Prefers an entry for that pack, then an entry with no pack. A node saved without
-        pack identity only matches pack entries when every entry names the same pack.
-        Installed-only entries are never selected, but those that name a pack still count as
-        evidence of which packs define old_node_id.
+        pack identity only matches pack entries when every entry that names a pack names the
+        same one. Installed-only entries are never selected, but still count toward that rule.
         """
         entries = self._replacements.get(old_node_id, [])
         candidates = [entry for entry in entries if not _installed_only(entry)]
