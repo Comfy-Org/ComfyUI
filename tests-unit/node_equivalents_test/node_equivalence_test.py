@@ -302,8 +302,9 @@ def test_a_pack_swap_without_old_pack_stays_installed_only(kind, old_pack, caplo
     ("restore", "mxSlider (Compat)", "mxSlider", "comfycompatibilitynodes", True),
 ])
 def test_each_kind_is_serialized_and_only_pack_swaps_are_installed_only(
-    kind, old, new, old_pack, installed_only
+    kind, old, new, old_pack, installed_only, caplog
 ):
     entry = NodeReplace(new_node_id=new, old_node_id=old, old_pack=old_pack, kind=kind)
     assert (entry.as_dict()["kind"], entry.installed_only) == (kind, installed_only)
+    assert not caplog.records
     assert (kind in get_args(io.InstalledOnlyNodeReplaceKind)) == installed_only
