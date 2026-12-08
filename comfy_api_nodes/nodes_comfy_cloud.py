@@ -222,7 +222,7 @@ async def _poll_task(cls: type[IO.ComfyNode], task_id: str) -> ComfyCloudStatusR
         )
     except Exception:
         with contextlib.suppress(Exception):
-            await sync_op_raw(cls, cancel_endpoint, max_retries=0)
+            await sync_op_raw(cls, cancel_endpoint, max_retries=0, idempotent=False)
         raise
 
 
