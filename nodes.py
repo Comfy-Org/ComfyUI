@@ -2212,13 +2212,6 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ImageInvert": "Invert Image Colors",
     "ImagePadForOutpaint": "Pad Image for Outpainting",
     "ImageBatch": "Batch Images (DEPRECATED)",
-    "ImageCrop": "Crop Image",
-    "ImageStitch": "Stitch Images",
-    "ImageBlend": "Blend Images",
-    "ImageQuantize": "Quantize Image",
-    "ImageSharpen": "Sharpen Image",
-    "ImageScaleToTotalPixels": "Scale Image to Total Pixels",
-    "GetImageSize": "Get Image Size",
     "VAEDecodeTiled": "VAE Decode (Tiled)",
     "VAEEncodeTiled": "VAE Encode (Tiled)",
 }
