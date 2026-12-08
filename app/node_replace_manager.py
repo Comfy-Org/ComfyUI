@@ -28,6 +28,11 @@ def copy_node_struct(node_struct: NodeStruct, empty_inputs: bool = False) -> Nod
     return new_node_struct
 
 
+def _installed_only(entry) -> bool:
+    """Packs may register their own replacement objects, which have no installed-only kinds."""
+    return getattr(entry, "installed_only", False)
+
+
 class NodeReplaceManager:
     """Manages node replacement registrations."""
 
@@ -61,7 +66,7 @@ class NodeReplaceManager:
         packs define old_node_id.
         """
         entries = self._replacements.get(old_node_id, [])
-        candidates = [entry for entry in entries if not entry.installed_only]
+        candidates = [entry for entry in entries if not _installed_only(entry)]
         for pack in (old_pack, None):
             for entry in candidates:
                 if entry.old_pack == pack:
@@ -143,7 +148,7 @@ class NodeReplaceManager:
     def as_dict(self, kinds: Collection[str] = ()):
         """Serialize the replacements, with installed-only entries only for the listed kinds."""
         serialized = {
-            k: [v.as_dict() for v in v_list if not v.installed_only or v.kind in kinds]
+            k: [v.as_dict() for v in v_list if not _installed_only(v) or v.kind in kinds]
             for k, v_list in self._replacements.items()
         }
         return {k: v_list for k, v_list in serialized.items() if v_list}

@@ -218,3 +218,20 @@ def test_node_replacements_route_serves_installed_only_entries_only_to_clients_t
     manager.register(FakeNodeReplace(new_node_id="Old", old_node_id="Old (Compat)", old_pack="compat-pack",
                                      kind="restore"))
     assert served(manager, query) == expected
+
+
+class PackOwnReplacement:
+    """A replacement object a pack builds itself and passes to register(), without NodeReplace."""
+    def __init__(self, new_node_id, old_node_id):
+        self.new_node_id = new_node_id
+        self.old_node_id = old_node_id
+
+    def as_dict(self):
+        return {"new_node_id": self.new_node_id, "old_node_id": self.old_node_id}
+
+
+@pytest.mark.parametrize("query", ["", "?kinds=compatibility,restore"])
+def test_node_replacements_route_serves_a_packs_own_replacement_objects(NodeReplaceManager, query):
+    manager = NodeReplaceManager()
+    manager.register(PackOwnReplacement(new_node_id="New", old_node_id="Old"))
+    assert served(manager, query) == {"Old": ["New"]}
