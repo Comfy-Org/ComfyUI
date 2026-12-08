@@ -74,7 +74,7 @@ Other paths:
 
 ### Manual install
 
-First install PyTorch for your GPU, then:
+First you need a python environment with a working pytorch, you can find instructions for that in the [docs/installation.md](docs/installation.md).
 
 ```bash
 git clone https://github.com/Comfy-Org/ComfyUI.git
@@ -83,9 +83,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Python 3.13 is very well supported and 3.14 works, though some custom nodes may have
-issues. torch 2.7 is minimally supported and cu130 or above is required on Nvidia 20
-series and above; if your pytorch is more than 6 months old, please update it.
+Python 3.12 to 3.14 are recommended. Python 3.15 works but there may be dependency and custom nodes issues. torch 2.7 is minimally supported and cu130 or above is required on Nvidia 20 series and above; if your pytorch is more than 6 months old, please update it.
 
 Put your checkpoints in `models/checkpoints` and your VAE in `models/vae`.
 
@@ -93,6 +91,15 @@ Put your checkpoints in `models/checkpoints` and your VAE in `models/vae`.
 for NVIDIA, AMD ROCm on Linux and Windows, Intel Arc, Apple Silicon, Huawei Ascend NPU,
 Cambricon MLU and Iluvatar Corex, plus ComfyUI-Manager setup, portable builds, previews
 and TLS.
+
+## Troubleshooting
+
+Here are the most common things you can do to fix ComfyUI performance and other issues:
+
+* Nvidia: Make sure you are on pytorch cu130 or higher.
+* Remove all GGUF related nodes and models and delete them completely from your system. Use ComfyUI native formats like convrot int8 or w6a8 instead, they will be more than 2x faster.
+* Try the --disable-all-custom-nodes to disable all your custom nodes. Temporarily renaming the custom_nodes directory also works.
+* Remove all command line flags from ComfyUI. All of the command line flags that people claim improve performance do the opposite.
 
 ## Contributing
 

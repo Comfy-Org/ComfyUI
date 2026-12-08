@@ -265,6 +265,14 @@ def test_widget_slots_follow_saved_widget_order(info, expected):
     assert widget_slots(info) == expected
 
 
-def test_equivalent_requires_old_pack():
-    with pytest.raises(ValueError, match="must set old_pack"):
-        NodeReplace(new_node_id="PrimitiveString", old_node_id="StringConstant", kind="equivalent")
+@pytest.mark.parametrize("old_pack, kind", [
+    (None, "equivalent"),
+    ("", "equivalent"),
+    (42, "equivalent"),
+    ("comfyui-kjnodes", "lossless"),
+])
+def test_invalid_pack_or_kind_falls_back_to_deprecated(old_pack, kind, caplog):
+    replacement = NodeReplace("PrimitiveString", "StringConstant", old_pack=old_pack, kind=kind)
+    assert replacement.kind == "deprecated"
+    assert replacement.old_pack == (old_pack if isinstance(old_pack, str) and old_pack else None)
+    assert "StringConstant" in caplog.text

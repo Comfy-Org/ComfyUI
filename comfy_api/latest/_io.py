@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import logging
 import inspect
 from abc import ABC, abstractmethod
 from collections import Counter
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from comfy.controlnet import ControlNet
     from comfy.hooks import HookGroup, HookKeyframeGroup
     from comfy.model_patcher import ModelPatcher
+    from comfy.model_state import ModelState as ModelState_
     from comfy.samplers import CFGGuider, Sampler
     from comfy.sd import CLIP, VAE
     from comfy.sd import StyleModel as StyleModel_
@@ -614,6 +616,12 @@ class Vae(ComfyTypeIO):
 class Model(ComfyTypeIO):
     if TYPE_CHECKING:
         Type = ModelPatcher
+
+@comfytype(io_type="MODEL_STATE")
+class ModelState(ComfyTypeIO):
+    """A writable model's values over a file, such as an LLM's KV cache."""
+    if TYPE_CHECKING:
+        Type = ModelState_
 
 @comfytype(io_type="BACKGROUND_REMOVAL")
 class BackgroundRemoval(ComfyTypeIO):
@@ -2591,7 +2599,8 @@ class NodeReplace:
         old_pack: Registry ID (cnr_id) of the pack that defines old_node_id. None for core nodes.
             Entries only apply to old nodes from this pack.
         kind: "deprecated" when the old node is superseded, "equivalent" when a pack node has a
-            lossless core equivalent. Equivalent entries must set old_pack.
+            lossless core equivalent. Equivalent entries must set old_pack. An invalid old_pack is
+            dropped and an invalid kind falls back to "deprecated", both with a warning.
     """
     def __init__(self,
         new_node_id: str,
@@ -2602,10 +2611,13 @@ class NodeReplace:
         old_pack: str | None=None,
         kind: NodeReplaceKind="deprecated",
     ):
-        if kind not in ("deprecated", "equivalent"):
-            raise ValueError(f"Unknown node replacement kind: {kind!r}")
-        if kind == "equivalent" and old_pack is None:
-            raise ValueError(f"Equivalent replacement for {old_node_id!r} must set old_pack")
+        if old_pack is not None and not (isinstance(old_pack, str) and old_pack):
+            logging.warning("Node replacement for %s has invalid old_pack %r; ignoring it.", old_node_id, old_pack)
+            old_pack = None
+        if kind not in ("deprecated", "equivalent") or (kind == "equivalent" and old_pack is None):
+            logging.warning("Node replacement for %s has unsupported kind %r for old_pack %r; treating it as 'deprecated'.",
+                            old_node_id, kind, old_pack)
+            kind = "deprecated"
         self.new_node_id = new_node_id
         self.old_node_id = old_node_id
         self.old_widget_ids = old_widget_ids
@@ -2662,6 +2674,7 @@ __all__ = [
     "ControlNet",
     "Vae",
     "Model",
+    "ModelState",
     "ModelPatch",
     "ClipVision",
     "ClipVisionOutput",
