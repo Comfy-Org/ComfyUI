@@ -649,7 +649,7 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
         }
 
         return (ExecutionResult.FAILURE, error_details, iex)
-    except Exception as ex:
+    except (Exception, asyncio.CancelledError) as ex:
         typ, _, tb = sys.exc_info()
         exception_type = full_type_name(typ)
         input_data_formatted = {}
