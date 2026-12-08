@@ -1044,6 +1044,26 @@ def text_encoder_dtype(device=None):
     return torch.float16
 
 
+def text_encoder_compute_dtype(device=None):
+    if args.fp32_text_enc_compute:
+        return torch.float32
+
+    if device is None or is_device_cpu(device):
+        return torch.float32
+
+    if is_amd():
+        arch = torch.cuda.get_device_properties(device).gcnArchName
+        if arch.startswith('gfx') and len(arch) >= 6:
+            try:
+                major = int(arch[4:6])
+            except Exception:
+                major = 0
+            if major >= 11:  # gfx1100+ (RDNA3+) prefers bf16 compute
+                return torch.bfloat16
+
+    return torch.float32
+
+
 def intermediate_device():
     if args.gpu_only:
         return get_torch_device()
