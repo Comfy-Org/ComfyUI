@@ -65,6 +65,15 @@ def pillow(fn, arg):
             ImageFile.LOAD_TRUNCATED_IMAGES = prev_value
     return x
 
+def is_animated_webp(path):
+    """True for a WebP whose VP8X header sets the animation flag."""
+    try:
+        with open(path, "rb") as f:
+            header = f.read(21)
+    except OSError:
+        return False
+    return len(header) == 21 and header[:4] == b"RIFF" and header[8:16] == b"WEBPVP8X" and bool(header[20] & 0x02)
+
 def hasher():
     hashfuncs = {
         "md5": hashlib.md5,
