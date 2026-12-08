@@ -96,18 +96,18 @@ class ImageUpscaleWithModel(io.ComfyNode):
 
         orig_dtype = getattr(upscale_model, "dtype", None)
         cast_applied = False
-        if run_dtype != torch.float32 and orig_dtype != run_dtype and hasattr(upscale_model, "to"):
-            upscale_model.to(run_dtype)
-            cast_applied = True
-
-        in_img = image.movedim(-1,-3).to(device=device, dtype=run_dtype)
-
         tile = 512
         overlap = 32
 
         output_device = comfy.model_management.intermediate_device()
 
         try:
+            if run_dtype != torch.float32 and orig_dtype != run_dtype and hasattr(upscale_model, "to"):
+                cast_applied = True
+                upscale_model.to(run_dtype)
+
+            in_img = image.movedim(-1,-3).to(device=device, dtype=run_dtype)
+
             oom = True
             while oom:
                 try:

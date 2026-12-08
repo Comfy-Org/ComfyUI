@@ -59,3 +59,49 @@ def test_select_upscale_dtype_respects_cpu_and_capabilities(monkeypatch):
     monkeypatch.setattr(mm, "should_use_bf16", lambda device=None: False)
     assert _select_upscale_dtype(half_desc, torch.device("cuda")) == torch.float32
     assert _select_upscale_dtype(bf16_desc, torch.device("cuda")) == torch.float32
+
+
+def test_upscale_restores_dtype_on_pre_inference_failure(monkeypatch):
+    import comfy.model_management as mm
+    from comfy_extras.nodes_upscale_model import ImageUpscaleWithModel
+
+    class _FakeModel:
+        supports_half = True
+        supports_bfloat16 = False
+        scale = 2
+
+        def __init__(self, fail_on_cast=False):
+            self.dtype = torch.float32
+            self.fail_on_cast = fail_on_cast
+            self.patcher = SimpleNamespace(load_device=torch.device("cuda"))
+            self.to_calls = []
+
+        def to(self, dtype):
+            self.to_calls.append(dtype)
+            self.dtype = dtype
+            if self.fail_on_cast and dtype == torch.float16:
+                raise RuntimeError("simulated partial cast failure")
+            return self
+
+    monkeypatch.setattr(mm, "should_use_fp16", lambda device=None: True)
+    monkeypatch.setattr(mm, "load_models_gpu", lambda *args, **kwargs: None)
+
+    # Case 1: cast raises partway through -> finally restores original dtype
+    model1 = _FakeModel(fail_on_cast=True)
+    img = torch.zeros((1, 8, 8, 3), dtype=torch.float32)
+    with pytest.raises(RuntimeError, match="simulated partial cast failure"):
+        ImageUpscaleWithModel.execute(model1, img)
+    assert model1.to_calls == [torch.float16, torch.float32]
+    assert model1.dtype == torch.float32
+
+    # Case 2: input transfer to device fails after cast -> finally restores original dtype
+    model2 = _FakeModel(fail_on_cast=False)
+    monkeypatch.setattr(
+        torch.Tensor,
+        "to",
+        lambda self, *args, **kwargs: (_ for _ in ()).throw(RuntimeError("simulated input OOM")),
+    )
+    with pytest.raises(RuntimeError, match="simulated input OOM"):
+        ImageUpscaleWithModel.execute(model2, img)
+    assert model2.to_calls == [torch.float16, torch.float32]
+    assert model2.dtype == torch.float32
