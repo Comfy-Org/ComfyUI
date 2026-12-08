@@ -176,12 +176,10 @@ def _ineligible(q, k, v, dim_head):
     """Why these tensors can't go through the kernel, or None. q/k/v are BTHD."""
     if q.device.type != "cuda":
         return "not on CUDA"
-    if not ck.sol_attn_is_available(q.device):
-        return "no compiled sol_attn kernel for this GPU"
+    if not ck.sol_attn_is_available(q.device, dim_head):
+        return f"no compiled sol_attn kernel for head_dim {dim_head} on this GPU"
     if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         return f"dtype {q.dtype} (kernel takes bf16/fp16)"
-    if dim_head > HEAD_DIM:
-        return f"head_dim {dim_head} > {HEAD_DIM}"
     if q.shape != k.shape or q.shape != v.shape:
         return "cross-attention or GQA (kept dense)"
     if k.dtype != q.dtype or v.dtype != q.dtype:
@@ -224,13 +222,9 @@ def make_attention_override(patch: SparseAttnPatch, previous):
         sink, sink_q = patch.sinks(transformer_options, tokens)
         if q.dtype == torch.float32:   # the kernel quantizes to int8 anyway; bf16 keeps the fp32 range
             qs, ks, vs = (t.to(torch.bfloat16) for t in (qs, ks, vs))
-        scale = kwargs.get("scale")
-        if dim_head < HEAD_DIM:  # zero-padded heads score and mix the same; the scale stays the real head's
-            qs, ks, vs = (torch.nn.functional.pad(t, (0, HEAD_DIM - dim_head)) for t in (qs, ks, vs))
-            scale = dim_head ** -0.5 if scale is None else scale
-        out = ck.sol_attn(qs, ks, vs, tau=patch.tau, scale=scale,
+        out = ck.sol_attn(qs, ks, vs, tau=patch.tau, scale=kwargs.get("scale"),
                           sink_blocks=list(sink), sink_q=list(sink_q), topk_ratio=patch.topk_ratio,
-                          token_aug=patch.extra_tokens)[..., :dim_head].to(q.dtype)
+                          token_aug=patch.extra_tokens).to(q.dtype)
         patch.log_once(("sparse", tuple(qs.shape)), f"sparse {tuple(qs.shape)}, sinks {sink}/{sink_q}")
         if skip_output_reshape:
             return out.transpose(1, 2)
