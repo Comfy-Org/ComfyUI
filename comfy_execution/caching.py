@@ -515,7 +515,7 @@ def all_outputs_dynamic(outputs):
         if isinstance(output, (list, tuple)):
             if not all_outputs_dynamic(output):
                 return False
-        elif not hasattr(output, "is_dynamic") or not output.is_dynamic():
+        elif not callable(getattr(output, "is_dynamic", None)) or not output.is_dynamic():
             return False
 
     return True
