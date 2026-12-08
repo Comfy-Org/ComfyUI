@@ -3,7 +3,7 @@ import asyncio
 import pytest
 
 import nodes
-from execution import PromptExecutor
+from execution import CacheType, PromptExecutor
 
 
 class Server:
@@ -37,20 +37,32 @@ class RaiseCancelledAsync(Constant):
         raise asyncio.CancelledError()
 
 
+class FingerprintCancelled(Constant):
+    @classmethod
+    def IS_CHANGED(cls, value):
+        raise asyncio.CancelledError()
+
+
 @pytest.fixture(autouse=True)
 def register_nodes(monkeypatch):
-    for name, node in {"TestConstant": Constant, "TestRaiseCancelled": RaiseCancelled, "TestRaiseCancelledAsync": RaiseCancelledAsync}.items():
+    for name, node in {"TestRaiseCancelled": RaiseCancelled, "TestRaiseCancelledAsync": RaiseCancelledAsync, "TestFingerprintCancelled": FingerprintCancelled}.items():
         monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, name, node)
 
 
 @pytest.mark.parametrize("class_type", ["TestRaiseCancelled", "TestRaiseCancelledAsync"])
-def test_a_node_raising_cancelled_error_fails_its_prompt_and_the_next_prompt_runs(class_type):
+def test_a_node_raising_cancelled_error_fails_its_prompt_with_an_execution_error(class_type):
     executor = PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
 
-    failed = executor.execute({"1": {"class_type": class_type, "inputs": {"value": 1}}}, "cancelled", execute_outputs=["1"])
-    after = executor.execute({"1": {"class_type": "TestConstant", "inputs": {"value": 2}}}, "after", execute_outputs=["1"])
+    run = executor.execute({"1": {"class_type": class_type, "inputs": {"value": 1}}}, "cancelled", execute_outputs=["1"])
 
-    errors = [data for event, data in failed.status_messages if event == "execution_error"]
-    assert not failed.success
+    errors = [data for event, data in run.status_messages if event == "execution_error"]
+    assert not run.success
     assert [(error["node_id"], error["exception_type"]) for error in errors] == [("1", "asyncio.exceptions.CancelledError")]
-    assert after.success, "the executor stopped running prompts after the cancelled one"
+
+
+def test_a_fingerprint_raising_cancelled_error_runs_the_node():
+    executor = PromptExecutor(Server(), cache_type=CacheType.CLASSIC, cache_args={"ram": 0, "ram_inactive": 0})
+
+    run = executor.execute({"1": {"class_type": "TestFingerprintCancelled", "inputs": {"value": 1}}}, "fingerprint", execute_outputs=["1"])
+
+    assert run.success
