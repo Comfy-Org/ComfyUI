@@ -14,7 +14,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
-from aiohttp.client_exceptions import ClientError, ContentTypeError
+from aiohttp.client_exceptions import ClientConnectorError, ClientError, ContentTypeError
 from pydantic import BaseModel
 
 from comfy import utils
@@ -648,6 +648,19 @@ async def router_op(
     return _validate_or_raise(response_model, await router_op_raw(cls, model, data=data))
 
 
+async def router_sync_op(
+    cls: type[IO.ComfyNode],
+    model: str,
+    *,
+    response_model: type[M],
+    data: dict[str, Any] | BaseModel,
+) -> M:
+    return _validate_or_raise(
+        response_model,
+        await sync_op_raw(cls, ApiEndpoint(path=f"/v2/models/{model}", method="POST"), data=data),
+    )
+
+
 def _display_text(
     node_cls: type[IO.ComfyNode],
     text: str | None,
@@ -835,6 +848,11 @@ def _friendly_http_message(status: int, body: Any) -> str:
     if status == 401:
         return "Unauthorized: Please login first to use this node."
     if status == 402:
+        if isinstance(body, dict) and body.get("error_type") == "budget_exceeded":
+            for key in ("detail", "message"):
+                if isinstance(body.get(key), str) and body[key]:
+                    return body[key]
+            return "Payment Required: a workspace budget has been reached."
         return "Payment Required: Please add credits to your account to use this node."
     if status == 409 and not (isinstance(body, dict) and body.get("error_type")):
         return "There is a problem with your account. Please contact support@comfy.org."
@@ -1317,6 +1335,14 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 request_data=request_body_log,
                 error_message=f"ApiServerError: {str(e)}",
             )
+            if rate_limit_attempts and isinstance(e, ClientConnectorError):
+                throttling_host = urlparse(url)
+                raise ApiServerError(
+                    f"Rate Limit Exceeded: The server at {throttling_host.scheme}://{throttling_host.netloc} "
+                    f"rate-limited this request, then the connection to it failed. "
+                    f"Too many API requests are probably running at once. "
+                    f"Run fewer API nodes at the same time, wait a minute, and try again."
+                ) from e
             raise ApiServerError(
                 f"The API server at {default_base_url()} is currently unreachable. "
                 f"The service may be experiencing issues."

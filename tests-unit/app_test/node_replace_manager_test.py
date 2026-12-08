@@ -41,7 +41,7 @@ class FakeNode:
 class FakeNodeReplace:
     """Lightweight stand-in for comfy_api.latest._io.NodeReplace."""
     def __init__(self, new_node_id, old_node_id, old_widget_ids=None,
-                 input_mapping=None, output_mapping=None, old_pack=None, kind="deprecated"):
+                 input_mapping=None, output_mapping=None, old_pack=None, kind="unknown"):
         self.new_node_id = new_node_id
         self.old_node_id = old_node_id
         self.old_widget_ids = old_widget_ids

@@ -2252,7 +2252,7 @@ class BakeTextureFromViews(IO.ComfyNode):
             description=(
                 "Projects images back onto the mesh's UV layout: render with Render Mesh, edit or regenerate the "
                 "images, then bake them with the same mesh and cameras. Texels no view covers keep the mesh's own "
-                "texture (or vertex colours). Outputs the base_color for Apply Texture to Mesh and a confidence mask "
+                "texture (or vertex colours). Outputs the baked texture image for Apply Texture to Mesh and a confidence mask "
                 "of how well the views saw each texel. Renders made with a viewer model transform do not line up."
             ),
             inputs=[
@@ -2276,7 +2276,7 @@ class BakeTextureFromViews(IO.ComfyNode):
                                       "applies to every view."),
             ],
             outputs=[
-                IO.Image.Output(display_name="base_color"),
+                IO.Image.Output(display_name="image"),
                 IO.Mask.Output(display_name="confidence",
                                tooltip="Per texel, how head-on the best view saw it, 0 = unseen. Render it as the "
                                        "texture from another rig to see what those views still need to cover."),
