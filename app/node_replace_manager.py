@@ -29,12 +29,12 @@ def copy_node_struct(node_struct: NodeStruct, empty_inputs: bool = False) -> Nod
 
 
 def _installed_only(entry) -> bool:
-    """Packs may register their own replacement objects, which have no installed-only kinds."""
+    """Whether entry is installed-only: its installed_only is exactly True, which a pack's own object may not set."""
     return getattr(entry, "installed_only", False) is True
 
 
 def _old_pack(entry) -> str | None:
-    """Packs may register their own replacement objects, which have no pack and match any node."""
+    """The pack whose nodes entry applies to; None, as for a pack's own object, means any pack."""
     return getattr(entry, "old_pack", None)
 
 
