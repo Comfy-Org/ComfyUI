@@ -120,7 +120,6 @@ if args.vulkan is not None:
     torchvulkan.set_device(default_vulkan_device)
     vulkan_on_amdgpu = sys.platform == "linux" and torchvulkan.get_device_properties(default_vulkan_device).vendor_id == 0x1002
     logging.info("Using vulkan with device: {}".format(args.vulkan))
-    lowvram_available = False # not quite ready yet.
 
 try:
     _ = torch.xpu.device_count()
