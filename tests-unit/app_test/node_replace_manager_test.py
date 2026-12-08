@@ -230,8 +230,14 @@ class PackOwnReplacement:
         return {"new_node_id": self.new_node_id, "old_node_id": self.old_node_id}
 
 
-@pytest.mark.parametrize("query", ["", "?kinds=compatibility,restore"])
-def test_node_replacements_route_serves_a_packs_own_replacement_objects(NodeReplaceManager, query):
+@pytest.mark.parametrize("query, expected", [
+    pytest.param("", {"Old": ["New", "Pack New"]}, id="bare-route"),
+    pytest.param("?kinds=compatibility", {"Old": ["New", "Old (Compat)", "Pack New"]}, id="with-kinds"),
+])
+def test_a_packs_own_replacement_object_is_served_like_a_default_entry(NodeReplaceManager, query, expected):
     manager = NodeReplaceManager()
-    manager.register(PackOwnReplacement(new_node_id="New", old_node_id="Old"))
-    assert served(manager, query) == {"Old": ["New"]}
+    manager.register(FakeNodeReplace(new_node_id="New", old_node_id="Old", old_pack="pack-a"))
+    manager.register(FakeNodeReplace(new_node_id="Old (Compat)", old_node_id="Old", old_pack="pack-a",
+                                     kind="compatibility"))
+    manager.register(PackOwnReplacement(new_node_id="Pack New", old_node_id="Old"))
+    assert served(manager, query) == expected
