@@ -153,7 +153,7 @@ class NodeReplaceManager:
     def as_dict(self, kinds: Collection[str] = ()):
         """Serialize the replacements, with installed-only entries only for the listed kinds."""
         serialized = {
-            k: [v.as_dict() for v in v_list if not _installed_only(v) or v.kind in kinds]
+            k: [v.as_dict() for v in v_list if not _installed_only(v) or getattr(v, "kind", None) in kinds]
             for k, v_list in self._replacements.items()
         }
         return {k: v_list for k, v_list in serialized.items() if v_list}

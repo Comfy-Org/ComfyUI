@@ -273,3 +273,11 @@ def test_only_a_true_installed_only_hides_a_packs_own_object(NodeReplaceManager,
     manager.register(entry)
     assert served(manager, query) == expected
 
+
+@pytest.mark.parametrize("query", ["", "?kinds=compatibility,restore"])
+def test_a_packs_own_object_marked_installed_only_without_a_kind_is_never_served(NodeReplaceManager, query):
+    manager = NodeReplaceManager()
+    entry = PackOwnReplacement(new_node_id="Pack New", old_node_id="Old")
+    entry.installed_only = True
+    manager.register(entry)
+    assert served(manager, query) == {}
