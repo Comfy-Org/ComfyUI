@@ -60,14 +60,14 @@ class NodeReplaceManager:
 
     def apply_replacements(self, prompt: dict[str, NodeStruct]):
         connections: dict[str, list[tuple[str, list]]] = {}
-        need_replacement: set[str] = set()
+        need_replacement: list[str] = []
         for node_number, node_struct in prompt.items():
             if "class_type" not in node_struct or "inputs" not in node_struct:
                 continue
             class_type = node_struct["class_type"]
             # need replacement if not in NODE_CLASS_MAPPINGS and has replacement
             if class_type not in nodes.NODE_CLASS_MAPPINGS.keys() and self.has_replacement(class_type):
-                need_replacement.add(node_number)
+                need_replacement.append(node_number)
             # keep track of connections
             for input_id, input_value in node_struct["inputs"].items():
                 if is_link(input_value):
@@ -105,13 +105,15 @@ class NodeReplaceManager:
                     for conn_node_number, link in connections[node_number]:
                         # the consumer may itself have been replaced, renaming or dropping this input; find the link by identity
                         conn_inputs = prompt[conn_node_number]["inputs"]
-                        conn_input_id = next((k for k, v in conn_inputs.items() if v is link), None)
-                        if conn_input_id is None:
+                        # a replaced consumer can map one old input to several new ones, all sharing this link
+                        conn_input_ids = [k for k, v in conn_inputs.items() if v is link]
+                        if not conn_input_ids:
                             continue
                         new_output_idx = next((m["new_idx"] for m in replacement.output_mapping if m["old_idx"] == link[1]), None)
                         if new_output_idx is None:
                             # the new node has no equivalent of this output; drop the link, as the frontend does
-                            del conn_inputs[conn_input_id]
+                            for conn_input_id in conn_input_ids:
+                                del conn_inputs[conn_input_id]
                         else:
                             link[1] = new_output_idx
 
