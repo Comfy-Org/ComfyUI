@@ -259,13 +259,17 @@ def test_a_packs_own_replacement_object_is_applied_like_a_default_entry(NodeRepl
     assert len(manager.get_replacement("Old")) == 2
 
 
-@pytest.mark.parametrize("installed_only", [
-    pytest.param("no", id="string"),
-    pytest.param(lambda: True, id="method"),
+@pytest.mark.parametrize("installed_only, query, expected", [
+    pytest.param(True, "", {}, id="true-is-hidden"),
+    pytest.param(True, "?kinds=compatibility", {"Old": ["Pack New"]}, id="true-is-served-on-request"),
+    pytest.param("no", "", {"Old": ["Pack New"]}, id="string"),
+    pytest.param(lambda: True, "", {"Old": ["Pack New"]}, id="method"),
 ])
-def test_only_a_true_installed_only_marks_a_packs_own_object_installed_only(NodeReplaceManager, installed_only):
+def test_only_a_true_installed_only_hides_a_packs_own_object(NodeReplaceManager, installed_only, query, expected):
     manager = NodeReplaceManager()
     entry = PackOwnReplacement(new_node_id="Pack New", old_node_id="Old")
     entry.installed_only = installed_only
+    entry.kind = "compatibility"
     manager.register(entry)
-    assert served(manager) == {"Old": ["Pack New"]}
+    assert served(manager, query) == expected
+
