@@ -6,7 +6,7 @@ import torch.nn as nn
 
 from .vae_modules import (AttnBlock1D, Downsample1D, ResnetBlock1D,
                                                  Upsample1D, nonlinearity)
-from .distributions import DiagonalGaussianDistribution
+from comfy.ldm.modules.distributions.distributions import DiagonalGaussianDistribution
 
 import comfy.ops
 ops = comfy.ops.disable_weight_init

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import torch
 import comfy.audio
 
-from comfy.ldm.mmaudio.vae.distributions import DiagonalGaussianDistribution
+from comfy.ldm.modules.distributions.distributions import DiagonalGaussianDistribution
 from comfy.ldm.lightricks.symmetric_patchifier import AudioPatchifier
 from comfy.ldm.lightricks.vae.causal_audio_autoencoder import (
     CausalityAxis,
