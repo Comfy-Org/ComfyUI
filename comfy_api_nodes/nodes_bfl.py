@@ -1866,10 +1866,10 @@ def _flux31_match_size(image: torch.Tensor, aspect_ratio: str) -> tuple[int, int
         ratio_width, ratio_height = aspect_ratio.split(":")
         ratio = int(ratio_width) / int(ratio_height)
     if ratio >= 1:
-        height = int(math.sqrt(pixels / ratio))
-        return int(height * ratio), height
-    width = int(math.sqrt(pixels * ratio))
-    return width, int(width / ratio)
+        height = math.ceil(math.sqrt(pixels / ratio))
+        return math.ceil(height * ratio), height
+    width = math.ceil(math.sqrt(pixels * ratio))
+    return width, math.ceil(width / ratio)
 
 
 async def _flux31_upload_full_size(cls: type[IO.ComfyNode], image: torch.Tensor, wait_label: str) -> str:
