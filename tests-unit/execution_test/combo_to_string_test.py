@@ -41,6 +41,7 @@ class Target(io.ComfyNode):
     pytest.param("string_or_combo", 0, [8], [8], id="union-listing-combo-unchanged"),
     pytest.param("text", 2, [8], [8], id="string-output-unchanged"),
     pytest.param("text", 3, [8], ["8"], id="combo-union-output-converted"),
+    pytest.param("either", 3, [True], [True], id="shared-type-in-union-unchanged"),
 ])
 def test_linked_combo_values_reach_string_inputs_as_strings(monkeypatch, input_name, output_index, values, expected):
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "Source", Source)
