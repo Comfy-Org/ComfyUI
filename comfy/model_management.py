@@ -1052,14 +1052,10 @@ def text_encoder_compute_dtype(device=None):
         return torch.float32
 
     if is_amd():
-        arch = torch.cuda.get_device_properties(device).gcnArchName
-        if arch.startswith('gfx') and len(arch) >= 6:
-            try:
-                major = int(arch[4:6])
-            except Exception:
-                major = 0
-            if major >= 11:  # gfx1100+ (RDNA3+) prefers bf16 compute
-                return torch.bfloat16
+        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
+        # gfx11xx (RDNA3) and gfx12xx (RDNA4) prefer bf16 compute.
+        if len(arch) == 7 and arch.startswith(("gfx11", "gfx12")):
+            return torch.bfloat16
 
     return torch.float32
 
