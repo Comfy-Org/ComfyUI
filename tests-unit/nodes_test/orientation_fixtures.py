@@ -190,7 +190,7 @@ def build_all(outdir):
     for k in range(3):
         f = d8.copy()
         if k:
-            f[-4:, -4:] = k * 80
+            f[H // 2:] = k * 80  # bottom half differs per frame
         anim_frames.append(f)
 
     def w_apng(p, o=6):

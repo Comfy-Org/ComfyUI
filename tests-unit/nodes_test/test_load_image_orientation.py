@@ -30,8 +30,8 @@ ORIENTATIONS = range(1, 9)
 # FFmpeg 8.1 (libavcodec 62.28, bundled with the PyAV >= 17.1 wheels that requirements.txt asks for)
 # is the first to export PNG/WebP/TIFF EXIF orientation and to write the Orientation tag the loader
 # reads mirroring from. Older builds keep only JPEG/AVIF rotation, so these expectations do not apply.
-pytestmark = pytest.mark.skipif(av.library_versions["libavcodec"] < (62, 28),
-                                reason="needs FFmpeg >= 8.1 (PyAV >= 17.1 wheels)")
+needs_ffmpeg_8_1 = pytest.mark.skipif(av.library_versions["libavcodec"] < (62, 28),
+                                      reason="needs FFmpeg >= 8.1 (PyAV >= 17.1 wheels)")
 
 
 @pytest.fixture(scope="session")
@@ -62,12 +62,14 @@ def _check(monkeypatch, case):
 
 # --- the original bug: every EXIF orientation, every common still format -------------------------
 
+@needs_ffmpeg_8_1
 @pytest.mark.parametrize("fmt", ["jpeg", "png", "webp", "tiff"])
 @pytest.mark.parametrize("orientation", ORIENTATIONS)
 def test_exif_orientation(fixtures, monkeypatch, fmt, orientation):
     _check(monkeypatch, fixtures[f"{fmt}_o{orientation}"])
 
 
+@needs_ffmpeg_8_1
 @pytest.mark.skipif(not F.HAS_AVIF, reason="Pillow built without AVIF")
 @pytest.mark.parametrize("orientation", ORIENTATIONS)
 def test_avif_irot_imir(fixtures, monkeypatch, orientation):
@@ -77,6 +79,7 @@ def test_avif_irot_imir(fixtures, monkeypatch, orientation):
 
 # --- 16-bit must survive orientation (the reason LoadImage moved to PyAV) ------------------------
 
+@needs_ffmpeg_8_1
 @pytest.mark.parametrize("fmt", ["png16", "tiff16"])
 @pytest.mark.parametrize("orientation", ORIENTATIONS)
 def test_16bit_precision_kept_when_oriented(fixtures, monkeypatch, fmt, orientation):
@@ -86,6 +89,7 @@ def test_16bit_precision_kept_when_oriented(fixtures, monkeypatch, fmt, orientat
 
 # --- alpha / colour-model edge cases ------------------------------------------------------------
 
+@needs_ffmpeg_8_1
 @pytest.mark.parametrize("name", ["png_rgba_o6", "png_rgba_o7", "webp_rgba_o6", "png_palette_o6",
                                   "jpeg_cmyk_o6", "jpeg_gray_o6", "jpeg_bigendian_o6", "jpeg_bigendian_o5"])
 def test_edge_formats(fixtures, monkeypatch, name):
@@ -94,6 +98,7 @@ def test_edge_formats(fixtures, monkeypatch, name):
 
 # --- multi-frame ---------------------------------------------------------------------------------
 
+@needs_ffmpeg_8_1
 @pytest.mark.parametrize("name", ["apng_3f_o6", "tiff_2page_o6", "webp_anim_3f_o6"])
 def test_multiframe_first_frame_oriented(fixtures, monkeypatch, name):
     image = _check(monkeypatch, fixtures[name])
@@ -119,6 +124,7 @@ def test_old_pyav_keeps_display_matrix_rotation(fixtures, monkeypatch):
 
 # --- metadata that must NOT rotate ---------------------------------------------------------------
 
+@needs_ffmpeg_8_1
 @pytest.mark.parametrize("name", ["jpeg_no_exif", "jpeg_corrupt_exif", "jpeg_orientation_0", "jpeg_orientation_9",
                                   "jpeg_xmp_only_o6"])
 def test_no_or_invalid_orientation_left_alone(fixtures, monkeypatch, name):
