@@ -271,8 +271,8 @@ def test_widget_slots_follow_saved_widget_order(info, expected):
     (42, "equivalent"),
     ("comfyui-kjnodes", "lossless"),
 ])
-def test_invalid_pack_or_kind_falls_back_to_deprecated(old_pack, kind, caplog):
+def test_invalid_pack_or_kind_falls_back_to_unknown(old_pack, kind, caplog):
     replacement = NodeReplace("PrimitiveString", "StringConstant", old_pack=old_pack, kind=kind)
-    assert replacement.kind == "deprecated"
+    assert replacement.kind == "unknown"
     assert replacement.old_pack == (old_pack if isinstance(old_pack, str) and old_pack else None)
     assert "StringConstant" in caplog.text

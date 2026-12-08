@@ -2579,7 +2579,7 @@ class OutputMap(TypedDict):
     new_idx: int
     old_idx: int
 
-NodeReplaceKind = Literal["deprecated", "equivalent"]
+NodeReplaceKind = Literal["unknown", "deprecated", "equivalent"]
 
 class NodeReplace:
     """
@@ -2599,8 +2599,8 @@ class NodeReplace:
         old_pack: Registry ID (cnr_id) of the pack that defines old_node_id. None for core nodes.
             Entries only apply to old nodes from this pack.
         kind: "deprecated" when the old node is superseded, "equivalent" when a pack node has a
-            lossless core equivalent. Equivalent entries must set old_pack. An invalid old_pack is
-            dropped and an invalid kind falls back to "deprecated", both with a warning.
+            lossless core equivalent, "unknown" when unstated. Equivalent entries must set old_pack.
+            An invalid old_pack is dropped and an invalid kind becomes "unknown", both with a warning.
     """
     def __init__(self,
         new_node_id: str,
@@ -2609,15 +2609,15 @@ class NodeReplace:
         input_mapping: list[InputMap] | None=None,
         output_mapping: list[OutputMap] | None=None,
         old_pack: str | None=None,
-        kind: NodeReplaceKind="deprecated",
+        kind: NodeReplaceKind="unknown",
     ):
         if old_pack is not None and not (isinstance(old_pack, str) and old_pack):
             logging.warning("Node replacement for %s has invalid old_pack %r; ignoring it.", old_node_id, old_pack)
             old_pack = None
-        if kind not in ("deprecated", "equivalent") or (kind == "equivalent" and old_pack is None):
-            logging.warning("Node replacement for %s has unsupported kind %r for old_pack %r; treating it as 'deprecated'.",
+        if kind not in ("unknown", "deprecated", "equivalent") or (kind == "equivalent" and old_pack is None):
+            logging.warning("Node replacement for %s has unsupported kind %r for old_pack %r; treating it as 'unknown'.",
                             old_node_id, kind, old_pack)
-            kind = "deprecated"
+            kind = "unknown"
         self.new_node_id = new_node_id
         self.old_node_id = old_node_id
         self.old_widget_ids = old_widget_ids
