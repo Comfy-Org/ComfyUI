@@ -172,7 +172,7 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
     missing_keys = {}
     for x in inputs:
         input_data = inputs[x]
-        _, input_category, input_info = get_input_info(class_def, x, valid_inputs)
+        input_type, input_category, input_info = get_input_info(class_def, x, valid_inputs)
         def mark_missing():
             missing_keys[x] = True
             input_data_all[x] = (None,)
@@ -190,6 +190,11 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
                 mark_missing()
                 continue
             obj = cached.outputs[output_index]
+            # Combo outputs can carry non-string values (e.g. bit depths); a STRING input receives them as strings.
+            if input_type == io.String.io_type and dynprompt is not None:
+                source_type = nodes.NODE_CLASS_MAPPINGS[dynprompt.get_node(input_unique_id)["class_type"]].RETURN_TYPES[output_index]
+                if source_type == io.Combo.io_type or isinstance(source_type, list):
+                    obj = [v if isinstance(v, (str, ExecutionBlocker)) else str(v) for v in obj]
             input_data_all[x] = obj
         elif input_category is not None or (is_v3 and class_def.ACCEPT_ALL_INPUTS):
             input_data_all[x] = [input_data]

@@ -125,6 +125,8 @@ _CORE_FEATURE_FLAGS: dict[str, Any] = {
     "max_upload_size": args.max_upload_size * 1024 * 1024, # Convert MB to bytes
     "extension": {"manager": {"supports_v4": True}},
     "node_replacements": True,
+    # COMBO outputs can link into STRING inputs (values are passed as strings).
+    "combo_to_string_links": True,
     # main.py replaces this at startup with the selected AssetManager's state.
     "assets": not args.disable_assets,
     # New on every server start. A client that reconnects and sees a different

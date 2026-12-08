@@ -39,6 +39,7 @@ class TestFeatureFlags:
         assert features["supports_model_type_tags"] is True
         assert "max_upload_size" in features
         assert isinstance(features["max_upload_size"], (int, float))
+        assert features["combo_to_string_links"] is True
 
     def test_get_server_features_reports_the_assets_flag_without_an_argument(self, monkeypatch):
         """A no-argument call must report the current assets flag, not a default."""
