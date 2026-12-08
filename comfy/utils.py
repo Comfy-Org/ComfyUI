@@ -1177,8 +1177,9 @@ def get_tiled_scale_steps(width, height, tile_x, tile_y, overlap):
     return rows * cols
 
 @torch.inference_mode()
-def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, pbar=None):
+def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_amount=4, out_channels=3, output_device="cpu", downscale=False, index_formulas=None, pbar=None, batch_size=1):
     dims = len(tile)
+    batch_size = max(1, int(batch_size))
 
     if not (isinstance(upscale_amount, (tuple, list))):
         upscale_amount = [upscale_amount] * dims
@@ -1235,18 +1236,19 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
 
     output = torch.empty([samples.shape[0], out_channels] + mult_list_upscale(samples.shape[2:]), device=output_device)
 
-    for b in range(samples.shape[0]):
-        s = samples[b:b+1]
+    for b in range(0, samples.shape[0], batch_size):
+        b_end = min(samples.shape[0], b + batch_size)
+        s = samples[b:b_end]
 
         # handle entire input fitting in a single tile
         if all(s.shape[d+2] <= tile[d] for d in range(dims)):
-            output[b:b+1] = function(s).to(output_device)
+            output[b:b_end] = function(s).to(output_device)
             if pbar is not None:
-                pbar.update(1)
+                pbar.update(s.shape[0])
             continue
 
-        out = output[b:b+1].zero_()
-        out_div = torch.zeros([s.shape[0], 1] + mult_list_upscale(s.shape[2:]), device=output_device)
+        out = output[b:b_end].zero_()
+        out_div = torch.zeros([1, 1] + mult_list_upscale(s.shape[2:]), device=output_device)
 
         positions = [range(0, s.shape[d+2] - overlap[d], tile[d] - overlap[d]) if s.shape[d+2] > tile[d] else [0] for d in range(dims)]
 
@@ -1288,13 +1290,13 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
             o_d.add_(mask_view)
 
             if pbar is not None:
-                pbar.update(1)
+                pbar.update(s.shape[0])
 
         out.div_(out_div)
     return output
 
-def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap = 8, upscale_amount = 4, out_channels = 3, output_device="cpu", pbar = None):
-    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, pbar=pbar)
+def tiled_scale(samples, function, tile_x=64, tile_y=64, overlap = 8, upscale_amount = 4, out_channels = 3, output_device="cpu", pbar = None, batch_size = 1):
+    return tiled_scale_multidim(samples, function, (tile_y, tile_x), overlap=overlap, upscale_amount=upscale_amount, out_channels=out_channels, output_device=output_device, pbar=pbar, batch_size=batch_size)
 
 def model_trange(*args, **kwargs):
     if not comfy.memory_management.aimdo_enabled:
