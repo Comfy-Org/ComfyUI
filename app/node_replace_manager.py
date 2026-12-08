@@ -109,6 +109,10 @@ class NodeReplaceManager:
                                 new_output_idx = output_map["new_idx"]
                                 previous_input = prompt[conn_node_number]["inputs"][conn_input_id]
                                 previous_input[1] = new_output_idx
+                                break
+                        else:
+                            # the new node has no equivalent of this output; drop the link, as the frontend does
+                            del prompt[conn_node_number]["inputs"][conn_input_id]
 
     def as_dict(self):
         """Serialize all replacements to dict."""

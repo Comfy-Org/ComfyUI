@@ -88,3 +88,22 @@ def test_register_dedupe_does_not_affect_other_old_nodes(NodeReplaceManager):
     manager.register(FakeNodeReplace(new_node_id="NewB", old_node_id="OldB"))
     assert len(manager.get_replacement("OldA")) == 1
     assert len(manager.get_replacement("OldB")) == 1
+
+
+@pytest.mark.parametrize("output_mapping,expected_inputs", [
+    pytest.param([{"old_idx": 1, "new_idx": 0}], {"b": ["old", 0]}, id="unmapped-output-link-dropped"),
+    pytest.param(None, {"a": ["old", 0], "b": ["old", 1]}, id="no-mapping-keeps-slots"),
+])
+def test_apply_replacements_output_links(NodeReplaceManager, output_mapping, expected_inputs):
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS.update({"NewNode": object, "Consumer": object})
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="NewNode", old_node_id="OldNode", output_mapping=output_mapping))
+    prompt = {
+        "old": {"class_type": "OldNode", "inputs": {}},
+        "use": {"class_type": "Consumer", "inputs": {"a": ["old", 0], "b": ["old", 1]}},
+    }
+
+    manager.apply_replacements(prompt)
+
+    assert prompt["old"]["class_type"] == "NewNode"
+    assert prompt["use"]["inputs"] == expected_inputs
