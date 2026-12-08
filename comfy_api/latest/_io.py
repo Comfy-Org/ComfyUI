@@ -2638,6 +2638,7 @@ class NodeReplace:
 
     @property
     def installed_only(self) -> bool:
+        """Whether the entry describes a swap offered for installed nodes, never applied to prompts."""
         return self.kind in get_args(InstalledOnlyNodeReplaceKind)
 
     def as_dict(self):
