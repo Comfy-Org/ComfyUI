@@ -225,6 +225,8 @@ class PackOwnReplacement:
     def __init__(self, new_node_id, old_node_id):
         self.new_node_id = new_node_id
         self.old_node_id = old_node_id
+        self.input_mapping = None
+        self.output_mapping = None
 
     def as_dict(self):
         return {"new_node_id": self.new_node_id, "old_node_id": self.old_node_id}
@@ -241,3 +243,29 @@ def test_a_packs_own_replacement_object_is_served_like_a_default_entry(NodeRepla
                                      kind="compatibility"))
     manager.register(PackOwnReplacement(new_node_id="Pack New", old_node_id="Old"))
     assert served(manager, query) == expected
+
+
+def test_a_packs_own_replacement_object_is_applied_like_a_default_entry(NodeReplaceManager):
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS = {"Pack New": FakeNode}
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="Old (Compat)", old_node_id="Old", old_pack="pack-a",
+                                     kind="compatibility"))
+    manager.register(PackOwnReplacement(new_node_id="Pack New", old_node_id="Old"))
+    manager.register(PackOwnReplacement(new_node_id="Pack New", old_node_id="Old"))
+    prompt = {"1": {"class_type": "Old", "inputs": {}, "_meta": {"cnr_id": "pack-a"}},
+              "2": {"class_type": "Old", "inputs": {}}}
+    manager.apply_replacements(prompt)
+    assert [node["class_type"] for node in prompt.values()] == ["Pack New", "Pack New"]
+    assert len(manager.get_replacement("Old")) == 2
+
+
+@pytest.mark.parametrize("installed_only", [
+    pytest.param("no", id="string"),
+    pytest.param(lambda: True, id="method"),
+])
+def test_only_a_true_installed_only_marks_a_packs_own_object_installed_only(NodeReplaceManager, installed_only):
+    manager = NodeReplaceManager()
+    entry = PackOwnReplacement(new_node_id="Pack New", old_node_id="Old")
+    entry.installed_only = installed_only
+    manager.register(entry)
+    assert served(manager) == {"Old": ["Pack New"]}

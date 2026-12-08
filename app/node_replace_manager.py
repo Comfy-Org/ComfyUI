@@ -30,7 +30,12 @@ def copy_node_struct(node_struct: NodeStruct, empty_inputs: bool = False) -> Nod
 
 def _installed_only(entry) -> bool:
     """Packs may register their own replacement objects, which have no installed-only kinds."""
-    return getattr(entry, "installed_only", False)
+    return getattr(entry, "installed_only", False) is True
+
+
+def _old_pack(entry) -> str | None:
+    """Packs may register their own replacement objects, which have no pack and match any node."""
+    return getattr(entry, "old_pack", None)
 
 
 class NodeReplaceManager:
@@ -49,10 +54,10 @@ class NodeReplaceManager:
         """
         existing = self._replacements.setdefault(node_replace.old_node_id, [])
         for entry in existing:
-            if entry.new_node_id == node_replace.new_node_id and entry.old_pack == node_replace.old_pack:
+            if entry.new_node_id == node_replace.new_node_id and _old_pack(entry) == _old_pack(node_replace):
                 logging.debug(
                     "Node replacement %s (%s) -> %s already registered, ignoring duplicate.",
-                    node_replace.old_node_id, node_replace.old_pack, node_replace.new_node_id,
+                    node_replace.old_node_id, _old_pack(node_replace), node_replace.new_node_id,
                 )
                 return
         existing.append(node_replace)
@@ -69,9 +74,9 @@ class NodeReplaceManager:
         candidates = [entry for entry in entries if not _installed_only(entry)]
         for pack in (old_pack, None):
             for entry in candidates:
-                if entry.old_pack == pack:
+                if _old_pack(entry) == pack:
                     return entry
-        if old_pack is None and candidates and len({entry.old_pack for entry in entries}) == 1:
+        if old_pack is None and candidates and len({_old_pack(entry) for entry in entries}) == 1:
             return candidates[0]
         return None
 
