@@ -67,8 +67,8 @@ class NodeReplaceManager:
 
         Prefers an entry for that pack, then an entry with no pack. A node saved without
         pack identity only matches pack entries when every entry names the same pack.
-        Installed-only entries are never selected, but they still count as evidence of which
-        packs define old_node_id.
+        Installed-only entries are never selected, but those that name a pack still count as
+        evidence of which packs define old_node_id.
         """
         entries = self._replacements.get(old_node_id, [])
         candidates = [entry for entry in entries if not _installed_only(entry)]
@@ -76,7 +76,7 @@ class NodeReplaceManager:
             for entry in candidates:
                 if _old_pack(entry) == pack:
                     return entry
-        if old_pack is None and candidates and len({_old_pack(entry) for entry in entries}) == 1:
+        if old_pack is None and candidates and len({_old_pack(entry) for entry in entries} - {None}) == 1:
             return candidates[0]
         return None
 

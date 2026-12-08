@@ -191,6 +191,17 @@ def test_select_replacement_counts_installed_only_entries_as_pack_evidence(NodeR
     assert prompt["1"]["class_type"] == "Old"
 
 
+def test_select_replacement_ignores_an_installed_only_entry_without_a_pack_as_evidence(NodeReplaceManager):
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS = {"Compat": FakeNode, "New": FakeNode}
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="Old", kind="compatibility"))
+    manager.register(FakeNodeReplace(new_node_id="New", old_node_id="Old", old_pack="pack-a", kind="equivalent",
+                                     input_mapping=[{"new_id": "value", "old_id": "value"}]))
+    prompt = {"1": {"class_type": "Old", "inputs": {"value": "hi"}}}
+    manager.apply_replacements(prompt)
+    assert prompt["1"]["class_type"] == "New"
+
+
 def served(manager, query=""):
     routes = web.RouteTableDef()
     manager.add_routes(routes)
