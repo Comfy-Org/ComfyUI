@@ -50,6 +50,16 @@ class UpscaleModelLoader(io.ComfyNode):
     load_model = execute  # TODO: remove
 
 
+def _select_upscale_dtype(upscale_model, device):
+    if device.type == "cpu":
+        return torch.float32
+    if getattr(upscale_model, "supports_half", False) and model_management.should_use_fp16(device=device):
+        return torch.float16
+    if getattr(upscale_model, "supports_bfloat16", False) and model_management.should_use_bf16(device=device):
+        return torch.bfloat16
+    return torch.float32
+
+
 class ImageUpscaleWithModel(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -76,29 +86,56 @@ class ImageUpscaleWithModel(io.ComfyNode):
             alpha = image[..., 3:4]
             image = image[..., :3]
 
-        memory_required = (512 * 512 * 3) * image.element_size() * max(upscale_model.scale, 1.0) * 384.0 #The 384.0 is an estimate of how much some of these models take, TODO: make it more accurate
+        run_dtype = _select_upscale_dtype(upscale_model, device)
+        dtype_scale = 0.5 if run_dtype in (torch.float16, torch.bfloat16) else 1.0
+        batch_size = min(4, image.shape[0]) if device.type != "cpu" and image.shape[0] > 1 else 1
+
+        memory_required = (512 * 512 * 3) * image.element_size() * dtype_scale * batch_size * max(upscale_model.scale, 1.0) * 384.0 #The 384.0 is an estimate of how much some of these models take, TODO: make it more accurate
         memory_required += image.nelement() * image.element_size()
         model_management.load_models_gpu([upscale_model.patcher], memory_required=memory_required, force_full_load=True)
 
-        in_img = image.movedim(-1,-3).to(device)
+        orig_dtype = getattr(upscale_model, "dtype", None)
+        cast_applied = False
+        if run_dtype != torch.float32 and orig_dtype != run_dtype and hasattr(upscale_model, "to"):
+            upscale_model.to(run_dtype)
+            cast_applied = True
+
+        in_img = image.movedim(-1,-3).to(device=device, dtype=run_dtype)
 
         tile = 512
         overlap = 32
 
         output_device = comfy.model_management.intermediate_device()
 
-        oom = True
-        while oom:
-            try:
-                steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
-                pbar = comfy.utils.ProgressBar(steps)
-                s = comfy.utils.tiled_scale(in_img, lambda a: upscale_model(a.float()), tile_x=tile, tile_y=tile, overlap=overlap, upscale_amount=upscale_model.scale, pbar=pbar, output_device=output_device)
-                oom = False
-            except Exception as e:
-                model_management.raise_non_oom(e)
-                tile //= 2
-                if tile < 128:
-                    raise e
+        try:
+            oom = True
+            while oom:
+                try:
+                    steps = in_img.shape[0] * comfy.utils.get_tiled_scale_steps(in_img.shape[3], in_img.shape[2], tile_x=tile, tile_y=tile, overlap=overlap)
+                    pbar = comfy.utils.ProgressBar(steps)
+                    s = comfy.utils.tiled_scale(
+                        in_img,
+                        lambda a: upscale_model(a.to(dtype=run_dtype)),
+                        tile_x=tile,
+                        tile_y=tile,
+                        overlap=overlap,
+                        upscale_amount=upscale_model.scale,
+                        pbar=pbar,
+                        output_device=output_device,
+                        batch_size=batch_size,
+                    )
+                    oom = False
+                except Exception as e:
+                    model_management.raise_non_oom(e)
+                    if batch_size > 1:
+                        batch_size = max(1, batch_size // 2)
+                    else:
+                        tile //= 2
+                        if tile < 128:
+                            raise e
+        finally:
+            if cast_applied and orig_dtype is not None:
+                upscale_model.to(orig_dtype)
 
         s = torch.clamp(s.movedim(-3,-1), min=0, max=1.0).to(comfy.model_management.intermediate_dtype())
 
