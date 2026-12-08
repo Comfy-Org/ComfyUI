@@ -59,7 +59,7 @@ class NodeReplaceManager:
         return old_node_id in self._replacements
 
     def apply_replacements(self, prompt: dict[str, NodeStruct]):
-        connections: dict[str, list[tuple[str, str, int]]] = {}
+        connections: dict[str, list[tuple[str, list]]] = {}
         need_replacement: set[str] = set()
         for node_number, node_struct in prompt.items():
             if "class_type" not in node_struct or "inputs" not in node_struct:
@@ -72,7 +72,7 @@ class NodeReplaceManager:
             for input_id, input_value in node_struct["inputs"].items():
                 if is_link(input_value):
                     conn_number = input_value[0]
-                    connections.setdefault(conn_number, []).append((node_number, input_id, input_value[1]))
+                    connections.setdefault(conn_number, []).append((node_number, input_value))
         for node_number in need_replacement:
             node_struct = prompt[node_number]
             class_type = node_struct["class_type"]
@@ -102,17 +102,18 @@ class NodeReplaceManager:
             if replacement.output_mapping is not None:
                 # re-mapping outputs requires changing the input values of nodes that receive connections from this one
                 if node_number in connections:
-                    for conns in connections[node_number]:
-                        conn_node_number, conn_input_id, old_output_idx = conns
-                        for output_map in replacement.output_mapping:
-                            if output_map["old_idx"] == old_output_idx:
-                                new_output_idx = output_map["new_idx"]
-                                previous_input = prompt[conn_node_number]["inputs"][conn_input_id]
-                                previous_input[1] = new_output_idx
-                                break
-                        else:
+                    for conn_node_number, link in connections[node_number]:
+                        # the consumer may itself have been replaced, renaming or dropping this input; find the link by identity
+                        conn_inputs = prompt[conn_node_number]["inputs"]
+                        conn_input_id = next((k for k, v in conn_inputs.items() if v is link), None)
+                        if conn_input_id is None:
+                            continue
+                        new_output_idx = next((m["new_idx"] for m in replacement.output_mapping if m["old_idx"] == link[1]), None)
+                        if new_output_idx is None:
                             # the new node has no equivalent of this output; drop the link, as the frontend does
-                            del prompt[conn_node_number]["inputs"][conn_input_id]
+                            del conn_inputs[conn_input_id]
+                        else:
+                            link[1] = new_output_idx
 
     def as_dict(self):
         """Serialize all replacements to dict."""

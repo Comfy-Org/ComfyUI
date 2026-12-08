@@ -107,3 +107,33 @@ def test_apply_replacements_output_links(NodeReplaceManager, output_mapping, exp
 
     assert prompt["old"]["class_type"] == "NewNode"
     assert prompt["use"]["inputs"] == expected_inputs
+
+
+@pytest.mark.parametrize("consumer_input_mapping,output_mapping,expected_inputs", [
+    pytest.param([{"new_id": "y", "old_id": "x"}], [{"old_idx": 1, "new_idx": 0}], {"y": ["old", 0]}, id="renamed-input-remapped"),
+    pytest.param([{"new_id": "y", "old_id": "x"}], [], {}, id="renamed-input-dropped"),
+    pytest.param([], [], {}, id="consumer-already-dropped-input"),
+])
+def test_apply_replacements_when_consumer_is_also_replaced(NodeReplaceManager, consumer_input_mapping, output_mapping, expected_inputs):
+    sys.modules["nodes"].NODE_CLASS_MAPPINGS.update({"NewNode": object, "NewConsumer": object})
+    manager = NodeReplaceManager()
+    manager.register(FakeNodeReplace(new_node_id="NewNode", old_node_id="OldNode", output_mapping=output_mapping))
+    manager.register(FakeNodeReplace(new_node_id="NewConsumer", old_node_id="OldConsumer", input_mapping=consumer_input_mapping))
+    # replacements run in set order, so check both orders of consumer and producer
+    for order in (["use", "old"], ["old", "use"]):
+        nodes_by_id = {
+            "use": {"class_type": "OldConsumer", "inputs": {"x": ["old", 1]}},
+            "old": {"class_type": "OldNode", "inputs": {}},
+        }
+        prompt = {k: nodes_by_id[k] for k in order}
+
+        manager.apply_replacements(prompt)
+
+        assert prompt["use"]["inputs"] == expected_inputs
+
+
+def test_node_replace_serializes_empty_mappings():
+    from comfy_api.latest import io
+    replace = io.NodeReplace(new_node_id="NewNode", old_node_id="OldNode", input_mapping=[], output_mapping=[]).as_dict()
+    assert (replace["input_mapping"], replace["output_mapping"]) == ([], [])
+    assert io.NodeReplace(new_node_id="NewNode", old_node_id="OldNode").as_dict()["output_mapping"] is None

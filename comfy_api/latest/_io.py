@@ -2613,8 +2613,8 @@ class NodeReplace:
             "new_node_id": self.new_node_id,
             "old_node_id": self.old_node_id,
             "old_widget_ids": self.old_widget_ids,
-            "input_mapping": list(self.input_mapping) if self.input_mapping else None,
-            "output_mapping": list(self.output_mapping) if self.output_mapping else None,
+            "input_mapping": list(self.input_mapping) if self.input_mapping is not None else None,
+            "output_mapping": list(self.output_mapping) if self.output_mapping is not None else None,
         }
 
 
