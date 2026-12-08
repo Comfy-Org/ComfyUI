@@ -53,20 +53,38 @@ def test_mps_sdpa_retries_with_smaller_chunks_on_oom(monkeypatch):
     v = torch.randn(b, h, seq_k, dh)
     ref = torch.nn.functional.scaled_dot_product_attention(q, k, v)
 
+    # Start already chunked (cur_q = 8) so `out` is allocated before the OOM,
+    # then fail with PyTorch MPS's plain RuntimeError allocator OOM message.
+    monkeypatch.setattr(attention_mod, "_MPS_SDPA_MAX_SCORE_ELEMENTS", 2 * 8 * 16)
+
     seen_q_lens = []
+    empty_calls = 0
     real_sdpa = comfy.ops.scaled_dot_product_attention
+    real_empty = torch.empty
+
+    def counting_empty(*args, **kwargs):
+        nonlocal empty_calls
+        empty_calls += 1
+        return real_empty(*args, **kwargs)
 
     def flaky_sdpa(qc, kc, vc, **kwargs):
         seen_q_lens.append(qc.shape[2])
         if qc.shape[2] > 4:
-            raise mm.OOM_EXCEPTION("simulated MPS OOM")
+            raise RuntimeError("MPS backend out of memory (MPS allocated: 7.50 GB)")
         return real_sdpa(qc, kc, vc, **kwargs)
 
+    monkeypatch.setattr(torch, "empty", counting_empty)
     monkeypatch.setattr(comfy.ops, "scaled_dot_product_attention", flaky_sdpa)
     monkeypatch.setattr(mm, "soft_empty_cache", lambda: None)
     got = attention_mod.mps_scaled_dot_product_attention(q, k, v)
     assert torch.allclose(got, ref, atol=1e-5, rtol=1e-5)
-    assert 16 in seen_q_lens and 8 in seen_q_lens and 4 in seen_q_lens
+    assert 8 in seen_q_lens and 4 in seen_q_lens
+    assert empty_calls == 1
+
+
+def test_is_oom_recognizes_mps_runtime_error_only():
+    assert mm.is_oom(RuntimeError("MPS backend out of memory (MPS allocated: 8.00 GB)")) is True
+    assert mm.is_oom(RuntimeError("shape mismatch in attention")) is False
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="requires MPS")

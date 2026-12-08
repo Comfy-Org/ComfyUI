@@ -615,6 +615,7 @@ def mps_scaled_dot_product_attention(q, k, v, mask=None, sdpa_extra=None):
     b, h, seq_q, _ = q.shape
     seq_k = k.shape[2]
     cur_q = min(seq_q, _mps_sdpa_max_q(b, h, seq_q, seq_k, q.element_size(), q.device))
+    out = None
 
     while True:
         try:
@@ -622,7 +623,8 @@ def mps_scaled_dot_product_attention(q, k, v, mask=None, sdpa_extra=None):
                 return comfy.ops.scaled_dot_product_attention(
                     q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False, **sdpa_extra
                 )
-            out = torch.empty((b, h, seq_q, v.shape[-1]), dtype=q.dtype, layout=q.layout, device=q.device)
+            if out is None:
+                out = torch.empty((b, h, seq_q, v.shape[-1]), dtype=q.dtype, layout=q.layout, device=q.device)
             for start in range(0, seq_q, cur_q):
                 end = min(seq_q, start + cur_q)
                 m = mask

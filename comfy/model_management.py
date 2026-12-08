@@ -369,6 +369,8 @@ def is_oom(e):
     if isinstance(e, ACCELERATOR_ERROR) and (getattr(e, 'error_code', None) == 2 or "out of memory" in str(e).lower()):
         discard_cuda_async_error()
         return True
+    if isinstance(e, RuntimeError) and "mps backend out of memory" in str(e).lower():
+        return True
     return False
 
 def raise_non_oom(e):
