@@ -196,9 +196,10 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
             if io.String.io_type in input_types and io.Combo.io_type not in input_types and dynprompt is not None:
                 source_type = nodes.NODE_CLASS_MAPPINGS[dynprompt.get_node(input_unique_id)["class_type"]].RETURN_TYPES[output_index]
                 source_types = {t.strip() for t in source_type.split(",")} if isinstance(source_type, str) else set()
-                # Values the destination accepts through a shared type (e.g. COMBO,BOOLEAN into BOOLEAN,STRING) stay unchanged.
-                if isinstance(source_type, list) or (io.Combo.io_type in source_types and not (source_types - {io.Combo.io_type}) & input_types):
-                    obj = [v if isinstance(v, (str, ExecutionBlocker)) else str(v) for v in obj]
+                if isinstance(source_type, list) or io.Combo.io_type in source_types:
+                    # Values matching a type shared with the destination (e.g. True from COMBO,BOOLEAN into BOOLEAN,STRING) stay unchanged.
+                    keep = tuple(py_type for t, py_type in ((io.Boolean.io_type, bool), (io.Int.io_type, int), (io.Float.io_type, float)) if t in source_types & input_types)
+                    obj = [v if isinstance(v, (str, ExecutionBlocker, *keep)) else str(v) for v in obj]
             input_data_all[x] = obj
         elif input_category is not None or (is_v3 and class_def.ACCEPT_ALL_INPUTS):
             input_data_all[x] = [input_data]
