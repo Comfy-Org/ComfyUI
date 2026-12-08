@@ -24,10 +24,12 @@ class Target(io.ComfyNode):
         return io.Schema(node_id="Target", inputs=[
             io.String.Input("text"),
             io.Combo.Input("choice", options=[8, 10]),
+            io.MultiType.Input("either", types=[io.String, io.Boolean]),
+            io.MultiType.Input("string_or_combo", types=[io.String, io.Combo]),
         ], outputs=[], is_output_node=True)
 
     @classmethod
-    def execute(cls, text, choice):
+    def execute(cls, text, choice, either, string_or_combo):
         return io.NodeOutput()
 
 
@@ -35,6 +37,8 @@ class Target(io.ComfyNode):
     pytest.param("text", 0, [8, "10"], ["8", "10"], id="combo-into-string-converted"),
     pytest.param("text", 1, [8], ["8"], id="list-typed-combo-into-string-converted"),
     pytest.param("choice", 0, [8], [8], id="combo-into-combo-unchanged"),
+    pytest.param("either", 0, [8], ["8"], id="combo-into-string-union-converted"),
+    pytest.param("string_or_combo", 0, [8], [8], id="union-listing-combo-unchanged"),
     pytest.param("text", 2, [8], [8], id="string-output-unchanged"),
 ])
 def test_linked_combo_values_reach_string_inputs_as_strings(monkeypatch, input_name, output_index, values, expected):

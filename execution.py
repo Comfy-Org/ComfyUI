@@ -190,8 +190,10 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
                 mark_missing()
                 continue
             obj = cached.outputs[output_index]
-            # Combo outputs can carry non-string values (e.g. bit depths); a STRING input receives them as strings.
-            if input_type == io.String.io_type and dynprompt is not None:
+            # Combo outputs can carry non-string values (e.g. bit depths); STRING inputs receive them as strings.
+            # Only inputs that accept the combo through the STRING rule; a union that lists COMBO keeps the raw value.
+            input_types = {t.strip() for t in input_type.split(",")} if isinstance(input_type, str) else set()
+            if io.String.io_type in input_types and io.Combo.io_type not in input_types and dynprompt is not None:
                 source_type = nodes.NODE_CLASS_MAPPINGS[dynprompt.get_node(input_unique_id)["class_type"]].RETURN_TYPES[output_index]
                 if source_type == io.Combo.io_type or isinstance(source_type, list):
                     obj = [v if isinstance(v, (str, ExecutionBlocker)) else str(v) for v in obj]
