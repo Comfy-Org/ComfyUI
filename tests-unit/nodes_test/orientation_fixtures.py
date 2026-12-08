@@ -185,21 +185,24 @@ def build_all(outdir):
         Image.fromarray(to_raw(d8, o)).convert('L').save(p, 'JPEG', quality=95, exif=_pil_exif(o))
     add('jpeg_gray_o6', 'jpg', w_gray, np.repeat(np.asarray(Image.fromarray(d8).convert('L'))[..., None], 3, 2), 0.04, group='edge')
 
+    # Frames must differ, or the encoders merge them into a single still image.
+    anim_frames = []
+    for k in range(3):
+        f = d8.copy()
+        if k:
+            f[-4:, -4:] = k * 80
+        anim_frames.append(f)
+
     def w_apng(p, o=6):
-        frames = [Image.fromarray(to_raw(d8, o)) for _ in range(3)]
+        frames = [Image.fromarray(to_raw(f, o)) for f in anim_frames]
         frames[0].save(p, 'PNG', save_all=True, append_images=frames[1:], duration=100, exif=_pil_exif(o))
     add('apng_3f_o6', 'png', w_apng, d8, group='multi')
 
     def w_awebp(p, o=6):
-        # Frames must differ, or the encoder merges them into a single still image.
-        frames = []
-        for k in range(3):
-            f = d8.copy()
-            if k:
-                f[-4:, -4:] = k * 80
-            frames.append(Image.fromarray(to_raw(f, o)))
+        frames = [Image.fromarray(to_raw(f, o)) for f in anim_frames]
         frames[0].save(p, 'WEBP', save_all=True, append_images=frames[1:], duration=100, lossless=True, exif=_pil_exif(o))
     add('webp_anim_3f_o6', 'webp', w_awebp, d8, group='multi')
+    cases[-1]['expected_frames'] = anim_frames
     add('tiff_2page_o6', 'tif', lambda p: write_tiff_manual(p, to_raw(d8, 6), 6, pages=2), d8, group='multi')
 
     xmp6 = (b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/">'

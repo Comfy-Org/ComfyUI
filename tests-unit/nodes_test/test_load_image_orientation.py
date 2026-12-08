@@ -10,6 +10,7 @@ behaviour depends on the bundled FFmpeg version).
 """
 import os
 
+import av
 import numpy as np
 import pytest
 import torch
@@ -25,6 +26,12 @@ import folder_paths  # noqa: E402
 import nodes  # noqa: E402
 
 ORIENTATIONS = range(1, 9)
+
+# FFmpeg 8.1 (libavcodec 62.28, bundled with the PyAV >= 17.1 wheels that requirements.txt asks for)
+# is the first to export PNG/WebP/TIFF EXIF orientation and to write the Orientation tag the loader
+# reads mirroring from. Older builds keep only JPEG/AVIF rotation, so these expectations do not apply.
+pytestmark = pytest.mark.skipif(av.library_versions["libavcodec"] < (62, 28),
+                                reason="needs FFmpeg >= 8.1 (PyAV >= 17.1 wheels)")
 
 
 @pytest.fixture(scope="session")
@@ -94,9 +101,13 @@ def test_multiframe_first_frame_oriented(fixtures, monkeypatch, name):
 
 
 def test_animated_webp_loads_every_frame(fixtures, monkeypatch):
-    # FFmpeg decodes only the first frame of an animated WebP (and drops its orientation).
-    image, _ = _load(monkeypatch, fixtures["webp_anim_3f_o6"]["path"])
-    assert image.shape[0] == 3
+    # FFmpeg 9 decodes animated WebP frames without their orientation; older FFmpeg decodes none.
+    case = fixtures["webp_anim_3f_o6"]
+    image, _ = _load(monkeypatch, case["path"])
+    assert image.shape[0] == len(case["expected_frames"])
+    for i, expected in enumerate(case["expected_frames"]):
+        err = float(np.abs(image[i] - expected / 255.0).mean())
+        assert err < case["tol"], f"frame {i}: mean abs error {err:.5f}"
 
 
 def test_old_pyav_keeps_display_matrix_rotation(fixtures, monkeypatch):
