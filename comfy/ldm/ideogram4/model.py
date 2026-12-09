@@ -2,6 +2,7 @@
 The Ideogram 4 transformer is a NextDiT/Lumina2-family single-stream model
 consumes Qwen3-VL hidden-state features (concatenated from 13 layers -> 53248 dims)
 packs ``[text tokens, image tokens]`` into one sequence with block-diagonal segment attention and 3D interleaved MRoPE.
+Ideogram 4.6 adds VAE-latent reference image tokens between the text and the image: ``[text, references, image]``.
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import comfy.ldm.common_dit
 import comfy.model_management
+import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
@@ -20,12 +23,11 @@ from comfy.ldm.lumina.model import FeedForward
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
 from comfy.text_encoders.llama import precompute_freqs_cis
 
-# Per-token role indicators
 SEQUENCE_PADDING_INDICATOR = -1
-OUTPUT_IMAGE_INDICATOR = 2
-LLM_TOKEN_INDICATOR = 3
 # Image grid coordinates are offset so they never collide with text positions
 IMAGE_POSITION_OFFSET = 65536
+# Ideogram 4.6 references continue the user turn, so the prompt template's trailing "<|im_start|>assistant\n" is dropped
+ASSISTANT_PROMPT_TOKENS = 3
 
 
 def _split_half_rope_matrix(freqs_cis):
@@ -159,7 +161,7 @@ class Ideogram4Transformer(nn.Module):
     """A single Ideogram 4 backbone operating on a packed token sequence."""
 
     def __init__(self, emb_dim, num_layers, num_heads, intermediate_size, adaln_dim,
-                 in_channels, llm_features_dim, rope_theta, mrope_section, norm_eps,
+                 in_channels, llm_features_dim, rope_theta, mrope_section, norm_eps, ref_in_channels=None,
                  dtype=None, device=None, operations=None):
         super().__init__()
         self.head_dim = emb_dim // num_heads
@@ -174,6 +176,12 @@ class Ideogram4Transformer(nn.Module):
 
         self.embed_image_indicator = operations.Embedding(2, emb_dim, dtype=dtype, device=device)
 
+        self.ref_latent_proj = None
+        self.reference_latent_indicator = None
+        if ref_in_channels is not None:  # Ideogram 4.6
+            self.ref_latent_proj = operations.Linear(ref_in_channels, emb_dim, bias=True, dtype=dtype, device=device)
+            self.reference_latent_indicator = operations.Embedding(2, emb_dim, dtype=dtype, device=device)
+
         self.layers = nn.ModuleList([
             Ideogram4TransformerBlock(emb_dim, intermediate_size, num_heads, norm_eps, adaln_dim,
                                       dtype=dtype, device=device, operations=operations)
@@ -182,59 +190,80 @@ class Ideogram4Transformer(nn.Module):
 
         self.final_layer = Ideogram4FinalLayer(emb_dim, in_channels, adaln_dim, dtype=dtype, device=device, operations=operations)
 
-    def _backbone(self, llm_features, x, t, position_ids, attn_mask, indicator, transformer_options={}):
-        indicator = indicator.to(torch.long)
-        output_image_mask = (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
+    def _backbone(self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask, transformer_options={}):
+        """Runs the packed ``[text, references, image]`` sequence, any of text/references may be None. Returns the image tokens."""
+        B, L_img, _ = img_tokens.shape
+        device = img_tokens.device
 
-        x = x * output_image_mask
-        h = self.input_proj(x) * output_image_mask
-
-        t_cond = self.t_embedding(t, dtype=x.dtype)
+        t_cond = self.t_embedding(t, dtype=img_tokens.dtype)
         if t.dim() == 1:
             t_cond = t_cond.unsqueeze(1)
         adaln_input = F.silu(self.adaln_proj(t_cond))
 
-        # h is zero on the text rows (content lives only on image rows), add writes the text features in place
+        parts = []
+        L_text = 0
         if llm_features is not None:
             L_text = llm_features.shape[1]
-            text_mask = (indicator[:, :L_text] == LLM_TOKEN_INDICATOR).to(x.dtype).unsqueeze(-1)
-            llm = self.llm_cond_norm(llm_features * text_mask)
-            llm = self.llm_cond_proj(llm) * text_mask
-            h[:, :L_text] = h[:, :L_text] + llm
+            if text_mask is None:
+                parts.append(self.llm_cond_proj(self.llm_cond_norm(llm_features)))
+            else:
+                text_mask = text_mask.to(llm_features.dtype).unsqueeze(-1)
+                parts.append(self.llm_cond_proj(self.llm_cond_norm(llm_features * text_mask)) * text_mask)
+        if ref_tokens is not None:
+            parts.append(self.ref_latent_proj(ref_tokens))
+        parts.append(self.input_proj(img_tokens))
+        h = torch.cat(parts, dim=1)
+        del parts
+        L_cond = h.shape[1] - L_img
 
-        h = h + self.embed_image_indicator((indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long), out_dtype=h.dtype)
+        is_image = torch.zeros(h.shape[1], dtype=torch.long, device=device)
+        is_image[L_cond:] = 1
+        h = h + self.embed_image_indicator(is_image, out_dtype=h.dtype)
+        if self.reference_latent_indicator is not None:  # 4.6 adds it to every token, index 0 off the references
+            is_ref = torch.zeros(h.shape[1], dtype=torch.long, device=device)
+            is_ref[L_text:L_cond] = 1
+            h = h + self.reference_latent_indicator(is_ref, out_dtype=h.dtype)
 
-        # Qwen3-VL interleaved MRoPE; position_ids (B, L, 3) -> (3, L) (same across batch).
+        # Qwen3-VL interleaved MRoPE; position_ids (L, 3) -> (3, L) (same across batch).
         freqs_cis = precompute_freqs_cis(
-            self.head_dim, position_ids[0].transpose(0, 1), self.rope_theta,
-            rope_dims=self.mrope_section, interleaved_mrope=True, device=position_ids.device,
+            self.head_dim, position_ids.transpose(0, 1), self.rope_theta,
+            rope_dims=self.mrope_section, interleaved_mrope=True, device=device,
         )
         freqs_cis = _split_half_rope_matrix(freqs_cis)
 
-        if attn_mask is not None and attn_mask.dtype == torch.bool:
+        # Block-diagonal mask from segment ids: padded text tokens form their own segment.
+        attn_mask = None
+        if text_mask is not None:
+            segment_ids = torch.ones(B, h.shape[1], dtype=torch.long, device=device)
+            segment_ids[:, :L_text][text_mask[..., 0] == 0] = SEQUENCE_PADDING_INDICATOR
+            attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
             attn_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
 
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
         for layer in self.layers:
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, layer, h.dtype)
             h = layer(h, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
 
-        return self.final_layer(h, adaln_input)
+        return self.final_layer(h[:, L_cond:], adaln_input)
 
 
 class Ideogram4Transformer2DModel(Ideogram4Transformer):
     """Ideogram 4 single-stream DiT.
 
-    Runs a packed ``[text, image]`` sequence when text context is supplied, or an image-only sequence when ``context is None``.
+    Runs a packed ``[text, references, image]`` sequence; references only with Ideogram 4.6 (``ref_in_channels``),
+    an image-only sequence when ``context is None``.
     """
 
     def __init__(self, image_model=None, in_channels=128, num_layers=34, num_attention_heads=18, attention_head_dim=256, intermediate_size=12288,
-                 adaln_dim=512, llm_features_dim=53248, rope_theta=5000000, mrope_section=(24, 20, 20), norm_eps=1e-5,
+                 adaln_dim=512, llm_features_dim=53248, rope_theta=5000000, mrope_section=(24, 20, 20), norm_eps=1e-5, ref_in_channels=None,
                  dtype=None, device=None, operations=None, **kwargs):
         emb_dim = num_attention_heads * attention_head_dim
         super().__init__(
             emb_dim=emb_dim, num_layers=num_layers, num_heads=num_attention_heads,
             intermediate_size=intermediate_size, adaln_dim=adaln_dim, in_channels=in_channels,
             llm_features_dim=llm_features_dim, rope_theta=rope_theta, mrope_section=mrope_section,
-            norm_eps=norm_eps, dtype=dtype, device=device, operations=operations)
+            norm_eps=norm_eps, ref_in_channels=ref_in_channels, dtype=dtype, device=device, operations=operations)
         self.dtype = dtype
         self.in_channels = in_channels
         self.out_channels = in_channels
@@ -255,57 +284,19 @@ class Ideogram4Transformer2DModel(Ideogram4Transformer):
         x = x.permute(0, 5, 3, 4, 1, 2)  # (B, c, pi, pj, gh, gw)
         return x.reshape(B, C, gh, gw)
 
-    def _image_position_ids(self, gh, gw, device):
+    def _ref_to_tokens(self, ref):
+        # A reference token is a 4x4 patch of the /8 VAE latent (2x2 cells of the packed latent), laid out (patch row, patch col, c).
+        ref = comfy.ldm.common_dit.pad_to_patch_size(ref, (2, 2))
+        B, C, h, w = ref.shape
+        ref = ref.view(B, self.ae_channels, self.patch_size, self.patch_size, h // 2, 2, w // 2, 2)
+        ref = ref.permute(0, 4, 6, 5, 2, 7, 3, 1)  # (B, gh, gw, row cell, pi, col cell, pj, c)
+        return ref.reshape(B, (h // 2) * (w // 2), C * 4), h // 2, w // 2
+
+    def _grid_position_ids(self, gh, gw, offset, device):
         h_idx = torch.arange(gh, device=device).view(-1, 1).expand(gh, gw).reshape(-1)
         w_idx = torch.arange(gw, device=device).view(1, -1).expand(gh, gw).reshape(-1)
         t_idx = torch.zeros_like(h_idx)
-        return torch.stack([t_idx, h_idx, w_idx], dim=1) + IMAGE_POSITION_OFFSET  # (L_img, 3)
-
-    def _run_conditional(self, x_chunk, context_chunk, attn_mask_chunk, t_chunk, gh, gw, transformer_options):
-        B = x_chunk.shape[0]
-        device = x_chunk.device
-        img_tokens = self._img_to_tokens(x_chunk)
-        L_img = img_tokens.shape[1]
-        L_text = context_chunk.shape[1]
-        L = L_text + L_img
-        latent_dim = img_tokens.shape[-1]
-
-        x_full = torch.zeros(B, L, latent_dim, dtype=img_tokens.dtype, device=device)
-        x_full[:, L_text:] = img_tokens
-
-        text_pos = torch.arange(L_text, device=device).view(-1, 1).expand(L_text, 3)
-        img_pos = self._image_position_ids(gh, gw, device)
-        position_ids = torch.cat([text_pos, img_pos], dim=0).unsqueeze(0).expand(B, L, 3)
-
-        indicator = torch.empty(B, L, dtype=torch.long, device=device)
-        indicator[:, :L_text] = LLM_TOKEN_INDICATOR
-        indicator[:, L_text:] = OUTPUT_IMAGE_INDICATOR
-
-        attn_mask = None
-        if attn_mask_chunk is not None:
-            segment_ids = torch.ones(B, L, dtype=torch.long, device=device)
-            pad = (attn_mask_chunk == 0)
-            segment_ids[:, :L_text][pad] = SEQUENCE_PADDING_INDICATOR
-            indicator[:, :L_text][pad] = 0
-            # Block-diagonal mask from segment ids: (B, 1, L, L), True = attend.
-            attn_mask = (segment_ids.unsqueeze(2) == segment_ids.unsqueeze(1)).unsqueeze(1)
-
-        out = self._backbone(context_chunk, x_full, t_chunk, position_ids, attn_mask, indicator,
-                             transformer_options=transformer_options)
-        return self._tokens_to_img(out[:, L_text:], gh, gw)
-
-    def _run_image_only(self, x_chunk, t_chunk, gh, gw, transformer_options):
-        B = x_chunk.shape[0]
-        device = x_chunk.device
-        img_tokens = self._img_to_tokens(x_chunk)
-        L_img = img_tokens.shape[1]
-
-        position_ids = self._image_position_ids(gh, gw, device).unsqueeze(0).expand(B, L_img, 3)
-        indicator = torch.full((B, L_img), OUTPUT_IMAGE_INDICATOR, dtype=torch.long, device=device)
-
-        # Image-only sequence is a single segment -> no mask, full attention, no LLM context.
-        out = self._backbone(None, img_tokens, t_chunk, position_ids, None, indicator, transformer_options=transformer_options)
-        return self._tokens_to_img(out, gh, gw)
+        return torch.stack([t_idx, h_idx, w_idx], dim=1) + offset  # (gh * gw, 3)
 
     def forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
         return comfy.patcher_extension.WrapperExecutor.new_class_executor(
@@ -314,13 +305,37 @@ class Ideogram4Transformer2DModel(Ideogram4Transformer):
             comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options),
         ).execute(x, timesteps, context, attention_mask, transformer_options, **kwargs)
 
-    def _forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, **kwargs):
-        bs, c, gh, gw = x.shape
-
+    def _forward(self, x, timesteps, context=None, attention_mask=None, transformer_options={}, ref_latents=None, **kwargs):
+        gh, gw = x.shape[-2:]
+        device = x.device
         timesteps = 1.0 - timesteps
+        if not ref_latents or self.ref_latent_proj is None:  # only Ideogram 4.6 reads references
+            ref_latents = None
 
-        # unconditional pass
-        if context is None:
-            return -self._run_image_only(x, timesteps, gh, gw, transformer_options)
+        positions = []
+        L_text = 0
+        if context is not None:  # no context: image-only unconditional pass
+            if ref_latents is not None:
+                # the encoder is causal, so dropping the trailing tokens equals encoding the prompt without them
+                context = context[:, :-ASSISTANT_PROMPT_TOKENS]
+                if attention_mask is not None:
+                    attention_mask = attention_mask[:, :-ASSISTANT_PROMPT_TOKENS]
+            L_text = context.shape[1]
+            positions.append(torch.arange(L_text, device=device).view(-1, 1).expand(L_text, 3))
 
-        return -self._run_conditional(x, context, attention_mask, timesteps, gh, gw, transformer_options)
+        ref_tokens = None
+        if ref_latents is not None:
+            # Qwen-VL style: each reference grid starts one position past the previous one's extent, the first right after the text.
+            ref_tokens = []
+            start = L_text
+            for ref in ref_latents:
+                tokens, rh, rw = self._ref_to_tokens(ref)
+                ref_tokens.append(tokens)
+                positions.append(self._grid_position_ids(rh, rw, start, device))
+                start += max(rh, rw) + 1
+            ref_tokens = torch.cat(ref_tokens, dim=1)
+
+        positions.append(self._grid_position_ids(gh, gw, IMAGE_POSITION_OFFSET, device))
+        out = self._backbone(context, ref_tokens, self._img_to_tokens(x), timesteps, torch.cat(positions), attention_mask,
+                             transformer_options=transformer_options)
+        return -self._tokens_to_img(out, gh, gw)

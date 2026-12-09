@@ -1185,12 +1185,14 @@ class Llama2_(nn.Module):
             malloc_scope="block"
         )
 
+        if only_layers is not None and (i + 1) in only_layers:  # explicit layer taps read the raw last layer output
+            all_intermediate.append(x.unsqueeze(1).clone())
+
         if self.norm is not None:
             x = self.norm(x)
 
-        if all_intermediate is not None:
-            if only_layers is None or ((i + 1) in only_layers):
-                all_intermediate.append(x.unsqueeze(1).clone())
+        if all_intermediate is not None and only_layers is None:  # "all" follows transformers' hidden_states: the last one is normalized
+            all_intermediate.append(x.unsqueeze(1).clone())
 
         if all_intermediate is not None:
             intermediate = torch.cat(all_intermediate, dim=1)
