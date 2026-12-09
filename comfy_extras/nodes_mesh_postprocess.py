@@ -2325,8 +2325,6 @@ BEST_VIEW_FOV = 35.0
 BEST_VIEW_ZOOM = 2.5
 BEST_VIEW_DISTANCE = 4.0
 BEST_VIEW_SAMPLES = 100_000
-BEST_VIEW_YAW_STEP = 5.0
-BEST_VIEW_ELEVATIONS = range(-10, 50, 5)
 BEST_VIEW_FREE_CANDIDATES = 256
 BEST_VIEW_FIT_FILL = 0.9  # share of the frame height the mesh's widest extent fills with "fit each view"
 
@@ -2372,27 +2370,11 @@ def _best_view_direction(yaw, elevation, dev):
     return torch.tensor([math.cos(p) * math.sin(y), math.sin(p), math.cos(p) * math.cos(y)], device=dev)
 
 
-def _best_view_orbit_and_poles(samples, count, dev):
-    """Side cameras evenly spaced around the mesh at one elevation, plus top and bottom from 5 cameras on, as
-    Create Camera Orbit lays them out. The turn and the elevation that see the surface best win; the first camera
-    is the side camera nearest the front (+Z)."""
+def _best_view_orbit_and_poles(count, dev):
+    """Create Camera Orbit's layout from a horizontal front camera (+Z): side cameras evenly spaced at eye level,
+    plus top and bottom from 5 cameras on."""
     sides = count - 2 if count >= 5 else count
-    spacing = 360.0 / sides
-    offsets = [o * BEST_VIEW_YAW_STEP for o in range(math.ceil(spacing / BEST_VIEW_YAW_STEP))]
-    poles = _best_view_quality(samples, [_best_view_direction(0.0, 90.0, dev), _best_view_direction(0.0, -90.0, dev)]).amax(0) if count >= 5 else None
-    best = (-1.0, 0.0, 0.0)
-    for elevation in BEST_VIEW_ELEVATIONS:
-        quality = _best_view_quality(samples, [_best_view_direction(o + j * spacing, elevation, dev) for o in offsets for j in range(sides)])
-        for i, offset in enumerate(offsets):
-            seen = quality[i * sides:(i + 1) * sides].amax(0)
-            if poles is not None:
-                seen = torch.maximum(seen, poles)
-            score = float(seen.float().mean())
-            if score > best[0]:
-                best = (score, offset, elevation)
-    _, offset, elevation = best
-    front = min((offset + j * spacing for j in range(sides)), key=lambda yaw: abs((yaw + 180.0) % 360.0 - 180.0))
-    directions = [_best_view_direction(front + j * spacing, elevation, dev) for j in range(sides)]
+    directions = [_best_view_direction(j * 360.0 / sides, 0.0, dev) for j in range(sides)]
     if count >= 5:
         directions += [_best_view_direction(0.0, 90.0, dev), _best_view_direction(0.0, -90.0, dev)]
     return directions
@@ -2450,21 +2432,21 @@ class CreateBestCameraViews(IO.ComfyNode):
             display_name="Create Best Camera Views",
             search_aliases=["coverage cameras", "auto cameras", "optimal views", "mesh view cameras"],
             category="3d",
-            description="Cameras around a mesh, placed to see as much of its surface as head-on as possible, for "
-                        "Render Mesh and Bake Texture From Views. Framed like Create Camera Info with the mesh "
-                        "connected (distance 4, fov 35, zoom 2.5), or zoomed per view to fill the frame.",
+            description="Cameras around a mesh, all aimed at its center, for Render Mesh and Bake Texture From Views.",
             inputs=[
                 IO.Mesh.Input("mesh"),
                 IO.Int.Input("count", default=6, min=1, max=64,
-                             tooltip="Number of cameras. UltraTex needs 6 (or 4) in the orbit layout."),
-                IO.Combo.Input("layout", options=["orbit and poles", "free"], advanced=True,
-                               tooltip="orbit and poles: Create Camera Orbit's layout (side cameras plus top and bottom "
-                                       "from 5 cameras), turned and tilted to fit the mesh; the one UltraTex was trained "
-                                       "on. free: any directions, picked one by one for the most new surface."),
-                IO.Combo.Input("framing", options=["fixed", "fit each view"], advanced=True,
-                               tooltip="fixed: the same zoom for every camera, fitting the mesh's bounding sphere; the "
-                                       "framing UltraTex expects. fit each view: zoom each camera in until the mesh fills "
-                                       "90% of the frame height, for more texture detail on long or flat meshes."),
+                             tooltip="Number of cameras."),
+                IO.Combo.Input("layout", options=["orbit and poles", "free"],
+                               tooltip="orbit and poles: a front camera, then side cameras evenly spaced around "
+                                       "the mesh at the same height. When the number of cameras > 4, the last two look "
+                                       "straight down and straight up.\n"
+                                       "free: cameras in any direction, each one picked to see the parts of the surface "
+                                       "the others see worst."),
+                IO.Combo.Input("framing", options=["fixed", "fit each view"],
+                               tooltip="fixed: every camera uses the same zoom, so the whole mesh fits from any angle.\n"
+                                       "fit each view: each camera zooms so the mesh fills 90% of the frame height, "
+                                       "for more texture detail on long or flat meshes."),
             ],
             outputs=[IO.Load3DCamera.Output(display_name="camera_info")],
         )
@@ -2473,7 +2455,7 @@ class CreateBestCameraViews(IO.ComfyNode):
     def execute(cls, mesh, count, layout="orbit and poles", framing="fixed") -> IO.NodeOutput:
         dev = comfy.model_management.get_torch_device()
         samples = _best_view_samples(mesh, dev)
-        directions = _best_view_free(samples, count, dev) if layout == "free" else _best_view_orbit_and_poles(samples, count, dev)
+        directions = _best_view_free(samples, count, dev) if layout == "free" else _best_view_orbit_and_poles(count, dev)
         cameras = [_best_view_camera(d, directions[0], samples, dev) for d in directions]
         if framing == "fit each view":
             vertices = samples["tri"].reshape(-1, 3)
