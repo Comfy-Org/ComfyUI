@@ -2079,6 +2079,12 @@ class WAN22_RelayVSR(WAN21):
         lq_images = kwargs.get("lq_images", None)
         if lq_images is not None:
             out['lq_pixels'] = comfy.conds.CONDRegular(lq_images[..., :3].movedim(-1, 0).unsqueeze(0) * 2.0 - 1.0)
+        chunk_tokens = kwargs.get("chunk_tokens", None)
+        if chunk_tokens is not None:
+            out['chunk_tokens'] = comfy.conds.CONDConstant(chunk_tokens)
+        cache_keyframes = kwargs.get("cache_keyframes", None)
+        if cache_keyframes is not None:
+            out['cache_keyframes'] = comfy.conds.CONDConstant(cache_keyframes)
         return out
 
 
