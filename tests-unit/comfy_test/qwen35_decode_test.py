@@ -1,6 +1,7 @@
 import json
 import types
 
+import comfy_kitchen
 import pytest
 import torch
 
@@ -10,11 +11,15 @@ if not torch.cuda.is_available():
     cli_args.cpu = True
 
 import comfy.lora  # noqa: E402
+import comfy.model_management  # noqa: E402
 import comfy.model_patcher  # noqa: E402
 import comfy.model_prefetch  # noqa: E402
+import comfy.model_state  # noqa: E402
 import comfy.ops  # noqa: E402
+from comfy.model_patcher import ModelPatcher  # noqa: E402
 from comfy.quant_ops import QuantizedTensor  # noqa: E402
 from comfy.text_encoders.llama import MLP, RMSNorm  # noqa: E402
+from comfy.text_encoders.token_stream import stream_generated_tokens  # noqa: E402
 
 
 def _mlp(merged):
@@ -339,7 +344,7 @@ def test_deferred_ctl_rows_wait_for_their_previous_copy(monkeypatch):
     tracker = LinearKV.deferred_tracker("cpu")
     tracker["copied"] = [Event(0), Event(1)]
     ctl = tracker["ctl"]
-    assert ctl.shape == (26,)  # {pending, parity, slots[8], parents[8], program[8]}
+    assert ctl.shape == (comfy_kitchen.gated_delta_ctl_ints,)
     layers = [LinearKV(torch.zeros(1), torch.zeros(1), 0, None, None, ctl=ctl, ctl_tracker=tracker) for _ in range(2)]
 
     def step(n, discard=0):
@@ -368,16 +373,19 @@ def _tree2s2():
 
 def test_verify_tree_shapes():
     from comfy.text_encoders.qwen35 import MTP_MODES, VerifyTree
+    slots = comfy_kitchen.gated_delta_slot_max
     tree = _tree2s2()
     assert (tree.rows, tree.chain, tree.fanout) == (8, 2, 3)
     assert tree.parent == [-1, 0, 1, 1, 1, 0, 0, -1] and tree.depth == [0, 1, 2, 2, 2, 1, 1, 0]
     assert tree.mask.tolist() == [1, 3, 7, 11, 19, 33, 65, 128]
-    assert tree.ctl.tolist() == [-1, 0, 1, 1, 1, 0, 0, -1, 32, 5, 6, 33, 3, 4, 2, 7]
+    assert tree.ctl[:slots].tolist() == tree.parent + [-1] * (slots - tree.rows)
+    assert tree.ctl[slots:].tolist() == [32, 5, 6, 33, 3, 4, 2, 7] + list(range(tree.rows, slots))
     tree = VerifyTree(MTP_MODES["tree4s1m8"][1], 8, "cpu")
     assert (tree.rows, tree.chain, tree.fanout) == (8, 4, 2)
     assert tree.parent == [-1, 0, 1, 2, 3, 2, 1, 0] and tree.depth == [0, 1, 2, 3, 4, 3, 2, 1]
     assert tree.mask.tolist() == [1, 3, 7, 15, 31, 39, 67, 129]
-    assert tree.ctl.tolist() == [-1, 0, 1, 2, 3, 2, 1, 0, 32, 7, 33, 6, 34, 5, 35, 4]
+    assert tree.ctl[:slots].tolist() == tree.parent + [-1] * (slots - tree.rows)
+    assert tree.ctl[slots:].tolist() == [32, 7, 33, 6, 34, 5, 35, 4] + list(range(tree.rows, slots))
     mask_ptr, pos_ptr = tree.mask.data_ptr(), tree.positions.data_ptr()
     tree.update([[[[[[[[]]]]]]]])
     assert tree.mask.tolist() == [1, 3, 7, 15, 31, 63, 127, 255]
@@ -396,7 +404,7 @@ def test_verify_tree_shapes():
         tree = VerifyTree(MTP_MODES[str(depth)][1], capacity, "cpu")
         assert tree.chain == depth and tree.rows == capacity
         assert tree.parent[depth + 1:] == [-1] * (capacity - depth - 1)
-        assert tree.ctl[8 + depth + 1:].tolist() == list(range(depth + 1, 8))
+        assert tree.ctl[slots + depth + 1:].tolist() == list(range(depth + 1, slots))
         assert all(not children for children in tree.children[depth:])
 
 
@@ -421,18 +429,21 @@ def test_tree_verify_cache_prefix_and_commit_path():
 
 def test_deferred_ctl_carries_accepted_path_and_tree_program():
     from comfy.text_encoders.qwen35 import LinearKV
+    slots = comfy_kitchen.gated_delta_slot_max
     tree = _tree2s2()
     tracker = LinearKV.deferred_tracker("cpu")
     tracker["tree"] = tree
     ctl = tracker["ctl"]
     kv = LinearKV(torch.zeros(1), torch.zeros(1), 5, None, None, ctl=ctl, ctl_tracker=tracker)
     kv.prepare(8)
-    assert ctl[2:10].tolist() == list(range(8)) and ctl[10:].tolist() == tree.ctl.tolist()
+    assert ctl[2:2 + slots].tolist() == list(range(slots))
+    assert torch.equal(ctl[2 + slots:], tree.ctl)
     kv.advance(8)
     kv.rollback(5)
     kv.commit_path(5, [0, 1, 4])
     kv.prepare(8)
-    assert ctl[0].item() == 3 and ctl[2:10].tolist() == [0, 1, 4, 3, 4, 5, 6, 7]
+    assert ctl[0].item() == 3
+    assert ctl[2:2 + slots].tolist() == [0, 1, 4] + list(range(3, slots))
     tracker["tree"] = None
     kv.advance(8)
     kv.prepare(1)
@@ -454,6 +465,17 @@ def _tiny_model(monkeypatch, layers=4, head_dim=64):
     for name, p in model.named_parameters():
         p.data = torch.randn_like(p) * (0.05 if "norm" in name else 0.3)
     model.model.lm_head.weight.data[:8] *= 4  # a few likely tokens, so some drafts survive
+
+    # Generation loads its KV cache into a model state, as CLIP.generate does; each test ends its node.
+    monkeypatch.setattr(comfy.model_management, "EPHEMERAL_MODELS", [])
+    generate = model.generate
+
+    def generate_with_cache(*args, model_state=None, **kwargs):
+        if model_state is None:
+            model_state = comfy.model_state.ModelState()
+        comfy.model_management.register_ephemeral_model(model_state)
+        return generate(*args, model_state=model_state, **kwargs)
+    model.generate = generate_with_cache
     return model
 
 
@@ -474,7 +496,11 @@ def test_greedy_mtp_matches_plain_greedy(monkeypatch, image_prompt):
     plain = model.generate(embeds.clone(), do_sample=False, max_length=40, mtp=False, position_ids=positions)
     for mtp in (True, "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"):
         discards.clear()
-        assert model.generate(embeds.clone(), do_sample=False, max_length=40, mtp=mtp, position_ids=positions) == plain
+        prefixes = []
+        with stream_generated_tokens(lambda ids: prefixes.append(ids.copy())):
+            assert model.generate(embeds.clone(), do_sample=False, max_length=40, mtp=mtp, position_ids=positions) == plain
+        assert prefixes[0] == plain[:1] and prefixes[-1] == plain
+        assert all(ids == plain[:len(ids)] for ids in prefixes)
         assert discards and min(discards) < max(discards)  # partial acceptance happened
 
 
@@ -526,6 +552,31 @@ def test_adaptive_switch_preserves_sequential_output(monkeypatch, sampled):
     assert model.generate(embeds.clone(), mtp=True, **settings) == expected
     assert len(set(switches)) == 4, switches
     assert model.generate(embeds.clone(), mtp=False, **{**settings, "repetition_penalty": 1.0, "presence_penalty": 0.0}) != expected
+
+
+@pytest.mark.parametrize("mtp", [False, "3", "tree2s2"])
+@pytest.mark.parametrize("penalized", [False, True])
+def test_continuation_from_model_state_matches_uninterrupted_generation(monkeypatch, tmp_path, mtp, penalized):
+    model = _tiny_model(monkeypatch)
+    embeds = torch.randn(1, 5, 64)
+    penalties = dict(repetition_penalty=1.2, presence_penalty=0.8) if penalized else {}
+    expected = model.generate(embeds.clone(), do_sample=False, max_length=20, mtp=False, **penalties)
+    for cutoff in (2, 4, 7, 9):
+        path = str(tmp_path / f"{cutoff}.safetensors")
+        state = comfy.model_state.ModelState.open(path)
+        first = model.generate(embeds.clone(), do_sample=False, max_length=cutoff, mtp=mtp, model_state=state, **penalties)
+        assert state.metadata["length"] == embeds.shape[1] + cutoff - 1
+        assert state.metadata["pending"] == first[-1:]
+        state.flush()
+        state.save(path)
+
+        # The next turn reopens the saved file, as a later prompt would.
+        saved = comfy.model_state.ModelState.open(path, create="never")
+        pending = model.model.embed_tokens(torch.tensor([saved.metadata["pending"]]))
+        rest = model.generate(pending, do_sample=False, max_length=20 - cutoff, mtp=mtp, model_state=saved,
+                              position_ids=torch.tensor([[saved.metadata["position"]]]), **penalties)
+        saved.release()
+        assert first + rest == expected
 
 
 class _FakePacked:
@@ -626,8 +677,6 @@ def _attention_config(config):
 def test_checkpoint_and_lora_attention_select_each_kv_layer(monkeypatch):
     import comfy.ldm.modules.attention as attention
     import comfy.lora
-    from comfy.model_patcher import ModelPatcher
-    import comfy.text_encoders.llama as llama
     import comfy.text_encoders.qwen35 as qwen35
     from comfy.text_encoders.llama import FixedKVCache
 
@@ -635,7 +684,6 @@ def test_checkpoint_and_lora_attention_select_each_kv_layer(monkeypatch):
     monkeypatch.setattr(qwen35.comfy_kitchen, "int8_attention_is_available", lambda device: True)
     monkeypatch.setattr(qwen35.comfy_kitchen, "sol_attn_is_available", lambda device: False)
     monkeypatch.setattr(qwen35, "int8_decode_is_available", lambda device: True)
-    monkeypatch.setattr(llama, "Int8DecodeCache", _FakePacked)
     monkeypatch.setattr(cli_args, "use_ck_attention", False)
     model = _tiny_model(monkeypatch, layers=8, head_dim=256)
     key = "model.layers.3.self_attn.comfy_attention.config"
@@ -650,7 +698,7 @@ def test_checkpoint_and_lora_attention_select_each_kv_layer(monkeypatch):
     def cache_types():
         kv = model.init_kv_cache(1, 32, device, torch.bfloat16)
         draft = model.mtp.layers[0].self_attn.init_kv_cache(1, 32, device, torch.bfloat16, {})
-        return type(kv[3]), type(kv[7]), type(draft)
+        return type(kv.caches[3]), type(kv.caches[7]), type(draft)
 
     assert cache_types() == (qwen35.Int8FixedKVCache, FixedKVCache, qwen35.Int8FixedKVCache)
     monkeypatch.setattr(qwen35.comfy_kitchen, "sol_attn_is_available", lambda device: True)
