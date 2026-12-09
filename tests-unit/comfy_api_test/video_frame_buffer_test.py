@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from comfy_api.input_impl.video_types import VideoFromFile
+from comfy_api.latest._input_impl import video_types
 from comfy_api.latest._input_impl.video_types import FrameChunks
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -223,8 +224,6 @@ def test_frame_chunks_make_8_bit_frames_float_at_the_end():
 
 
 def test_host_frames_returns_none_on_windows(monkeypatch):
-    from comfy_api.latest._input_impl import video_types
-
     monkeypatch.setattr(video_types.comfy.memory_management, "aimdo_enabled", True)
     monkeypatch.setattr(video_types.sys, "platform", "win32")
     called = False
@@ -240,8 +239,6 @@ def test_host_frames_returns_none_on_windows(monkeypatch):
 
 
 def test_get_components_allocates_alpha_store_lazily(tmp_path, monkeypatch):
-    from comfy_api.latest._input_impl import video_types
-
     calls = 0
     real_frame_store = video_types.frame_store
 
