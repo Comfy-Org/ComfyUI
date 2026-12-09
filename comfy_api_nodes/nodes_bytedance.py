@@ -817,8 +817,8 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                                 default_preset="(2K) Auto",
                                 min_size=240,
                                 supports_background=True,
-                                max_width=8594,
-                                max_height=8594,
+                                max_width=11520,
+                                max_height=11520,
                                 supports_batch=False,
                                 supports_thinking=False,
                                 include_common=True,
@@ -929,8 +929,8 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                   $in55 := $type($refs) = "number" ? $refs * 0.01144 : 0;
                   $known55 := $isCustom ? $px > 0 : $contains($sp, "k)");
                   $price55 := $isCustom
-                                ? ($px <= 2601123 ? 0.0286 : 0.05005)
-                                : ($contains($sp, "(2k)") ? 0.05005 : 0.0286);
+                                ? ($px <= 2601123 ? 0.0286 : $px <= 4624220 ? 0.05005 : 0.11297)
+                                : ($contains($sp, "(4k)") ? 0.11297 : $contains($sp, "(2k)") ? 0.05005 : 0.0286);
                   $is55
                     ? (
                         $known55
@@ -942,7 +942,7 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                           : {
                               "type": "range_usd",
                               "min_usd": 0.0286 + $in55,
-                              "max_usd": 0.05005 + $in55,
+                              "max_usd": 0.11297 + $in55,
                               "format": { "suffix": "/Image", "approximate": true }
                             }
                       )
@@ -1013,9 +1013,9 @@ class ByteDanceSeedreamNodeV3(IO.ComfyNode):
                 raise ValueError(
                     f"Minimum image resolution for the selected model is 0.92MP, but {mp_provided:.2f}MP provided."
                 )
-            if out_num_pixels > 4_624_220:
+            if out_num_pixels > 8_294_400:
                 raise ValueError(
-                    f"Maximum image resolution for the selected model is 4.62MP, but {mp_provided:.2f}MP provided."
+                    f"Maximum image resolution for the selected model is 8.29MP, but {mp_provided:.2f}MP provided."
                 )
             if not 1 / 16 <= w / h <= 16:
                 raise ValueError(f"Aspect ratio must be between 1:16 and 16:1, but {w}x{h} provided.")
