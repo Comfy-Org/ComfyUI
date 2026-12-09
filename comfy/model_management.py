@@ -110,7 +110,9 @@ if args.deterministic:
     torch.use_deterministic_algorithms(True, warn_only=True)
 
 vulkan_enabled = False
-if args.vulkan is not None:
+if args.vulkan is not None and args.cpu:
+    logging.warning("--cpu is set, ignoring --vulkan")
+elif args.vulkan is not None:
     import torchvulkan
     if tuple(int(v) for v in torchvulkan.__version__.split(".")[:2]) < (0, 3):
         raise RuntimeError("--vulkan needs torchvulkan 0.3.0 or later, found {}".format(torchvulkan.__version__))
@@ -118,7 +120,8 @@ if args.vulkan is not None:
     default_vulkan_device = torch.device(f"vulkan:{args.vulkan}")
     torch.set_default_device(default_vulkan_device)
     torchvulkan.set_device(default_vulkan_device)
-    vulkan_on_amdgpu = sys.platform == "linux" and torchvulkan.get_device_properties(default_vulkan_device).vendor_id == 0x1002
+    # empty_cache() releases on every device, so a model on a second AMD GPU needs the wait too
+    vulkan_amdgpu_devices = [i for i in range(torchvulkan.device_count()) if torchvulkan.get_device_properties(i).vendor_id == 0x1002] if sys.platform == "linux" else []
     logging.info("Using vulkan with device: {}".format(args.vulkan))
 
 try:
@@ -2324,9 +2327,9 @@ def soft_empty_cache(force=False):
     elif is_vulkan():
         device = get_torch_device()
         torchvulkan.synchronize(device)  # the current device is per thread
-        reserved = torchvulkan.memory_reserved(device)
+        reserved = {i: torchvulkan.memory_reserved(i) for i in vulkan_amdgpu_devices}
         torchvulkan.empty_cache()
-        if vulkan_on_amdgpu and torchvulkan.memory_reserved(device) < reserved:
+        if any(torchvulkan.memory_reserved(i) < r for i, r in reserved.items()):
             # amdgpu releases freed VRAM ~40 ms later; an allocation made before that lands in system memory and stays
             # there (drm/amd#6269). Placeholder until the kernel handles it.
             time.sleep(0.1)
