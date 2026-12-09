@@ -100,8 +100,6 @@ class SparseAttnPatch:
                 return f"sigma {sigma:.3g} outside the start/end window"
         if tokens < self.min_tokens:
             return f"{tokens} tokens < min_tokens {self.min_tokens}"
-        if self.spark_attn and comfy.model_management.is_amd():
-            return "spark-attn row orders need the CUDA kernels"
         if self.dense_blocks:
             if block_index is None:
                 self.log_once("no_block_index", "this model does not report block indices; dense_blocks ignored")
@@ -473,7 +471,7 @@ class BlockSparseAttention(io.ComfyNode):
                                                "layers for the coarse branch when present."),
                     ]),
                 ], tooltip="Method used to choose key blocks for full token-level attention. "
-                           "spark-attn: Spark-Attn (arXiv:2611.24256) is training-free; it regroups each head's tokens so every block holds similar keys, keeps a fixed percentage of key blocks exactly and summarizes the rest per query row; NVIDIA GPUs only. "
+                           "spark-attn: Spark-Attn (arXiv:2611.24256) is training-free; it regroups each head's tokens so every block holds similar keys, keeps a fixed percentage of key blocks exactly and summarizes the rest per query row. "
                            "sol-attn: Sparsifying Online Attention uses a training-free adaptive threshold for each attention head and query block. "
                            "sla: Sparse-Linear Attention keeps a fixed percentage of the highest-scoring key blocks; use only with model weights trained for this pattern. "
                            "vsa: Video Sparse Attention (FastVideo) uses 3D video tiling and a learned coarse attention branch; requires model weights trained with VSA, such as FastH3."),
