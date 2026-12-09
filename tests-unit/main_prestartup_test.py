@@ -82,7 +82,8 @@ def test_debug_hang_interval_reports_a_waiting_custom_node(tmp_path):
     main = Path(__file__).resolve().parents[1] / "main.py"
     result = subprocess.run(
         [sys.executable, str(main), "--cpu", "--offline", "--base-directory", str(tmp_path),
-         "--debug-hang-interval", "1"],
+         "--debug-hang-interval", "1", "--disable-all-custom-nodes",
+         "--whitelist-custom-nodes", pack.name],
         capture_output=True, text=True, timeout=90, check=True,
     )
 
