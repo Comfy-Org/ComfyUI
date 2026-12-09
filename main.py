@@ -388,21 +388,21 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
 
         try:
             run = await e.execute_async(item[2], prompt_id, extra_data, item[4])
+
+            remove_sensitive = lambda prompt: prompt[:5] + prompt[6:]
+            q.task_done(item_id,
+                        run.history_result,
+                        status=execution.PromptQueue.ExecutionStatus(
+                            status_str='success' if run.success else 'error',
+                            completed=run.success,
+                            messages=run.status_messages), process_item=remove_sensitive)
+            if q.get_tasks_remaining() == 0:
+                # Nothing else is queued, so let the background scan run now rather than on the next GC tick.
+                asset_manager.resume_background_scan()
+            if run.client_id is not None:
+                server_instance.send_sync("executing", {"node": None, "prompt_id": prompt_id}, run.client_id)
         finally:
             server_instance.workflow_metadata.pop(prompt_id)
-
-        remove_sensitive = lambda prompt: prompt[:5] + prompt[6:]
-        q.task_done(item_id,
-                    run.history_result,
-                    status=execution.PromptQueue.ExecutionStatus(
-                        status_str='success' if run.success else 'error',
-                        completed=run.success,
-                        messages=run.status_messages), process_item=remove_sensitive)
-        if q.get_tasks_remaining() == 0:
-            # Nothing else is queued, so let the background scan run now rather than on the next GC tick.
-            asset_manager.resume_background_scan()
-        if run.client_id is not None:
-            server_instance.send_sync("executing", {"node": None, "prompt_id": prompt_id}, run.client_id)
 
         execution_time = time.perf_counter() - execution_start_time
 

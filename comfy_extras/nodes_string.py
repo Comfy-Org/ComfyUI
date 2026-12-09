@@ -4,6 +4,7 @@ import string
 from typing_extensions import override
 
 from comfy_api.latest import ComfyExtension, io
+from utils.json_util import extract_first_json_object
 
 
 class StringFormat(io.ComfyNode):
@@ -427,17 +428,9 @@ class JsonExtractString(io.ComfyNode):
 
     @classmethod
     def execute(cls, json_string, key):
-        decoder = json.JSONDecoder()
-        for match in re.finditer(r"\{", json_string):
-            try:
-                data, _ = decoder.raw_decode(json_string, match.start())
-            except json.JSONDecodeError:
-                continue
-
-            value = data.get(key)
-            return io.NodeOutput("" if value is None else str(value))
-
-        return io.NodeOutput("")
+        data = extract_first_json_object(json_string)
+        value = data.get(key) if data is not None else None
+        return io.NodeOutput("" if value is None else str(value))
 
 
 def _dump_json(value, indent):
