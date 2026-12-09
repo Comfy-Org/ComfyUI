@@ -112,6 +112,7 @@ class ModelState:
         self._values = _values or _StateValues({} if tensors is None else tensors, {} if metadata is None else metadata)
         self.patcher = self._values.patcher()
         self._owner = lambda: None
+        self._prompt_ref = None
 
     @property
     def tensors(self):
@@ -281,8 +282,9 @@ class ModelState:
         if owner is not None:
             attached[1] = patcher
         comfy.model_management.load_models_gpu([patcher], force_full_load=not patcher.is_dynamic())
-        if patcher.is_dynamic():
-            patcher.set_in_use_by_current_prompt(True)
+        if patcher.is_dynamic() and self._prompt_ref is None:
+            patcher.acquire_prompt_ref()
+            self._prompt_ref = weakref.finalize(self, patcher.release_prompt_ref)
         self._values.tensors = None
         return model
 
@@ -303,4 +305,7 @@ class ModelState:
             for path in self._values.saved_versions:
                 if SAVED_STATES.get(path) is self._values:
                     SAVED_STATES.pop(path)
+        if self._prompt_ref is not None:
+            self._prompt_ref()
+            self._prompt_ref = None
         self.patcher = None
