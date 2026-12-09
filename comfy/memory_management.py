@@ -6,6 +6,7 @@ import torch
 from typing import NamedTuple
 
 import comfy_aimdo.host_buffer
+import comfy_aimdo.model_vbar
 from comfy.quant_ops import QuantizedTensor, ck
 
 
@@ -254,8 +255,6 @@ def extra_ram_release(target, free_active=False):
 
 def probe_dynamic_vram_vbar(devices):
     """Verify CUDA virtual-memory VBAR allocation succeeds before enabling DynamicVRAM."""
-    import comfy_aimdo.model_vbar
-
     for d in devices:
         try:
             vbar = comfy_aimdo.model_vbar.ModelVBAR(32 * 1024 * 1024, d.index)
