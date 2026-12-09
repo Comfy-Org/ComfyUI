@@ -352,10 +352,9 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
         orig = x
 
         def to_dequant(tensor, dtype):
-            tensor = tensor.to(dtype=dtype)
             if isinstance(tensor, QuantizedTensor):
                 tensor = tensor.dequantize()
-            return tensor
+            return tensor.to(dtype=dtype)
 
         if (return_weights and orig.dtype != dtype) or len(fns) > 0:
             x = to_dequant(x, dtype)
@@ -415,9 +414,11 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
         #If you are a custom node author reading this, please move your layer to the GPU
         #or declare your ModelPatcher as CPU in the first place.
         materialize_meta_param(s, ["weight", "bias"])
-        weight = s.weight.to(dtype=dtype, copy=True)
+        weight = s.weight
         if isinstance(weight, QuantizedTensor):
-            weight = weight.dequantize()
+            weight = weight.dequantize().to(dtype=dtype, copy=True)
+        else:
+            weight = weight.to(dtype=dtype, copy=True)
         bias = s.bias.to(dtype=bias_dtype, copy=True) if s.bias is not None else None
         return format_return((weight, bias, (None, None, None)), offloadable)
 
@@ -487,9 +488,9 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
             bias = f(bias)
 
     if weight_has_function or weight.dtype != dtype:
-        weight = weight.to(dtype=dtype)
         if isinstance(weight, QuantizedTensor):
             weight = weight.dequantize()
+        weight = weight.to(dtype=dtype)
         for f in s.weight_function:
             weight = f(weight)
 
