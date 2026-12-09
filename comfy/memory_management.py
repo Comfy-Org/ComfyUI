@@ -1,6 +1,7 @@
-import math
 import ctypes
 import dataclasses
+import logging
+import math
 import torch
 from typing import NamedTuple
 
@@ -249,3 +250,22 @@ def extra_ram_release(target, free_active=False):
     if extra_ram_release_callback is None:
         return 0
     return extra_ram_release_callback(target, free_active=free_active)
+
+
+def probe_dynamic_vram_vbar(devices):
+    """Verify CUDA virtual-memory VBAR allocation succeeds before enabling DynamicVRAM."""
+    import comfy_aimdo.model_vbar
+
+    for d in devices:
+        try:
+            vbar = comfy_aimdo.model_vbar.ModelVBAR(32 * 1024 * 1024, d.index)
+            vbar.close()
+        except (MemoryError, RuntimeError, OSError) as e:
+            logging.warning(
+                "DynamicVRAM VBAR probe failed on device %s (%s). "
+                "Falling back to legacy ModelPatcher.",
+                d,
+                e,
+            )
+            return False
+    return True
