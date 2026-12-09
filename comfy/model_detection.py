@@ -1075,6 +1075,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         table_key = '{}adaln_t_table'.format(key_prefix)
         if table_key in state_dict_keys:  # adaln over a precomputed basis of the time-embedding curve, no time embedder
             dit_config["adaln_curve_grid"], dit_config["adaln_curve_dim"] = state_dict[table_key].shape
+        dit_config["gate_compress"] = '{}transformer_blocks.0.attn.to_gate_compress.weight'.format(key_prefix) in state_dict_keys  # VSA-trained
+        if metadata is not None and "config" in metadata:  # a PDD student declares its sigma grid (pdd_sigmas)
+            dit_config.update(json.loads(metadata["config"]).get("transformer", {}))
         return dit_config
 
     if '{}txtfusion.projector.weight'.format(key_prefix) in state_dict_keys:  # Krea 2 (K2)

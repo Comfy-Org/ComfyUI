@@ -2954,6 +2954,9 @@ class MOSSImage(BaseModel):
 class PAN2(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.pan2.model.PAN2)
+        if "pdd_sigmas" in model_config.unet_config:
+            # a PDD student samples on the grid its heads were distilled for
+            self.model_sampling = comfy.ldm.minimax.sampling.MiniMaxH3ImageModelSampling(model_config)
 
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
