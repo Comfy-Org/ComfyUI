@@ -276,7 +276,7 @@ class SDClipModel(torch.nn.Module, ClipTokenWeightEncoder):
         else:
             intermediate_output = self.layer_idx
 
-        compute_dtype = model_management.text_encoder_compute_dtype(device)
+        compute_dtype = model_management.text_encoder_compute_dtype()
         outputs = self.transformer(None, attention_mask_model, embeds=embeds.to(dtype=compute_dtype), num_tokens=num_tokens, intermediate_output=intermediate_output, final_layer_norm_intermediate=self.layer_norm_hidden_state, dtype=compute_dtype, embeds_info=embeds_info)
 
         if self.layer == "last":

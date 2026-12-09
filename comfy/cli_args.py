@@ -84,8 +84,8 @@ fpte_group.add_argument("--fp32-text-enc", action="store_true", help="Store text
 fpte_group.add_argument("--bf16-text-enc", action="store_true", help="Store text encoder weights in bf16.")
 
 fpte_compute_group = parser.add_mutually_exclusive_group()
-fpte_compute_group.add_argument("--fp32-text-enc-compute", action="store_true", help="Use fp32 compute dtype for the CLIP text encoder (the default).")
-fpte_compute_group.add_argument("--bf16-text-enc-compute", action="store_true", help="Use bf16 compute dtype for the CLIP text encoder.")
+fpte_compute_group.add_argument("--fp32-text-enc-compute", action="store_true", help="Use fp32 compute dtype for SDClipModel-based text encoders (the default).")
+fpte_compute_group.add_argument("--bf16-text-enc-compute", action="store_true", help="Use bf16 compute dtype for SDClipModel-based text encoders, including Anima's Qwen3 encoder.")
 
 parser.add_argument("--fp16-intermediates", action="store_true", help="Experimental: Use fp16 for intermediate tensors between nodes instead of fp32.")
 
