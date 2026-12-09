@@ -5,7 +5,6 @@ import nodes
 from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
 import logging
-import math
 
 def reshape_latent_to(target_shape, latent, repeat_batch=True):
     if latent.shape[1:] != target_shape[1:]:
@@ -247,13 +246,21 @@ class LatentCutToBatch(io.ComfyNode):
         if dim < 2:
             return io.NodeOutput(samples)
 
-        s = s1.movedim(dim, 1)
-        if s.shape[1] < slice_size:
-            slice_size = s.shape[1]
-        elif s.shape[1] % slice_size != 0:
-            s = s[:, :math.floor(s.shape[1] / slice_size) * slice_size]
-        new_shape = [-1, slice_size] + list(s.shape[2:])
-        samples_out["samples"] = s.reshape(new_shape).movedim(1, dim)
+        axis_size = s1.shape[dim]
+        if axis_size <= slice_size:
+            return io.NodeOutput(samples_out)
+        slice_count = axis_size // slice_size
+
+        def split_into_batch(tensor):
+            moved = tensor.movedim(dim, 1)[:, :slice_count * slice_size]
+            return moved.reshape(-1, slice_size, *moved.shape[2:]).movedim(1, dim)
+
+        samples_out["samples"] = split_into_batch(s1)
+        if (batch_index := samples.get("batch_index")) is not None and slice_count > 1:
+            samples_out["batch_index"] = [index for index in batch_index for _ in range(slice_count)]
+        if (noise_mask := samples.get("noise_mask")) is not None:
+            mask = comfy.utils.reshape_mask(noise_mask, (s1.shape[0], 1, *s1.shape[2:]))
+            samples_out["noise_mask"] = split_into_batch(mask)
         return io.NodeOutput(samples_out)
 
 class LatentBatch(io.ComfyNode):
