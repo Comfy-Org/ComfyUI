@@ -76,9 +76,10 @@ class SparseAttnPatch:
             self._logged.add(key)
             logging.info(f"BlockSparseAttention: {message}")
 
-    def sol_attn_chunked(self, key, chunks, n, heads, freqs, qk_norm_weights, **kwargs):
+    def sol_attn_chunked(self, key, chunks, n, heads, freqs, qk_norm_weights, pooled_cache=None, **kwargs):
         """ck.sol_attn_chunked with this key's K means and V scales of the previous step; the first call measures them."""
-        pooled = self.pooled.get(key)
+        cache = self.pooled if pooled_cache is None else pooled_cache
+        pooled = cache.get(key)
         first = pooled is None
         if first:
             with comfy.model_prefetch.pause_malloc_graph():   # kept across steps
@@ -93,7 +94,7 @@ class SparseAttnPatch:
             tau=self.tau, topk_ratio=self.topk_ratio, token_aug=self.extra_tokens, **kwargs)
         pooled[0].copy_(kmean)
         pooled[1].copy_(vscale)
-        self.pooled[key] = pooled
+        cache[key] = pooled
         return out
 
     def dense_reason(self, transformer_options, tokens, block_index):
@@ -105,8 +106,6 @@ class SparseAttnPatch:
                 return f"sigma {sigma:.3g} outside the start/end window"
         if tokens < self.min_tokens:
             return f"{tokens} tokens < min_tokens {self.min_tokens}"
-        if self.spark_attn and comfy.model_management.is_amd():
-            return "spark-attn row orders need the CUDA kernels"
         if self.dense_blocks:
             if block_index is None:
                 self.log_once("no_block_index", "this model does not report block indices; dense_blocks ignored")
@@ -135,16 +134,25 @@ class SparseAttnPatch:
     def joint_plan(self, transformer_options, tokens, device=None):
         """H3's outside rows, reference videos, then target video; no padding.
         Returns original/joint/dense. PackedLayout is immutable during sampling;
-        identity, not its shape-only signature, separates conditioning layouts.
+        equivalent rebuilt windows share plans only when segments and positions match.
         """
         if not self.joint_enabled:
             return "original", None
         layout = transformer_options.get("minimax_h3_layout")
         if layout is None or layout.seq_len != tokens:
             return "dense", None
-        key = id(layout)
+        key = next((k for k, cached in self.joint_plans.items() if cached["owner"]() is layout), None)
         hit = self.joint_plans.get(key)
-        if hit is None or hit["owner"]() is not layout:
+        if hit is None:
+            self.joint_rope = None
+            for cached_key, cached in self.joint_plans.items():
+                if (layout.position_ids.device.type == "cpu" and cached["segments"] == tuple(layout.segments)
+                        and torch.equal(cached["positions"], layout.position_ids)):
+                    key, hit = cached_key, cached
+                    hit["owner"] = weakref.ref(layout)
+                    break
+        if hit is None:
+            key = object()
             pos = layout.position_ids
             valid = (pos.device.type == "cpu" and pos.shape == (tokens, 3)
                      and bool(torch.isfinite(pos).all()))
@@ -179,12 +187,14 @@ class SparseAttnPatch:
                                     for chunk in src.split(PRODUCER_CHUNK)]
                     plan = {"src_cpu": src, "inv_cpu": inv, "outside": prefix, "group_from": group_from,
                             "target_start": target[0][0], "chunk_slices": chunk_slices,
-                            "cache_token": object(), "device": None}
+                            "pooled": {}, "device": None}
                     mode = "joint"
             while len(self.joint_plans) >= JOINT_PLAN_CACHE:
                 del self.joint_plans[next(iter(self.joint_plans))]
-            hit = {"owner": weakref.ref(layout), "mode": mode, "plan": plan}
-            self.joint_plans[key] = hit
+            hit = {"owner": weakref.ref(layout), "segments": tuple(layout.segments),
+                   "positions": pos, "mode": mode, "plan": plan}
+        self.joint_plans.pop(key, None)
+        self.joint_plans[key] = hit
         plan = hit["plan"]
         if plan is not None and device is not None:
             device = torch.device(device)
@@ -307,6 +317,8 @@ def make_attention_override(patch: SparseAttnPatch, previous):
             patch.log_once(("ineligible", tuple(qs.shape), reason), f"dense {tuple(qs.shape)}: {reason}")
             return dense()
         sink, sink_q = patch.sinks(transformer_options, tokens)
+        if patch.spark_attn and sink[1] * BLOCK_SIZE >= tokens:
+            return dense()
         extra = {"key_order_from": sink[1] * BLOCK_SIZE} if patch.spark_attn else {}   # as on the H3 path
         if q.dtype == torch.float32:   # the kernel quantizes to int8 anyway; bf16 keeps the fp32 range
             qs, ks, vs = (t.to(torch.bfloat16) for t in (qs, ks, vs))
@@ -345,8 +357,11 @@ def h3_eligible(attn, x, rope_freqs, transformer_options, patch: SparseAttnPatch
     if reason is not None:
         patch.log_once(("dense", n_tokens, reason), f"dense ({n_tokens} tokens): {reason}")
         return False
-    if patch.joint_plan(transformer_options, n_tokens)[0] == "dense":
+    mode, _ = patch.joint_plan(transformer_options, n_tokens)
+    if mode == "dense":
         patch.log_once(("joint_layout", n_tokens), "joint-video needs a valid layout and more than one full video block; running dense")
+        return False
+    if patch.spark_attn and mode == "original" and patch.sinks(transformer_options, n_tokens)[0][1] * BLOCK_SIZE >= n_tokens:
         return False
     if patch.vsa:
         layout = transformer_options.get("minimax_h3_layout")
@@ -377,12 +392,12 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
             _, joint = patch.joint_plan(transformer_options, n_tokens, x.device)
             if joint is not None:
                 freqs = patch.joint_rope_freqs(rope_freqs, joint)
-                key += ("joint-video", joint["cache_token"], str(x.device), x.dtype)
+                key += ("joint-video", str(x.device), x.dtype)
 
     if joint is not None:
         sink = (0, joint["group_from"] // BLOCK_SIZE)
         sink_q = sink if patch.sink_conditioning == "exact_kv_and_rows" else (0, 0)
-        extra = {"key_order_from": joint["group_from"]}
+        extra = {"key_order_from": joint["group_from"], "pooled_cache": joint["pooled"]}
     elif patch.vsa:
         sink = sink_q = (0, plan["n_prefix"])
         extra = {"tail": False, "block_len": plan["block_len"]}
@@ -485,7 +500,7 @@ def make_chunked_override(patch: SparseAttnPatch):
     apply_rope would. None declines the call, before any chunk is made."""
     def override(qkv_chunks, heads, pe, q_scale, k_scale, eps, transformer_options):
         n = pe.shape[2]
-        if (patch.dense_reason(transformer_options, n, transformer_options.get("block_index")) is not None
+        if (n == 0 or patch.dense_reason(transformer_options, n, transformer_options.get("block_index")) is not None
                 or q_scale.shape[-1] != HEAD_DIM or q_scale.dtype not in (torch.bfloat16, torch.float16)
                 or not ck.sol_attn_is_available(pe.device)):
             return None

@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -145,16 +146,18 @@ def test_invalid_layout_declines_joint(invalid):
 def test_layout_cache_identity_bound_and_cleanup():
     patch = make_patch()
     layouts = [simple_layout() for _ in range(sparse.JOINT_PLAN_CACHE + 2)]
+    for i, layout in enumerate(layouts):
+        layout.position_ids[:, 1] += i
     first = layouts[0]
     _, plan = patch.joint_plan(options(first), first.seq_len)
     assert "src" not in plan  # Eligibility does not allocate device views.
     assert patch.joint_plan(options(first), first.seq_len, "cpu")[1] is plan
     for layout in layouts[1:]:
         _, other = patch.joint_plan(options(layout), layout.seq_len, "cpu")
-        assert other["cache_token"] is not plan["cache_token"]
+        assert other is not plan
     assert len(patch.joint_plans) == sparse.JOINT_PLAN_CACHE
     _, rebuilt = patch.joint_plan(options(first), first.seq_len, "cpu")
-    assert rebuilt["cache_token"] is not plan["cache_token"]
+    assert rebuilt is not plan
     patch.joint_rope_freqs(torch.zeros(1, first.seq_len, 1), rebuilt)
     patch.pooled["test"] = object()
     patch.reset()
@@ -202,7 +205,12 @@ def test_producer_order_sinks_and_statistics(monkeypatch, tokens, sink):
         assert len({call[0] for call in calls}) == 3
         same_shape = simple_layout(target=tokens - 136)
         sparse.h3_sparse_attention(attn, x, rope, options(same_shape), patch, 2)
-        assert calls[-1][0] != key
+        assert calls[-1][0] == key
+        assert calls[-1][1]["pooled_cache"] is kwargs["pooled_cache"]
+        different = simple_layout(target=tokens - 136)
+        different.position_ids[:, 1] += 1
+        sparse.h3_sparse_attention(attn, x, rope, options(different), patch, 2)
+        assert calls[-1][1]["pooled_cache"] is not kwargs["pooled_cache"]
 
 
 @pytest.mark.parametrize("prefix, reference", [(8, p - 8) for p in [63, 64, 65, 4095, 4096, 4097, 8193]]
@@ -418,3 +426,125 @@ def test_scope_api_validation_and_dispatch(monkeypatch, scope):
     assert apply.call_args.args == (model,)
     assert apply.call_args.kwargs["sparse_scope"] == (scope or "joint-video")
     assert apply.call_args.kwargs["sink_conditioning"] == "exact_kv_and_rows"
+
+
+@pytest.mark.parametrize("change", ["positions", "segments"])
+def test_rebuilt_window_statistics_reuse_isolation_and_release(monkeypatch, change):
+    patch = make_patch()
+    layout = simple_layout()
+    n = layout.seq_len
+    x, rope = torch.zeros(n, 128), torch.zeros(1, n, 1)
+    attn = SimpleNamespace(heads=1, head_dim=128, qkv_proj=lambda chunk: chunk, out_proj=lambda rows: rows,
+                           q_norm=SimpleNamespace(weight=torch.ones(128), eps=1e-6),
+                           k_norm=SimpleNamespace(weight=torch.ones(128)))
+    measured = []
+
+    def kernel(chunks, rows, heads, freqs, weights, *, kmean, vscale, **kwargs):
+        measured.append(kmean is None)
+        assert (kmean is None) == (vscale is None)
+        if kmean is not None:
+            torch.testing.assert_close(kmean, torch.ones(1, 128))
+            torch.testing.assert_close(vscale, torch.full((1, 128), 2.0))
+        return torch.zeros(rows, 128), torch.ones(1, 128), torch.full((1, 128), 2.0)
+
+    monkeypatch.setattr(sparse.ck, "sol_attn_chunked", kernel)
+
+    def run(window, uuids=("positive",), dtype=torch.float32, block=0):
+        sparse.h3_sparse_attention(attn, x.to(dtype), rope, dict(options(window), uuids=uuids), patch, block)
+        plan = patch.joint_plan(options(window), n)[1]
+        return [weakref.ref(t) for pair in plan["pooled"].values() for t in pair]
+
+    original = run(layout)
+    del layout  # The forward may discard its PackedLayout after each window.
+    rebuilt = simple_layout()
+    assert all(a() is b() for a, b in zip(run(rebuilt), original))
+    assert measured == [True, False]
+    assert len(patch.joint_plans) == 1 and not patch.pooled
+    run(rebuilt, uuids=("negative",))
+    run(rebuilt, dtype=torch.float64)
+    run(rebuilt, block=1)
+    assert measured[-3:] == [True, True, True]
+    assert len(patch.joint_plan(options(rebuilt), n)[1]["pooled"]) == 4
+
+    distinct = simple_layout()
+    assert distinct.signature == rebuilt.signature
+    if change == "positions":
+        distinct.position_ids[:, 1] += 1
+    else:
+        a, b, _ = distinct.segments[1]
+        distinct.segments[1] = (a, b, "cond_audio")
+    run(distinct)
+    assert measured[-1] is True
+    assert len(patch.joint_plans) == 2
+    # Touch the first plan so eviction must use recency rather than insertion order.
+    run(rebuilt)
+    assert measured[-1] is False
+    for i in range(sparse.JOINT_PLAN_CACHE - 1):
+        window = simple_layout()
+        window.position_ids[:, 2] += i + 1
+        retained = run(window)
+    assert len(patch.joint_plans) == sparse.JOINT_PLAN_CACHE
+    assert all(ref() is not None for ref in original)
+    window = simple_layout()
+    window.position_ids[:, 2] += 100
+    retained = run(window)
+    assert all(ref() is None for ref in original)
+    assert all(ref() is not None for ref in retained)
+    assert not patch.pooled
+    patch.reset()
+    assert all(ref() is None for ref in retained)
+    assert not patch.joint_plans and patch.joint_rope is None
+
+
+@pytest.mark.parametrize("scope", ["joint-video", "target-video"])
+@pytest.mark.parametrize("sink", ["exact_kv", "exact_kv_and_rows", "off"])
+@pytest.mark.parametrize("prefix", [1, 63, 64])
+def test_short_target_grouping_boundary_declines_both_paths(monkeypatch, scope, sink, prefix):
+    layout = PackedLayout(prefix, 1, 2, 2, 0)
+    n = layout.seq_len
+    patch = make_patch(sparse_scope=scope, sink_conditioning=sink, min_tokens=0)
+    boundary = patch.sinks(options(layout), n)[0][1] * sparse.BLOCK_SIZE
+    eligible = boundary < n
+    monkeypatch.setattr(sparse.comfy.model_management, "is_amd", lambda: False)
+    monkeypatch.setattr(sparse.ck, "sol_attn_is_available", lambda *args: True)
+    x = SimpleNamespace(shape=(n, 128), dtype=torch.bfloat16, device=torch.device("cuda"))
+    attn = SimpleNamespace(head_dim=128)
+    assert sparse.h3_eligible(attn, x, object(), options(layout), patch, 0) == eligible
+    # The actual block hook must decline before invoking the QKV producer.
+    original = Mock(return_value="dense block")
+    sparse.make_h3_block_patch(SimpleNamespace(attn=attn), 0, patch)(
+        {"img": x, "rope_freqs": object(), "transformer_options": options(layout)},
+        {"original_block": original})
+    assert ("attention" in original.call_args.args[0]) == eligible
+
+    monkeypatch.setattr(sparse, "_ineligible", lambda *args: None)
+    q = torch.zeros(1, n, 128, dtype=torch.bfloat16)
+    kernel = Mock(return_value=q.view(1, n, 1, 128))
+    monkeypatch.setattr(sparse.ck, "sol_attn", kernel)
+    for previous in (None, Mock(return_value=q)):
+        dense = Mock(return_value=q)
+        result = sparse.make_attention_override(patch, previous)(dense, q, q, q, 1,
+                                                               transformer_options=options(layout))
+        assert torch.equal(result, q)
+        assert (previous if previous is not None else dense).call_count == int(not eligible)
+    assert kernel.call_count == (2 if eligible else 0)
+    if eligible:
+        assert kernel.call_args.kwargs["key_order_from"] == boundary
+
+
+def test_joint_domain_can_group_a_short_target_with_reference_video(monkeypatch):
+    layout = simple_layout(prefix=8, reference=256, target=1)
+    patch = make_patch()
+    assert patch.sinks(options(layout), layout.seq_len)[0][1] * sparse.BLOCK_SIZE >= layout.seq_len
+    monkeypatch.setattr(sparse.comfy.model_management, "is_amd", lambda: False)
+    monkeypatch.setattr(sparse.ck, "sol_attn_is_available", lambda *args: True)
+    x = SimpleNamespace(shape=(layout.seq_len, 128), dtype=torch.bfloat16, device=torch.device("cuda"))
+    assert sparse.h3_eligible(SimpleNamespace(head_dim=128), x, object(), options(layout), patch, 0)
+
+
+def test_empty_generic_chunked_sequence_declines_before_production():
+    chunks = Mock(side_effect=AssertionError("empty sequence must not be projected"))
+    pe = torch.empty(1, 1, 0, 1)
+    scale = torch.ones(128, dtype=torch.bfloat16)
+    assert sparse.make_chunked_override(make_patch())(chunks, 1, pe, scale, scale, 1e-6, {}) is None
+    chunks.assert_not_called()
