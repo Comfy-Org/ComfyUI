@@ -316,15 +316,11 @@ class Direct3DV3Conditioning(IO.ComfyNode):
                 IO.Image.Input("front_image", tooltip="The front image, aligned with the mesh. Clay renders or normal-map images give the most surface detail; detail "
                                                     "that is only painted in a colour photo is mostly lost."),
                 IO.Mask.Input("front_mask", optional=True, tooltip="Foreground mask, e.g. from Remove Background. Without one the whole image is the subject."),
-                IO.DynamicCombo.Input("extra_views", options=[
-                    IO.DynamicCombo.Option("off", []),
-                    IO.DynamicCombo.Option("on", [input for side in VIEWS for input in (
-                        IO.Image.Input(f"{side}_image", optional=True,
-                                       tooltip=f"The character's {side} side, seen square on, framed (same scale and height) and lit like the front image."),
-                        IO.Mask.Input(f"{side}_mask", optional=True, tooltip=f"Foreground mask of the {side} image."))]),
-                ], tooltip="More images: the left, back and right sides. Every step also predicts the mesh from each of them, blended in where the "
-                           "surface faces that view."),
-            ],
+            ] + [input for side in VIEWS for input in (
+                IO.Image.Input(f"{side}_image", optional=True, advanced=True,
+                               tooltip=f"The character's {side} side, seen square on, framed (same scale and height) and lit like the front image. Every "
+                                       "step also predicts the mesh from each extra view, blended in where the surface faces that view."),
+                IO.Mask.Input(f"{side}_mask", optional=True, advanced=True, tooltip=f"Foreground mask of the {side} image."))],
             outputs=[
                 IO.Conditioning.Output(display_name="positive"),
                 IO.Conditioning.Output(display_name="negative"),
@@ -333,7 +329,7 @@ class Direct3DV3Conditioning(IO.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, clip_vision, resolution, mesh, front_image, extra_views, front_mask=None) -> IO.NodeOutput:
+    def execute(cls, clip_vision, resolution, mesh, front_image, front_mask=None, **extra_views) -> IO.NodeOutput:
         resolution = int(resolution)
 
         def fit_mask(m, images):
