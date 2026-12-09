@@ -183,12 +183,10 @@ def _ineligible(q, k, v, dim_head):
     """Why these tensors can't go through the kernel, or None. q/k/v are BTHD."""
     if q.device.type != "cuda":
         return "not on CUDA"
-    if not ck.sol_attn_is_available(q.device):
-        return "no compiled sol_attn kernel for this GPU"
+    if not ck.sol_attn_is_available(q.device, dim_head):
+        return f"no compiled sol_attn kernel for head_dim {dim_head} on this GPU"
     if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         return f"dtype {q.dtype} (kernel takes bf16/fp16)"
-    if dim_head != HEAD_DIM:
-        return f"head_dim {dim_head} != {HEAD_DIM}"
     if q.shape != k.shape or q.shape != v.shape:
         return "cross-attention or GQA (kept dense)"
     if k.dtype != q.dtype or v.dtype != q.dtype:

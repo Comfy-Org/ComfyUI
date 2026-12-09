@@ -74,6 +74,7 @@ import comfy.ldm.krea2.model
 import comfy.ldm.kandinsky5.model
 import comfy.ldm.anima.model
 import comfy.ldm.trellis2.model
+import comfy.ldm.direct3d_v3.model
 import comfy.ldm.ace.ace_step15
 import comfy.ldm.cogvideo.model
 import comfy.ldm.rt_detr.rtdetr_v4
@@ -2019,6 +2020,23 @@ class Trellis2(BaseModel):
             v = kwargs.get(k)
             if v is not None:
                 out[k] = comfy.conds.CONDConstant(v)
+        return out
+
+class Direct3DV3(BaseModel):
+    def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
+        super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.direct3d_v3.model.Direct3DV3)
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        if "direct3d_coords" not in kwargs:
+            raise ValueError("Direct3D-V3 needs positive and negative conditioning from the Direct3D-V3 Conditioning node.")
+        for k in ("direct3d_coords", "direct3d_coord_counts", "direct3d_resolution"):
+            out[k] = comfy.conds.CONDConstant(kwargs[k])
+        if "direct3d_view_weights" in kwargs:
+            out["direct3d_view_weights"] = comfy.conds.CONDConstant(kwargs["direct3d_view_weights"])
+            out["direct3d_view_turns"] = comfy.conds.CONDConstant(kwargs["direct3d_view_turns"])
+        if "direct3d_view_context" in kwargs:
+            out["direct3d_view_context"] = comfy.conds.CONDRegular(kwargs["direct3d_view_context"])
         return out
 
 class WAN21_FlowRVS(WAN21):
