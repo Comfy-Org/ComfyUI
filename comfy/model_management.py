@@ -988,9 +988,11 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
             if loaded_model.model.is_clone(lm.model) and not any(lm is x for x in to_unload):
                 to_unload.append(lm)
     for lm in to_unload:
-        lm.model.detach(unpatch_all=False)
+        if lm.model is not None:
+            lm.model.detach(unpatch_all=False)
     for lm in to_unload:
-        lm.model_finalizer.detach()
+        if lm.model_finalizer is not None:
+            lm.model_finalizer.detach()
     current_loaded_models[:] = [x for x in current_loaded_models if not any(x is lm for lm in to_unload)]
 
     total_memory_required = {}
