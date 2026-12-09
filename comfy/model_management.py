@@ -1045,18 +1045,8 @@ def text_encoder_dtype(device=None):
 
 
 def text_encoder_compute_dtype(device=None):
-    if args.fp32_text_enc_compute:
-        return torch.float32
-
-    if device is None or is_device_cpu(device):
-        return torch.float32
-
-    if is_amd():
-        arch = torch.cuda.get_device_properties(device).gcnArchName.split(":", 1)[0]
-        # gfx11xx (RDNA3) and gfx12xx (RDNA4) prefer bf16 compute.
-        if len(arch) == 7 and arch.startswith(("gfx11", "gfx12")):
-            return torch.bfloat16
-
+    if args.bf16_text_enc_compute:
+        return torch.bfloat16
     return torch.float32
 
 

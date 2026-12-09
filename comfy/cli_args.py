@@ -83,7 +83,9 @@ fpte_group.add_argument("--fp16-text-enc", action="store_true", help="Store text
 fpte_group.add_argument("--fp32-text-enc", action="store_true", help="Store text encoder weights in fp32.")
 fpte_group.add_argument("--bf16-text-enc", action="store_true", help="Store text encoder weights in bf16.")
 
-parser.add_argument("--fp32-text-enc-compute", action="store_true", help="Force fp32 compute dtype for the CLIP text encoder (restores old behavior). By default bf16 is used on AMD RDNA3+ (gfx1100+).")
+fpte_compute_group = parser.add_mutually_exclusive_group()
+fpte_compute_group.add_argument("--fp32-text-enc-compute", action="store_true", help="Use fp32 compute dtype for the CLIP text encoder (the default).")
+fpte_compute_group.add_argument("--bf16-text-enc-compute", action="store_true", help="Use bf16 compute dtype for the CLIP text encoder.")
 
 parser.add_argument("--fp16-intermediates", action="store_true", help="Experimental: Use fp16 for intermediate tensors between nodes instead of fp32.")
 
