@@ -41,13 +41,13 @@ from comfy_api_nodes.util import (
 RELIEF_FORMATS = ("glb", "stl", "obj", "fbx", "usdz", "3mf")
 
 
-def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str = "2k") -> None:
+def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str) -> None:
     if not ultra_mode:
         return
-    if model not in ("meshy-7.1", "meshy-7", "latest"):
-        raise ValueError("ultra_mode requires the meshy-7.1, meshy-7 or latest model")
-    if ultra_resolution == "4k" and model not in ("meshy-7.1", "latest"):
-        raise ValueError("4k ultra_resolution requires the meshy-7.1 or latest model")
+    if model not in ("meshy-7.5", "meshy-7.1", "meshy-7", "latest"):
+        raise ValueError("ultra_mode requires the meshy-7.5, meshy-7.1, meshy-7 or latest model")
+    if ultra_resolution == "4k" and model not in ("meshy-7.5", "meshy-7.1", "latest"):
+        raise ValueError("4k ultra_resolution requires the meshy-7.5, meshy-7.1 or latest model")
 
 
 def depth_map_to_tensor(data: BytesIO) -> torch.Tensor:
@@ -83,7 +83,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
             display_name="Meshy: Text to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
                 IO.String.Input("prompt", multiline=True, default=""),
                 IO.Combo.Input("style", options=["realistic"]),
                 IO.DynamicCombo.Input(
@@ -132,13 +132,13 @@ class MeshyTextToModelNode(IO.ComfyNode):
                     "ultra_resolution",
                     options=["2k", "4k"],
                     tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
-                    "surface detail. 4k requires meshy-7.1 or latest. Used only when ultra_mode is enabled.",
+                    "surface detail. 4k requires meshy-7.5, meshy-7.1 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -154,7 +154,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                 expr="""
                 (
                   $credits := 20
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -220,8 +220,8 @@ class MeshyRefineNode(IO.ComfyNode):
             category="partner/3d/Meshy",
             description="Refine a previously created draft model.",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
-                IO.Custom("MESHY_TASK_ID").Input("meshy_task_id"),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_pbr",
                     default=False,
@@ -248,7 +248,7 @@ class MeshyRefineNode(IO.ComfyNode):
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -325,7 +325,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
                 IO.Image.Input("image"),
                 IO.DynamicCombo.Input(
                     "should_remesh",
@@ -411,13 +411,13 @@ class MeshyImageToModelNode(IO.ComfyNode):
                     "ultra_resolution",
                     options=["2k", "4k"],
                     tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
-                    "surface detail. 4k requires meshy-7.1 or latest. Used only when ultra_mode is enabled.",
+                    "surface detail. 4k requires meshy-7.5, meshy-7.1 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -438,7 +438,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -520,7 +520,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Multi-Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
                 IO.Autogrow.Input(
                     "images",
                     template=IO.Autogrow.TemplatePrefix(IO.Image.Input("image"), prefix="image", min=2, max=4),
@@ -603,14 +603,20 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                 IO.Boolean.Input(
                     "ultra_mode",
                     default=False,
-                    tooltip="Run an extra refinement pass at 2048³ for higher-fidelity geometry "
-                    "with finer surface detail.",
+                    tooltip="Run an extra refinement pass for higher-fidelity geometry with finer surface detail.",
+                    optional=True,
+                ),
+                IO.Combo.Input(
+                    "ultra_resolution",
+                    options=["2k", "4k"],
+                    tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
+                    "surface detail. 4k requires meshy-7.5 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -631,7 +637,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -649,8 +655,11 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
         pose_mode: str,
         seed: int,
         ultra_mode: bool = False,
+        ultra_resolution: str = "2k",
     ) -> IO.NodeOutput:
-        validate_ultra_mode(model, ultra_mode)
+        if ultra_mode and ultra_resolution == "4k" and model not in ("meshy-7.5", "latest"):
+            raise ValueError("4k ultra_resolution with multiple images requires the meshy-7.5 or latest model")
+        validate_ultra_mode(model, ultra_mode, ultra_resolution)
         texture = should_texture["should_texture"] == "true"
         texture_image_url = texture_prompt = None
         if texture:
@@ -683,7 +692,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                 texture_resolution=should_texture.get("texture_resolution", None),
                 pose_mode=pose_mode.lower(),
                 ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution="2k" if ultra_mode and model != "meshy-7" else None,
+                geometry_resolution=ultra_resolution if ultra_mode and model != "meshy-7" else None,
                 texture_prompt=texture_prompt,
                 texture_image_url=texture_image_url,
                 seed=seed,
@@ -739,7 +748,7 @@ class MeshyTextToModelSmartTopologyNode(IO.ComfyNode):
                 ),
             ],
             outputs=[
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -854,7 +863,7 @@ class MeshyImageToModelSmartTopologyNode(IO.ComfyNode):
                 ),
             ],
             outputs=[
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -943,7 +952,7 @@ class MeshyRigModelNode(IO.ComfyNode):
             "Auto-rigging is currently not suitable for untextured meshes, non-humanoid assets, "
             "or humanoid assets with unclear limb and body structure.",
             inputs=[
-                IO.Custom("MESHY_TASK_ID").Input("meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Float.Input(
                     "height_meters",
                     min=0.1,
@@ -960,7 +969,7 @@ class MeshyRigModelNode(IO.ComfyNode):
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
-                IO.Custom("MESHY_RIGGED_TASK_ID").Output(display_name="rig_task_id"),
+                IO.Custom("MESHY_RIGGED_TASK_ID,STRING").Output(display_name="rig_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -1022,7 +1031,7 @@ class MeshyAnimateModelNode(IO.ComfyNode):
             category="partner/3d/Meshy",
             description="Apply a specific animation action to a previously rigged character.",
             inputs=[
-                IO.Custom("MESHY_RIGGED_TASK_ID").Input("rig_task_id"),
+                IO.Custom("MESHY_RIGGED_TASK_ID,STRING").Input("rig_task_id"),
                 IO.Int.Input(
                     "action_id",
                     default=0,
@@ -1088,7 +1097,7 @@ class MeshyTextureNode(IO.ComfyNode):
             category="partner/3d/Meshy",
             inputs=[
                 IO.Combo.Input("model", options=["meshy-7", "meshy-6", "latest"]),
-                IO.Custom("MESHY_TASK_ID").Input("meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_original_uv",
                     default=True,
@@ -1119,7 +1128,7 @@ class MeshyTextureNode(IO.ComfyNode):
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -1200,7 +1209,7 @@ class MeshyTextureMultiViewNode(IO.ComfyNode):
             description="Texture a previously created model using 1 to 4 reference views of the same object.",
             inputs=[
                 IO.Combo.Input("model", options=["meshy-7"]),
-                IO.Custom("MESHY_TASK_ID").Input("meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Autogrow.Input(
                     "multiview_images",
                     template=IO.Autogrow.TemplatePrefix(IO.Image.Input("image"), prefix="image", min=1, max=4),
@@ -1224,7 +1233,7 @@ class MeshyTextureMultiViewNode(IO.ComfyNode):
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],
@@ -1303,7 +1312,7 @@ class MeshyTextureN1Node(IO.ComfyNode):
             search_aliases=["meshy n1"],
             inputs=[
                 IO.Combo.Input("model", options=["meshy-n1"]),
-                IO.Custom("MESHY_TASK_ID").Input("meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Image.Input(
                     "front_view",
                     tooltip="The view Meshy treats as the front. One image textures the front and leaves the back "
@@ -1325,7 +1334,7 @@ class MeshyTextureN1Node(IO.ComfyNode):
                 ),
             ],
             outputs=[
-                IO.Custom("MESHY_TASK_ID").Output(display_name="meshy_task_id"),
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
                 IO.File3DGLB.Output(display_name="GLB"),
                 IO.File3DFBX.Output(display_name="FBX"),
             ],

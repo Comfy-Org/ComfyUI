@@ -36,7 +36,8 @@ def bytesio_to_image_tensor(image_bytesio: BytesIO, mode: str | None = None) -> 
     if mode is None:
         mode = "RGBA" if "A" in image.getbands() or "transparency" in image.info else "RGB"
     image = image.convert(mode)
-    image_array = np.array(image).astype(np.float32) / 255.0
+    image_array = np.array(image, dtype=np.float32)
+    image_array /= 255.0
     return torch.from_numpy(image_array).unsqueeze(0)
 
 

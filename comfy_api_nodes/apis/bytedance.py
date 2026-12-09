@@ -256,6 +256,12 @@ _PRESETS_SEEDREAM_4K = [
 
 _CUSTOM_PRESET = [("Custom", None, None)]
 
+SEEDREAM_AUTO_SIZES = {
+    "(1K) Auto": "1K",
+    "(1.5K) Auto": "1.5K",
+    "(2K) Auto": "2K",
+}
+
 RECOMMENDED_PRESETS_SEEDREAM_5_PRO = (
     _PRESETS_SEEDREAM_1K + _PRESETS_SEEDREAM_2K + _CUSTOM_PRESET
 )
@@ -310,6 +316,14 @@ RECOMMENDED_PRESETS_SEEDREAM_5_5 = [
     ("(2K) 1680x2512 (2:3)", 1680, 2512),
     ("(2K) 2512x1680 (3:2)", 2512, 1680),
     ("(2K) 3136x1344 (21:9)", 3136, 1344),
+    ("(4K) 2880x2880 (1:1)", 2880, 2880),
+    ("(4K) 2448x3264 (3:4)", 2448, 3264),
+    ("(4K) 3264x2448 (4:3)", 3264, 2448),
+    ("(4K) 3840x2160 (16:9)", 3840, 2160),
+    ("(4K) 2160x3840 (9:16)", 2160, 3840),
+    ("(4K) 2336x3504 (2:3)", 2336, 3504),
+    ("(4K) 3504x2336 (3:2)", 3504, 2336),
+    ("(4K) 4368x1872 (21:9)", 4368, 1872),
 ] + _CUSTOM_PRESET
 RECOMMENDED_PRESETS_SEEDREAM_5_LITE = (
     _PRESETS_SEEDREAM_2K + _PRESETS_SEEDREAM_3K + _PRESETS_SEEDREAM_4K + _CUSTOM_PRESET
@@ -426,6 +440,69 @@ class SeedAudioResponse(BaseModel):
     message: str | None = Field(default=None)
 
 
+class SeedAudio15MediaUrl(BaseModel):
+    url: str = Field(...)
+
+
+class SeedAudio15Content(BaseModel):
+    type: str = Field(...)
+    text: str | None = Field(default=None)
+    audio_url: SeedAudio15MediaUrl | None = Field(default=None)
+    image_url: SeedAudio15MediaUrl | None = Field(default=None)
+    video_url: SeedAudio15MediaUrl | None = Field(default=None)
+    role: str | None = Field(default=None)
+
+
+class SeedAudio15AudioConfig(BaseModel):
+    speech_rate: int | None = Field(default=None)
+    pitch_rate: int = Field(...)
+
+
+class SeedAudio15Glossary(BaseModel):
+    source: str = Field(...)
+    target: str = Field(...)
+
+
+class SeedAudio15CustomSubtitle(BaseModel):
+    format: str = Field(...)
+    url: str = Field(...)
+
+
+class SeedAudio15DubbingConfig(BaseModel):
+    target_language: str = Field(...)
+    glossaries: list[SeedAudio15Glossary] | None = Field(default=None)
+    custom_subtitle: SeedAudio15CustomSubtitle | None = Field(default=None)
+    dialogue_enhancement: str = Field(...)
+
+
+class SeedAudio15Request(BaseModel):
+    content: list[SeedAudio15Content] = Field(...)
+    include: list[str] | None = Field(default=None)
+    audio_config: SeedAudio15AudioConfig | None = Field(default=None)
+    dubbing_config: SeedAudio15DubbingConfig | None = Field(default=None)
+
+
+class SeedAudio15Audio(BaseModel):
+    url: str = Field(...)
+    type: str | None = Field(default=None)
+
+
+class SeedAudio15Subtitle(BaseModel):
+    format: str | None = Field(default=None)
+    url: str = Field(...)
+
+
+class SeedAudio15Output(BaseModel):
+    audios: list[SeedAudio15Audio] = Field(default_factory=list)
+    video_url: str | None = Field(default=None)
+    subtitles: list[SeedAudio15Subtitle] = Field(default_factory=list)
+    subtitles_source: list[SeedAudio15Subtitle] = Field(default_factory=list)
+
+
+class SeedAudio15Response(BaseModel):
+    content: SeedAudio15Output = Field(...)
+
+
 class MediaKitVideoEnhanceRequest(BaseModel):
     video_url: str = Field(...)
     tool_version: str = Field(...)
@@ -466,3 +543,22 @@ class MediaKitTaskResponse(BaseModel):
     status: str | None = Field(None)
     result: MediaKitTaskResult | None = Field(None)
     error: MediaKitError | None = Field(None)
+
+
+class OmniHumanTaskRequest(BaseModel):
+    image_urls: list[str] = Field(...)
+    audio_url: str = Field(...)
+    prompt: str | None = Field(None)
+    enable_watermark: bool = Field(...)
+
+
+class OmniHumanTaskData(BaseModel):
+    task_id: str | None = Field(None)
+    status: str | None = Field(None)
+    video_url: str | None = Field(None)
+
+
+class OmniHumanTaskResponse(BaseModel):
+    code: int | str | None = Field(None)
+    message: str | None = Field(None)
+    data: OmniHumanTaskData | None = Field(None)
