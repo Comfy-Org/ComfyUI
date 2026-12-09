@@ -1,10 +1,12 @@
 """Block-sparse attention on comfy_kitchen's sparse attention kernels (Sol-Attn adaptive
 threshold, SLA-style top-k, Spark-Attn's top-k over key-grouped blocks, or FastVideo's VSA). Generic
 models go through the attention override, blocks that build their qkv projection in chunks through the
-chunked one; MiniMax-H3 gets the chunked qkv producer through block patches."""
+chunked one; MiniMax-H3 gets the chunked qkv producer through block patches, PAN2
+its VSA2 through block patches."""
 from __future__ import annotations
 
 import logging
+import math
 import re
 import weakref
 
@@ -15,6 +17,7 @@ import comfy.model_management
 import comfy.model_prefetch
 import comfy.patcher_extension
 from comfy.ldm.minimax.model import MiniMaxH3Model
+from comfy.ldm.pan2.model import PAN2
 from comfy_api.latest import ComfyExtension, io
 
 HEAD_DIM = 128
@@ -22,6 +25,7 @@ BLOCK_SIZE = 64
 PRODUCER_CHUNK = 4096
 VSA_CUBE = (4, 4, 4)
 VSA_PLAN_CACHE = 4
+VSA2_TILE = (4, 4, 8)
 
 
 def parse_block_list(text):
@@ -334,6 +338,43 @@ def make_h3_block_patch(block, block_index, patch: SparseAttnPatch):
     return block_patch
 
 
+def make_pan2_block_patch(block, block_index, patch: SparseAttnPatch):
+    """Runs the block with its joint attention swapped for VSA2."""
+    attn = block.attn
+
+    def attention(img, txt, pe, transformer_options):
+        B, n, _ = img.shape
+        text_len = txt.shape[1]
+        t, h, w = transformer_options["grid_sizes"]
+        q, k, v = attn.qkv(img, txt, pe)
+        gate = None if attn.to_gate_compress is None else attn.to_gate_compress(img).view(B, n, attn.heads, HEAD_DIM)
+        del img, txt
+        # ck.vsa2_attn's tokens are the caption, then the video; FastVideo tiles the frames last to first
+        video = torch.arange(n, dtype=torch.int32, device=q.device).view(t, h, w).flip(0).flatten() + text_len
+        order = torch.cat([video, torch.arange(text_len, dtype=torch.int32, device=q.device)])
+        tiles = math.prod(-(-g // c) for g, c in zip((t, h, w), VSA2_TILE))
+        topk = max(1, min(math.ceil(patch.topk_ratio * tiles), tiles))
+        out = ck.vsa2_attn(q, k, v.view(B, -1, attn.heads, HEAD_DIM), gate, [t, h, w], text_len, topk, token_order=order)
+        patch.log_once(("vsa2", n), f"VSA2: {n} video tokens in {tiles} tiles, each query tile keeps {topk}")
+        return out.flatten(2)
+
+    def block_patch(args, extra):
+        img = args["img"]
+        n_tokens = img.shape[1] + args["txt"].shape[1]
+        reason = patch.dense_reason(args["transformer_options"], n_tokens, block_index)
+        if reason is None and img.dtype not in (torch.bfloat16, torch.float16):
+            reason = f"dtype {img.dtype} (kernel takes bf16/fp16)"
+        if reason is None and not ck.vsa2_attn_is_available(img.device):
+            reason = "no compiled vsa2_attn kernel for this GPU"
+        if reason is None:
+            args = {**args, "attention": attention}
+        else:
+            patch.log_once(("dense", n_tokens, reason), f"dense ({n_tokens} tokens): {reason}")
+        return extra["original_block"](args)
+
+    return block_patch
+
+
 def make_chunked_override(patch: SparseAttnPatch):
     """Chunked attention override, for a block that offers its q|k|v projection chunk
     rows at a time: the chunks go straight into the kernel's int8 carriers, full Q/K/V
@@ -382,8 +423,13 @@ def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, sta
             m.set_model_patch_replace(make_h3_block_patch(block, i, patch), "dit", "double_block", i)
         if vsa and diffusion_model.blocks[0].attn.to_gate_compress is None:
             logging.warning("VSA: the model has no to_gate_compress layers; running the fine stage without the coarse branch")
+    elif vsa and isinstance(diffusion_model, PAN2):
+        for i, block in enumerate(diffusion_model.transformer_blocks):
+            m.set_model_patch_replace(make_pan2_block_patch(block, i, patch), "dit", "double_block", i)
+        if diffusion_model.transformer_blocks[0].attn.to_gate_compress is None:
+            logging.warning("VSA: the model has no to_gate_compress layers; running the fine stage without the coarse branch")
     elif vsa:
-        raise ValueError("VSA selection needs a MiniMax-H3 model")
+        raise ValueError("VSA selection needs a MiniMax-H3 or PAN2 model")
     else:
         m.model_options["transformer_options"]["chunked_attention_override"] = make_chunked_override(patch)
     return m
@@ -424,15 +470,15 @@ class BlockSparseAttention(io.ComfyNode):
                     ]),
                     io.DynamicCombo.Option("vsa", [
                         io.Float.Input("keep_percent", default=10.0, min=0.5, max=95.0, step=0.5,
-                                       tooltip="Percent of video cubes each query cube keeps; FastH3-VSA "
-                                               "checkpoints are trained at 10. Uses the model's to_gate_compress "
+                                       tooltip="Percent of video tiles each query tile keeps; VSA-trained checkpoints "
+                                               "such as FastH3-VSA use 10. Uses the model's to_gate_compress "
                                                "layers for the coarse branch when present."),
                     ]),
                 ], tooltip="Method used to choose key blocks for full token-level attention. "
                            "spark-attn: Spark-Attn (arXiv:2611.24256) is training-free; it regroups each head's tokens so every block holds similar keys, keeps a fixed percentage of key blocks exactly and summarizes the rest per query row; NVIDIA GPUs only. "
                            "sol-attn: Sparsifying Online Attention uses a training-free adaptive threshold for each attention head and query block. "
                            "sla: Sparse-Linear Attention keeps a fixed percentage of the highest-scoring key blocks; use only with model weights trained for this pattern. "
-                           "vsa: Video Sparse Attention (FastVideo) uses 3D video-cube tiling and a learned coarse attention branch; requires FastH3 model weights."),
+                           "vsa: Video Sparse Attention (FastVideo) uses 3D video tiling and a learned coarse attention branch; requires model weights trained with VSA, such as FastH3."),
                 io.Float.Input("start_percent", default=0.0, min=0.0, max=1.0, step=0.01,
                                tooltip="Percentage point when sparse attention begins. Before this point, attention stays dense."),
                 io.Float.Input("end_percent", default=1.0, min=0.0, max=1.0, step=0.01,
