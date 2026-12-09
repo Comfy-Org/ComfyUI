@@ -819,12 +819,13 @@ class LoadedModel:
         self.model_use_more_vram(use_more_vram, force_patch_weights=force_patch_weights)
 
         real_model = self.model.model
+        self._track_real_model(real_model)
+        return real_model
 
-
+    def _track_real_model(self, real_model):
         self.real_model = weakref.ref(real_model)
         self.model_finalizer = weakref.finalize(real_model, cleanup_models)
         self.model_finalizer.atexit = False
-        return real_model
 
     def should_reload_model(self, force_patch_weights=False):
         if force_patch_weights and self.model.lowvram_patch_counter() > 0:
@@ -981,15 +982,16 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
                 logging.info(f"Requested to load {x.model.__class__.__name__}")
             models_to_load.append(loaded_model)
 
+    to_unload = []
     for loaded_model in models_to_load:
-        to_unload = []
-        for i in range(len(current_loaded_models)):
-            if loaded_model.model.is_clone(current_loaded_models[i].model):
-                to_unload = [i] + to_unload
-        for i in to_unload:
-            model_to_unload = current_loaded_models.pop(i)
-            model_to_unload.model.detach(unpatch_all=False)
-            model_to_unload.model_finalizer.detach()
+        for lm in current_loaded_models:
+            if loaded_model.model.is_clone(lm.model) and not any(lm is x for x in to_unload):
+                to_unload.append(lm)
+    for lm in to_unload:
+        lm.model.detach(unpatch_all=False)
+    for lm in to_unload:
+        lm.model_finalizer.detach()
+    current_loaded_models[:] = [x for x in current_loaded_models if not any(x is lm for lm in to_unload)]
 
     total_memory_required = {}
     total_pins_required = {}
@@ -1034,7 +1036,22 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         if vram_set_state == VRAMState.NO_VRAM:
             lowvram_model_memory = 0.1
 
-        loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
+        try:
+            loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
+        except BaseException:
+            for m in models_to_load:
+                try:
+                    if m.model is not None and m.model.loaded_size() > 0 and not any(m is x for x in current_loaded_models):
+                        try:
+                            m.model.detach()
+                        except BaseException:
+                            logging.warning("Failed to unload %s after a failed model load", m.model.model.__class__.__name__, exc_info=True)
+                            if m.model_finalizer is None or not m.model_finalizer.alive:
+                                m._track_real_model(m.model.model)
+                            current_loaded_models.insert(0, m)
+                except BaseException:
+                    logging.warning("Failed to clean up a model after a failed model load", exc_info=True)
+            raise
         vram_used = 0 if is_device_cpu(torch_dev) else loaded_model.model_loaded_memory()
         ram_used = model.loaded_ram_size() if model.is_dynamic() else loaded_model.model_memory() - vram_used
         detail("Model loaded: patcher=%s model=%s ram_mb=%.1f vram_mb=%.1f", model.__class__.__name__, model.model.__class__.__name__, ram_used / (1024 ** 2), vram_used / (1024 ** 2))
