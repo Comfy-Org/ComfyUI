@@ -112,6 +112,23 @@ def test_get_save_image_path(temp_dir):
         assert filename_prefix == "test"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="':' only selects an NTFS stream on Windows")
+def test_get_save_image_path_replaces_colon_on_windows(temp_dir):
+    with patch("folder_paths.output_directory", temp_dir):
+        full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path("test:a", temp_dir, 100, 100)
+        assert filename == "test_a"
+        assert filename_prefix == "test_a"
+        assert counter == 1
+
+        open(os.path.join(full_output_folder, f"{filename}_{counter:05}_.png"), "wb").close()
+        assert os.listdir(full_output_folder) == ["test_a_00001_.png"]
+        assert folder_paths.get_save_image_path("test:a", temp_dir, 100, 100)[2] == 2
+
+        full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path("12:30/test", temp_dir, 100, 100)
+        assert subfolder == "12_30"
+        assert os.path.isdir(full_output_folder)
+
+
 def test_base_path_changes(set_base_dir):
     test_dir = os.path.abspath("/test/dir")
     set_base_dir(test_dir)
