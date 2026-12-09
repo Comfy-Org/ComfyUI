@@ -5,14 +5,16 @@ import torch
 import comfy
 import comfy.model_management
 import comfy.model_patcher
+import comfy.ops
+import comfy.storage
 import comfy.samplers
 import comfy.utils
 import folder_paths
 import node_helpers
 import nodes
 from comfy.utils import model_trange as trange
+from comfy.ldm.raft.model import RAFT
 from comfy_api.latest import ComfyExtension, io
-from torchvision.models.optical_flow import raft_large
 from typing_extensions import override
 
 
@@ -58,7 +60,7 @@ class OpticalFlowLoader(io.ComfyNode):
         return io.Schema(
             node_id="OpticalFlowLoader",
             display_name="Load Optical Flow Model",
-            category="loaders",
+            category="model/loaders",
             inputs=[
                 io.Combo.Input(
                     "model_name",
@@ -93,14 +95,19 @@ class OpticalFlowLoader(io.ComfyNode):
                 "and 'update_block.' prefixes."
             )
 
-        model = raft_large(weights=None, progress=False)
+        load_device = comfy.model_management.get_torch_device()
+        offload_device = comfy.model_management.unet_offload_device()
+        # bf16 costs several times the flow error of fp16
+        dtype = torch.float16 if comfy.model_management.should_use_fp16(load_device) else torch.float32
+        model = RAFT(device=offload_device, dtype=dtype, operations=comfy.ops.manual_cast)
         model.load_state_dict(sd)
-        model.eval().to(torch.float32)
+        model.eval()
 
-        patcher = comfy.model_patcher.ModelPatcher(
+        patcher = comfy.model_patcher.CoreModelPatcher(
             model,
-            load_device=comfy.model_management.get_torch_device(),
-            offload_device=comfy.model_management.unet_offload_device(),
+            load_device=load_device,
+            offload_device=offload_device,
+            fast_disk=comfy.storage.state_dict_fast_disk(sd),
         )
         return io.NodeOutput(patcher)
 
@@ -122,7 +129,8 @@ class VOIDQuadmaskPreprocess(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="VOIDQuadmaskPreprocess",
-            category="mask/video",
+            display_name="VOID Quadmask Preprocessor",
+            category="image/mask",
             inputs=[
                 io.Mask.Input("mask"),
                 io.Int.Input("dilate_width", default=0, min=0, max=50, step=1,
@@ -174,7 +182,7 @@ class VOIDInpaintConditioning(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="VOIDInpaintConditioning",
-            category="conditioning/video_models",
+            category="model/conditioning/void",
             inputs=[
                 io.Conditioning.Input("positive"),
                 io.Conditioning.Input("negative"),
@@ -287,7 +295,7 @@ class VOIDWarpedNoise(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="VOIDWarpedNoise",
-            category="latent/video",
+            category="model/latent/void",
             inputs=[
                 OpticalFlow.Input(
                     "optical_flow",
@@ -329,7 +337,7 @@ class VOIDWarpedNoise(io.ComfyNode):
         device = comfy.model_management.get_torch_device()
 
         comfy.model_management.load_model_gpu(optical_flow)
-        raft = RaftOpticalFlow(optical_flow.model, device=device)
+        raft = RaftOpticalFlow(optical_flow.model)
 
         vid = video[:length].to(device)
         vid = comfy.utils.common_upscale(
@@ -392,7 +400,7 @@ class VOIDWarpedNoiseSource(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="VOIDWarpedNoiseSource",
-            category="sampling/custom_sampling/noise",
+            category="model/latent/void",
             inputs=[
                 io.Latent.Input("warped_noise",
                     tooltip="Warped noise latent from VOIDWarpedNoise"),
@@ -454,7 +462,7 @@ class VOIDSampler(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="VOIDSampler",
-            category="sampling/custom_sampling/samplers",
+            category="model/sampling/samplers",
             inputs=[],
             outputs=[io.Sampler.Output()],
         )

@@ -1,12 +1,14 @@
 import asyncio
 import bisect
 import itertools
-import psutil
+import logging
 import time
 import torch
 from typing import Sequence, Mapping, Dict
-from comfy.model_patcher import ModelPatcher
+from comfy.model_patcher import is_model_patcher_output
+from comfy.system_memory import virtual_memory_available
 from comfy_execution.graph import DynamicPrompt
+from comfy_execution.utils import current_prompt_id
 from abc import ABC, abstractmethod
 
 import nodes
@@ -150,30 +152,57 @@ class CacheKeySetInputSignature(CacheKeySet):
 class BasicCache:
     def __init__(self, key_class, enable_providers=False):
         self.key_class = key_class
-        self.initialized = False
         self.enable_providers = enable_providers
-        self.dynprompt: DynamicPrompt
-        self.cache_key_set: CacheKeySet
+        # Entries are shared between prompts; keys are resolved through the prompt bound for the
+        # current execution context, so several in-flight prompts can use one cache.
+        self.prompts: Dict[str | None, tuple[DynamicPrompt, CacheKeySet, object]] = {}
+        self.ended = set()
         self.cache = {}
         self.subcaches = {}
         self._pending_store_tasks: set = set()
 
+    @property
+    def initialized(self):
+        return current_prompt_id.get() in self.prompts
+
+    @property
+    def dynprompt(self) -> DynamicPrompt:
+        return self.prompts[current_prompt_id.get()][0]
+
+    @property
+    def cache_key_set(self) -> CacheKeySet:
+        return self.prompts[current_prompt_id.get()][1]
+
+    @property
+    def is_changed_cache(self):
+        return self.prompts[current_prompt_id.get()][2]
+
     async def set_prompt(self, dynprompt, node_ids, is_changed_cache):
-        self.dynprompt = dynprompt
-        self.cache_key_set = self.key_class(dynprompt, node_ids, is_changed_cache)
-        await self.cache_key_set.add_keys(node_ids)
-        self.is_changed_cache = is_changed_cache
-        self.initialized = True
+        for prompt_id in self.ended:
+            self.prompts.pop(prompt_id, None)
+        self.ended.clear()
+        cache_key_set = self.key_class(dynprompt, node_ids, is_changed_cache)
+        await cache_key_set.add_keys(node_ids)
+        self.prompts[current_prompt_id.get()] = (dynprompt, cache_key_set, is_changed_cache)
+
+    def end_prompt(self):
+        """The prompt's entries stop being preserved; its binding stays readable until the next prompt binds."""
+        self.ended.add(current_prompt_id.get())
+        for subcache in self.subcaches.values():
+            subcache.end_prompt()
 
     def all_node_ids(self):
         assert self.initialized
         node_ids = self.cache_key_set.all_node_ids()
         for subcache in self.subcaches.values():
-            node_ids = node_ids.union(subcache.all_node_ids())
+            if subcache.initialized:
+                node_ids = node_ids.union(subcache.all_node_ids())
         return node_ids
 
     def _clean_cache(self):
-        preserve_keys = set(self.cache_key_set.get_used_keys())
+        preserve_keys = set()
+        for _, cache_key_set, _ in self.prompts.values():
+            preserve_keys.update(cache_key_set.get_used_keys())
         to_remove = []
         for key in self.cache:
             if key not in preserve_keys:
@@ -182,7 +211,9 @@ class BasicCache:
             del self.cache[key]
 
     def _clean_subcaches(self):
-        preserve_subcaches = set(self.cache_key_set.get_used_subcache_keys())
+        preserve_subcaches = set()
+        for _, cache_key_set, _ in self.prompts.values():
+            preserve_subcaches.update(cache_key_set.get_used_subcache_keys())
 
         to_remove = []
         for key in self.subcaches:
@@ -412,6 +443,9 @@ class NullCache:
     async def set_prompt(self, dynprompt, node_ids, is_changed_cache):
         pass
 
+    def end_prompt(self):
+        pass
+
     def all_node_ids(self):
         return []
 
@@ -443,16 +477,23 @@ class LRUCache(BasicCache):
         self.min_generation = 0
         self.generation = 0
         self.used_generation = {}
+        self.bound_generation = {}
         self.children = {}
 
     async def set_prompt(self, dynprompt, node_ids, is_changed_cache):
         await super().set_prompt(dynprompt, node_ids, is_changed_cache)
         self.generation += 1
+        self.bound_generation = {prompt_id: gen for prompt_id, gen in self.bound_generation.items() if prompt_id in self.prompts}
+        self.bound_generation[current_prompt_id.get()] = self.generation
         for node_id in node_ids:
             self._mark_used(node_id)
 
+    def active_generation(self):
+        """Entries used at or after this generation belong to a prompt still in flight."""
+        return min((gen for prompt_id, gen in self.bound_generation.items() if prompt_id not in self.ended), default=self.generation)
+
     def clean_unused(self):
-        while len(self.cache) > self.max_size and self.min_generation < self.generation:
+        while len(self.cache) > self.max_size and self.min_generation < self.active_generation():
             self.min_generation += 1
             to_remove = [key for key in self.cache if self.used_generation[key] < self.min_generation]
             for key in to_remove:
@@ -503,11 +544,34 @@ RAM_CACHE_DEFAULT_RAM_USAGE = 0.05
 
 RAM_CACHE_OLD_WORKFLOW_OOM_MULTIPLIER = 1.3
 
+RAM_CACHE_LARGE_INTERMEDIATE = 512 * 1024 ** 2
+
+
+def all_outputs_dynamic(outputs):
+    if outputs is None:
+        return False
+
+    for output in outputs:
+        if isinstance(output, (list, tuple)):
+            if not all_outputs_dynamic(output):
+                return False
+        elif not hasattr(output, "is_dynamic") or not output.is_dynamic():
+            return False
+
+    return True
+
 class RAMPressureCache(LRUCache):
 
     def __init__(self, key_class, enable_providers=False):
         super().__init__(key_class, 0, enable_providers=enable_providers)
         self.timestamps = {}
+        self.active_evictions = False
+        self.full_evictions = False
+
+    async def set_prompt(self, dynprompt, node_ids, is_changed_cache):
+        self.active_evictions = False
+        self.full_evictions = False
+        await super().set_prompt(dynprompt, node_ids, is_changed_cache)
 
     def clean_unused(self):
         self._clean_subcaches()
@@ -524,40 +588,74 @@ class RAMPressureCache(LRUCache):
         self.timestamps[self.cache_key_set.get_data_key(node_id)] = time.time()
         super().set_local(node_id, value)
 
-    def ram_release(self, target, free_active=False):
-        if psutil.virtual_memory().available >= target:
-            return
+    def ram_release(self, target, free_active=False, min_entry_size=0):
+        if virtual_memory_available() >= target:
+            return 0
 
         clean_list = []
+        active_generation = self.active_generation()
 
         for key, cache_entry in self.cache.items():
-            if not free_active and self.used_generation[key] == self.generation:
+            if not free_active and self.used_generation[key] >= active_generation:
                 continue
-            oom_score =  RAM_CACHE_OLD_WORKFLOW_OOM_MULTIPLIER ** (self.generation - self.used_generation[key])
+
+            if all_outputs_dynamic(cache_entry.outputs) and self.used_generation[key] >= active_generation:
+                continue
+
+            oom_score = RAM_CACHE_OLD_WORKFLOW_OOM_MULTIPLIER ** max(active_generation - self.used_generation[key], 0)
 
             ram_usage = RAM_CACHE_DEFAULT_RAM_USAGE
+            oom_ram_usage = ram_usage
+            sizing_failed = False
+            seen_storages = set()
             def scan_list_for_ram_usage(outputs):
-                nonlocal ram_usage
+                nonlocal ram_usage, oom_ram_usage
                 if outputs is None:
                     return
+                if isinstance(outputs, Mapping):
+                    outputs = outputs.values()
+                elif not isinstance(outputs, (list, tuple)):
+                    outputs = (outputs,)
                 for output in outputs:
-                    if isinstance(output, (list, tuple)):
+                    if isinstance(output, (list, tuple, Mapping)):
                         scan_list_for_ram_usage(output)
                     elif isinstance(output, torch.Tensor) and output.device.type == 'cpu':
-                        ram_usage += output.numel() * output.element_size()
-                    elif isinstance(output, ModelPatcher) and self.used_generation[key] != self.generation:
+                        storage = output.untyped_storage()
+                        storage_key = (storage.data_ptr(), storage.nbytes())
+                        if storage_key not in seen_storages:
+                            seen_storages.add(storage_key)
+                            ram_usage += storage.nbytes()
+                            oom_ram_usage += storage.nbytes()
+                    elif is_model_patcher_output(output) and self.used_generation[key] < active_generation:
                         #old ModelPatchers are the first to go
-                        ram_usage = 1e30
-            scan_list_for_ram_usage(cache_entry.outputs)
+                        oom_ram_usage = 1e30
+                    elif hasattr(output, "_comfy_cache_tensors"):
+                        scan_list_for_ram_usage(output._comfy_cache_tensors())
+            try:
+                scan_list_for_ram_usage(cache_entry.outputs)
+            except Exception:
+                logging.warning("Could not size cache entry %s; evicting it first", key, exc_info=True)
+                sizing_failed = True
+                oom_ram_usage = 1e30
 
-            oom_score *= ram_usage
+            if not sizing_failed and ram_usage < min_entry_size:
+                continue
+
+            oom_score *= oom_ram_usage
             #In the case where we have no information on the node ram usage at all,
             #break OOM score ties on the last touch timestamp (pure LRU)
-            bisect.insort(clean_list, (oom_score, self.timestamps[key], key))
+            bisect.insort(clean_list, (oom_score, self.timestamps[key], key, ram_usage))
 
-        while psutil.virtual_memory().available < target and clean_list:
-            _, _, key = clean_list.pop()
+        freed = 0
+        while virtual_memory_available() < target and clean_list:
+            _, _, key, ram_usage = clean_list.pop()
             del self.cache[key]
             self.used_generation.pop(key, None)
             self.timestamps.pop(key, None)
             self.children.pop(key, None)
+            freed += ram_usage
+        if freed and free_active:
+            self.active_evictions = True
+            if min_entry_size == 0:
+                self.full_evictions = True
+        return freed
