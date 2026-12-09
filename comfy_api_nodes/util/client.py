@@ -27,10 +27,12 @@ from comfy_api.latest import IO
 from server import PromptServer
 
 from . import request_logger
+from ._concurrency import retry_slot
 from ._helpers import (
     _retry_after_wait,
     default_base_url,
     diagnose_connectivity,
+    get_auth_header,
     get_comfy_api_headers,
     get_node_id,
     is_processing_interrupted,
@@ -310,6 +312,7 @@ async def sync_op_raw(
 ) -> dict[str, Any] | bytes:
     """
     Make a single network request.
+      - Authenticated partner submissions share a FIFO retry slot on HTTP 429 until accepted or interrupted.
       - If as_binary=False (default): returns JSON dict (or {'_raw': '<text>'} if non-JSON).
       - If as_binary=True: returns bytes.
       - response_header_validator: optional callback receiving response headers dict
@@ -978,6 +981,21 @@ async def _download_asset(asset_url: str, cfg: _RequestConfig) -> bytes:
 
 
 async def _request_base(cfg: _RequestConfig, expect_binary: bool):
+    path = urlparse(cfg.endpoint.path)
+    # Polls and cancellation omit the idempotency key and must not queue behind submissions.
+    if (
+        not path.scheme
+        and not path.netloc
+        and path.path.lstrip("/").startswith(("proxy/", "v2/models/"))
+        and cfg.idempotency_key
+    ):
+        headers = {**get_auth_header(cfg.node_cls), **cfg.endpoint.headers}
+        with retry_slot(default_base_url(), headers) as slot:
+            return await _request_with_retries(cfg, expect_binary, slot)
+    return await _request_with_retries(cfg, expect_binary)
+
+
+async def _request_with_retries(cfg: _RequestConfig, expect_binary: bool, slot=None):
     """Core request with retries, per-second interruption monitoring, true cancellation, and friendly errors."""
     url = cfg.endpoint.path
     parsed_url = urlparse(url)
@@ -1015,6 +1033,10 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
     final_elapsed_seconds: int | None = None
     extracted_price: float | None = None
     while True:
+        if slot is not None:
+            if slot.waiting and cfg.monitor_progress:
+                _display_text(cfg.node_cls, "Waiting for an API request slot", status="Queued")
+            await slot.wait()
         attempt += 1
         attempt_ts = time.monotonic()
         stop_event = asyncio.Event()
@@ -1096,6 +1118,20 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                         body = await resp.text()
                     error_type = resp.headers.get(_ERROR_TYPE_HEADER) or (body.get("error_type") if isinstance(body, dict) else "")
                     error_type = error_type.strip().lower() if isinstance(error_type, str) else ""
+                    if resp.status == 429 and slot is not None:
+                        slot.defer(resp.headers.get("Retry-After"))
+                        if keyed and resp.headers.get(_IDEMPOTENT_REPLAYED_HEADER):
+                            cfg.idempotency_key = uuid.uuid4().hex
+                        request_logger.log_request_response(
+                            operation_id=operation_id,
+                            request_method=method,
+                            request_url=url,
+                            response_status_code=resp.status,
+                            response_headers=dict(resp.headers),
+                            response_content=body,
+                            error_message="HTTP 429 (queued for a shared retry slot)",
+                        )
+                        continue
                     if keyed and resp.status == 409 and error_type in _IDEMPOTENCY_TERMINAL:
                         msg = _idempotency_error_message(error_type, body)
                         request_logger.log_request_response(
