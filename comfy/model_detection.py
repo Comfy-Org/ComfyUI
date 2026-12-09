@@ -1252,7 +1252,7 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         "vae2llm.weight", "llm2vae.weight", "latent_pos_embed.pe",
         "model.layers.0.self_attn.qkv_proj.weight", "time_embedder.mlp.0.weight",
     )):
-        return {"audio_model": "yue2"}
+        return {"audio_model": "yue2", "config": {"num_hidden_layers": count_blocks(state_dict_keys, key_prefix + "model.layers.{}.")}}
 
     if '{}input_blocks.0.0.weight'.format(key_prefix) not in state_dict_keys:
         return None
