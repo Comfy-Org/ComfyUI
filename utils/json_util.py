@@ -1,3 +1,18 @@
+import json
+import re
+
+
+def extract_first_json_object(text: str) -> dict | None:
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", text):
+        try:
+            data, _ = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        return data
+    return None
+
+
 def merge_json_recursive(base, update):
     """Recursively merge two JSON-like objects.
     - Dictionaries are merged recursively

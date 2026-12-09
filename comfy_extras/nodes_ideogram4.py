@@ -14,6 +14,7 @@ from PIL import Image
 from kornia.filters import gaussian_blur2d
 from typing_extensions import override
 from comfy_api.latest import ComfyExtension, io
+from utils.json_util import extract_first_json_object
 
 _LOGSNR_MIN = -15.0
 _LOGSNR_MAX = 18.0
@@ -125,10 +126,10 @@ class Ideogram46MagicPrompt(io.ComfyNode):
         def generate(system_prompt, text, references):
             tokens = clip.tokenize(text, images=references, system_prompt=system_prompt, min_length=1)
             out = clip.decode(clip.generate(tokens, do_sample=temperature > 0, max_length=max_length, temperature=temperature, top_k=top_k, top_p=top_p, seed=seed)).strip()
-            try:
-                return json.loads(out)
-            except json.JSONDecodeError:
+            data = extract_first_json_object(out)
+            if data is None:
                 raise ValueError("The magic prompt returned no valid JSON, try another seed or a higher max_length: {}".format(out[:500]))
+            return data
 
         if len(images) > 0:
             ratios = "\n".join("  image {}: {}".format(i, magic_prompt_aspect_ratio(im.shape[2], im.shape[1])) for i, im in enumerate(images, start=1))
