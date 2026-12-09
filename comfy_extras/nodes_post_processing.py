@@ -10,6 +10,7 @@ import kornia
 
 import comfy.utils
 import comfy.model_management
+from comfy.ldm.seedvr.color_fix import wavelet_reconstruction
 from comfy_extras.nodes_latent import reshape_latent_to
 import node_helpers
 from comfy_api.latest import ComfyExtension, io
@@ -80,17 +81,19 @@ def gaussian_kernel(kernel_size: int, sigma: float, device=None, dtype=torch.flo
 class Blur(io.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = io.MatchType.Template("input_type", [io.Image, io.Mask])
         return io.Schema(
             node_id="ImageBlur",
-            display_name="Blur Image",
+            display_name="Blur Image/Mask",
+            search_aliases=["blur mask"],
             category="image/filters",
             inputs=[
-                io.Image.Input("image"),
+                io.MatchType.Input("image", template=template, display_name="image or mask"),
                 io.Int.Input("blur_radius", default=1, min=1, max=31, step=1),
                 io.Float.Input("sigma", default=1.0, min=0.1, max=10.0, step=0.1),
             ],
             outputs=[
-                io.Image.Output(),
+                io.MatchType.Output(template=template, display_name="blurred"),
             ],
         )
 
@@ -99,16 +102,16 @@ class Blur(io.ComfyNode):
         if blur_radius == 0:
             return io.NodeOutput(image)
 
-        image = image.to(comfy.model_management.get_torch_device())
-        batch_size, height, width, channels = image.shape
+        is_type_image = is_image(image)
+        image = init_image_mask_input(image, is_type_image).to(comfy.model_management.get_torch_device())
+        channels = image.shape[1]
 
         kernel_size = blur_radius * 2 + 1
         kernel = gaussian_kernel(kernel_size, sigma, device=image.device, dtype=image.dtype).repeat(channels, 1, 1).unsqueeze(1)
 
-        image = image.permute(0, 3, 1, 2) # Torch wants (B, C, H, W) we use (B, H, W, C)
         padded_image = F.pad(image, (blur_radius,blur_radius,blur_radius,blur_radius), 'reflect')
         blurred = F.conv2d(padded_image, kernel, padding=kernel_size // 2, groups=channels)[:,:,blur_radius:-blur_radius, blur_radius:-blur_radius]
-        blurred = blurred.permute(0, 2, 3, 1)
+        blurred = finalize_image_mask_input(blurred, is_type_image)
 
         return io.NodeOutput(blurred.to(comfy.model_management.intermediate_device()))
 
@@ -185,18 +188,20 @@ class Quantize(io.ComfyNode):
 class Sharpen(io.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = io.MatchType.Template("input_type", [io.Image, io.Mask])
         return io.Schema(
             node_id="ImageSharpen",
-            display_name="Sharpen Image",
+            display_name="Sharpen Image/Mask",
+            search_aliases=["sharpen mask"],
             category="image/filters",
             inputs=[
-                io.Image.Input("image"),
+                io.MatchType.Input("image", template=template, display_name="image or mask"),
                 io.Int.Input("sharpen_radius", default=1, min=1, max=31, step=1, advanced=True),
                 io.Float.Input("sigma", default=1.0, min=0.1, max=10.0, step=0.01, advanced=True),
                 io.Float.Input("alpha", default=1.0, min=0.0, max=5.0, step=0.01, advanced=True),
             ],
             outputs=[
-                io.Image.Output(),
+                io.MatchType.Output(template=template, display_name="sharpened"),
             ],
         )
 
@@ -205,8 +210,9 @@ class Sharpen(io.ComfyNode):
         if sharpen_radius == 0:
             return io.NodeOutput(image)
 
-        batch_size, height, width, channels = image.shape
-        image = image.to(comfy.model_management.get_torch_device())
+        is_type_image = is_image(image)
+        image = init_image_mask_input(image, is_type_image).to(comfy.model_management.get_torch_device())
+        channels = image.shape[1]
 
         kernel_size = sharpen_radius * 2 + 1
         kernel = gaussian_kernel(kernel_size, sigma, device=image.device, dtype=image.dtype) * -(alpha*10)
@@ -215,10 +221,9 @@ class Sharpen(io.ComfyNode):
         kernel[center, center] = kernel[center, center] - kernel.sum() + 1.0
         kernel = kernel.repeat(channels, 1, 1).unsqueeze(1)
 
-        tensor_image = image.permute(0, 3, 1, 2) # Torch wants (B, C, H, W) we use (B, H, W, C)
-        tensor_image = F.pad(tensor_image, (sharpen_radius,sharpen_radius,sharpen_radius,sharpen_radius), 'reflect')
-        sharpened = F.conv2d(tensor_image, kernel, padding=center, groups=channels)[:,:,sharpen_radius:-sharpen_radius, sharpen_radius:-sharpen_radius]
-        sharpened = sharpened.permute(0, 2, 3, 1)
+        padded_image = F.pad(image, (sharpen_radius,) * 4, 'reflect')
+        sharpened = F.conv2d(padded_image, kernel, padding=center, groups=channels)[:,:,sharpen_radius:-sharpen_radius, sharpen_radius:-sharpen_radius]
+        sharpened = finalize_image_mask_input(sharpened, is_type_image)
 
         result = torch.clamp(sharpened, 0, 1)
 
@@ -268,6 +273,7 @@ class ResizeType(str, Enum):
     SCALE_TOTAL_PIXELS = "scale total pixels"
     MATCH_SIZE = "match size"
     SCALE_TO_MULTIPLE = "scale to multiple"
+    STRETCH_TO_MULTIPLE = "stretch to multiple"
 
 def is_image(input: torch.Tensor) -> bool:
     # images have 4 dimensions: [batch, height, width, channels]
@@ -377,6 +383,17 @@ def scale_match_size(input: torch.Tensor, match: torch.Tensor, scale_method: str
     input = finalize_image_mask_input(input, is_type_image)
     return input
 
+def scale_to_multiple_stretch(input: torch.Tensor, multiple: int, scale_method: str) -> torch.Tensor:
+    height, width = input.shape[1:3]
+    target_w = max(width // multiple * multiple, multiple)
+    target_h = max(height // multiple * multiple, multiple)
+    if target_w == width and target_h == height:
+        return input
+    is_type_image = is_image(input)
+    input = init_image_mask_input(input, is_type_image)
+    input = comfy.utils.common_upscale(input, target_w, target_h, scale_method, "disabled")
+    return finalize_image_mask_input(input, is_type_image)
+
 def scale_to_multiple_cover(input: torch.Tensor, multiple: int, scale_method: str) -> torch.Tensor:
     if multiple <= 1:
         return input
@@ -481,6 +498,10 @@ class ResizeImageMaskNode(io.ComfyNode):
                         io.DynamicCombo.Option(ResizeType.SCALE_TO_MULTIPLE, [
                             io.Int.Input("multiple", default=8, min=1, max=MAX_RESOLUTION, step=1, tooltip="Resize so width and height are divisible by this number. Useful for latent alignment (e.g., 8 or 64)."),
                         ]),
+                        io.DynamicCombo.Option(ResizeType.STRETCH_TO_MULTIPLE, [
+                            io.Int.Input("multiple", default=8, min=1, max=MAX_RESOLUTION, step=1,
+                                         tooltip="Resize down to the nearest width and height divisible by this number, stretching slightly instead of cropping so the whole image is kept."),
+                        ]),
                     ],
                 ),
                 io.Combo.Input(
@@ -514,6 +535,8 @@ class ResizeImageMaskNode(io.ComfyNode):
             return io.NodeOutput(scale_match_size(input, resize_type["match"], scale_method, resize_type["crop"]))
         elif selected_type == ResizeType.SCALE_TO_MULTIPLE:
             return io.NodeOutput(scale_to_multiple_cover(input, resize_type["multiple"], scale_method))
+        elif selected_type == ResizeType.STRETCH_TO_MULTIPLE:
+            return io.NodeOutput(scale_to_multiple_stretch(input, resize_type["multiple"], scale_method))
         raise ValueError(f"Unsupported resize type: {selected_type}")
 
 def batch_images(images: list[torch.Tensor]) -> torch.Tensor | None:
@@ -682,7 +705,9 @@ class ColorTransfer(io.ComfyNode):
             inputs=[
                 io.Image.Input("image_target", tooltip="Image(s) to apply the color transform to."),
                 io.Image.Input("image_ref", tooltip="Reference image(s) to match colors to."),
-                io.Combo.Input("method", options=['reinhard_lab', 'mkl_lab', 'histogram'],),
+                io.Combo.Input("method", options=['reinhard_lab', 'mkl_lab', 'histogram', 'wavelet'],
+                    tooltip="reinhard_lab: match Lab mean and spread. mkl_lab: match Lab covariance. histogram: match RGB histograms. "
+                            "wavelet: take low frequencies from the reference, keeping fine detail. Needs the same picture as reference (e.g. the input before upscaling) and ignores source_stats."),
                 io.DynamicCombo.Input("source_stats",
                     tooltip="per_frame: each frame matched to image_ref individually. uniform: pool stats across all source frames as baseline, match to image_ref. target_frame: use one chosen frame as the baseline for the transform to image_ref, applied uniformly to all frames (preserves relative differences)",
                     options=[
@@ -854,12 +879,26 @@ class ColorTransfer(io.ComfyNode):
         intermediate_device = comfy.model_management.intermediate_device()
         intermediate_dtype = comfy.model_management.intermediate_dtype()
 
+        out = torch.empty(image_target.shape, device=intermediate_device, dtype=intermediate_dtype)
+        # the methods work on RGB, alpha passes through
+        out[..., 3:] = image_target[..., 3:]
+        image_target = image_target[..., :3]
+        image_ref = image_ref[..., :3]
+
         B, H, W, C = image_target.shape
         B_ref = image_ref.shape[0]
         pbar = comfy.utils.ProgressBar(B)
-        out = torch.empty(B, H, W, C, device=intermediate_device, dtype=intermediate_dtype)
 
-        if method == 'histogram':
+        if method == 'wavelet':
+            for i in range(B):
+                src = image_target[i:i + 1].to(device, dtype=torch.float32).movedim(-1, 1)
+                ri = min(i, B_ref - 1)
+                ref = image_ref[ri:ri + 1].to(device, dtype=torch.float32).movedim(-1, 1)
+                matched = wavelet_reconstruction(src, ref)
+                result = matched if strength == 1.0 else torch.lerp(src, matched, strength)
+                out[i, ..., :3] = result[0].movedim(0, -1).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
+                pbar.update(1)
+        elif method == 'histogram':
             uniform_lut = cls._build_histogram_transform(
                 image_target, image_ref, device, stats_mode, target_index, B)
 
@@ -875,7 +914,7 @@ class ColorTransfer(io.ComfyNode):
                 bin_idx = (src_flat * 255).long().clamp(0, 255)
                 matched = lut.gather(1, bin_idx).view(C, H, W)
                 result = matched if strength == 1.0 else torch.lerp(src, matched, strength)
-                out[i] = result.permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
+                out[i, ..., :3] = result.permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
                 pbar.update(1)
         else:
             transform = cls._build_lab_transform(image_target, image_ref, device, stats_mode, target_index, is_reinhard=method == "reinhard_lab")
@@ -887,7 +926,7 @@ class ColorTransfer(io.ComfyNode):
                     result = kornia.color.lab_to_rgb(corrected.view(1, C, H, W))
                 else:
                     result = kornia.color.lab_to_rgb(torch.lerp(src_frame, corrected.view(1, C, H, W), strength))
-                out[i] = result.squeeze(0).permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
+                out[i, ..., :3] = result.squeeze(0).permute(1, 2, 0).clamp_(0, 1).to(device=intermediate_device, dtype=intermediate_dtype)
                 pbar.update(1)
 
         return io.NodeOutput(out)

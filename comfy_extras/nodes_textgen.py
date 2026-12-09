@@ -2,6 +2,8 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing_extensions import override
 
+import comfy.model_state
+import comfy.model_management
 from comfy.text_encoders.token_stream import stream_generated_tokens
 from comfy_api.latest import ComfyExtension, io
 from server import PromptServer
@@ -84,16 +86,18 @@ class TextGenerateV2(io.ComfyNode):
                 io.Boolean.Input("use_default_template", optional=True, default=True, tooltip="Use the built in system prompt/template if the model has one.", advanced=True),
                 io.Combo.Input("mtp", options=["auto", "off", "2", "3", "4", "5", "tree2s1", "tree2s2", "tree3s1", "tree4s1m8"], default="auto", optional=True, tooltip="Speculative decoding with the checkpoint's multi-token-prediction head. No effect without MTP weights. auto adapts the draft depth and breadth to observed token matches and execution cost; 2-5 pins a constant draft depth; tree modes pin both breadth and depth. Sampled output stays correctly distributed but differs from non-MTP output for the same seed."),
                 io.String.Input("system_prompt", force_input=True, optional=True, tooltip="Replaces the system prompt in the model's chat template. Ignored when the default template is not used."),
+                io.ModelState.Input("model_state", optional=True, tooltip="Continues the conversation held by this model state and extends it with this turn. The prompt should be a single text turn."),
             ],
             outputs=[
                 io.String.Output(display_name="generated_text"),
                 io.String.Output(display_name="thinking"),
+                io.ModelState.Output(display_name="model_state", tooltip="A copy of the input state extended by this turn; the input is left as it was."),
             ],
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
         )
 
     @classmethod
-    def execute(cls, clip, prompt, max_length, sampling_mode, image=None, thinking=False, use_default_template=True, video=None, audio=None, mtp="auto", system_prompt="", images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None, audios: io.Autogrow.Type = None) -> io.NodeOutput:
+    def execute(cls, clip, prompt, max_length, sampling_mode, image=None, thinking=False, use_default_template=True, video=None, audio=None, mtp="auto", system_prompt="", images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None, audios: io.Autogrow.Type = None, model_state=None) -> io.NodeOutput:
 
         mtp = {"off": False, "auto": True}.get(mtp, mtp)
 
@@ -101,7 +105,14 @@ class TextGenerateV2(io.ComfyNode):
         videos = [v for v in (videos or {}).values() if v is not None]
         audios = [a for a in (audios or {}).values() if a is not None]
 
-        tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt if use_default_template else "")
+        # the system prompt opens a conversation; later turns continue it
+        if not use_default_template or (model_state is not None and model_state.metadata):
+            system_prompt = ""
+        state = comfy.model_state.ModelState() if model_state is None else model_state.copy()
+        dynprompt = cls.hidden.dynprompt if cls.hidden is not None else None
+        if dynprompt is None or not any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
+            comfy.model_management.register_ephemeral_model(state)
+        tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt)
 
         # Get sampling parameters from dynamic combo
         do_sample = sampling_mode.get("sampling_mode") == "on"
@@ -128,6 +139,7 @@ class TextGenerateV2(io.ComfyNode):
             presence_penalty=presence_penalty,
             seed=seed,
             mtp=mtp,
+            state=state,
         )
 
         # </think> ends reasoning; without one, reasoning opened by the output or prompt was cut off by max_length
@@ -139,7 +151,7 @@ class TextGenerateV2(io.ComfyNode):
             if not prompt.rstrip().endswith("<think>") and not clip.decode(prompt_ids[-4:]).rstrip().endswith("<think>"):
                 reasoning, text = "", generated_text
 
-        return io.NodeOutput(text.strip(), reasoning.replace("<think>", "", 1).strip())
+        return io.NodeOutput(text.strip(), reasoning.replace("<think>", "", 1).strip(), state)
 
 
 class TextGenerate(TextGenerateV2):
@@ -305,8 +317,8 @@ class TextGenerateLTX2Prompt(TextGenerate):
             node_id="TextGenerateLTX2Prompt",
             display_name="Generate LTX2 Prompt",
             category=parent_schema.category,
-            inputs=parent_schema.inputs,
-            outputs=parent_schema.outputs,
+            inputs=[i for i in parent_schema.inputs if i.id != "model_state"],
+            outputs=parent_schema.outputs[:2],
             hidden=parent_schema.hidden,
             search_aliases=["prompt enhance", "LLM", "gemma"],
         )

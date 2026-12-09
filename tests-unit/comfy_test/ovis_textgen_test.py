@@ -131,7 +131,7 @@ def test_generate_text_streams_decoded_prefix_and_flushes_final_text(tokenizer, 
     monkeypatch.setattr(clip, "generate", generate)
     result = node.execute(clip, PROMPT, 8, {"sampling_mode": "off"})
     assert previews == [("A", "42", "client"), ("A🪼</think> Answer", "42", "client")]
-    assert result.args == ("Answer", "A🪼")
+    assert result.args[:2] == ("Answer", "A🪼")
 
 
 @pytest.mark.parametrize("node", [nodes_textgen.TextGenerateV2, nodes_textgen.TextGenerate, nodes_textgen.TextGenerateLTX2Prompt])

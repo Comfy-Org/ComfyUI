@@ -1692,6 +1692,21 @@ class Hunyuan3Dv2mini(Hunyuan3Dv2):
 
     latent_format = latent_formats.Hunyuan3Dv2mini
 
+class Direct3DV3(supported_models_base.BASE):
+    unet_config = {
+        "image_model": "direct3d_v3",
+    }
+
+    unet_extra_config = {}
+    memory_usage_factor = 3.0
+    latent_format = latent_formats.Direct3DV3
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.Direct3DV3(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
 class TripoSplat(supported_models_base.BASE):
     # Image -> 3D gaussian splat flow denoiser
     unet_config = {
@@ -2023,6 +2038,14 @@ class Ideogram4(supported_models_base.BASE):
         pref = self.text_encoder_key_prefix[0]
         hunyuan_detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, "{}qwen3vl_8b.transformer.".format(pref))
         return supported_models_base.ClipTarget(comfy.text_encoders.ideogram4.Ideogram4Tokenizer, comfy.text_encoders.ideogram4.te(**hunyuan_detect))
+
+class Ideogram46(Ideogram4):
+    unet_config = {
+        "image_model": "ideogram4",
+        "ref_in_channels": 512,
+    }
+
+    latent_format = latent_formats.Ideogram46
 
 
 class Krea2(supported_models_base.BASE):
@@ -2463,6 +2486,7 @@ class YuE2(supported_models_base.BASE):
 
     def clip_target(self, state_dict={}):
         detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, self.text_encoder_key_prefix[0])
+        detect["num_hidden_layers"] = comfy.text_encoders.yue2.layer_count(state_dict, self.text_encoder_key_prefix[0])
         return supported_models_base.ClipTarget(comfy.text_encoders.yue2.YuE2Tokenizer, comfy.text_encoders.yue2.te(**detect))
 
 
@@ -2794,6 +2818,7 @@ models = [
     QwenImage,
     QwenImage21,
     JoyImage,
+    Ideogram46,
     Ideogram4,
     Krea2,
     MOSSImage,
@@ -2814,5 +2839,6 @@ models = [
     CogVideoX_T2V,
     SVD_img2vid,
     Trellis2,
+    Direct3DV3,
     DepthAnything3,
 ]
