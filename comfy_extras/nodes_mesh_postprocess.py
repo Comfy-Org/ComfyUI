@@ -2329,11 +2329,10 @@ BEST_VIEW_FREE_CANDIDATES = 256
 BEST_VIEW_FIT_FILL = 0.9  # share of the frame height the mesh's widest extent fills with "fit each view"
 
 
-def _best_view_samples(mesh, dev):
-    """Area-weighted surface samples (random points on the faces) with their face ids and unit normals, plus the triangles,
-    their BVH, the bounding-box centre and the camera distance."""
-    vertices, faces = get_mesh_batch_item(mesh, 0)[:2]
-    vertices, faces = vertices.to(dev).float(), faces.to(dev).long()
+def _best_view_samples(vertices, faces, center, distance):
+    """Area-weighted surface samples (random points on the faces) with their face ids and unit normals, plus the triangles
+    and their BVH, for the free layout's visibility search."""
+    dev = vertices.device
     tri = vertices[faces]
     cross = torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
     area = cross.norm(dim=-1)
@@ -2345,10 +2344,8 @@ def _best_view_samples(mesh, dev):
     u, v = torch.where(flip, 1.0 - u, u), torch.where(flip, 1.0 - v, v)
     a = tri[picked, 0]
     point = a + u * (tri[picked, 1] - a) + v * (tri[picked, 2] - a)
-    center = (vertices.amin(0) + vertices.amax(0)) * 0.5
-    size = max(2.0 * float((vertices - center).norm(dim=-1).amax()), 1e-6)
     return {"tri": tri, "bvh": _build_triangle_bvh(tri), "face": picked, "point": point,
-            "normal": cross[picked] / area[picked, None], "center": center, "distance": BEST_VIEW_DISTANCE * size}
+            "normal": cross[picked] / area[picked, None], "center": center, "distance": distance}
 
 
 def _best_view_quality(samples, directions):
@@ -2402,9 +2399,8 @@ def _best_view_free(samples, count, dev):
     return [candidates[k] for k in picked]
 
 
-def _best_view_camera(direction, front, samples, dev):
-    center = samples["center"]
-    position = center + direction * samples["distance"]
+def _best_view_camera(direction, front, center, distance, dev):
+    position = center + direction * distance
     target = center.tolist()
     if abs(float(direction[1])) < 0.99:
         return {**_lookat_camera_info(position, target, BEST_VIEW_FOV, dev, zoom=BEST_VIEW_ZOOM), "up": {"x": 0.0, "y": 1.0, "z": 0.0}}
@@ -2446,7 +2442,9 @@ class CreateBestCameraViews(IO.ComfyNode):
                 IO.Combo.Input("framing", options=["fixed", "fit each view"],
                                tooltip="fixed: every camera uses the same zoom, so the whole mesh fits from any angle.\n"
                                        "fit each view: each camera zooms so the mesh fills 90% of the frame height, "
-                                       "for more texture detail on long or flat meshes."),
+                                       "for more texture detail on long or flat meshes.\n"
+                                       "Both keep the whole mesh in square or landscape renders; portrait renders "
+                                       "can clip its sides."),
             ],
             outputs=[IO.Load3DCamera.Output(display_name="camera_info")],
         )
@@ -2454,11 +2452,19 @@ class CreateBestCameraViews(IO.ComfyNode):
     @classmethod
     def execute(cls, mesh, count, layout="orbit and poles", framing="fixed") -> IO.NodeOutput:
         dev = comfy.model_management.get_torch_device()
-        samples = _best_view_samples(mesh, dev)
-        directions = _best_view_free(samples, count, dev) if layout == "free" else _best_view_orbit_and_poles(count, dev)
-        cameras = [_best_view_camera(d, directions[0], samples, dev) for d in directions]
+        vertices, faces = get_mesh_batch_item(mesh, 0)[:2]
+        vertices = vertices.to(dev).float()
+        center = (vertices.amin(0) + vertices.amax(0)) * 0.5
+        distance = BEST_VIEW_DISTANCE * max(2.0 * float((vertices - center).norm(dim=-1).amax()), 1e-6)
+        if layout == "free":
+            # Triangles and BVH, plus the fp16 candidate quality matrix and its float temporaries in each pick.
+            _prepare_gpu_mesh_processing(dev, int(faces.shape[0]) * 512 + BEST_VIEW_FREE_CANDIDATES * BEST_VIEW_SAMPLES * 8)
+            samples = _best_view_samples(vertices, faces.to(dev).long(), center, distance)
+            directions = _best_view_free(samples, count, dev)
+        else:
+            directions = _best_view_orbit_and_poles(count, dev)
+        cameras = [_best_view_camera(d, directions[0], center, distance, dev) for d in directions]
         if framing == "fit each view":
-            vertices = samples["tri"].reshape(-1, 3)
             cameras = [_best_view_fit(camera, vertices, dev) for camera in cameras]
         return IO.NodeOutput(cameras)
 
