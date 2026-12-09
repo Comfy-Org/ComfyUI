@@ -2478,6 +2478,7 @@ class YuE2(supported_models_base.BASE):
 
     def clip_target(self, state_dict={}):
         detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, self.text_encoder_key_prefix[0])
+        detect["num_hidden_layers"] = comfy.text_encoders.yue2.layer_count(state_dict, self.text_encoder_key_prefix[0])
         return supported_models_base.ClipTarget(comfy.text_encoders.yue2.YuE2Tokenizer, comfy.text_encoders.yue2.te(**detect))
 
 

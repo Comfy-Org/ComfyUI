@@ -351,6 +351,10 @@ class BaseModel(torch.nn.Module):
         """Temporal dim of each stream of a packed multimodal latent for context windows."""
         return [dim] * len(latent_shapes)
 
+    def denoise_mask_conds(self, denoise_mask, latent_shapes):
+        """Model conds derived from the sampling denoise mask, rebuilt when a sampler masks a sub-latent."""
+        return {}
+
     def extra_conds(self, **kwargs):
         out = {}
         concat_cond = self.concat_cond(**kwargs)
@@ -2243,6 +2247,12 @@ class Hunyuan3Dv2_1(BaseModel):
             out['guidance'] = comfy.conds.CONDRegular(torch.FloatTensor([guidance]))
         return out
 
+class MiniMaxH3Payload(comfy.conds.CONDConstant):
+    def can_concat(self, other):
+        # H3 packs one sample per forward, including when CFG branches share their references.
+        return False
+
+
 class MiniMaxH3(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW_AV, device=None, unet_model=comfy.ldm.minimax.model.MiniMaxH3Model):
         super().__init__(model_config, model_type, device=device, unet_model=unet_model)
@@ -2307,7 +2317,7 @@ class MiniMaxH3(BaseModel):
 
         denoise_mask = kwargs.get("denoise_mask", None)
         if denoise_mask is not None:
-            out.update(self._denoise_mask_conds(denoise_mask, latent_shapes))
+            out.update(self.denoise_mask_conds(denoise_mask, latent_shapes))
 
         if cross_attn is not None and latent_shapes is not None and len(latent_shapes) > 1:
             # packed layout built once per sampling run, h/w rounded up to the DiT's 2x2 patch
@@ -2316,7 +2326,7 @@ class MiniMaxH3(BaseModel):
                 cross_attn.shape[1], vs[2], (vs[3] + 1) // 2 * 2, (vs[4] + 1) // 2 * 2,
                 latent_shapes[1][-1], keyframes=payload.get("keyframes"),
                 refs=payload.get("refs"))
-        out['minimax_payload'] = comfy.conds.CONDConstant(payload)
+        out['minimax_payload'] = MiniMaxH3Payload(payload)
         return out
 
     @staticmethod
@@ -2355,7 +2365,7 @@ class MiniMaxH3(BaseModel):
         a0, a1 = audio_window.index_list[0], audio_window.index_list[-1] + 1
         rescale = comfy.ldm.minimax.model.FRAME_RESCALE
         keyframes = []
-        for kf in payload["keyframes"]:
+        for kf in payload.get("keyframes") or []:
             f = kf["resolved_frame_index"]
             latent = kf.get("latent")
             if latent is not None:
@@ -2375,15 +2385,27 @@ class MiniMaxH3(BaseModel):
                 j0, j1 = max(0, math.ceil(a0 - t)), min(audio.shape[-1], math.ceil(a1 - t))
                 if j1 > j0:
                     keyframes.append({"resolved_frame_index": (t + j0 - a0) / rescale, "audio_latent": audio[..., j0:j1]})
+        refs = []
+        for blk in payload.get("refs") or []:
+            # a reference video as long as the target, like the draft of an IC upscale, follows its timeline
+            if blk["kind"] in ("video", "video_audio") and blk["latent_t"] == window.total_frames:
+                latent = window.get_tensor(blk["latent"])
+                blk = dict(blk, latent=latent, latent_t=latent.shape[2])
+                if blk["ref_audio_t"]:
+                    audio = blk["audio_latent"][..., a0:a1]
+                    blk.update(audio_latent=audio if audio.shape[-1] else None, ref_audio_t=audio.shape[-1])
+            refs.append(blk)
         payload = {k: v for k, v in payload.items() if k != "layout"}  # forward rebuilds it for the window
         payload["keyframes"] = keyframes
-        payload.update(self._cond_latents(keyframes, payload.get("refs")))
+        payload["refs"] = refs
+        payload.update(self._cond_latents(keyframes, refs))
         return payload
 
     def resize_cond_for_context_window(self, cond_key, cond_value, window, x_in, device, retain_index_list=[]):
         if cond_key == "audio_denoise_mask":
             return cond_value._copy_with(window.get_window_for_modality(1).get_tensor(cond_value.cond, device))
-        if cond_key == "minimax_payload" and cond_value.cond.get("keyframes"):
+        if cond_key == "minimax_payload" and (cond_value.cond.get("keyframes") or any(
+                r["kind"] in ("video", "video_audio") and r["latent_t"] == window.total_frames for r in cond_value.cond.get("refs") or [])):
             return cond_value._copy_with(self._window_payload(cond_value.cond, window))
         return super().resize_cond_for_context_window(cond_key, cond_value, window, x_in, device, retain_index_list=retain_index_list)
 
@@ -2417,7 +2439,7 @@ class MiniMaxH3(BaseModel):
             out['audio_denoise_mask'] = masks[1][:1].amax(dim=1, keepdim=True)
         return out
 
-    def _denoise_mask_conds(self, denoise_mask, latent_shapes):
+    def denoise_mask_conds(self, denoise_mask, latent_shapes):
         return {name: comfy.conds.CONDRegular(value) for name, value in self._denoise_mask_values(denoise_mask, latent_shapes).items()}
 
     def scale_latent_inpaint(self, sigma, noise, latent_image, x=None, denoise_mask=None, **kwargs):

@@ -9,6 +9,13 @@ class ViggleRenderRequest(BaseModel):
     bg_color: str | None = Field(None)
 
 
+class ViggleRemakeRequest(BaseModel):
+    driving_video_url: str = Field(...)
+    character_image_urls: list[str] = Field(...)
+    enhance_mode: str = Field(...)
+    prompt: str | None = Field(None)
+
+
 class ViggleVideo(BaseModel):
     id: str = Field(...)
     status: str = Field(...)
