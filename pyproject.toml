@@ -1,6 +1,6 @@
 [project]
 name = "ComfyUI"
-version = "0.48.1"
+version = "0.48.2"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
