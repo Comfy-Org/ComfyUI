@@ -2684,8 +2684,8 @@ _HAPPYWAN_BADGE_RATES = """
   $in := $lookup($prime ? {"480p": 0.058344, "720p": 0.12012, "1080p": 0.24024} : $std, $res);
   $perSecond := {"type": "usd", "usd": $out, "format": {"suffix": "/second"}};
   $withInputVideo := $in = $out
-    ? $perSecond
-    : {"type": "range_usd", "min_usd": $in, "max_usd": $out, "format": {"suffix": "/second"}};
+    ? {"type": "usd", "usd": $out, "format": {"suffix": "/second", "note": "(input + output)"}}
+    : {"type": "range_usd", "min_usd": $in, "max_usd": $out, "format": {"suffix": "/second", "note": "(input + output)"}};
 """
 
 _HAPPYWAN_SEED_TOOLTIP = "Seed controls whether the node should re-run; results are non-deterministic regardless of seed."
