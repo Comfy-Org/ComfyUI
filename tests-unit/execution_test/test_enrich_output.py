@@ -403,3 +403,26 @@ def test_cached_output_records_the_current_nodes_meta(output_path_environment) -
 
     assert ui_outputs["7"]["meta"] == current_meta
     assert cached.ui["meta"]["node_id"] == "4"
+
+
+def test_image_compare_input_copies_are_not_registered(output_path_environment) -> None:
+    manager = InMemoryAssets()
+    output_ui = {
+        "a_images": [{"filename": "comfy.compare.a_temp_00001_.png", "subfolder": "", "type": "temp"}],
+        "b_images": [{"filename": "comfy.compare.b_temp_00001_.png", "subfolder": "", "type": "temp"}],
+        "images": [{"filename": "comfy.compare.saved_00001_.png", "subfolder": "", "type": "output"}],
+    }
+
+    enriched = register_executed_outputs(output_ui, "job-compare", manager)
+    replayed = register_cached_outputs(
+        {"meta": _meta("1"), "output": output_ui}, "job-replay", manager
+    )
+
+    assert manager.calls == [
+        AssetCall("register_executed_output", (os.path.join(_BASE, "comfy.compare.saved_00001_.png"), "job-compare")),
+        AssetCall("register_cached_output", (os.path.join(_BASE, "comfy.compare.saved_00001_.png"), "job-replay")),
+    ]
+    for ui in (enriched, replayed["output"]):
+        assert "id" not in ui["a_images"][0]
+        assert "id" not in ui["b_images"][0]
+        assert "id" in ui["images"][0]

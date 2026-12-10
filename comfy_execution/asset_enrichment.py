@@ -18,6 +18,11 @@ if TYPE_CHECKING:
     from execution import CacheEntry
 
 
+# ImageCompare returns temp copies of its inputs under these keys so its widget
+# can redraw them. They are not outputs, so they are never registered as assets.
+IMAGE_COMPARE_INPUT_COPY_KEYS = frozenset({"a_images", "b_images"})
+
+
 def _resolve_output_path(entry: dict) -> str | None:
     """Resolve an output entry to an absolute, in-base, on-disk file path.
 
@@ -47,8 +52,8 @@ def _enrich_in_place(
     register: Callable[[str, str | None], "RegisteredAsset | None"],
 ) -> None:
     """S10.6: producers that write the same output path are not coalesced (unsupported)."""
-    for entries in output_ui.values():
-        if not isinstance(entries, list):
+    for key, entries in output_ui.items():
+        if key in IMAGE_COMPARE_INPUT_COPY_KEYS or not isinstance(entries, list):
             continue
         for entry in entries:
             if not isinstance(entry, dict) or "filename" not in entry or "type" not in entry:
