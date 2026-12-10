@@ -462,7 +462,7 @@ async def list_assets_route(request: web.Request) -> web.Response:
     try:
         cursor_boundary = _decode_record_cursor(q.after, sort, order)
         cursor_supported = sort in _CURSOR_SORT_FIELDS
-        fetch_limit = q.limit + 1 if cursor_supported else q.limit
+        fetch_limit = q.limit + 1 if cursor_supported or not q.include_total else q.limit
         with create_session() as session:
             records, tag_map, total = list_records_page(
                 session,
@@ -476,12 +476,15 @@ async def list_assets_route(request: web.Request) -> web.Response:
                     sort=sort,
                     order=order,
                     after=cursor_boundary,
+                    include_total=q.include_total,
                 ),
             )
             next_cursor = None
-            if cursor_supported and len(records) > q.limit:
+            has_extra = len(records) > q.limit
+            if has_extra:
                 records = records[: q.limit]
-                next_cursor = _encode_record_cursor(records[-1], sort, order)
+                if cursor_supported:
+                    next_cursor = _encode_record_cursor(records[-1], sort, order)
 
             preview_ids = sorted(
                 {record.preview_id for record in records if record.preview_id}
@@ -498,7 +501,9 @@ async def list_assets_route(request: web.Request) -> web.Response:
     except InvalidCursorError as e:
         return _build_error_response(400, "INVALID_CURSOR", str(e))
 
-    if q.after is not None:
+    if not q.include_total:
+        has_more = has_extra
+    elif q.after is not None:
         has_more = next_cursor is not None
     else:
         has_more = q.offset + len(summaries) < total
