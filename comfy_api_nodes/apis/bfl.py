@@ -162,6 +162,34 @@ class Flux3VideoContinuationRequest(Flux3VideoRequest):
     )
 
 
+class Flux31VideoReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(..., description="'image', 'video' or 'audio'.")
+    url: str = Field(..., description="Public URL of the media.")
+
+
+class Flux31VideoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(...)
+    mode: str = Field(..., description="'quality' or 'fast'.")
+    aspect_ratio: str = Field(...)
+    duration: int = Field(..., ge=5, le=20)
+    resolution: str = Field(..., description="'hd' is the 720p class, 'uhd' the 2160p class.")
+    safety_tolerance: int = Field(..., ge=0, le=4)
+
+
+class Flux31ImageToVideoRequest(Flux31VideoRequest):
+    start_frame: str = Field(..., description="Opening frame (URL); cannot be sent with references.")
+
+
+class Flux31ReferenceToVideoRequest(Flux31VideoRequest):
+    references: list[Flux31VideoReference] = Field(
+        ..., description="1 to 8 images, videos and audio clips, numbered per type by their order."
+    )
+
+
 class BFLFluxVideoUpscaleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
