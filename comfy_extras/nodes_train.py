@@ -1392,17 +1392,17 @@ class SaveLoRA(io.ComfyNode):
 
     @classmethod
     def execute(cls, lora, prefix, steps=None):
+        if os.path.basename(prefix) in ("", ".", ".."):
+            prefix = os.path.join(prefix, "ComfyUI_trained_lora")
+        if steps is not None:
+            prefix = f"{prefix}_{steps}_steps"
         output_dir = folder_paths.get_output_directory()
         full_output_folder, filename, counter, subfolder, filename_prefix = (
             folder_paths.get_save_image_path(prefix, output_dir)
         )
-        if steps is None:
-            output_checkpoint = f"{filename}_{counter:05}_.safetensors"
-        else:
-            output_checkpoint = f"{filename}_{steps}_steps_{counter:05}_.safetensors"
-        output_checkpoint = os.path.join(full_output_folder, output_checkpoint)
-        safetensors.torch.save_file(lora, output_checkpoint)
-        return io.NodeOutput()
+        file = f"{filename}_{counter:05}_.safetensors"
+        safetensors.torch.save_file(lora, os.path.join(full_output_folder, file))
+        return io.NodeOutput(ui={"files": [ui.SavedResult(file, subfolder, io.FolderType.output)]})
 
 
 class LossGraphNode(io.ComfyNode):

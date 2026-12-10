@@ -117,7 +117,7 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as directory:
     pressured.k.writeback(pressured.k._v_weight)
     assert pressure.patcher.loaded_ram_size() == pressured.k.weight.nbytes
     pressure.save(path, writethrough=False)
-    pressure.patcher.set_in_use_by_current_prompt(False)
+    pressure.patcher.release_prompt_ref()
     mm.reset_cast_buffers()
     available = comfy.system_memory.virtual_memory_available
     comfy.system_memory.virtual_memory_available = lambda: 0
@@ -126,6 +126,7 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as directory:
         pressure.patcher._vbar_get().set_watermark(0)
     finally:
         comfy.system_memory.virtual_memory_available = available
+        pressure.patcher.acquire_prompt_ref()
     assert safetensors.torch.load_file(path)["k.weight"].eq(13).all()
     assert safetensors.torch.load_file(path)["v.weight"].eq(-13).all()
     assert not pressure.patcher.get_attachment("model_state_saves")
