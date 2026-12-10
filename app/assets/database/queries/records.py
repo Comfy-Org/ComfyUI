@@ -42,6 +42,7 @@ class RecordPageSpec(NamedTuple):
     sort: RecordSortField = "created_at"
     order: RecordSortOrder = "desc"
     after: RecordCursorBoundary | None = None
+    include_total: bool = True
 
 
 _LIVE_PATH_UNIQUE_INDEX = "uq_asset_contents_path_live"
@@ -274,12 +275,14 @@ def list_records_page(
         statement = statement.offset(spec.offset)
     records = list(session.scalars(statement))
 
-    total = session.scalar(
-        sa.select(sa.func.count())
-        .select_from(Asset)
-        .join(AssetContent, Asset.content_id == AssetContent.id)
-        .where(*filters)
-    )
+    total = 0
+    if spec.include_total:
+        total = session.scalar(
+            sa.select(sa.func.count())
+            .select_from(Asset)
+            .join(AssetContent, Asset.content_id == AssetContent.id)
+            .where(*filters)
+        )
 
     record_ids = [record.id for record in records]
     tag_map: dict[str, list[str]] = {}
