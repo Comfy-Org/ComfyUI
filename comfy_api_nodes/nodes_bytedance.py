@@ -4074,15 +4074,16 @@ async def _seed_audio_15_upload_video(cls: type[IO.ComfyNode], video: Input.Vide
 async def _seed_audio_15_generate(
     cls: type[IO.ComfyNode], request: SeedAudio15Request, prompt: str, no_speech_error: str
 ) -> SeedAudio15Response:
-    quoted = any(quote in prompt for quote in "\"“”「«")
-    for attempt in range(2):
+    retry_no_speech = any(quote in prompt for quote in "\"“”「«")
+    while True:
         try:
             return await router_op(cls, SEED_AUDIO_15_MODEL, response_model=SeedAudio15Response, data=request)
         except Exception as e:
             if SEED_AUDIO_15_NO_SPEECH not in str(e):
                 raise
-            if attempt or not quoted:
+            if not retry_no_speech:
                 raise ValueError(no_speech_error) from e
+            retry_no_speech = False
 
 
 async def _seed_audio_15_audio(cls: type[IO.ComfyNode], response: SeedAudio15Response) -> Input.Audio:
