@@ -16,6 +16,9 @@ video schedule (ModelSamplingAV); forward() undoes that scale and converts the
 velocity back, so _forward only ever sees the stream's own latent.
 """
 
+import bisect
+import functools
+import itertools
 import math
 
 import torch
@@ -28,6 +31,7 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 from comfy.ldm.modules.attention import ComfyAttention, AttentionTensorContainer, optimized_attention
+from comfy.ldm.wan.model_animate2 import quantize_cache
 
 FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
@@ -105,10 +109,13 @@ def _video_t_spans(n):
     return [FRAME_RESCALE * FRAME_PER_TOKEN[k % 5] for k in range(n)]
 
 
+def _video_t_starts(n):
+    # exclusive cumsum of the latent time spans
+    return list(itertools.accumulate(_video_t_spans(n)[:-1], initial=0.0))
+
+
 def _video_t_grid(n, origin):
-    # origin + exclusive cumsum
-    spans = torch.tensor(_video_t_spans(n), dtype=torch.float64)
-    return float(origin) + torch.cat([torch.zeros(1, dtype=torch.float64), spans[:-1].cumsum(0)])
+    return float(origin) + torch.tensor(_video_t_starts(n), dtype=torch.float64)
 
 
 def _ref_t_span(blk):
@@ -511,6 +518,144 @@ class PackedLayout:
         self.segments = seg_abs
 
 
+# Block-causal chunk streaming (SenseNova-Realita, sensenova_realita/streaming.py and models/kv_cache.py, Apache-2.0):
+# each 5-latent chunk attends to cached K/V of the global prompt, the references, the active motion prompt and a short
+# clean history, then a clean pass commits it. K is cached before RoPE, which every call re-applies at rolling positions.
+STREAM_CHUNK_LATENTS = 5
+STREAM_LATEST_CHUNKS = 2           # full history: the previous chunk
+STREAM_AUDIO_LATEST_CHUNKS = 7     # audio-only history: the chunks before it
+STREAM_ROPE_MAX_CHUNK_OFFSET = 7
+STREAM_PROMPT_ORIGIN = 20480
+STREAM_MEDIA_ORIGIN = 30000
+
+
+def _ceil_boundary(value):
+    nearest = round(value)
+    return nearest if math.isclose(value, nearest, rel_tol=0.0, abs_tol=1e-9) else math.ceil(value)
+
+
+def stream_chunks(latent_t, audio_t):
+    """(frame_start, frame_end, audio_start, audio_end) per streaming chunk; audio splits at the chunk's time boundary."""
+    times = _video_t_starts(latent_t)
+    chunks = []
+    f0 = a0 = 0
+    while f0 < latent_t:
+        f1 = min(f0 + STREAM_CHUNK_LATENTS, latent_t)
+        a1 = audio_t if f1 == latent_t else min(_ceil_boundary(times[f1]), audio_t)
+        chunks.append((f0, f1, a0, a1))
+        f0, a0 = f1, a1
+    return chunks
+
+
+class StreamPlan:
+    """Chunk positions and history policy of one streamed sample; segment_starts are the chunks each motion prompt starts at."""
+
+    def __init__(self, latent_t, lat_h, lat_w, audio_t, segment_starts):
+        self.frame, self.w_grid = _frame_grid(lat_h, lat_w)
+        self.chunks = stream_chunks(latent_t, audio_t)
+        self.times = [STREAM_MEDIA_ORIGIN + t for t in _video_t_starts(latent_t)]
+        self.segment_starts = segment_starts
+
+    def segment(self, c):
+        return bisect.bisect_right(self.segment_starts, c) - 1
+
+    def sink(self, segment):
+        # every segment anchors on one clean chunk: chunk 0, then the chunk before the prompt switch
+        return 0 if segment == 0 else self.segment_starts[segment] - 1
+
+    def _time(self, c):
+        return self.times[self.chunks[c][0]]
+
+    def positions(self, c, current, kinds=("video", "audio")):
+        """Rows of chunk c (video then channel-major audio) as seen from chunk current."""
+        f0, f1, a0, a1 = self.chunks[c]
+        parts = []
+        if "video" in kinds:
+            video = torch.empty(f1 - f0, self.frame.shape[0], 3, dtype=torch.float64)
+            video[:, :, 0] = torch.tensor(self.times[f0:f1], dtype=torch.float64)[:, None]
+            video[:, :, 1:] = self.frame[None]
+            parts.append(video.reshape(-1, 3))
+        if "audio" in kinds:
+            parts.append(_audio_grid(STREAM_MEDIA_ORIGIN + a0, a1 - a0, float(self.w_grid[0]), float(self.w_grid[-1])))
+        pos = torch.cat(parts)
+        # the segment's sink takes chunk 0's time; past the trained offset the current chunk stays in the last slot and the history slides with it
+        origin = self.sink(self.segment(current))
+        shift = self._time(0) - self._time(origin)
+        if c != origin and current - origin > STREAM_ROPE_MAX_CHUNK_OFFSET:
+            shift = self._time(origin + STREAM_ROPE_MAX_CHUNK_OFFSET) + shift - self._time(current)
+        pos[:, 0] += shift
+        return pos
+
+    def full_history(self, c):
+        sink = self.sink(self.segment(c))
+        return ({sink} if sink < c else set()) | set(range(max(0, c - STREAM_LATEST_CHUNKS + 1), c))
+
+    def audio_history(self, c):
+        return set(range(max(0, c - STREAM_AUDIO_LATEST_CHUNKS + 1), c))
+
+    def history(self, c):
+        """Committed entries chunk c attends to; a prompt switch starts over from the sink."""
+        segment = self.segment(c)
+        if c == self.segment_starts[segment]:
+            sink = self.sink(segment)
+            keys = [("video", sink), ("audio", sink)] if sink < c else []
+        else:
+            full = self.full_history(c)
+            keys = []
+            for i in sorted(full | self.audio_history(c)):
+                if i in full:
+                    keys.append(("video", i))
+                keys.append(("audio", i))
+        # chunks past the end of a shorter audio stream commit no audio entry
+        return [(kind, i) for kind, i in keys if kind == "video" or self.chunks[i][3] > self.chunks[i][2]]
+
+
+def _quantize_kv(t):
+    qdata, params = quantize_cache(t, "int8")
+    return comfy.quant_ops.QuantizedTensor(qdata, "TensorWiseINT8Layout", params)
+
+
+class StreamCache:
+    """Per-block int8 (K, V) of one CFG branch's committed entries: ("global" | "reference" | "prompt" | "video" | "audio", index)."""
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.entries = {}
+        self.fixed_positions = {}
+        self.prompt = None
+
+    def positions(self, key, current):
+        kind, i = key
+        if kind in ("video", "audio"):
+            return self.plan.positions(i, current, (kind,))
+        return self.fixed_positions[key]
+
+    def evict(self, c):
+        # after chunk c commits keep what chunk c + 1 attends to; older chunks keep their audio rows only
+        full = self.plan.full_history(c + 1)
+        audio = full | self.plan.audio_history(c + 1)
+        for kind, i in list(self.entries):
+            if (kind == "video" and i not in full) or (kind == "audio" and i not in audio):
+                del self.entries[(kind, i)]
+
+
+def _rows_mod_index(rows_t, tag, t_row):
+    # per-row timestep values -> per-row mod-row indices into the t_emb table
+    levels = rows_t.unique()
+    base = torch.tensor([t_row[v] * 3 + tag for v in levels.tolist()], dtype=torch.long, device=rows_t.device)
+    return base[torch.searchsorted(levels, rows_t)]
+
+
+def _masked_rows_t(m, sigma, t, t_pin):
+    # mask value m puts a row at sigma = m * sigma_stream, fully kept rows pin at the cond timestep; (uniform t, per-row t)
+    if m is None:
+        return t, None
+    rows_t = (1.0 - m * sigma).clamp(max=t_pin)
+    if rows_t.unique().numel() == 1:
+        return float(rows_t[0]), None
+    return t, rows_t
+
+
 class MiniMaxH3Model(nn.Module):
     def __init__(self, hidden_size=5376, num_layers=50, token_refiner_num_layers=2,
                  num_attention_heads=56, attention_head_dim=128, ffn_hidden_size=14336,
@@ -677,6 +822,149 @@ class MiniMaxH3Model(nn.Module):
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
         return h
 
+    def _stream_attention(self, attn, x, q_table, k_table, prefix, store, split, rope_freqs=None, transformer_options={}):
+        s = x.shape[0]
+        q, k, v = attn.qkv_proj(x).split(attn.heads * attn.head_dim, dim=-1)
+        q = attn.q_norm(q.view(s, attn.heads, attn.head_dim))
+        k = attn.k_norm(k.view(s, attn.heads, attn.head_dim))
+        v = v.view(s, attn.heads, attn.head_dim)
+        if split:
+            with comfy.model_prefetch.pause_malloc_graph():
+                store.append([(_quantize_kv(a), _quantize_kv(b)) for a, b in zip(k.split(split), v.split(split))])
+        if prefix:
+            k = torch.cat([e[0].dequantize().view(-1, attn.heads, attn.head_dim) for e in prefix] + [k])
+            v = torch.cat([e[1].dequantize().view(-1, attn.heads, attn.head_dim) for e in prefix] + [v])
+        rot = q_table.shape[-3] * 2
+        comfy.quant_ops.ck.apply_rope_split_half1_(q.unsqueeze(0)[..., :rot], q_table)
+        comfy.quant_ops.ck.apply_rope_split_half1_(k.unsqueeze(0)[..., :rot], k_table)
+        q = AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
+        k = AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
+        v = AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
+        out = optimized_attention(q, k, v, attn.heads, preferred_attention=attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options)
+        return attn.out_proj(out.squeeze(0))
+
+    def _stream_pass(self, h, t_emb, mod_segments, positions, cache, keys, current, commit, transformer_options):
+        """Run the blocks over rows h attending to the cached entries `keys` and to themselves; commit caches the K/V of h's (key, rows) runs."""
+        device = h.device
+        key_positions = torch.cat([cache.positions(key, current) for key in keys] + [positions])
+        k_table = rope_rotation_table(self.rope_freqs(key_positions, device), h.dtype)
+        q_table = k_table[:, k_table.shape[1] - h.shape[0]:]
+        store = []
+        split = [n for _, n in commit]
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
+        for i, block in enumerate(self.blocks):
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
+            transformer_options["block_index"] = i
+            attention = functools.partial(self._stream_attention, block.attn, q_table=q_table, k_table=k_table,
+                                          prefix=[cache.entries[key][i] for key in keys], store=store, split=split)
+            h = block(h, t_emb, mod_segments, None, transformer_options=transformer_options, attention=attention)
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        for j, (key, _) in enumerate(commit):
+            cache.entries[key] = [entries[j] for entries in store]
+        return h
+
+    def _stream_text(self, text, tags, positions, cache, keys, store_key, transformer_options):
+        # prompts are cached clean, t = 1, with the presentation's modality tags
+        n = text.shape[0]
+        t_emb = self._time_embedding([1.0], text.device, text.dtype)
+        mod_segments = _tag_runs(0, n, 0, tags) if tags is not None else [(0, n, SEG_TAG["text"])]
+        self._stream_pass(text.clone(), t_emb, mod_segments, positions, cache, keys, 0, [(store_key, n)], transformer_options)
+        cache.fixed_positions[store_key] = positions
+
+    def _stream_conditions(self, video_x, audio_x, context, payload, cache, vis_aug, aud_aug, transformer_options):
+        n = context.shape[1]
+        positions = torch.zeros(n, 3, dtype=torch.float64)
+        positions[:, 0] = torch.arange(n, dtype=torch.float64)
+        self._stream_text(context[0], payload.get("text_token_tags"), positions, cache, [], ("global", 0), transformer_options)
+        refs = payload.get("refs")
+        if not refs:
+            return
+        # the reference rows follow the prompt as in ref2va and attend to it: visual refs at the cond timestep, audio refs clean
+        layout = PackedLayout(n, 0, video_x.shape[3], video_x.shape[4], 0, refs=refs)
+        h = self._embed_and_pack(video_x[:, :, :0], audio_x[..., :0], context, layout, payload, transformer_options)[n:]
+        seg_t = {"ref_img": vis_aug, "ref_audio": aud_aug}
+        unique_t = sorted(set(seg_t.values()))
+        t_row = {t: i for i, t in enumerate(unique_t)}
+        mod_segments = [(a - n, b - n, t_row[seg_t[kind]] * 3 + SEG_TAG[kind]) for a, b, kind in layout.segments if kind in seg_t]
+        positions = layout.position_ids[n:]
+        t_emb = self._time_embedding(unique_t, video_x.device, context.dtype)
+        self._stream_pass(h, t_emb, mod_segments, positions, cache, [("global", 0)], 0, [(("reference", 0), h.shape[0])], transformer_options)
+        cache.fixed_positions[("reference", 0)] = positions
+
+    def _forward_stream(self, video_x, audio_x, context, payload, stream, sigma_v, t_v, t_a, shift_v, shift_a, vis_aug, aud_aug,
+                        transformer_options, denoise_mask=None, audio_denoise_mask=None):
+        """One call of the streaming sampler: denoise or commit chunk stream.chunk; the rest of the latent gets zero velocity."""
+        device, dtype = video_x.device, context.dtype
+        lat_h, lat_w = video_x.shape[3], video_x.shape[4]
+        motion = payload.get("motion_prompts", [])
+        # CFG branches carry different prompts, so each streams with its own cache
+        branch = tuple(transformer_options.get("cond_or_uncond", ()))
+        cache = stream.caches.get(branch)
+        if cache is None:
+            if payload.get("keyframes"):
+                raise ValueError("Sampler MiniMax H3 Streaming doesn't support guide frames: remove first_frame/last_frame and MiniMax H3 Add Guide.")
+            plan = StreamPlan(video_x.shape[2], lat_h, lat_w, audio_x.shape[-1], [start for _, _, start in motion] or [0])
+            cache = stream.caches[branch] = StreamCache(plan)
+            self._stream_conditions(video_x, audio_x, context, payload, cache, vis_aug, aud_aug, transformer_options)
+        plan = cache.plan
+        c = stream.chunk
+        keys = [key for key in (("global", 0), ("reference", 0)) if key in cache.entries]
+        segment = plan.segment(c)
+        if motion and not stream.commit:
+            if cache.prompt != segment:
+                cache.entries.pop(("prompt", cache.prompt), None)
+                embeds, tags, _ = motion[segment]
+                positions = torch.zeros(embeds.shape[0], 3, dtype=torch.float64)
+                positions[:, 0] = STREAM_PROMPT_ORIGIN + torch.arange(embeds.shape[0], dtype=torch.float64)
+                self._stream_text(embeds, tags, positions, cache, keys, ("prompt", segment), transformer_options)
+                cache.prompt = segment
+            keys = keys + [("prompt", segment)]
+        keys = keys + plan.history(c)
+
+        f0, f1, a0, a1 = plan.chunks[c]
+        video_rows = patchify_video(video_x[:, :, f0:f1].to(torch.float32), self.patch_size)
+        audio_rows = pack_audio(audio_x[..., a0:a1].to(torch.float32))
+        h = torch.cat([self.video_patch_proj(video_rows).to(dtype), self.audio_patch_proj(audio_rows).to(dtype)])
+        nv, ns = video_rows.shape[0], h.shape[0]
+        if stream.commit:
+            # the committing pass sees the finished chunk as clean
+            video_t, video_rows_t, audio_t, audio_rows_t = 1.0, None, 1.0, None
+        else:
+            m = None
+            if denoise_mask is not None:
+                m = mask_row_values(denoise_mask[0, 0, f0:f1].to(torch.float32), f1 - f0, lat_h, lat_w)
+            video_t, video_rows_t = _masked_rows_t(m, float(sigma_v), t_v, max(t_v, VISUAL_COND_TIMESTEP))
+            m = None
+            if audio_denoise_mask is not None:
+                m = audio_denoise_mask[0, 0, :, a0:a1].to(torch.float32).reshape(-1)
+                m = None if bool((m >= 1.0 - 1e-3).all()) else m
+            audio_t, audio_rows_t = _masked_rows_t(m, 1.0 - t_a, t_a, max(t_a, AUDIO_COND_TIMESTEP))
+        unique_t = {video_t, audio_t}
+        for rows_t in (video_rows_t, audio_rows_t):
+            if rows_t is not None:
+                unique_t |= set(rows_t.unique().tolist())
+        unique_t = sorted(unique_t)
+        t_row = {t: i for i, t in enumerate(unique_t)}
+        video_mod = t_row[video_t] * 3 if video_rows_t is None else _rows_mod_index(video_rows_t, 0, t_row)
+        audio_mod = t_row[audio_t] * 3 + 2 if audio_rows_t is None else _rows_mod_index(audio_rows_t, 2, t_row)
+        t_emb = self._time_embedding(unique_t, device, dtype)
+        commit = []
+        if stream.commit:
+            commit = [(("video", c), nv), (("audio", c), ns - nv)] if ns > nv else [(("video", c), nv)]
+        h = self._stream_pass(h, t_emb, [(0, nv, video_mod), (nv, ns, audio_mod)], plan.positions(c, c), cache, keys, c, commit, transformer_options)
+
+        video_out = torch.zeros(video_x.shape, dtype=torch.float32, device=device)
+        audio_out = torch.zeros(audio_x.shape, dtype=torch.float32, device=device)
+        if stream.commit:
+            cache.evict(c)
+            return video_out, audio_out
+        grids = (pdd_grid(self.final_layer.pdd_steps, shift_v), pdd_grid(self.final_layer.pdd_steps, shift_a))
+        v, a = self.final_layer(h, t_emb, (0, nv, video_mod // 3), (nv, ns, audio_mod // 3), sigma_v,
+                                transformer_options.get("sample_sigmas"), grids)
+        video_out[:, :, f0:f1] = unpatchify_video(v, f1 - f0, lat_h // 2, lat_w // 2, self.latents_dim, self.patch_size)
+        audio_out[..., a0:a1] = unpack_audio(a)
+        return video_out, audio_out
+
     def forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, denoise_mask=None, audio_denoise_mask=None, **kwargs):
         # the sampler carries the audio as (sigma_v / sigma_a) * x_audio; undo it outside
         # the wrappers so they and the network see the stream's own latent and velocity
@@ -752,45 +1040,31 @@ class MiniMaxH3Model(nn.Module):
         # distinct timesteps are known analytically: text/pad follow video, cond rows pin near 1
         vis_aug = float(payload.get("visual_cond_noise_aug", VISUAL_COND_TIMESTEP))
         aud_aug = float(payload.get("audio_cond_noise_aug", AUDIO_COND_TIMESTEP))
+
+        stream = transformer_options.get("minimax_h3_stream")
+        if stream is not None:
+            video_out, audio_out = self._forward_stream(video_x, audio_x, context, payload, stream, sigma_v, t_v, t_a, shift_v, shift_a,
+                                                        vis_aug, aud_aug, transformer_options, denoise_mask, audio_denoise_mask)
+            return [-video_out[:, :, :orig_t, :orig_h, :orig_w].to(video_x.dtype), -audio_out.to(audio_x.dtype)]
+
         seg_t = {"text": t_v, "video": t_v, "audio": t_a,
                  "cond": max(t_v, vis_aug), "ref_img": max(t_v, vis_aug),
                  "cond_audio": max(t_a, aud_aug), "ref_audio": max(t_a, aud_aug)}
 
-        # masked rows run at their own strength: mask value m puts a row at sigma = m * sigma_stream,
-        # so its label is 1 - m * sigma, clamped at the cond timestep for fully preserved rows
-        t_pin_v = max(t_v, VISUAL_COND_TIMESTEP)
-        t_pin_a = max(t_a, AUDIO_COND_TIMESTEP)
-        video_rows_t = None
-        audio_rows_t = None
+        m = None
         if denoise_mask is not None:
             m = mask_row_values(denoise_mask[0, 0].to(torch.float32), latent_t, lat_h, lat_w)
-            if m is not None:
-                rows_t = (1.0 - m * sigma_v.to(m.device)).clamp(max=t_pin_v)
-                if rows_t.unique().numel() == 1:
-                    seg_t["video"] = float(rows_t[0])
-                else:
-                    video_rows_t = rows_t
+        seg_t["video"], video_rows_t = _masked_rows_t(m, float(sigma_v), t_v, max(t_v, VISUAL_COND_TIMESTEP))
+        m = None
         if audio_denoise_mask is not None:
             m = audio_denoise_mask[0, 0].to(torch.float32).reshape(-1)
-            if not bool((m >= 1.0 - 1e-3).all()):
-                sigma_a = 1.0 - t_a
-                rows_t = (1.0 - m * sigma_a).clamp(max=t_pin_a)
-                if rows_t.unique().numel() == 1:
-                    seg_t["audio"] = float(rows_t[0])
-                else:
-                    audio_rows_t = rows_t
+            m = None if bool((m >= 1.0 - 1e-3).all()) else m
+        seg_t["audio"], audio_rows_t = _masked_rows_t(m, 1.0 - t_a, t_a, max(t_a, AUDIO_COND_TIMESTEP))
 
         unique_t = sorted({t_v, t_a} | {seg_t[k] for _, _, k in layout.segments}
                           | (set(video_rows_t.unique().tolist()) if video_rows_t is not None else set())
                           | (set(audio_rows_t.unique().tolist()) if audio_rows_t is not None else set()))
         t_row = {t: i for i, t in enumerate(unique_t)}
-
-        def rows_to_mod_index(rows_t, tag):
-            # per-row timestep values -> per-row mod-row indices into the t_emb table
-            levels = rows_t.unique()
-            base = torch.tensor([t_row[v] * 3 + tag for v in levels.tolist()],
-                                dtype=torch.long, device=rows_t.device)
-            return base[torch.searchsorted(levels, rows_t)]
 
         text_tags = payload.get("text_token_tags")
         mod_segments = []
@@ -799,9 +1073,9 @@ class MiniMaxH3Model(nn.Module):
             if kind == "text" and text_tags is not None:
                 mod_segments.extend(_tag_runs(a, b, row_base, text_tags))
             elif kind == "video" and video_rows_t is not None:
-                mod_segments.append((a, b, rows_to_mod_index(video_rows_t, SEG_TAG[kind])))
+                mod_segments.append((a, b, _rows_mod_index(video_rows_t, SEG_TAG[kind], t_row)))
             elif kind == "audio" and audio_rows_t is not None:
-                mod_segments.append((a, b, rows_to_mod_index(audio_rows_t, SEG_TAG[kind])))
+                mod_segments.append((a, b, _rows_mod_index(audio_rows_t, SEG_TAG[kind], t_row)))
             else:
                 mod_segments.append((a, b, row_base + SEG_TAG[kind]))
 
@@ -813,11 +1087,11 @@ class MiniMaxH3Model(nn.Module):
         va, vb, _ = next(s for s in layout.segments if s[2] == "video")
         aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
         if video_rows_t is not None:
-            video_seg = (va, vb, rows_to_mod_index(video_rows_t, 0) // 3)
+            video_seg = (va, vb, _rows_mod_index(video_rows_t, 0, t_row) // 3)
         else:
             video_seg = (va, vb, t_row[seg_t["video"]])
         if audio_rows_t is not None:
-            audio_seg = (aa, ab, rows_to_mod_index(audio_rows_t, 0) // 3)
+            audio_seg = (aa, ab, _rows_mod_index(audio_rows_t, 0, t_row) // 3)
         else:
             audio_seg = (aa, ab, t_row[seg_t["audio"]])
         grids = (pdd_grid(self.final_layer.pdd_steps, shift_v), pdd_grid(self.final_layer.pdd_steps, shift_a))

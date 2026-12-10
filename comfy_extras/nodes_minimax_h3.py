@@ -11,22 +11,27 @@ audio stream's shifted schedule internally).
 
 import math
 import re
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
+from tqdm.auto import trange
 import comfy.audio
 
 import nodes
+import comfy.k_diffusion.sampling
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.model_sampling
 import comfy.nested_tensor
 import comfy.patcher_extension
+import comfy.samplers
 import comfy.utils
 import node_helpers
-from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
+from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE, stream_chunks
 from comfy.ldm.minimax.vae import IMAGENET_MEAN
 from comfy_api.latest import ComfyExtension, io
+from comfy_api.latest._io import _DynamicGroup
 from comfy_extras.nodes_model_merging import ModelMergeBlocks
 
 CANVAS_MULTIPLE = 32
@@ -525,6 +530,8 @@ class MiniMaxH3FunControlPatch:
         self.control_latent_shape = target_shape
 
     def diffusion_model_wrapper(self, executor, x, timestep, context, transformer_options={}, **kwargs):
+        if "minimax_h3_stream" in transformer_options:
+            raise ValueError("MiniMax H3 Fun ControlNet doesn't work with Sampler MiniMax H3 Streaming.")
         sigmas = transformer_options.get("sigmas")
         sigma = float(sigmas[0]) if sigmas is not None else float(timestep.flatten()[0]) / 1000.0
         self.active = self.sigma_end <= sigma <= self.sigma_start
@@ -817,6 +824,95 @@ class PH3ImageConditioning(io.ComfyNode):
         return io.NodeOutput(cond, _av_latent(latent_width, latent_height, 1, 2))
 
 
+class MiniMaxH3MotionPrompts(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3MotionPrompts",
+            display_name="MiniMax H3 Motion Prompts",
+            category="model/conditioning/minimax",
+            description="Motion prompts for streaming H3 models (SenseNova-Realita). The rows play in order under the global prompt, "
+                        "each for its frames, and the last one runs to the end. Sample with Sampler MiniMax H3 Streaming.",
+            inputs=[
+                io.Conditioning.Input("positive", tooltip="Global prompt with the reference image: character, scene and voice."),
+                io.Clip.Input("clip"),
+                _DynamicGroup.Input("motion_prompts", template=[
+                    io.String.Input("prompt", multiline=True, dynamic_prompts=True),
+                    io.Int.Input("frames", default=85, min=17, max=3600, step=17,
+                                 tooltip="Frames this prompt plays. Switches land on 17-frame chunks (85 = ~3.5 s at 24 fps). Ignored on the last row, which runs to the end."),
+                ], min=1, max=20, group_name="Motion prompt"),
+            ],
+            outputs=[io.Conditioning.Output(display_name="positive")],
+        )
+
+    @classmethod
+    def execute(cls, positive, clip, motion_prompts: list[dict]) -> io.NodeOutput:
+        prompts, start = [], 0
+        for row in motion_prompts:
+            if row["prompt"] is None:
+                continue
+            cond = clip.encode_from_tokens_scheduled(clip.tokenize(row["prompt"]))
+            prompts.append({"cross_attn": cond[0][0], "tags": cond[0][1].get("minimax_token_tags"), "start": start})
+            start += row["frames"] // 17
+        return io.NodeOutput(node_helpers.conditioning_set_values(positive, {"minimax_motion_prompts": prompts}))
+
+
+def sample_minimax_h3_streaming(model, x, sigmas, extra_args=None, callback=None, disable=None):
+    """Block-causal chunk streaming: every chunk runs all sigmas as x0 plus fresh noise, then a clean pass
+    commits it to the model's KV cache. The model computes only the current chunk of the full latent."""
+    noise_sampler = comfy.k_diffusion.sampling.default_noise_sampler(x, seed=extra_args.get("seed", None))
+    model_sampling = model.inner_model.model_patcher.get_model_object("model_sampling")
+    video_shape, audio_shape = model.inner_model.inner_model.latent_shapes
+    chunks = stream_chunks(video_shape[2], audio_shape[-1])
+    transformer_options = extra_args["model_options"].setdefault("transformer_options", {})
+    # not a dict: calc_cond_batch rebuilds nested dicts of transformer_options on every call
+    stream = SimpleNamespace(chunk=0, commit=False, caches={})
+    transformer_options["minimax_h3_stream"] = stream
+    s_in = x.new_ones([x.shape[0]])
+    steps = len(sigmas) - 1
+    try:
+        for c in trange(len(chunks), disable=disable):
+            f0, f1, a0, a1 = chunks[c]
+            video_mask = torch.zeros(video_shape, dtype=torch.bool, device=x.device)
+            video_mask[:, :, f0:f1] = True
+            audio_mask = torch.zeros(audio_shape, dtype=torch.bool, device=x.device)
+            audio_mask[..., a0:a1] = True
+            chunk_mask = comfy.utils.pack_latents([video_mask, audio_mask])[0]
+            stream.chunk = c
+            stream.commit = False
+            for i in range(steps):
+                denoised = torch.where(chunk_mask, model(x, sigmas[i] * s_in, **extra_args), x)
+                if callback is not None:
+                    callback({"x": x, "i": (c * steps + i) // len(chunks), "sigma": sigmas[i], "sigma_hat": sigmas[i], "denoised": denoised})
+                if sigmas[i + 1] > 0:
+                    denoised = model_sampling.noise_scaling(sigmas[i + 1], noise_sampler(sigmas[i], sigmas[i + 1]), denoised)
+                x = torch.where(chunk_mask, denoised, x)
+            if c + 1 < len(chunks):
+                stream.commit = True
+                model(x, 0 * s_in, **extra_args)
+    finally:
+        transformer_options.pop("minimax_h3_stream", None)
+    return x
+
+
+class SamplerMiniMaxH3Streaming(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="SamplerMiniMaxH3Streaming",
+            display_name="Sampler MiniMax H3 Streaming",
+            category="model/sampling/samplers",
+            description="Block-causal chunk sampler for streaming H3 models (SenseNova-Realita): every 17-frame chunk runs all sigmas, "
+                        "then a clean pass caches it for the chunks after it. Realita: simple 4 steps, ModelSamplingMiniMaxH3 5 / 3, cfg 1.",
+            inputs=[],
+            outputs=[io.Sampler.Output()],
+        )
+
+    @classmethod
+    def execute(cls) -> io.NodeOutput:
+        return io.NodeOutput(comfy.samplers.KSAMPLER(sample_minimax_h3_streaming))
+
+
 class MiniMaxH3Extension(ComfyExtension):
     async def get_node_list(self):
         return [
@@ -824,6 +920,8 @@ class MiniMaxH3Extension(ComfyExtension):
             MiniMaxH3ImageToVideo,
             MiniMaxH3AddGuide,
             MiniMaxH3ReferenceToVideo,
+            MiniMaxH3MotionPrompts,
+            SamplerMiniMaxH3Streaming,
             ModelMergeMiniMaxH3,
             MiniMaxH3SigmaShift,
             MiniMaxH3FunControlNetApply,
