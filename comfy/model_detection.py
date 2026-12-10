@@ -792,7 +792,7 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         elif '{}segment_role_embedding.weight'.format(key_prefix) in state_dict_keys:
             dit_config["model_type"] = "moback"
             if metadata is not None and "vsa_sparsity" in metadata:
-                dit_config["vsa_sparsity"] = float(metadata["vsa_sparsity"])
+                dit_config["vsa_sparsity"] = metadata["vsa_sparsity"]
             else:
                 dit_config["vsa_sparsity"] = 0.9
         elif '{}lq_proj_in.conv1.weight'.format(key_prefix) in state_dict_keys:
@@ -814,6 +814,17 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
 
         if metadata is not None and "config" in metadata:
             dit_config.update(json.loads(metadata["config"]).get("transformer", {}))
+
+        if dit_config.get("model_type") == "moback":
+            raw_sparsity = dit_config.get("vsa_sparsity", 0.9)
+            if raw_sparsity is not None:
+                try:
+                    sparsity = float(raw_sparsity)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid MoBack vsa_sparsity={raw_sparsity!r}: expected a finite float in [0.0, 1.0].") from exc
+                if not math.isfinite(sparsity) or not (0.0 <= sparsity <= 1.0):
+                    raise ValueError(f"Invalid MoBack vsa_sparsity={raw_sparsity!r}: expected a finite float in [0.0, 1.0].")
+                dit_config["vsa_sparsity"] = sparsity
 
         return dit_config
 

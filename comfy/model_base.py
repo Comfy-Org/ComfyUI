@@ -2194,25 +2194,63 @@ class WAN21_SCAIL2(WAN21_SCAIL):
         return latent_image
 
 
+class _CONDMoBackReferenceLatents(comfy.conds.CONDRegular):
+    """MoBack packed reference latents [B, C, R, H, W]; crops spatial (H, W) with regional area."""
+
+    def process_cond(self, batch_size, area=None, **kwargs):
+        data = self.cond
+        if area is not None:
+            dims = len(area) // 2
+            if dims >= 2:
+                # Narrow the trailing spatial (H, W) dimensions while keeping all R reference frames.
+                h_idx = dims - 2
+                w_idx = dims - 1
+                data = data.narrow(-2, area[dims + h_idx], area[h_idx])
+                data = data.narrow(-1, area[dims + w_idx], area[w_idx])
+        return self._copy_with(comfy.utils.repeat_to_batch_size(data, batch_size))
+
+
 class WAN22_MoBack(WAN21):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
         super(WAN21, self).__init__(model_config, model_type, device=device, unet_model=comfy.ldm.wan.model_moback.MoBackModel)
         self.image_to_video = False
-        self.memory_usage_factor_conds = ("source_latents", "reference_latents")
+        self.memory_usage_factor_conds = ("source_latents", "moback_reference_latents")
+
+    def extra_metadata_for_saving(self):
+        vsa_sparsity = getattr(self.diffusion_model, "vsa_sparsity", None)
+        if vsa_sparsity is not None:
+            return {"vsa_sparsity": str(float(vsa_sparsity))}
+        return {}
 
     def extra_conds(self, **kwargs):
+        if kwargs.get("reference_latents", None) is not None:
+            raise ValueError(
+                "WAN22_MoBack does not support generic ReferenceLatent conditioning; "
+                "use the MoBackConditioning node instead."
+            )
         out = super().extra_conds(**kwargs)
         source_latents = kwargs.get("source_latents", None)
         if source_latents is not None:
-            out["source_latents"] = comfy.conds.CONDRegular(self.process_latent_in(source_latents))
-        reference_latents = kwargs.get("reference_latents", None)
-        if reference_latents is not None:
-            out["reference_latents"] = comfy.conds.CONDRegular(self.process_latent_in(reference_latents))
+            out["source_latents"] = comfy.conds.CONDNoiseShape(self.process_latent_in(source_latents))
+        moback_reference_latents = kwargs.get("moback_reference_latents", None)
+        if moback_reference_latents is not None:
+            out["moback_reference_latents"] = _CONDMoBackReferenceLatents(self.process_latent_in(moback_reference_latents))
         for k in ("reference_kind_ids", "anchor_latent_indices", "anchor_subframe_ids"):
             v = kwargs.get(k, None)
             if v is not None:
                 out[k] = comfy.conds.CONDConstant(v)
         return out
+
+    def resize_cond_for_context_window(self, cond_key, cond_value, window, x_in, device, retain_index_list=[]):
+        if cond_key in ("moback_reference_latents", "anchor_latent_indices", "reference_kind_ids", "anchor_subframe_ids"):
+            full_len = x_in.size(window.dim)
+            if list(window.index_list) != list(range(full_len)):
+                raise ValueError(
+                    "MoBack reference-conditioned workflows (Tasks B/C) do not support Context Windows "
+                    "because reference anchor timestamps cannot be aligned across shifted temporal windows; "
+                    "disable Context Windows or use Task A."
+                )
+        return super().resize_cond_for_context_window(cond_key, cond_value, window, x_in, device, retain_index_list=retain_index_list)
 
 
 class WAN22_WanDancer(WAN21):

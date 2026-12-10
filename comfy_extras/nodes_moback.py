@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from typing_extensions import override
 
 import torch
@@ -48,8 +47,10 @@ def _resolve_query_weight_path(selection: str) -> str:
     if "/" in selection:
         category, rel = selection.split("/", 1)
         try:
-            return folder_paths.get_full_path_or_raise(category, rel)
-        except Exception:
+            path = folder_paths.get_full_path(category, rel)
+            if path is not None:
+                return path
+        except KeyError:
             pass
     for category in ("model_patches", "text_encoders", "loras"):
         try:
@@ -94,7 +95,10 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
     cond_model = clip_patched.cond_stage_model
     clip_attr = getattr(cond_model, "clip", None)
     if clip_attr is None:
-        raise ValueError("Expected a Qwen3-VL CLIP model loaded via Load CLIP (type qwen3_vl / default).")
+        raise ValueError(
+            "Expected a Qwen3-VL-8B CLIP model loaded via Load CLIP "
+            "(leave type at 'stable_diffusion' for auto-detection)."
+        )
 
     prefix_src = "backbone.language_model.base_model.model."
     patches = {}
@@ -114,8 +118,12 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
         raise ValueError("No Qwen3-VL language-model LoRA weights found in query checkpoint.")
 
     loaded = clip_patched.patcher.add_patches(patches, strength_patch=1.0)
-    if len(loaded) == 0:
-        logging.warning("MoBackConditioning: 0 LoRA keys matched CLIP model; verify Qwen3-VL-8B is loaded.")
+    if len(loaded) != len(patches):
+        raise ValueError(
+            f"MoBack query LoRA mismatch: attached {len(loaded)}/{len(patches)} target layers on CLIP '{clip_attr}'. "
+            "Ensure Qwen3-VL-8B-Instruct is loaded via Load CLIP (type 'stable_diffusion') and a valid MoBack "
+            "query_ema.safetensors checkpoint is selected."
+        )
     return clip_patched, clip_attr
 
 
@@ -133,12 +141,14 @@ def _encode_moback_queries(
 ) -> torch.Tensor:
     """Run native ComfyUI Qwen3-VL with MoBack LoRA + 512 learned video queries -> [1, 512, 4096]."""
     clip_patched, clip_attr = _apply_query_lora_to_clip(clip, query_sd, lora_alpha=128.0)
+    clip_patched.cond_stage_model.reset_clip_options()
     clip_patched.load_model()
+    device = clip_patched.patcher.load_device
+    clip_patched.cond_stage_model.set_clip_options({"execution_device": device})
 
     clip_model = getattr(clip_patched.cond_stage_model, clip_attr)
     transformer = clip_model.transformer
     tokenizer = getattr(clip_patched.tokenizer, clip_attr, clip_patched.tokenizer)
-    device = clip_model.execution_device
 
     video_embeds = []
     ref_image_embeds = []
@@ -213,46 +223,47 @@ def _encode_moback_queries(
                 seq.append(tok)
         tokens_only.append(seq)
 
-    prefix_embeds, attn_mask, _, embeds_info = clip_model.process_tokens(tokens_only, device)
-    prefix_pos, visual_pos_masks, deepstack = transformer.build_image_inputs(prefix_embeds, embeds_info)
-    seq_len = prefix_embeds.shape[1]
-    if prefix_pos is None:
-        prefix_pos = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(3, -1)
+    with comfy.model_management.cuda_device_context(device):
+        prefix_embeds, attn_mask, _, embeds_info = clip_model.process_tokens(tokens_only, device)
+        prefix_pos, visual_pos_masks, deepstack = transformer.build_image_inputs(prefix_embeds, embeds_info)
+        seq_len = prefix_embeds.shape[1]
+        if prefix_pos is None:
+            prefix_pos = torch.arange(seq_len, device=device, dtype=torch.long).unsqueeze(0).expand(3, -1)
 
-    learned_queries = query_sd["video_queries"].to(device=device, dtype=prefix_embeds.dtype)
-    query_count = learned_queries.shape[0]
-    queries = learned_queries.unsqueeze(0).expand(prefix_embeds.shape[0], -1, -1)
-    full_embeds = torch.cat([prefix_embeds, queries], dim=1)
+        learned_queries = query_sd["video_queries"].to(device=device, dtype=prefix_embeds.dtype)
+        query_count = learned_queries.shape[0]
+        queries = learned_queries.unsqueeze(0).expand(prefix_embeds.shape[0], -1, -1)
+        full_embeds = torch.cat([prefix_embeds, queries], dim=1)
 
-    if attn_mask is not None:
-        full_mask = torch.cat([attn_mask, attn_mask.new_ones(attn_mask.shape[0], query_count)], dim=1)
-    else:
-        full_mask = None
+        if attn_mask is not None:
+            full_mask = torch.cat([attn_mask, attn_mask.new_ones(attn_mask.shape[0], query_count)], dim=1)
+        else:
+            full_mask = None
 
-    next_pos = int(prefix_pos.max().item()) + 1
-    query_pos = (next_pos + torch.arange(query_count, device=device, dtype=prefix_pos.dtype)).unsqueeze(0).expand(3, -1)
-    full_pos = torch.cat([prefix_pos, query_pos], dim=-1)
+        next_pos = int(prefix_pos.max().item()) + 1
+        query_pos = (next_pos + torch.arange(query_count, device=device, dtype=prefix_pos.dtype)).unsqueeze(0).expand(3, -1)
+        full_pos = torch.cat([prefix_pos, query_pos], dim=-1)
 
-    if visual_pos_masks is not None:
-        full_vis_mask = torch.cat(
-            [visual_pos_masks, torch.zeros((visual_pos_masks.shape[0], query_count), dtype=torch.bool, device=device)],
-            dim=1,
+        if visual_pos_masks is not None:
+            full_vis_mask = torch.cat(
+                [visual_pos_masks, torch.zeros((visual_pos_masks.shape[0], query_count), dtype=torch.bool, device=device)],
+                dim=1,
+            )
+        else:
+            full_vis_mask = None
+
+        _, intermediate = transformer(
+            None,
+            attention_mask=full_mask,
+            embeds=full_embeds,
+            intermediate_output=-1,
+            final_layer_norm_intermediate=False,
+            position_ids=full_pos,
+            visual_pos_masks=full_vis_mask,
+            deepstack_embeds=deepstack,
         )
-    else:
-        full_vis_mask = None
-
-    _, intermediate = transformer(
-        None,
-        attention_mask=full_mask,
-        embeds=full_embeds,
-        intermediate_output=-1,
-        final_layer_norm_intermediate=False,
-        position_ids=full_pos,
-        visual_pos_masks=full_vis_mask,
-        deepstack_embeds=deepstack,
-    )
-    query_hidden = intermediate[:, -query_count:]
-    return _query_connector_forward(query_hidden, query_sd).to(device="cpu")
+        query_hidden = intermediate[:, -query_count:]
+        return _query_connector_forward(query_hidden, query_sd).to(device="cpu")
 
 
 class MoBackConditioning(io.ComfyNode):
@@ -315,6 +326,15 @@ class MoBackConditioning(io.ComfyNode):
                     "Task A takes no reference_images/anchor_frames. Tasks B and C require 1-3 images and one anchor per image."
                 )
             src = source_video[:length, ..., :3]
+            out_frames = int(src.shape[0])
+            # Wan 2.1 VAE encodes 4N+1 pixel frames (truncating incomplete trailing frames).
+            effective_frames = 1 + ((out_frames - 1) // 4) * 4
+            if anchors and (min(anchors) < 0 or max(anchors) >= effective_frames):
+                raise ValueError(
+                    f"anchor_frames {anchors} out of range for effective encoded clip length {effective_frames} "
+                    f"(from {out_frames} frames capped by length={length})."
+                )
+            src = src[:effective_frames]
             if src.shape[1] != height or src.shape[2] != width:
                 src = comfy.utils.common_upscale(src.movedim(-1, 1), width, height, "bilinear", "center").movedim(1, -1)
             refs = None
@@ -322,8 +342,12 @@ class MoBackConditioning(io.ComfyNode):
                 refs = reference_images[:ref_count, ..., :3]
                 if refs.shape[1] != height or refs.shape[2] != width:
                     refs = comfy.utils.common_upscale(refs.movedim(-1, 1), width, height, "bilinear", "center").movedim(1, -1)
-            out_frames = int(src.shape[0])
         else:
+            if ref_count > 0 or len(anchors) > 0:
+                raise ValueError(
+                    "reference_images and anchor_frames require source_video to be connected "
+                    "(or remove them for text-to-video generation)."
+                )
             src, refs = None, None
             out_frames = int(length)
 
@@ -348,8 +372,13 @@ class MoBackConditioning(io.ComfyNode):
             latent_shape = list(source_latents.shape)
             if refs is not None and ref_count > 0:
                 ref_lat_list = [vae.encode(refs[i : i + 1]) for i in range(ref_count)]
-                extra_cond["reference_latents"] = torch.cat(ref_lat_list, dim=2)
+                extra_cond["moback_reference_latents"] = torch.cat(ref_lat_list, dim=2)
                 mapped = [moback_dit.pixel_frame_to_vae_anchor(a) for a in anchors]
+                if any(m[0] >= source_latents.shape[2] for m in mapped):
+                    raise ValueError(
+                        f"Mapped anchor latent indices {[m[0] for m in mapped]} exceed encoded source latent length "
+                        f"{source_latents.shape[2]}."
+                    )
                 extra_cond["reference_kind_ids"] = torch.full((1, ref_count), 0 if task_code == "B" else 1, dtype=torch.long)
                 extra_cond["anchor_latent_indices"] = torch.tensor([[m[0] for m in mapped]], dtype=torch.long)
                 extra_cond["anchor_subframe_ids"] = torch.tensor([[m[1] for m in mapped]], dtype=torch.long)

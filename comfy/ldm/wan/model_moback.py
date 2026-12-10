@@ -7,7 +7,6 @@ and three lightweight segment/reference/subframe embeddings.
 """
 
 from dataclasses import dataclass
-from functools import lru_cache
 import math
 
 import torch
@@ -15,8 +14,13 @@ import torch.nn.functional as F
 
 import comfy.ldm.common_dit
 import comfy.model_management
+import comfy.model_prefetch
 from comfy.ldm.flux.math import apply_rope1
-from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
+from comfy.ldm.modules.attention import (
+    AttentionTensorContainer,
+    optimized_attention,
+    optimized_attention_masked,
+)
 
 from .model import (
     WanAttentionBlock,
@@ -46,7 +50,6 @@ class VSALayout:
     segment_shapes: tuple
 
 
-@lru_cache(maxsize=8)
 def build_vsa_layout(segment_shapes: tuple, device: torch.device) -> VSALayout:
     """Pack each (T, H, W) segment independently into 4x4x4 tiles (64 tokens per block)."""
     order, positions, sizes = [], [], []
@@ -93,53 +96,87 @@ def _segmented_vsa(
     gate: torch.Tensor,
     layout: VSALayout,
     sparsity: float,
+    preferred_attention=None,
+    transformer_options: dict = {},
 ) -> torch.Tensor:
-    """Exact segment-aware 4x4x4 Video Sparse Attention via memory-bounded chunked SDPA."""
+    """Exact segment-aware 4x4x4 Video Sparse Attention via memory-bounded chunked attention."""
     b, l, h, d = q.shape
     pq, mq = _pack_and_mean(q, layout)
     pk, mk = _pack_and_mean(k, layout)
     pv, mv = _pack_and_mean(v, layout)
 
     num_blocks = layout.block_sizes.numel()
-    scores = torch.matmul(mq, mk.transpose(-2, -1))
-    scores.mul_(d**-0.5)
     topk = max(1, min(math.ceil((1.0 - sparsity) * num_blocks), num_blocks))
-    topk_idx = torch.topk(scores, topk, dim=-1, largest=True, sorted=False).indices
-    topk_idx, _ = torch.sort(topk_idx, dim=-1)
-    coarse = torch.matmul(scores.softmax(dim=-1), mv)
-    del scores, mq, mk, mv
-
     bh = b * h
+    scale = d**-0.5
+
+    mq_bh = mq.reshape(bh, num_blocks, d)
+    mk_t_bh = mk.reshape(bh, num_blocks, d).transpose(-2, -1)
+    mv_bh = mv.reshape(bh, num_blocks, d)
     pq_blk = pq.reshape(bh, num_blocks, 64, d)
     pk_flat = pk.reshape(bh * num_blocks, 64, d)
     pv_flat = pv.reshape(bh * num_blocks, 64, d)
-    topk_flat = topk_idx.reshape(bh, num_blocks, topk)
-    kv_valid = torch.arange(64, device=q.device)[None, :] < layout.block_sizes[:, None]
+    has_partial = bool((layout.block_sizes < 64).any().item())
+    if has_partial:
+        kv_valid = torch.arange(64, device=q.device)[None, :] < layout.block_sizes[:, None]
+        kv_bias = torch.zeros((num_blocks, 64), device=q.device, dtype=q.dtype).masked_fill_(~kv_valid, float("-inf"))
+    else:
+        kv_bias = None
 
+    coarse_bh = torch.empty_like(mq_bh)
     fine_blk = torch.empty_like(pq_blk)
     kv_tokens = topk * 64
-    # Process head-chunks x query-block-chunks to keep peak gathered KV buffer ~128 MB while staying vectorized.
-    h_chunk = min(bh, max(1, 524288 // max(1, kv_tokens)))
-    q_chunk = max(1, min(num_blocks, 524288 // max(1, h_chunk * kv_tokens)))
+    # Bound both coarse score chunk [ch, cq, num_blocks] and gathered fine KV buffer [ch * cq, kv_tokens, d].
+    max_fine_tokens = 524288
+    max_coarse_elems = 8 * 1024 * 1024
+    h_chunk = min(bh, max(1, max_fine_tokens // max(1, kv_tokens)), max(1, max_coarse_elems // max(1, num_blocks)))
+    q_chunk = max(
+        1,
+        min(
+            num_blocks,
+            max_fine_tokens // max(1, h_chunk * kv_tokens),
+            max_coarse_elems // max(1, h_chunk * num_blocks),
+        ),
+    )
 
     for hs in range(0, bh, h_chunk):
         he = min(hs + h_chunk, bh)
         ch = he - hs
         bh_base = (torch.arange(hs, he, device=q.device, dtype=torch.long) * num_blocks).view(ch, 1, 1)
+        mk_t_h = mk_t_bh[hs:he]
+        mv_h = mv_bh[hs:he]
         for qs in range(0, num_blocks, q_chunk):
             qe = min(qs + q_chunk, num_blocks)
             cq = qe - qs
-            idx_c = topk_flat[hs:he, qs:qe]
+
+            scores_c = torch.matmul(mq_bh[hs:he, qs:qe], mk_t_h)
+            scores_c.mul_(scale)
+            idx_c = torch.topk(scores_c, topk, dim=-1, largest=True, sorted=False).indices
+            idx_c, _ = torch.sort(idx_c, dim=-1)
+            coarse_bh[hs:he, qs:qe] = torch.matmul(scores_c.softmax(dim=-1), mv_h)
+            del scores_c
+
             flat_idx = (idx_c + bh_base).reshape(-1)
-            q_c = pq_blk[hs:he, qs:qe].reshape(ch * cq, 1, 64, d)
-            k_c = pk_flat.index_select(0, flat_idx).view(ch * cq, 1, kv_tokens, d)
-            v_c = pv_flat.index_select(0, flat_idx).view(ch * cq, 1, kv_tokens, d)
-            m_c = kv_valid[idx_c].reshape(ch * cq, 1, 1, kv_tokens)
-            out_c = F.scaled_dot_product_attention(q_c, k_c, v_c, attn_mask=m_c)
+            q_c = AttentionTensorContainer(pq_blk[hs:he, qs:qe].reshape(ch * cq, 1, 64, d))
+            k_c = AttentionTensorContainer(pk_flat.index_select(0, flat_idx).view(ch * cq, 1, kv_tokens, d))
+            v_c = AttentionTensorContainer(pv_flat.index_select(0, flat_idx).view(ch * cq, 1, kv_tokens, d))
+            m_c = None if kv_bias is None else kv_bias[idx_c].reshape(ch * cq, 1, 1, kv_tokens)
+            out_c = optimized_attention_masked(
+                q_c,
+                k_c,
+                v_c,
+                heads=1,
+                mask=m_c,
+                skip_reshape=True,
+                skip_output_reshape=True,
+                preferred_attention=preferred_attention,
+                transformer_options=transformer_options,
+            )
             fine_blk[hs:he, qs:qe] = out_c.view(ch, cq, 64, d)
 
+    coarse = coarse_bh.view(b, h, num_blocks, d)
     fine = fine_blk.view(b, h, num_blocks * 64, d)
-    del pq, pk, pv, topk_idx
+    del pq, pk, pv, mq, mk, mv
 
     restore_idx = layout.restore
     tile_idx = torch.div(restore_idx, 64, rounding_mode="floor")
@@ -178,6 +215,7 @@ class MoBackSelfAttention(WanSelfAttention):
 
     def forward(self, x, freqs, vsa_layout=None, transformer_options={}):
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
+        patches = transformer_options.get("patches", {})
 
         def qkv_fn_q(inp):
             q = self.norm_q(self.q(inp)).view(b, s, n, d)
@@ -189,24 +227,39 @@ class MoBackSelfAttention(WanSelfAttention):
 
         q = qkv_fn_q(x)
         k = qkv_fn_k(x)
-        v = self.v(x).view(b, s, n, d)
+        if patches.get("attn1_patch"):
+            q_patch, k_patch = q, k
 
         if self.vsa_sparsity is not None and vsa_layout is not None:
+            v = self.v(x).view(b, s, n, d)
             gate = self.gate_compress(x).view(b, s, n, d)
-            out = _segmented_vsa(q, k, v, gate, vsa_layout, self.vsa_sparsity)
-            return self.o(out)
+            out = _segmented_vsa(
+                q,
+                k,
+                v,
+                gate,
+                vsa_layout,
+                self.vsa_sparsity,
+                preferred_attention=self.comfy_attention,
+                transformer_options=transformer_options,
+            )
+        else:
+            q_c = AttentionTensorContainer(q.view(b, s, n * d))
+            k_c = AttentionTensorContainer(k.view(b, s, n * d))
+            v_c = AttentionTensorContainer(self.v(x).view(b, s, n * d))
+            out = optimized_attention(
+                q_c,
+                k_c,
+                v_c,
+                heads=self.num_heads,
+                preferred_attention=self.comfy_attention,
+                transformer_options=transformer_options,
+            )
 
-        q_c = AttentionTensorContainer(q.view(b, s, n * d))
-        k_c = AttentionTensorContainer(k.view(b, s, n * d))
-        v_c = AttentionTensorContainer(v.view(b, s, n * d))
-        out = optimized_attention(
-            q_c,
-            k_c,
-            v_c,
-            heads=self.num_heads,
-            preferred_attention=self.comfy_attention,
-            transformer_options=transformer_options,
-        )
+        if "attn1_patch" in patches:
+            for p in patches["attn1_patch"]:
+                out = p({"x": out, "q": q_patch, "k": k_patch, "transformer_options": transformer_options})
+
         return self.o(out)
 
 
@@ -420,7 +473,7 @@ class MoBackModel(WanModel):
         time_dim_concat=None,
         transformer_options={},
         source_latents=None,
-        reference_latents=None,
+        moback_reference_latents=None,
         reference_kind_ids=None,
         anchor_latent_indices=None,
         anchor_subframe_ids=None,
@@ -444,6 +497,11 @@ class MoBackModel(WanModel):
         if source_latents is not None:
             src = comfy.ldm.common_dit.pad_to_patch_size(source_latents.to(device=device), self.patch_size)
             src_feat = self.patch_embedding(src.float()).to(dtype)
+            if src_feat.shape[-2:] != (patch_h, patch_w):
+                raise ValueError(
+                    f"MoBack source_latents patch grid {tuple(src_feat.shape[-2:])} does not match "
+                    f"target patch grid {(patch_h, patch_w)}."
+                )
             source_frames = src_feat.shape[2]
             source_tokens = src_feat.flatten(2).transpose(1, 2) + self._embed_role(2, device, dtype)
             del src_feat
@@ -451,9 +509,14 @@ class MoBackModel(WanModel):
         # Patch-embed optional reference image/keyframe latents
         ref_frames = 0
         ref_tokens = None
-        if reference_latents is not None and reference_latents.shape[2] > 0:
-            ref = comfy.ldm.common_dit.pad_to_patch_size(reference_latents.to(device=device), self.patch_size)
+        if moback_reference_latents is not None and moback_reference_latents.shape[2] > 0:
+            ref = comfy.ldm.common_dit.pad_to_patch_size(moback_reference_latents.to(device=device), self.patch_size)
             ref_feat = self.patch_embedding(ref.float()).to(dtype)
+            if ref_feat.shape[-2:] != (patch_h, patch_w):
+                raise ValueError(
+                    f"MoBack reference_latents patch grid {tuple(ref_feat.shape[-2:])} does not match "
+                    f"target patch grid {(patch_h, patch_w)}."
+                )
             ref_frames = ref_feat.shape[2]
             tokens_per_frame = patch_h * patch_w
             ref_tokens = ref_feat.flatten(2).transpose(1, 2) + self._embed_role(0, device, dtype)
@@ -483,6 +546,10 @@ class MoBackModel(WanModel):
             anchor_idx = torch.as_tensor(anchor_latent_indices, device=device, dtype=torch.long)
             if anchor_idx.ndim == 1:
                 anchor_idx = anchor_idx.unsqueeze(0).expand(bs, -1)
+        if ref_frames > 0 and (torch.any(anchor_idx < 0) or torch.any(anchor_idx >= target_frames)):
+            raise ValueError(
+                f"MoBack anchor_latent_indices {anchor_idx.tolist()} out of range for target_frames={target_frames}."
+            )
 
         token_parts = [p for p in (ref_tokens, target_tokens, source_tokens) if p is not None]
         hidden = torch.cat(token_parts, dim=1)
@@ -499,7 +566,7 @@ class MoBackModel(WanModel):
         )
         freqs = self.rope_embedder(pos_ids.to(dtype=dtype)).movedim(1, 2)
 
-        # Segment-aware 4x4x4 VSA layout (each ref image is its own (1, H_p, W_p) segment)
+        # Segment-aware 4x4x4 VSA layout (built per-forward so no device buffers persist across executions)
         segment_shapes = tuple([(1, patch_h, patch_w)] * ref_frames + [(target_frames, patch_h, patch_w)] + ([(source_frames, patch_h, patch_w)] if source_frames > 0 else []))
         vsa_layout = build_vsa_layout(segment_shapes, device) if self.vsa_sparsity is not None else None
 
@@ -516,6 +583,7 @@ class MoBackModel(WanModel):
 
         first = ref_frames * patch_h * patch_w
         end = first + target_frames * patch_h * patch_w
+        target_token_count = end - first
         last_index = len(self.blocks) - 1
 
         patches_replace = transformer_options.get("patches_replace", {})
@@ -524,7 +592,10 @@ class MoBackModel(WanModel):
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "double"
 
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
+        comfy.model_prefetch.malloc_graph_begin(device)
         for i, block in enumerate(self.blocks):
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
             transformer_options["block_index"] = i
             prune_slice = (first, end) if i == last_index else None
             if ("double_block", i) in blocks_replace:
@@ -556,10 +627,17 @@ class MoBackModel(WanModel):
                     transformer_options=transformer_options,
                 )
 
+            # Ensure target-only selection even if a block replacement (e.g. SkipLayerGuidanceDiT) skipped block_wrap.
+            if i == last_index and hidden.shape[1] != target_token_count:
+                hidden = hidden[:, first:end].contiguous()
+
             if "double_block" in patches:
+                img_offset = 0 if i == last_index else first
                 for p in patches["double_block"]:
-                    out = p({"img": hidden, "x": x, "vec": e, "block_index": i, "img_offset": first, "transformer_options": transformer_options})
+                    out = p({"img": hidden, "x": x, "vec": e, "block_index": i, "img_offset": img_offset, "transformer_options": transformer_options})
                     hidden = out["img"]
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+        comfy.model_prefetch.malloc_graph_end()
 
         hidden = self.head(hidden, e)
         out_latent = self.unpatchify(hidden, grid_sizes)
