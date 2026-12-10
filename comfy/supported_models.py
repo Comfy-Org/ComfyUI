@@ -2039,6 +2039,14 @@ class Ideogram4(supported_models_base.BASE):
         hunyuan_detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, "{}qwen3vl_8b.transformer.".format(pref))
         return supported_models_base.ClipTarget(comfy.text_encoders.ideogram4.Ideogram4Tokenizer, comfy.text_encoders.ideogram4.te(**hunyuan_detect))
 
+class Ideogram46(Ideogram4):
+    unet_config = {
+        "image_model": "ideogram4",
+        "ref_in_channels": 512,
+    }
+
+    latent_format = latent_formats.Ideogram46
+
 
 class Krea2(supported_models_base.BASE):
     unet_config = {
@@ -2810,6 +2818,7 @@ models = [
     QwenImage,
     QwenImage21,
     JoyImage,
+    Ideogram46,
     Ideogram4,
     Krea2,
     MOSSImage,
