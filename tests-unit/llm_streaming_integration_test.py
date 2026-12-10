@@ -729,14 +729,15 @@ def test_u4_r2_cpu_generator_device_draw_session_vbars_wiring_and_bounded_decode
     try:
         assert len(vmm_mod._VBAR_PRESSURE_RELEASE_HOOKS) == before + 1
         # Verify hook signature works end-to-end through vmm_slab_patcher.vbars_free
+        snap_dev = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
         cache.snapshot(
             [1, 2, 3, 4],
-            gdn_states=torch.ones((1, 1, 4, 4)),
-            gdn_conv_live=torch.ones((1, 4, 2)),
-            ple_conv_live=torch.ones((1, 4, 2)),
+            gdn_states=torch.ones((1, 1, 4, 4), device=snap_dev),
+            gdn_conv_live=torch.ones((1, 4, 2), device=snap_dev),
+            ple_conv_live=torch.ones((1, 4, 2), device=snap_dev),
             ple_hist=(1, 2),
-            qsa_k_prefix=torch.ones((1, 1, 4, 4)),
-            qsa_v_prefix=torch.ones((1, 1, 4, 4)),
+            qsa_k_prefix=torch.ones((1, 1, 4, 4), device=snap_dev),
+            qsa_v_prefix=torch.ones((1, 1, 4, 4), device=snap_dev),
         )
         assert len(cache) == 1
         freed = vmm_mod.vbars_free(1)
