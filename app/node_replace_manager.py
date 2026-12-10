@@ -4,6 +4,7 @@ import logging
 
 from aiohttp import web
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING, TypedDict
 if TYPE_CHECKING:
     from comfy_api.latest._io_public import NodeReplace
@@ -27,6 +28,16 @@ def copy_node_struct(node_struct: NodeStruct, empty_inputs: bool = False) -> Nod
     return new_node_struct
 
 
+def _installed_only(entry) -> bool:
+    """Whether entry is installed-only: its installed_only is exactly True; a pack's own object usually has none."""
+    return getattr(entry, "installed_only", False) is True
+
+
+def _old_pack(entry) -> str | None:
+    """The pack whose nodes entry applies to, or None when it names none, as a pack's own object usually doesn't."""
+    return getattr(entry, "old_pack", None)
+
+
 class NodeReplaceManager:
     """Manages node replacement registrations."""
 
@@ -43,10 +54,10 @@ class NodeReplaceManager:
         """
         existing = self._replacements.setdefault(node_replace.old_node_id, [])
         for entry in existing:
-            if entry.new_node_id == node_replace.new_node_id and entry.old_pack == node_replace.old_pack:
+            if entry.new_node_id == node_replace.new_node_id and _old_pack(entry) == _old_pack(node_replace):
                 logging.debug(
                     "Node replacement %s (%s) -> %s already registered, ignoring duplicate.",
-                    node_replace.old_node_id, node_replace.old_pack, node_replace.new_node_id,
+                    node_replace.old_node_id, _old_pack(node_replace), node_replace.new_node_id,
                 )
                 return
         existing.append(node_replace)
@@ -55,14 +66,16 @@ class NodeReplaceManager:
         """Pick the replacement for a node of old_node_id saved from the pack with cnr_id old_pack.
 
         Prefers an entry for that pack, then an entry with no pack. A node saved without
-        pack identity only matches pack entries when every entry names the same pack.
+        pack identity only matches pack entries when every entry that names a pack names the
+        same one. Installed-only entries are never selected, but still count toward that rule.
         """
-        candidates = self._replacements.get(old_node_id, [])
+        entries = self._replacements.get(old_node_id, [])
+        candidates = [entry for entry in entries if not _installed_only(entry)]
         for pack in (old_pack, None):
             for entry in candidates:
-                if entry.old_pack == pack:
+                if _old_pack(entry) == pack:
                     return entry
-        if old_pack is None and len({entry.old_pack for entry in candidates}) == 1:
+        if old_pack is None and candidates and len({_old_pack(entry) for entry in entries} - {None}) == 1:
             return candidates[0]
         return None
 
@@ -136,14 +149,16 @@ class NodeReplaceManager:
                                 previous_input = prompt[conn_node_number]["inputs"][conn_input_id]
                                 previous_input[1] = new_output_idx
 
-    def as_dict(self):
-        """Serialize all replacements to dict."""
-        return {
-            k: [v.as_dict() for v in v_list]
+    def as_dict(self, kinds: Collection[str] = ()):
+        """Serialize the replacements, with installed-only entries only for the listed kinds."""
+        serialized = {
+            k: [v.as_dict() for v in v_list if not _installed_only(v) or getattr(v, "kind", None) in kinds]
             for k, v_list in self._replacements.items()
         }
+        return {k: v_list for k, v_list in serialized.items() if v_list}
 
     def add_routes(self, routes):
         @routes.get("/node_replacements")
         async def get_node_replacements(request):
-            return web.json_response(self.as_dict())
+            kinds = {kind.strip() for value in request.query.getall("kinds", []) for kind in value.split(",")}
+            return web.json_response(self.as_dict(kinds))

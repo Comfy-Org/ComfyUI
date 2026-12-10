@@ -11,9 +11,11 @@ import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from typing import get_args
 
 import pytest
 
+from comfy_api.latest import io
 from comfy_api.latest._io import NodeReplace
 from comfy_extras import nodes_primitive, nodes_replacements
 
@@ -276,9 +278,33 @@ def test_widget_slots_follow_saved_widget_order(info, expected):
     ("", "equivalent"),
     (42, "equivalent"),
     ("comfyui-kjnodes", "lossless"),
+    ("comfycompatibilitynodes", "restore"),
 ])
 def test_invalid_pack_or_kind_falls_back_to_unknown(old_pack, kind, caplog):
     replacement = NodeReplace("PrimitiveString", "StringConstant", old_pack=old_pack, kind=kind)
     assert replacement.kind == "unknown"
     assert replacement.old_pack == (old_pack if isinstance(old_pack, str) and old_pack else None)
     assert "StringConstant" in caplog.text
+
+
+@pytest.mark.parametrize("kind", get_args(io.InstalledOnlyNodeReplaceKind))
+@pytest.mark.parametrize("old_pack", [None, ""])
+def test_a_pack_swap_without_old_pack_stays_installed_only(kind, old_pack, caplog):
+    replacement = NodeReplace("mxSlider (Compat)", "mxSlider", old_pack=old_pack, kind=kind)
+    assert (replacement.kind, replacement.old_pack, replacement.installed_only) == (kind, None, True)
+    assert "no old_pack" in caplog.text
+
+
+@pytest.mark.parametrize("kind, old, new, old_pack, installed_only", [
+    ("unknown", "OldSampler", "NewSampler", None, False),
+    ("deprecated", "OldSampler", "NewSampler", None, False),
+    ("equivalent", "StringConstant", "PrimitiveString", "comfyui-kjnodes", False),
+    ("compatibility", "mxSlider", "mxSlider (Compat)", "comfyui-mxtoolkit", True),
+])
+def test_each_kind_is_serialized_and_only_pack_swaps_are_installed_only(
+    kind, old, new, old_pack, installed_only, caplog
+):
+    entry = NodeReplace(new_node_id=new, old_node_id=old, old_pack=old_pack, kind=kind)
+    assert (entry.as_dict()["kind"], entry.installed_only) == (kind, installed_only)
+    assert not caplog.records
+    assert (kind in get_args(io.InstalledOnlyNodeReplaceKind)) == installed_only

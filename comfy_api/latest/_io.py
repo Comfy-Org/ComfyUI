@@ -8,7 +8,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Callable, Literal, TypedDict, TypeVar, TYPE_CHECKING
+from typing import Any, Callable, Literal, TypedDict, TypeVar, TYPE_CHECKING, get_args
 from typing_extensions import NotRequired, final
 
 # used for type hinting
@@ -2579,7 +2579,8 @@ class OutputMap(TypedDict):
     new_idx: int
     old_idx: int
 
-NodeReplaceKind = Literal["unknown", "deprecated", "equivalent"]
+InstalledOnlyNodeReplaceKind = Literal["compatibility"]
+NodeReplaceKind = Literal["unknown", "deprecated", "equivalent", InstalledOnlyNodeReplaceKind]
 
 class NodeReplace:
     """
@@ -2589,7 +2590,7 @@ class NodeReplace:
 
     Args:
         new_node_id: The class name of the new replacement node.
-        old_node_id: The class name of the deprecated node.
+        old_node_id: The class name of the node being replaced.
         old_widget_ids: Ordered list of input IDs for widgets that may not have an input slot
             connected. The workflow JSON stores widget values by their relative position index,
             not by ID. This list maps those positional indexes to input IDs, enabling the
@@ -2599,8 +2600,14 @@ class NodeReplace:
         old_pack: Registry ID (cnr_id) of the pack that defines old_node_id. None for core nodes.
             Entries only apply to old nodes from this pack.
         kind: "deprecated" when the old node is superseded, "equivalent" when a pack node has a
-            lossless core equivalent, "unknown" when unstated. Equivalent entries must set old_pack.
-            An invalid old_pack is dropped and an invalid kind becomes "unknown", both with a warning.
+            lossless core equivalent, "compatibility" when another pack provides a node with the same
+            schema that the user may swap an installed old node for, and "unknown" when unstated.
+            Compatibility entries are never applied to prompts; they describe swaps a client may offer
+            for installed nodes, and a client may offer the swap back from the new node. Equivalent and
+            compatibility entries must set old_pack. An invalid old_pack is dropped and an invalid kind
+            becomes "unknown", both with a warning. An equivalent entry without old_pack becomes
+            "unknown"; a compatibility entry without one keeps its kind, so it is still never applied,
+            and matches no installed node.
     """
     def __init__(self,
         new_node_id: str,
@@ -2614,10 +2621,13 @@ class NodeReplace:
         if old_pack is not None and not (isinstance(old_pack, str) and old_pack):
             logging.warning("Node replacement for %s has invalid old_pack %r; ignoring it.", old_node_id, old_pack)
             old_pack = None
-        if kind not in ("unknown", "deprecated", "equivalent") or (kind == "equivalent" and old_pack is None):
+        if kind not in get_args(NodeReplaceKind) or (kind == "equivalent" and old_pack is None):
             logging.warning("Node replacement for %s has unsupported kind %r for old_pack %r; treating it as 'unknown'.",
                             old_node_id, kind, old_pack)
             kind = "unknown"
+        elif kind in get_args(InstalledOnlyNodeReplaceKind) and old_pack is None:
+            logging.warning("Node replacement for %s has kind %r but no old_pack; it matches no installed node.",
+                            old_node_id, kind)
         self.new_node_id = new_node_id
         self.old_node_id = old_node_id
         self.old_widget_ids = old_widget_ids
@@ -2625,6 +2635,11 @@ class NodeReplace:
         self.output_mapping = output_mapping
         self.old_pack = old_pack
         self.kind = kind
+
+    @property
+    def installed_only(self) -> bool:
+        """Whether the entry describes a swap offered for installed nodes, never applied to prompts."""
+        return self.kind in get_args(InstalledOnlyNodeReplaceKind)
 
     def as_dict(self):
         """Create serializable representation of the node replacement."""
@@ -2755,4 +2770,6 @@ __all__ = [
     "VideoEdit",
     "ResolutionPreview",
     "NodeReplace",
+    "NodeReplaceKind",
+    "InstalledOnlyNodeReplaceKind",
 ]
