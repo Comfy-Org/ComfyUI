@@ -162,12 +162,12 @@ def test_apply_replacements_skips_values_outside_new_range(NodeReplaceManager, c
     assert prompt["1"]["class_type"] == expected
 
 
-@pytest.mark.parametrize("kind", ["compatibility", "restore"])
-def test_apply_replacements_never_applies_installed_only_entries(NodeReplaceManager, kind):
+def test_apply_replacements_never_applies_installed_only_entries(NodeReplaceManager):
     sys.modules["nodes"].NODE_CLASS_MAPPINGS = {"Compat": FakeNode, "New": FakeNode}
     manager = NodeReplaceManager()
-    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="Old", old_pack="pack-a", kind=kind))
-    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="OnlyCompat", old_pack="pack-a", kind=kind))
+    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="Old", old_pack="pack-a", kind="compatibility"))
+    manager.register(FakeNodeReplace(new_node_id="Compat", old_node_id="OnlyCompat", old_pack="pack-a",
+                                     kind="compatibility"))
     manager.register(FakeNodeReplace(new_node_id="New", old_node_id="Old", old_pack="pack-a", kind="equivalent",
                                      input_mapping=[{"new_id": "value", "old_id": "value"}]))
     prompt = {
@@ -214,9 +214,8 @@ def served(manager, query=""):
     pytest.param("", {"Old": ["New"]}, id="bare-route-serves-todays-kinds-only"),
     pytest.param("?kinds=compatibility,restored", {"Old": ["New", "Old (Compat)"], "OnlyCompat": ["Only (Compat)"]},
                  id="requested-kinds-are-added-and-unknown-ones-ignored"),
-    pytest.param("?kinds=restore", {"Old": ["New"], "Old (Compat)": ["Old"]}, id="restore-is-served-on-request"),
-    pytest.param("?kinds=compatibility&kinds=%20restore",
-                 {"Old": ["New", "Old (Compat)"], "OnlyCompat": ["Only (Compat)"], "Old (Compat)": ["Old"]},
+    pytest.param("?kinds=equivalent&kinds=%20compatibility",
+                 {"Old": ["New", "Old (Compat)"], "OnlyCompat": ["Only (Compat)"]},
                  id="repeated-and-spaced-kinds-are-read"),
 ])
 def test_node_replacements_route_serves_installed_only_entries_only_to_clients_that_ask(NodeReplaceManager, query, expected):
@@ -226,8 +225,6 @@ def test_node_replacements_route_serves_installed_only_entries_only_to_clients_t
                                      kind="compatibility"))
     manager.register(FakeNodeReplace(new_node_id="Only (Compat)", old_node_id="OnlyCompat", old_pack="pack-a",
                                      kind="compatibility"))
-    manager.register(FakeNodeReplace(new_node_id="Old", old_node_id="Old (Compat)", old_pack="compat-pack",
-                                     kind="restore"))
     assert served(manager, query) == expected
 
 
@@ -285,7 +282,7 @@ def test_only_a_true_installed_only_hides_a_packs_own_object(NodeReplaceManager,
     assert served(manager, query) == expected
 
 
-@pytest.mark.parametrize("query", ["", "?kinds=compatibility,restore"])
+@pytest.mark.parametrize("query", ["", "?kinds=compatibility"])
 def test_a_packs_own_object_marked_installed_only_without_a_kind_is_never_served(NodeReplaceManager, query):
     manager = NodeReplaceManager()
     entry = PackOwnReplacement(new_node_id="Pack New", old_node_id="Old")

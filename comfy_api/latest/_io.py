@@ -2579,7 +2579,7 @@ class OutputMap(TypedDict):
     new_idx: int
     old_idx: int
 
-InstalledOnlyNodeReplaceKind = Literal["compatibility", "restore"]
+InstalledOnlyNodeReplaceKind = Literal["compatibility"]
 NodeReplaceKind = Literal["unknown", "deprecated", "equivalent", InstalledOnlyNodeReplaceKind]
 
 class NodeReplace:
@@ -2601,13 +2601,13 @@ class NodeReplace:
             Entries only apply to old nodes from this pack.
         kind: "deprecated" when the old node is superseded, "equivalent" when a pack node has a
             lossless core equivalent, "compatibility" when another pack provides a node with the same
-            schema that the user may swap an installed old node for, "restore" for the swap from such a
-            node back to the original, and "unknown" when unstated. Compatibility and restore entries are
-            never applied to prompts; they describe swaps a client may offer for installed nodes.
-            Equivalent, compatibility and restore entries must set old_pack. An invalid old_pack is
-            dropped and an invalid kind becomes "unknown", both with a warning. An equivalent entry
-            without old_pack becomes "unknown"; a compatibility or restore entry without one keeps its
-            kind, so it is still never applied, and matches no installed node.
+            schema that the user may swap an installed old node for, and "unknown" when unstated.
+            Compatibility entries are never applied to prompts; they describe swaps a client may offer
+            for installed nodes, and a client may offer the swap back from the new node. Equivalent and
+            compatibility entries must set old_pack. An invalid old_pack is dropped and an invalid kind
+            becomes "unknown", both with a warning. An equivalent entry without old_pack becomes
+            "unknown"; a compatibility entry without one keeps its kind, so it is still never applied,
+            and matches no installed node.
     """
     def __init__(self,
         new_node_id: str,

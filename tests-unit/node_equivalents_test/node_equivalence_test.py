@@ -278,6 +278,7 @@ def test_widget_slots_follow_saved_widget_order(info, expected):
     ("", "equivalent"),
     (42, "equivalent"),
     ("comfyui-kjnodes", "lossless"),
+    ("comfycompatibilitynodes", "restore"),
 ])
 def test_invalid_pack_or_kind_falls_back_to_unknown(old_pack, kind, caplog):
     replacement = NodeReplace("PrimitiveString", "StringConstant", old_pack=old_pack, kind=kind)
@@ -299,7 +300,6 @@ def test_a_pack_swap_without_old_pack_stays_installed_only(kind, old_pack, caplo
     ("deprecated", "OldSampler", "NewSampler", None, False),
     ("equivalent", "StringConstant", "PrimitiveString", "comfyui-kjnodes", False),
     ("compatibility", "mxSlider", "mxSlider (Compat)", "comfyui-mxtoolkit", True),
-    ("restore", "mxSlider (Compat)", "mxSlider", "comfycompatibilitynodes", True),
 ])
 def test_each_kind_is_serialized_and_only_pack_swaps_are_installed_only(
     kind, old, new, old_pack, installed_only, caplog
