@@ -82,7 +82,11 @@ class Ideogram4Attention(nn.Module):
         v = AttentionTensorContainer(v.transpose(1, 2))
         del qkv
 
-        out = optimized_attention_masked(q, k, v, self.num_heads, attn_mask, skip_reshape=True, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
+        preferred_attention = self.comfy_attention
+        # TODO: Remove the Turing workaround after the comfy-kitchen attention fix lands in core.
+        if x.is_cuda and comfy.model_management.is_nvidia() and torch.cuda.get_device_capability(x.device) == (7, 5):
+            preferred_attention = None
+        out = optimized_attention_masked(q, k, v, self.num_heads, attn_mask, skip_reshape=True, preferred_attention=preferred_attention, transformer_options=transformer_options)
         return self.o(out)
 
 
