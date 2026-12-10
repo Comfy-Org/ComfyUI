@@ -212,7 +212,7 @@ def served(manager, query=""):
 
 @pytest.mark.parametrize("query, expected", [
     pytest.param("", {"Old": ["New"]}, id="bare-route-serves-todays-kinds-only"),
-    pytest.param("?kinds=compatibility,restored", {"Old": ["New", "Old (Compat)"], "OnlyCompat": ["Only (Compat)"]},
+    pytest.param("?kinds=compatibility,nonesuch", {"Old": ["New", "Old (Compat)"], "OnlyCompat": ["Only (Compat)"]},
                  id="requested-kinds-are-added-and-unknown-ones-ignored"),
     pytest.param("?kinds=restore,equivalent", {"Old": ["New"]}, id="only-listed-installed-only-kinds-are-added"),
     pytest.param("?kinds=restore&kinds=%20compatibility&kinds=equivalent",
