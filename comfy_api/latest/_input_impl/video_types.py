@@ -397,26 +397,13 @@ def _rotation_quadrant(frame: av.VideoFrame) -> int:
     return int(round(frame.rotation // 90)) % 4 if frame.rotation else 0
 
 
-# PyAV < 17.1 (older than requirements.txt asks for, e.g. after a git pull without reinstalling)
-# has no Graph.threads, so the reader below cannot run there.
-_ORIENTATION_READER_SUPPORTED = hasattr(av.filter.Graph, "threads")
-_warned_old_pyav = False
-
-
 class _FrameOrientationReader:
     def __init__(self):
-        self.graph = av.filter.Graph() if _ORIENTATION_READER_SUPPORTED else None
+        self.graph = av.filter.Graph()
         self.encoder = None
         self.reformatter = None
 
     def read(self, frame: av.VideoFrame) -> tuple[int, bool]:
-        if self.graph is None:
-            global _warned_old_pyav
-            if not _warned_old_pyav:
-                _warned_old_pyav = True
-                logging.warning("PyAV %s is too old to read image orientation (mirrored or PNG/WebP/TIFF EXIF orientation is ignored). "
-                                "Update it with: pip install -r requirements.txt", av.__version__)
-            return _rotation_quadrant(frame), False
         if not self.graph.configured:
             self.graph.threads = 1
             self.graph.link_nodes(self.graph.add_buffer(template=frame),

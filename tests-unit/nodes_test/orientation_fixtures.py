@@ -211,6 +211,12 @@ def build_all(outdir):
     # Browsers ignore XMP orientation, so the stored pixels ARE the displayed image.
     add('jpeg_xmp_only_o6', 'jpg', lambda p: Image.fromarray(d8).save(p, 'JPEG', quality=95, subsampling=0, xmp=xmp6), d8, 0.04, group='edge')
 
+    def w_awebp_xmp(p):
+        frames = [Image.fromarray(f) for f in anim_frames]
+        frames[0].save(p, 'WEBP', save_all=True, append_images=frames[1:], duration=100, lossless=True, xmp=xmp6)
+    add('webp_anim_3f_xmp_only_o6', 'webp', w_awebp_xmp, d8, group='edge')
+    cases[-1]['expected_frames'] = anim_frames
+
     add('jpeg_no_exif', 'jpg', lambda p: save_pillow(p, d8, None, 'JPEG', quality=95, subsampling=0), d8, 0.04, group='edge')
     add('jpeg_corrupt_exif', 'jpg', lambda p: save_pillow(p, d8, None, 'JPEG', quality=95, subsampling=0,
         exif=b'Exif\x00\x00II*\x00\xff\xff\xff\x7f' + b'\x00' * 6), d8, 0.04, group='edge')

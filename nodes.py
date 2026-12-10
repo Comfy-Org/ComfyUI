@@ -1782,7 +1782,9 @@ class LoadImage:
         w, h = None, None
 
         for i in ImageSequence.Iterator(img):
-            i = node_helpers.pillow(ImageOps.exif_transpose, i)
+            # Skip XMP-only orientation: browsers ignore it, but exif_transpose applies it.
+            if node_helpers.pillow(node_helpers.exif_orientation, i) != 1:
+                i = node_helpers.pillow(ImageOps.exif_transpose, i)
 
             image = i.convert("RGB")
 

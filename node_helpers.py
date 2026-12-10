@@ -4,7 +4,7 @@ import logging
 
 from comfy.cli_args import args
 
-from PIL import ImageFile, UnidentifiedImageError
+from PIL import Image, ImageFile, UnidentifiedImageError
 
 def conditioning_set_values(conditioning, values={}, append=False):
     c = []
@@ -73,6 +73,19 @@ def is_animated_webp(path):
     except OSError:
         return False
     return len(header) == 21 and header[:4] == b"RIFF" and header[8:16] == b"WEBPVP8X" and bool(header[20] & 0x02)
+
+def exif_orientation(img):
+    """EXIF Orientation tag only. Image.getexif() falls back to XMP tiff:Orientation, which browsers ignore."""
+    if "exif" not in img.info:
+        img.load()  # PNG eXIf after IDAT is only read on load
+    data = img.info.get("exif")
+    if data:
+        exif = Image.Exif()
+        exif.load(data)
+        return exif.get(274, 1)
+    if hasattr(img, "tag_v2"):
+        return img.tag_v2.get(274, 1)
+    return 1
 
 def hasher():
     hashfuncs = {

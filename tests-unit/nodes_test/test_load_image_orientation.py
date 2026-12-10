@@ -115,11 +115,15 @@ def test_animated_webp_loads_every_frame(fixtures, monkeypatch):
         assert err < case["tol"], f"frame {i}: mean abs error {err:.5f}"
 
 
-def test_old_pyav_keeps_display_matrix_rotation(fixtures, monkeypatch):
-    # PyAV < 17.1 cannot run the orientation reader; loading must still work and keep the rotation.
-    from comfy_api.latest._input_impl import video_types
-    monkeypatch.setattr(video_types, "_ORIENTATION_READER_SUPPORTED", False)
-    _check(monkeypatch, fixtures["jpeg_o6"])
+def test_animated_webp_xmp_only_orientation_ignored(fixtures, monkeypatch):
+    # Animated WebP takes the Pillow path, whose exif_transpose would apply XMP orientation; browsers do not.
+    case = fixtures["webp_anim_3f_xmp_only_o6"]
+    image, _ = _load(monkeypatch, case["path"])
+    assert image.shape[0] == len(case["expected_frames"])
+    for i, expected in enumerate(case["expected_frames"]):
+        assert image[i].shape == expected.shape, f"frame {i}: got {image[i].shape[1]}x{image[i].shape[0]}"
+        err = float(np.abs(image[i] - expected / 255.0).mean())
+        assert err < case["tol"], f"frame {i}: mean abs error {err:.5f}"
 
 
 # --- metadata that must NOT rotate ---------------------------------------------------------------
