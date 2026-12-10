@@ -23,6 +23,7 @@ import comfy.k_diffusion.sampling
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.model_sampling
+import comfy.model_state
 import comfy.nested_tensor
 import comfy.patcher_extension
 import comfy.samplers
@@ -861,12 +862,17 @@ def sample_minimax_h3_streaming(model, x, sigmas, extra_args=None, callback=None
     """Block-causal chunk streaming: every chunk runs all sigmas as x0 plus fresh noise, then a clean pass
     commits it to the model's KV cache. The model computes only the current chunk of the full latent."""
     noise_sampler = comfy.k_diffusion.sampling.default_noise_sampler(x, seed=extra_args.get("seed", None))
-    model_sampling = model.inner_model.model_patcher.get_model_object("model_sampling")
-    video_shape, audio_shape = model.inner_model.inner_model.latent_shapes
+    guider = model.inner_model
+    model_sampling = guider.model_patcher.get_model_object("model_sampling")
+    video_shape, audio_shape = guider.inner_model.latent_shapes
     chunks = stream_chunks(video_shape[2], audio_shape[-1])
+    # the K/V caches load as a writable model that dynamic VRAM pages like weights, released when the node ends
+    state = comfy.model_state.ModelState()
+    state.load(guider.inner_model.stream_writable_model(guider.conds), x.device)
+    comfy.model_management.register_ephemeral_model(state)
     transformer_options = extra_args["model_options"].setdefault("transformer_options", {})
     # not a dict: calc_cond_batch rebuilds nested dicts of transformer_options on every call
-    stream = SimpleNamespace(chunk=0, commit=False, caches={})
+    stream = SimpleNamespace(chunk=0, commit=False)
     transformer_options["minimax_h3_stream"] = stream
     s_in = x.new_ones([x.shape[0]])
     steps = len(sigmas) - 1

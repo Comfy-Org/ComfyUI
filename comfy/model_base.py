@@ -2335,6 +2335,17 @@ class MiniMaxH3(BaseModel):
         out['minimax_payload'] = MiniMaxH3Payload(payload)
         return out
 
+    def stream_writable_model(self, conds):
+        """K/V cache model of a streaming run: every cond streams with its own StreamCache, handed to the forward in its model conds."""
+        caches = []
+        for conditions in conds.values():
+            for cond in conditions:
+                cond["model_conds"] = c = cond["model_conds"].copy()
+                cache = self.diffusion_model.stream_cache(self.latent_shapes, c["c_crossattn"].cond.shape[1], c["minimax_payload"].cond, self.get_dtype_inference())
+                c["minimax_stream_cache"] = comfy.conds.CONDConstant(cache)
+                caches.append(cache)
+        return comfy.ldm.qwen_image21.model.KVCacheModel([slot for cache in caches for slot in cache.slots])
+
     @staticmethod
     def _cond_latents(keyframes, refs):
         # condition latents in packed-layout order: keyframes, then references

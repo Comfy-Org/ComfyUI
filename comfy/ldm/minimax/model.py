@@ -17,6 +17,7 @@ velocity back, so _forward only ever sees the stream's own latent.
 """
 
 import bisect
+import contextlib
 import functools
 import itertools
 import math
@@ -25,6 +26,7 @@ import torch
 import torch.nn as nn
 
 import comfy.ldm.common_dit
+import comfy.memory_management
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -609,6 +611,23 @@ class StreamPlan:
         # chunks past the end of a shorter audio stream commit no audio entry
         return [(kind, i) for kind, i in keys if kind == "video" or self.chunks[i][3] > self.chunks[i][2]]
 
+    def keeps(self, c, key):
+        # after chunk c commits keep what chunk c + 1 attends to; older chunks keep their audio rows only
+        kind, i = key
+        return i in self.full_history(c + 1) or (kind == "audio" and i in self.audio_history(c + 1))
+
+    def chunk_slots(self):
+        """{kind: (slots, rows)} for the committed chunks: the most entries alive at once, a commit reusing the slots of the entries it drops."""
+        committed = self.chunks[:-1]  # the last chunk is never committed
+        alive, peak = set(), {"video": 0, "audio": 0}
+        for c, (f0, f1, a0, a1) in enumerate(committed):
+            alive = {key for key in alive if self.keeps(c, key)} | {("video", c)} | ({("audio", c)} if a1 > a0 else set())
+            for kind in peak:
+                peak[kind] = max(peak[kind], sum(k == kind for k, _ in alive))
+        rows = {"video": max((f1 - f0) * self.frame.shape[0] for f0, f1, _, _ in committed),
+                "audio": max(2 * (a1 - a0) for _, _, a0, a1 in committed)} if committed else {}
+        return {kind: (peak[kind], rows[kind]) for kind in peak if peak[kind]}
+
 
 def _quantize_kv(t):
     qdata, params = quantize_cache(t, "int8")
@@ -616,27 +635,60 @@ def _quantize_kv(t):
 
 
 class StreamCache:
-    """Per-block int8 (K, V) of one CFG branch's committed entries: ("global" | "reference" | "prompt" | "video" | "audio", index)."""
+    """Per-block int8 (K, V) of one CFG branch's committed entries: ("global" | "reference" | "prompt" | "video" | "audio", index).
+    Each entry takes a writable slot sized for its kind's longest entry, so dynamic VRAM pages the cache like weights."""
 
-    def __init__(self, plan):
+    def __init__(self, plan, num_blocks, heads, head_dim, dtype, slots):
         self.plan = plan
-        self.entries = {}
+        # no `dtype` attribute: _apply_model casts every extra cond that has one
+        self.heads, self.head_dim, self.kv_dtype = heads, head_dim, dtype
+        self.templates = {}
+        self.free = {kind: [nn.ModuleList([comfy.ops.WritableWeight((comfy.memory_management.vram_aligned_size(self.template(rows)),), torch.uint8)
+                                           for _ in range(num_blocks)]) for _ in range(count)]
+                     for kind, (count, rows) in slots.items()}
+        self.slots = [slot for kind_slots in self.free.values() for slot in kind_slots]
+        self.entries = {}  # key -> (slot, rows)
         self.fixed_positions = {}
         self.prompt = None
+
+    def template(self, rows):
+        # meta (K, V) of one entry; any entry reinterprets the front of its slot's buffer
+        if rows not in self.templates:
+            self.templates[rows] = [_quantize_kv(torch.empty((rows * self.heads, self.head_dim), device="meta", dtype=self.kv_dtype)) for _ in range(2)]
+        return self.templates[rows]
+
+    def claim(self, key, rows):
+        kind, c = key
+        if kind in ("video", "audio"):
+            # committing chunk c drops what chunk c + 1 won't attend to; it writes into those slots, each block reading its prefix first
+            for old in [k for k in self.entries if k[0] in ("video", "audio") and not self.plan.keeps(c, k)]:
+                self.release(old)
+        self.entries[key] = (self.free[kind].pop(), rows)
+        return self.entries[key]
+
+    def release(self, key):
+        slot, _ = self.entries.pop(key)
+        self.free[key[0]].append(slot)
+
+    @contextlib.contextmanager
+    def layer(self, i, device, read, write):
+        """Block i's (K, V) views of the read entries and of the entries being written; a written entry can share a read entry's slot."""
+        with contextlib.ExitStack() as stack:
+            layers = list(dict.fromkeys(slot[i] for slot, _ in read + write))
+            written = [slot[i] for slot, _ in write]
+            unprefetched = [layer for layer in layers if layer.comfy_cast_weights and not hasattr(layer, "_prefetch")]
+            if unprefetched:
+                stack.callback(comfy.model_prefetch.cleanup_prefetched_modules, self, unprefetched)
+                comfy.model_prefetch.pin_modules(unprefetched, device)
+            values = {layer: stack.enter_context(layer.access(device, write=layer in written))[0] for layer in layers}
+            views = [comfy.memory_management.interpret_gathered_like(self.template(rows), values[slot[i]]) for slot, rows in read + write]
+            yield views[:len(read)], views[len(read):]
 
     def positions(self, key, current):
         kind, i = key
         if kind in ("video", "audio"):
             return self.plan.positions(i, current, (kind,))
         return self.fixed_positions[key]
-
-    def evict(self, c):
-        # after chunk c commits keep what chunk c + 1 attends to; older chunks keep their audio rows only
-        full = self.plan.full_history(c + 1)
-        audio = full | self.plan.audio_history(c + 1)
-        for kind, i in list(self.entries):
-            if (kind == "video" and i not in full) or (kind == "audio" and i not in audio):
-                del self.entries[(kind, i)]
 
 
 def _rows_mod_index(rows_t, tag, t_row):
@@ -828,12 +880,14 @@ class MiniMaxH3Model(nn.Module):
         q = attn.q_norm(q.view(s, attn.heads, attn.head_dim))
         k = attn.k_norm(k.view(s, attn.heads, attn.head_dim))
         v = v.view(s, attn.heads, attn.head_dim)
-        if split:
-            with comfy.model_prefetch.pause_malloc_graph():
-                store.append([(_quantize_kv(a), _quantize_kv(b)) for a, b in zip(k.split(split), v.split(split))])
         if prefix:
             k = torch.cat([e[0].dequantize().view(-1, attn.heads, attn.head_dim) for e in prefix] + [k])
             v = torch.cat([e[1].dequantize().view(-1, attn.heads, attn.head_dim) for e in prefix] + [v])
+        if store:
+            # after the prefix read: the stored entries may overwrite slots of entries this commit drops
+            for (dest_k, dest_v), a, b in zip(store, k[-s:].split(split), v[-s:].split(split)):
+                dest_k.copy_(_quantize_kv(a))
+                dest_v.copy_(_quantize_kv(b))
         rot = q_table.shape[-3] * 2
         comfy.quant_ops.ck.apply_rope_split_half1_(q.unsqueeze(0)[..., :rot], q_table)
         comfy.quant_ops.ck.apply_rope_split_half1_(k.unsqueeze(0)[..., :rot], k_table)
@@ -849,18 +903,25 @@ class MiniMaxH3Model(nn.Module):
         key_positions = torch.cat([cache.positions(key, current) for key in keys] + [positions])
         k_table = rope_rotation_table(self.rope_freqs(key_positions, device), h.dtype)
         q_table = k_table[:, k_table.shape[1] - h.shape[0]:]
-        store = []
+        read = [cache.entries[key] for key in keys]
+        write = [cache.claim(key, n) for key, n in commit]
+        # a slot that is read and then rewritten keeps its contents
+        for entries, read_before_write in ((write, False), (read, True)):
+            for slot, _ in entries:
+                for layer in slot:
+                    layer.read_before_write = read_before_write
         split = [n for _, n in commit]
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
+        units = [(block, *dict.fromkeys(slot[i] for slot, _ in read + write)) for i, block in enumerate(self.blocks)]
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(units, device, transformer_options)
         for i, block in enumerate(self.blocks):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
-            attention = functools.partial(self._stream_attention, block.attn, q_table=q_table, k_table=k_table,
-                                          prefix=[cache.entries[key][i] for key in keys], store=store, split=split)
-            h = block(h, t_emb, mod_segments, None, transformer_options=transformer_options, attention=attention)
+            with cache.layer(i, device, read, write) as (prefix, store):
+                attention = functools.partial(self._stream_attention, block.attn, q_table=q_table, k_table=k_table, prefix=prefix, store=store, split=split)
+                h = block(h, t_emb, mod_segments, None, transformer_options=transformer_options, attention=attention)
+            # drop the slot views before leaving the block's allocation scope
+            del attention, prefix, store
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
-        for j, (key, _) in enumerate(commit):
-            cache.entries[key] = [entries[j] for entries in store]
         return h
 
     def _stream_text(self, text, tags, positions, cache, keys, store_key, transformer_options):
@@ -891,20 +952,30 @@ class MiniMaxH3Model(nn.Module):
         self._stream_pass(h, t_emb, mod_segments, positions, cache, [("global", 0)], 0, [(("reference", 0), h.shape[0])], transformer_options)
         cache.fixed_positions[("reference", 0)] = positions
 
-    def _forward_stream(self, video_x, audio_x, context, payload, stream, sigma_v, t_v, t_a, shift_v, shift_a, vis_aug, aud_aug,
+    def stream_cache(self, latent_shapes, text_len, payload, dtype):
+        """The empty StreamCache of one CFG branch, with slots for everything its stream commits."""
+        if payload.get("keyframes"):
+            raise ValueError("Sampler MiniMax H3 Streaming doesn't support guide frames: remove first_frame/last_frame and MiniMax H3 Add Guide.")
+        video_shape, audio_t = latent_shapes[0], latent_shapes[1][-1]
+        _, ph, pw = self.patch_size
+        lat_h, lat_w = -(-video_shape[3] // ph) * ph, -(-video_shape[4] // pw) * pw
+        motion = payload.get("motion_prompts", [])
+        plan = StreamPlan(video_shape[2], lat_h, lat_w, audio_t, [start for _, _, start in motion] or [0])
+        slots = {"global": (1, text_len)} | plan.chunk_slots()
+        if payload.get("refs"):
+            slots["reference"] = (1, PackedLayout(text_len, 0, lat_h, lat_w, 0, refs=payload["refs"]).position_ids.shape[0] - text_len)
+        if motion:
+            slots["prompt"] = (1, max(embeds.shape[0] for embeds, _, _ in motion))
+        attn = self.blocks[0].attn
+        return StreamCache(plan, len(self.blocks), attn.heads, attn.head_dim, dtype, slots)
+
+    def _forward_stream(self, video_x, audio_x, context, payload, stream, cache, sigma_v, t_v, t_a, shift_v, shift_a, vis_aug, aud_aug,
                         transformer_options, denoise_mask=None, audio_denoise_mask=None):
         """One call of the streaming sampler: denoise or commit chunk stream.chunk; the rest of the latent gets zero velocity."""
         device, dtype = video_x.device, context.dtype
         lat_h, lat_w = video_x.shape[3], video_x.shape[4]
         motion = payload.get("motion_prompts", [])
-        # CFG branches carry different prompts, so each streams with its own cache
-        branch = tuple(transformer_options.get("cond_or_uncond", ()))
-        cache = stream.caches.get(branch)
-        if cache is None:
-            if payload.get("keyframes"):
-                raise ValueError("Sampler MiniMax H3 Streaming doesn't support guide frames: remove first_frame/last_frame and MiniMax H3 Add Guide.")
-            plan = StreamPlan(video_x.shape[2], lat_h, lat_w, audio_x.shape[-1], [start for _, _, start in motion] or [0])
-            cache = stream.caches[branch] = StreamCache(plan)
+        if ("global", 0) not in cache.entries:
             self._stream_conditions(video_x, audio_x, context, payload, cache, vis_aug, aud_aug, transformer_options)
         plan = cache.plan
         c = stream.chunk
@@ -912,7 +983,8 @@ class MiniMaxH3Model(nn.Module):
         segment = plan.segment(c)
         if motion and not stream.commit:
             if cache.prompt != segment:
-                cache.entries.pop(("prompt", cache.prompt), None)
+                if cache.prompt is not None:
+                    cache.release(("prompt", cache.prompt))
                 embeds, tags, _ = motion[segment]
                 positions = torch.zeros(embeds.shape[0], 3, dtype=torch.float64)
                 positions[:, 0] = STREAM_PROMPT_ORIGIN + torch.arange(embeds.shape[0], dtype=torch.float64)
@@ -956,7 +1028,6 @@ class MiniMaxH3Model(nn.Module):
         video_out = torch.zeros(video_x.shape, dtype=torch.float32, device=device)
         audio_out = torch.zeros(audio_x.shape, dtype=torch.float32, device=device)
         if stream.commit:
-            cache.evict(c)
             return video_out, audio_out
         grids = (pdd_grid(self.final_layer.pdd_steps, shift_v), pdd_grid(self.final_layer.pdd_steps, shift_a))
         v, a = self.final_layer(h, t_emb, (0, nv, video_mod // 3), (nv, ns, audio_mod // 3), sigma_v,
@@ -1008,7 +1079,8 @@ class MiniMaxH3Model(nn.Module):
                       + (1.0 + (scale - 1.0) * sigma_a).to(out[1].dtype) * out[1])
         return out
 
-    def _forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, denoise_mask=None, audio_denoise_mask=None, **kwargs):
+    def _forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, denoise_mask=None, audio_denoise_mask=None,
+                 minimax_stream_cache=None, **kwargs):
         video_x, audio_x = x[0], x[1]
         orig_t, orig_h, orig_w = video_x.shape[2], video_x.shape[3], video_x.shape[4]
         video_x = comfy.ldm.common_dit.pad_to_patch_size(video_x, self.patch_size)
@@ -1043,7 +1115,7 @@ class MiniMaxH3Model(nn.Module):
 
         stream = transformer_options.get("minimax_h3_stream")
         if stream is not None:
-            video_out, audio_out = self._forward_stream(video_x, audio_x, context, payload, stream, sigma_v, t_v, t_a, shift_v, shift_a,
+            video_out, audio_out = self._forward_stream(video_x, audio_x, context, payload, stream, minimax_stream_cache, sigma_v, t_v, t_a, shift_v, shift_a,
                                                         vis_aug, aud_aug, transformer_options, denoise_mask, audio_denoise_mask)
             return [-video_out[:, :, :orig_t, :orig_h, :orig_w].to(video_x.dtype), -audio_out.to(audio_x.dtype)]
 
