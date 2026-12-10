@@ -28,10 +28,13 @@ TASK_CHOICES = [
 ]
 
 
+_QUERY_WEIGHT_CATEGORIES = ("model_patches", "text_encoders", "loras")
+
+
 def _list_query_weight_files() -> list[str]:
     files = []
     seen = set()
-    for category in ("model_patches", "text_encoders", "loras"):
+    for category in _QUERY_WEIGHT_CATEGORIES:
         try:
             for name in folder_paths.get_filename_list(category):
                 key = f"{category}/{name}"
@@ -46,10 +49,11 @@ def _list_query_weight_files() -> list[str]:
 def _resolve_query_weight_path(selection: str) -> str:
     if "/" in selection:
         category, rel = selection.split("/", 1)
-        path = folder_paths.get_full_path(category, rel)
-        if path is not None:
-            return path
-    for category in ("model_patches", "text_encoders", "loras"):
+        if category in _QUERY_WEIGHT_CATEGORIES:
+            path = folder_paths.get_full_path(category, rel)
+            if path is not None:
+                return path
+    for category in _QUERY_WEIGHT_CATEGORIES:
         path = folder_paths.get_full_path(category, selection)
         if path is not None:
             return path
@@ -95,7 +99,6 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
         )
 
     prefix_src = "backbone.language_model.base_model.model."
-    model_sd = cond_model.state_dict()
     patches = {}
     for key, down in sd.items():
         if not key.startswith(prefix_src) or not key.endswith(".lora_A.default.weight"):
@@ -106,21 +109,25 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
             raise ValueError(f"MoBack query checkpoint is missing matching LoRA up weight '{up_key}'.")
         up = sd[up_key]
         target_key = f"{clip_attr}.transformer.model.{base}.weight"
-        if target_key not in model_sd:
+        try:
+            target_weight = comfy.utils.get_attr(cond_model, target_key)
+        except (AttributeError, IndexError):
+            target_weight = None
+        if target_weight is None:
             raise ValueError(
                 f"MoBack query LoRA target '{target_key}' not found on CLIP '{clip_attr}'. "
                 "Ensure Qwen3-VL-8B-Instruct is loaded via Load CLIP (type 'stable_diffusion')."
             )
-        target_weight = model_sd[target_key]
+        target_shape = tuple(target_weight.shape)
         if (
             down.ndim != 2
             or up.ndim != 2
             or up.shape[1] != down.shape[0]
-            or (up.shape[0], down.shape[1]) != tuple(target_weight.shape)
+            or (up.shape[0], down.shape[1]) != target_shape
         ):
             raise ValueError(
                 f"MoBack query LoRA shape mismatch for '{target_key}': "
-                f"up={tuple(up.shape)}, down={tuple(down.shape)}, target={tuple(target_weight.shape)}."
+                f"up={tuple(up.shape)}, down={tuple(down.shape)}, target={target_shape}."
             )
         adapter = comfy.weight_adapter.LoRAAdapter(
             {key, up_key}, (up, down, float(lora_alpha), None, None, None)
