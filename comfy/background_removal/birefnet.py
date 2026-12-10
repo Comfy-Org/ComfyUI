@@ -526,7 +526,7 @@ class ASPPDeformable(nn.Module):
         return x
 
 class BiRefNet(nn.Module):
-    def __init__(self, config=None, dtype=None, device=None, operations=None):
+    def __init__(self, dtype=None, device=None, operations=None):
         super(BiRefNet, self).__init__()
         self.bb = SwinTransformer(embed_dim=192, depths=[2, 2, 18, 2], num_heads=[6, 12, 24, 48], window_size=12, device=device, dtype=dtype, operations=operations)
 

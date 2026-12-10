@@ -3,14 +3,17 @@ API Nodes for Gemini Multimodal LLM Usage via Remote API
 See: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference
 """
 
+import asyncio
 import base64
 import os
+import re
 from fnmatch import fnmatch
 from io import BytesIO
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 import torch
+from PIL import Image
 from typing_extensions import override
 
 import folder_paths
@@ -40,24 +43,39 @@ from comfy_api_nodes.apis.gemini import (
     GeminiInteractionTextPart,
     GeminiInteractionVideoConfig,
     GeminiMimeType,
+    GeminiMultiSpeakerVoiceConfig,
     GeminiPart,
     GeminiRole,
+    GeminiSpeakerVoiceConfig,
+    GeminiSpeechConfig,
+    GeminiSpeechContent,
+    GeminiSpeechGenerationConfig,
+    GeminiSpeechMetadata,
+    GeminiSpeechPart,
+    GeminiSpeechRequest,
     GeminiSystemInstructionContent,
     GeminiTextPart,
     GeminiThinkingConfig,
+    GeminiVoiceConfig,
 )
+from comfy_api_nodes.apis.gemini_voices import GEMINI_TTS_VOICES
 from comfy_api_nodes.util import (
     ApiEndpoint,
+    audio_bytes_to_audio_input,
     audio_to_base64_string,
     bytesio_to_image_tensor,
+    download_url_to_bytesio,
     download_url_to_image_tensor,
     download_url_to_video_output,
     get_number_of_images,
     pad_images_to_common_channels,
+    pil_to_bytesio,
     poll_op,
+    router_op,
     sync_op,
     sync_op_raw,
     tensor_to_base64_string,
+    tensor_to_pil,
     upload_audio_to_comfyapi,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
@@ -66,6 +84,8 @@ from comfy_api_nodes.util import (
     validate_video_duration,
     video_to_base64_string,
 )
+from comfy_api_nodes.util.svg_layering import embed_fonts, embed_matched_layers, image_references
+from comfy_extras.nodes_images import SVG
 from server import PromptServer
 
 GEMINI_BASE_ENDPOINT = "/proxy/vertexai/gemini"
@@ -193,7 +213,7 @@ def get_parts_by_type(response: GeminiGenerateContentResponse, part_type: Litera
     blocked_reasons = []
     for candidate in response.candidates:
         if candidate.finishReason and candidate.finishReason.upper() == "IMAGE_PROHIBITED_CONTENT":
-            blocked_reasons.append(candidate.finishReason)
+            blocked_reasons.append(candidate.finishMessage or candidate.finishReason)
             continue
         if candidate.content is None or candidate.content.parts is None:
             continue
@@ -206,7 +226,7 @@ def get_parts_by_type(response: GeminiGenerateContentResponse, part_type: Litera
                 parts.append(part)
 
     if not parts and blocked_reasons:
-        raise ValueError(f"Gemini API blocked the request. Reasons: {blocked_reasons}")
+        raise ValueError(f"Gemini API blocked the request: {'; '.join(blocked_reasons)}")
 
     return parts
 
@@ -225,7 +245,7 @@ def get_text_from_response(response: GeminiGenerateContentResponse) -> str:
     return "\n".join([part.text for part in parts])
 
 
-async def get_image_from_response(response: GeminiGenerateContentResponse, thought: bool = False) -> Input.Image:
+async def get_images_from_response(response: GeminiGenerateContentResponse, thought: bool) -> list[Input.Image]:
     image_tensors: list[Input.Image] = []
     parts = get_parts_by_type(response, "image/*")
     for part in parts:
@@ -237,17 +257,22 @@ async def get_image_from_response(response: GeminiGenerateContentResponse, thoug
         else:
             returned_image = await download_url_to_image_tensor(part.fileData.fileUri)
         image_tensors.append(returned_image)
-    if len(image_tensors) == 0:
-        if not thought:
-            # No images generated --> extract text response for a meaningful error
-            model_message = get_text_from_response(response).strip()
-            if model_message:
-                raise ValueError(f"Gemini did not generate an image. Model response: {model_message}")
-            raise ValueError(
-                "Gemini did not generate an image. "
-                "Try rephrasing your prompt or changing the response modality to 'IMAGE+TEXT' "
-                "to see the model's reasoning."
-            )
+    if not image_tensors and not thought:
+        # No images generated --> extract text response for a meaningful error
+        model_message = get_text_from_response(response).strip()
+        if model_message:
+            raise ValueError(f"Gemini did not generate an image. Model response: {model_message}")
+        raise ValueError(
+            "Gemini did not generate an image. "
+            "Try rephrasing your prompt or changing the response modality to 'IMAGE+TEXT' "
+            "to see the model's reasoning."
+        )
+    return image_tensors
+
+
+async def get_image_from_response(response: GeminiGenerateContentResponse, thought: bool = False) -> Input.Image:
+    image_tensors = await get_images_from_response(response, thought)
+    if not image_tensors:
         return torch.zeros((1, 1024, 1024, 3))
     return torch.cat(pad_images_to_common_channels(image_tensors), dim=0)
 
@@ -647,6 +672,11 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
         "usd": [0.00025, 0.0015],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
       }
+      : $contains($m, "neon") ? {
+        "type": "list_usd",
+        "usd": [0.00429, 0.02145],
+        "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
+      }
       : ($contains($m, "argon") or $contains($m, "carbon")) ? {
         "type": "list_usd",
         "usd": [0.00572, 0.0286],
@@ -673,6 +703,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
+    "Gemini 4 Neon": "gemini-4-neon",
     "Gemini 4 Hydrogen": "gemini-4-hydrogen",
     "Gemini 4 Argon": "gemini-4-argon",
     "Gemini 4 Carbon": "gemini-4-carbon",
@@ -1008,6 +1039,16 @@ class GeminiNodeV3(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Gemini 4 Neon",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Gemini 4 Hydrogen",
                             _gemini_v3_model_inputs(
@@ -1870,6 +1911,426 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
         )
 
 
+NANO_BANANA_3_ASPECT_RATIOS = [
+    "auto",
+    "1:1",
+    "2:3",
+    "3:2",
+    "3:4",
+    "4:3",
+    "4:5",
+    "5:4",
+    "9:16",
+    "16:9",
+    "21:9",
+    "1:4",
+    "4:1",
+    "1:8",
+    "8:1",
+]
+
+
+def _standard_aspect_ratio(image: Input.Image) -> str | None:
+    ratio = image.shape[2] / image.shape[1]
+    for name in NANO_BANANA_3_ASPECT_RATIOS[1:]:
+        width, height = name.split(":")
+        if abs(ratio * int(height) / int(width) - 1) < 0.01:
+            return name
+    return None
+
+
+def _nano_banana_3_preset(name: str) -> IO.DynamicCombo.Option:
+    return IO.DynamicCombo.Option(
+        name,
+        [
+            IO.Combo.Input(
+                "aspect_ratio",
+                options=NANO_BANANA_3_ASPECT_RATIOS,
+                default="auto",
+                tooltip="'auto' lets the model choose. At 2K and above with input images, it uses the first "
+                "image's ratio if it is in this list; otherwise the output follows the input's shape.",
+            ),
+        ],
+    )
+
+
+class GeminiNanoBanana3(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiNanoBanana3",
+            display_name="Gemini Nano Banana 3",
+            category="partner/image/Gemini",
+            description="Generate or edit images with Gemini Nano Banana 3.",
+            inputs=[
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, 15)],
+                        min=0,
+                    ),
+                    tooltip="Optional reference images, up to 14.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    tooltip="Text prompt describing the image to generate or the edits to apply.",
+                    default="",
+                ),
+                IO.DynamicCombo.Input(
+                    "resolution",
+                    options=[
+                        _nano_banana_3_preset("1K"),
+                        _nano_banana_3_preset("2K"),
+                        _nano_banana_3_preset("4K"),
+                        _nano_banana_3_preset("8K"),
+                        IO.DynamicCombo.Option(
+                            "custom",
+                            [
+                                IO.Int.Input("width", default=1536, min=512, max=5632, step=32),
+                                IO.Int.Input("height", default=1024, min=512, max=5632, step=32),
+                            ],
+                        ),
+                    ],
+                    tooltip="Output size. 'custom' sets exact pixels: width × height at most 2048 × 2048 pixels "
+                    "in total, aspect ratio up to 8:1.",
+                ),
+                IO.Combo.Input(
+                    "background",
+                    options=["auto", "opaque", "transparent"],
+                    default="auto",
+                    tooltip="'transparent' returns images with an alpha channel. 'auto' lets the model decide.",
+                ),
+                IO.Combo.Input(
+                    "thinking_level",
+                    options=["MINIMAL", "MEDIUM", "HIGH"],
+                    default="MEDIUM",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=0xFFFFFFFFFFFFFFFF,
+                    control_after_generate=True,
+                    tooltip="The model ignores the seed. Change it to run the node again with the same inputs.",
+                ),
+                IO.Combo.Input(
+                    "response_modalities",
+                    options=["IMAGE", "IMAGE+TEXT"],
+                    advanced=True,
+                ),
+                IO.String.Input(
+                    "system_prompt",
+                    multiline=True,
+                    default=GEMINI_IMAGE_SYS_PROMPT,
+                    optional=True,
+                    tooltip="Foundational instructions that dictate an AI's behavior.",
+                    advanced=True,
+                ),
+            ],
+            outputs=[
+                IO.Image.Output(
+                    display_name="images",
+                    is_output_list=True,
+                    tooltip="Same-size images come out as one batch. If sizes differ, each image comes out "
+                    "separately and the next nodes run once per image.",
+                ),
+                IO.String.Output(display_name="text"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["resolution", "thinking_level"]),
+                expr="""
+                (
+                  $image := {"1k": 0.048048, "2k": 0.072072, "4k": 0.162162, "8k": 0.486486, "custom": 0.072072};
+                  $thinking := {"minimal": 0, "medium": 0.010725, "high": 0.01769625};
+                  {
+                    "type":"usd",
+                    "usd": $lookup($image, widgets.resolution) + $lookup($thinking, widgets.thinking_level),
+                    "format":{"suffix":"/Image","approximate":true}
+                  }
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        resolution: dict,
+        background: str,
+        thinking_level: str,
+        images: dict,
+        seed: int,
+        response_modalities: str,
+        system_prompt: str = "",
+    ) -> IO.NodeOutput:
+        validate_string(prompt, strip_whitespace=True, min_length=1)
+        image_tensors = [t for t in images.values() if t is not None]
+        image_config = GeminiImageConfig(background=background.upper())
+        if resolution["resolution"] == "custom":
+            width, height = resolution["width"], resolution["height"]
+            if width * height > 2048 * 2048:
+                raise ValueError(
+                    f"Custom size {width}x{height} is too large: width × height must not exceed 2048 × 2048 pixels."
+                )
+            if max(width, height) > 8 * min(width, height):
+                raise ValueError(
+                    f"Custom size {width}x{height} is too elongated: the aspect ratio must not exceed 8:1."
+                )
+            image_config.imageSize = f"{width}x{height}"
+        else:
+            image_config.imageSize = resolution["resolution"]
+            if resolution["aspect_ratio"] != "auto":
+                image_config.aspectRatio = resolution["aspect_ratio"]
+            elif image_tensors and resolution["resolution"] != "1K":
+                image_config.aspectRatio = _standard_aspect_ratio(image_tensors[0])
+
+        parts: list[GeminiPart] = [GeminiPart(text=prompt)]
+        if image_tensors:
+            parts.extend(await create_image_parts(cls, image_tensors))
+
+        gemini_system_prompt = None
+        if system_prompt:
+            gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
+
+        response = await sync_op(
+            cls,
+            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            data=GeminiImageGenerateContentRequest(
+                contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
+                generationConfig=GeminiImageGenerationConfig(
+                    responseModalities=(["IMAGE"] if response_modalities == "IMAGE" else ["TEXT", "IMAGE"]),
+                    imageConfig=image_config,
+                    thinkingConfig=GeminiThinkingConfig(thinkingLevel=thinking_level),
+                ),
+                systemInstruction=gemini_system_prompt,
+            ),
+            response_model=GeminiGenerateContentResponse,
+        )
+        output_images = pad_images_to_common_channels(await get_images_from_response(response, thought=False))
+        first_size = output_images[0].shape[1:3]
+        if len(output_images) > 1 and all(image.shape[1:3] == first_size for image in output_images):
+            output_images = [torch.cat(output_images, dim=0)]
+        return IO.NodeOutput(output_images, get_text_from_response(response))
+
+
+async def _image_from_part(part: GeminiPart) -> Image.Image:
+    if part.inlineData:
+        buf = BytesIO(base64.b64decode(part.inlineData.data))
+    else:
+        buf = BytesIO()
+        await download_url_to_bytesio(part.fileData.fileUri, buf)
+    image = Image.open(buf)
+    image.load()
+    return image
+
+
+def _view_box(svg: str) -> str:
+    match = re.search(r'viewBox\s*=\s*["\']([^"\']+)', svg)
+    return match.group(1) if match else ""
+
+
+async def _svg_from_part(part: GeminiPart) -> str:
+    if part.inlineData:
+        return base64.b64decode(part.inlineData.data).decode("utf-8")
+    buf = BytesIO()
+    await download_url_to_bytesio(part.fileData.fileUri, buf)
+    return buf.getvalue().decode("utf-8")
+
+
+async def _svg_layering_parts(
+    response: GeminiGenerateContentResponse,
+) -> tuple[list[str], list[GeminiPart], list[GeminiPart]]:
+    image_parts = [p for p in get_parts_by_type(response, "image/*") if not p.thought]
+    svg_parts = [p for p in image_parts if _mime_matches((p.inlineData or p.fileData).mimeType, "image/svg+xml")]
+    svg_ids = {id(p) for p in svg_parts}
+    raster_parts = [p for p in image_parts if id(p) not in svg_ids]
+    ordered = [p for c in response.candidates or [] if c.content for p in c.content.parts or []]
+    calls = [i for i, p in enumerate(ordered) if p.toolCall and "svg_code" in (p.toolCall.args or {})]
+    if not calls and not svg_parts:
+        reasons = [
+            c.finishMessage or c.finishReason
+            for c in response.candidates or []
+            if c.finishMessage or (c.finishReason and c.finishReason.upper() != "STOP")
+        ]
+        model_message = get_text_from_response(response).strip()[:500]
+        details = "; ".join(reasons) or (f"Model response: {model_message}" if model_message else "")
+        raise ValueError(f"Gemini did not return an SVG. {details}".strip())
+    position = {id(p): i for i, p in enumerate(ordered)}
+    if svg_parts:
+        boundary = position[id(svg_parts[0])]
+        passes = [await _svg_from_part(p) for p in svg_parts]
+    else:
+        boundary = calls[-1]
+        passes = [ordered[i].toolCall.args["svg_code"] for i in calls]
+    renders = [p for p in raster_parts if position[id(p)] > boundary]
+    if not renders:
+        raise ValueError("Gemini returned an SVG without its rendered preview, so the layers cannot be matched.")
+    picked, view_boxes = [], set()
+    for index in reversed(range(len(passes))):
+        if len(picked) < len(renders) and _view_box(passes[index]) not in view_boxes:
+            view_boxes.add(_view_box(passes[index]))
+            picked.append(index)
+    for index in reversed(range(len(passes))):
+        if len(picked) < len(renders) and index not in picked:
+            picked.append(index)
+    documents = [passes[i] for i in sorted(picked)]
+    return documents, [p for p in raster_parts if position[id(p)] < boundary], renders
+
+
+def _renders_for(documents: list[str], renders: list[Image.Image]) -> list[Image.Image]:
+    if len(documents) == 1:
+        return [renders[-1]]
+    remaining, paired = list(range(len(renders))), []
+    for svg in documents:
+        size = re.split(r"[\s,]+", _view_box(svg).strip())[2:4]
+        ratio = float(size[0]) / float(size[1]) if len(size) == 2 and float(size[1]) else None
+        index = min(remaining or range(len(renders)),
+                    key=lambda i, ratio=ratio: abs(renders[i].width / renders[i].height - ratio) if ratio else 0)
+        if index in remaining:
+            remaining.remove(index)
+        paired.append(renders[index])
+    return paired
+
+
+class GeminiNanoBanana3SVG(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiNanoBanana3SVG",
+            display_name="Gemini Nano Banana 3 SVG",
+            category="partner/image/Gemini",
+            description="Turn a design into an editable layered SVG, edit it, or create a new one from a prompt "
+            "with Gemini Nano Banana 3.",
+            inputs=[
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, 15)],
+                        min=0,
+                    ),
+                    tooltip="Optional designs to convert or reference images, up to 14.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    tooltip="Describe the SVG to create, or the conversion and edits to apply to the input design.",
+                    default="",
+                ),
+                IO.Combo.Input(
+                    "resolution",
+                    options=["1K", "2K"],
+                    tooltip="Sharpness of the photos embedded in the SVG when zoomed in or printed. "
+                    "Both look the same at normal size.",
+                ),
+                IO.Combo.Input(
+                    "thinking_level",
+                    options=["MINIMAL", "MEDIUM", "HIGH"],
+                    default="MEDIUM",
+                    tooltip="Higher levels add more vector detail but take longer and cost more.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=0xFFFFFFFFFFFFFFFF,
+                    control_after_generate=True,
+                    tooltip="The model ignores the seed. Change it to run the node again with the same inputs.",
+                ),
+                IO.String.Input(
+                    "system_prompt",
+                    multiline=True,
+                    default=GEMINI_IMAGE_SYS_PROMPT,
+                    optional=True,
+                    tooltip="Foundational instructions that dictate an AI's behavior.",
+                    advanced=True,
+                ),
+            ],
+            outputs=[
+                IO.SVG.Output(display_name="svg"),
+                IO.Image.Output(
+                    display_name="image",
+                    is_output_list=True,
+                    tooltip="Google's own render of the final design.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["thinking_level"]),
+                expr="""
+                (
+                  $ranges := {"minimal": [0.05, 0.2], "medium": [0.18, 0.45], "high": [0.4, 0.9]};
+                  $range := $lookup($ranges, widgets.thinking_level);
+                  {"type":"range_usd","min_usd": $range[0],"max_usd": $range[1],"format":{"approximate":true}}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        resolution: str,
+        thinking_level: str,
+        images: dict,
+        seed: int,
+        system_prompt: str = "",
+    ) -> IO.NodeOutput:
+        validate_string(prompt, strip_whitespace=True, min_length=1)
+        image_tensors = [t for t in images.values() if t is not None]
+        parts: list[GeminiPart] = [GeminiPart(text=prompt)]
+        if image_tensors:
+            parts.extend(await create_image_parts(cls, image_tensors))
+        gemini_system_prompt = None
+        if system_prompt:
+            gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
+        response = await sync_op(
+            cls,
+            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            data=GeminiImageGenerateContentRequest(
+                contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
+                generationConfig=GeminiImageGenerationConfig(
+                    responseModalities=["TEXT", "IMAGE"],
+                    imageConfig=GeminiImageConfig(imageSize=resolution, task="SVG_LAYERING"),
+                    thinkingConfig=GeminiThinkingConfig(thinkingLevel=thinking_level),
+                ),
+                systemInstruction=gemini_system_prompt,
+            ),
+            response_model=GeminiGenerateContentResponse,
+        )
+        documents, candidate_parts, render_parts = await _svg_layering_parts(response)
+        candidates = list(await asyncio.gather(*(_image_from_part(p) for p in candidate_parts)))
+        renders = list(await asyncio.gather(*(_image_from_part(p) for p in render_parts)))
+        if sum(len(image_references(svg)) for svg in documents) > len(candidates):
+            candidates += [tensor_to_pil(t[i], total_pixels=None) for t in image_tensors for i in range(t.shape[0])]
+        svgs, used_renders = [], []
+        for svg, render in zip(documents, _renders_for(documents, renders)):
+            if image_references(svg):
+                svg = await asyncio.to_thread(embed_matched_layers, svg, candidates, render)
+            svgs.append(BytesIO((await embed_fonts(svg)).encode("utf-8")))
+            used_renders.append(bytesio_to_image_tensor(pil_to_bytesio(render)))
+        if all(r.shape == used_renders[0].shape for r in used_renders):
+            used_renders = [torch.cat(used_renders, dim=0)]
+        return IO.NodeOutput(SVG(svgs), used_renders)
+
+
 OMNI_MAX_IMAGES = 14
 OMNI_MAX_VIDEOS = 3
 OMNI_URI_DELIVERY_RESOLUTIONS = ("1080p", "4k")
@@ -2427,8 +2888,8 @@ def _parse_decision_options(options: str) -> list[str]:
             raise ValueError(f"The option on line {number} is longer than 128 characters.")
         if not name.isprintable():
             raise ValueError(f"The option on line {number} contains an invisible or control character.")
-        if name in names:
-            raise ValueError(f"The option '{name}' is listed twice.")
+        if list(map(str.casefold, name)) in (list(map(str.casefold, n)) for n in names):
+            raise ValueError(f"The option '{name}' is listed twice. Options must differ by more than letter case.")
         names.append(name)
     if not 2 <= len(names) <= 255:
         raise ValueError(f"Give 2 to 255 options, one per line. Got {len(names)}.")
@@ -2713,6 +3174,227 @@ class GeminiDecisionScore(IO.ComfyNode):
         return IO.NodeOutput(result, score)
 
 
+GEMINI_TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"]
+GEMINI_TTS_PRICE_BADGE = IO.PriceBadge(
+    depends_on=IO.PriceBadgeDepends(widgets=["model"]),
+    expr="""{"type":"usd","usd":widgets.model = "gemini-3.8-flash-lite-tts" ? 0.02574 : 0.03861,"format":{"suffix":"/minute","approximate":true}}""",
+)
+
+
+def _gemini_tts_model_input() -> Input:
+    return IO.Combo.Input(
+        "model",
+        options=GEMINI_TTS_MODELS,
+        default="gemini-3.8-flash-tts",
+        tooltip="Flash-Lite is faster and cheaper but can skip the end of long Chinese or Japanese text "
+        "and misread long lists of numbers.",
+    )
+
+
+def _gemini_tts_voice_input(name: str, default_voice: str) -> Input:
+    return IO.DynamicCombo.Input(
+        name,
+        options=[
+            IO.DynamicCombo.Option(
+                language,
+                [
+                    IO.Combo.Input(
+                        "voice",
+                        options=list(voices),
+                        default=default_voice if default_voice in voices else next(iter(voices)),
+                    )
+                ],
+            )
+            for language, voices in GEMINI_TTS_VOICES.items()
+        ],
+        tooltip="Any voice can speak other languages; this list groups voices by their native accent.",
+    )
+
+
+def _gemini_tts_voice_id(picked: dict, key: str) -> str:
+    return GEMINI_TTS_VOICES[picked[key]][picked["voice"]]
+
+
+async def _run_gemini_tts(
+    cls: type[IO.ComfyNode], model: str, parts: list[GeminiSpeechPart], speech_config: GeminiSpeechConfig
+) -> Input.Audio:
+    response = await router_op(
+        cls,
+        f"vertexai/{model}",
+        response_model=GeminiGenerateContentResponse,
+        data=GeminiSpeechRequest(
+            contents=[GeminiSpeechContent(role=GeminiRole.user, parts=parts)],
+            generationConfig=GeminiSpeechGenerationConfig(responseModalities=["AUDIO"], speechConfig=speech_config),
+        ),
+    )
+    for candidate in response.candidates or []:
+        for part in (candidate.content.parts if candidate.content else None) or []:
+            if part.inlineData and part.inlineData.data:
+                return audio_bytes_to_audio_input(base64.b64decode(part.inlineData.data))
+    feedback = response.promptFeedback
+    if feedback and feedback.blockReason:
+        raise ValueError(f"Gemini blocked the request: {feedback.blockReasonMessage or feedback.blockReason}.")
+    reasons = [c.finishReason for c in response.candidates or [] if c.finishReason]
+    raise ValueError(f"Gemini returned no audio (finish reason: {', '.join(reasons) or 'none'}).")
+
+
+def _parse_gemini_dialog(text: str, names: list[str], styles: list[str]) -> list[GeminiSpeechPart]:
+    pattern = re.compile(
+        rf"^(?:({re.escape(names[0])})|{re.escape(names[1])})\s*(?:\(([^)]*)\))?\s*:\s*(.*)$", re.IGNORECASE
+    )
+    turns: list[list[str]] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = pattern.match(line)
+        if match:
+            index = 0 if match.group(1) is not None else 1
+            turns.append([names[index], (match.group(2) or "").strip() or styles[index], match.group(3).strip()])
+        elif turns:
+            turns[-1][2] = f"{turns[-1][2]}\n{line}".strip()
+        else:
+            raise ValueError(f'Start the text with "{names[0]}:" or "{names[1]}:" (the speaker names set below).')
+    parts = [
+        GeminiSpeechPart(text=line, speechMetadata=GeminiSpeechMetadata(speaker=speaker, style=style or None))
+        for speaker, style, line in turns
+        if line
+    ]
+    if not parts:
+        raise ValueError("Write at least one line after a speaker name.")
+    return parts
+
+
+class GeminiTextToSpeech(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiTextToSpeech",
+            display_name="Google Gemini Text to Speech",
+            category="partner/audio/Gemini",
+            description="Turn text into speech with Google's Gemini 3.8 TTS models, "
+            "in voices grouped by language and accent.",
+            inputs=[
+                _gemini_tts_model_input(),
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    default="Welcome to ComfyUI. Today we will build a simple workflow together, one node at a time.",
+                    tooltip="Spoken word for word, up to 5,000 characters. Tags such as <laugh>, <sigh> or "
+                    "<short pause> are performed; directions like 'cheerfully' belong in style, "
+                    "otherwise they are read aloud.",
+                ),
+                _gemini_tts_voice_input("language", "Kore (female, firm)"),
+                IO.String.Input(
+                    "style",
+                    default="",
+                    tooltip="How to speak, e.g. 'warm and calm' or 'whispering'. "
+                    "Leave empty for the voice's natural delivery.",
+                ),
+                _omni_seed_input(),
+            ],
+            outputs=[IO.Audio.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_TTS_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(cls, model: str, text: str, language: dict, style: str, seed: int) -> IO.NodeOutput:
+        validate_string(text, field_name="text", min_length=1, max_length=5000)
+        style = style.strip()
+        part = GeminiSpeechPart(text=text, speechMetadata=GeminiSpeechMetadata(style=style) if style else None)
+        voice = GeminiVoiceConfig(voice=_gemini_tts_voice_id(language, "language"))
+        return IO.NodeOutput(await _run_gemini_tts(cls, model, [part], GeminiSpeechConfig(voiceConfig=voice)))
+
+
+class GeminiTextToDialog(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiTextToDialog",
+            display_name="Google Gemini Text to Dialog",
+            category="partner/audio/Gemini",
+            description="Turn a two-person script into one dialog track with Google's Gemini 3.8 TTS models. "
+            "Write one line per turn as 'Name: text'.",
+            inputs=[
+                _gemini_tts_model_input(),
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    default="Speaker 1: Hi! Did you see the new workflow?\nSpeaker 2: I did. It renders twice as fast.",
+                    tooltip="One line per turn as 'Name: text', using the speaker names below, up to 5,000 "
+                    "characters. 'Name (whispering): text' sets a style for that line. "
+                    "Lines without a name continue the previous turn.",
+                ),
+                IO.String.Input("speaker_1_name", default="Speaker 1"),
+                _gemini_tts_voice_input("speaker_1_language", "Kore (female, firm)"),
+                IO.String.Input(
+                    "speaker_1_style",
+                    default="",
+                    tooltip="Applied to all of this speaker's lines unless a line sets its own (style).",
+                ),
+                IO.String.Input("speaker_2_name", default="Speaker 2"),
+                _gemini_tts_voice_input("speaker_2_language", "Charon (male, informative)"),
+                IO.String.Input(
+                    "speaker_2_style",
+                    default="",
+                    tooltip="Applied to all of this speaker's lines unless a line sets its own (style).",
+                ),
+                _omni_seed_input(),
+            ],
+            outputs=[IO.Audio.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=GEMINI_TTS_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        model: str,
+        text: str,
+        speaker_1_name: str,
+        speaker_1_language: dict,
+        speaker_1_style: str,
+        speaker_2_name: str,
+        speaker_2_language: dict,
+        speaker_2_style: str,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_string(text, field_name="text", min_length=1, max_length=5000)
+        names = [speaker_1_name.strip(), speaker_2_name.strip()]
+        for name in names:
+            if not name or any(c in name for c in ":()"):
+                raise ValueError("Speaker names must not be empty or contain ':', '(' or ')'.")
+        if re.fullmatch(re.escape(names[0]), names[1], re.IGNORECASE):
+            raise ValueError("The two speaker names must be different.")
+        parts = _parse_gemini_dialog(text, names, [speaker_1_style.strip(), speaker_2_style.strip()])
+        voices = [
+            _gemini_tts_voice_id(speaker_1_language, "speaker_1_language"),
+            _gemini_tts_voice_id(speaker_2_language, "speaker_2_language"),
+        ]
+        speech_config = GeminiSpeechConfig(
+            multiSpeakerVoiceConfig=GeminiMultiSpeakerVoiceConfig(
+                speakerVoiceConfigs=[
+                    GeminiSpeakerVoiceConfig(speaker=name, voiceConfig=GeminiVoiceConfig(voice=voice))
+                    for name, voice in zip(names, voices)
+                ]
+            )
+        )
+        return IO.NodeOutput(await _run_gemini_tts(cls, model, parts, speech_config))
+
+
 class GeminiExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -2724,6 +3406,8 @@ class GeminiExtension(ComfyExtension):
             GeminiImage2,
             GeminiNanoBanana2,
             GeminiNanoBanana2V2,
+            GeminiNanoBanana3,
+            GeminiNanoBanana3SVG,
             GeminiVideoOmni,
             GeminiVideoOmniV2,
             GeminiInputFiles,
@@ -2731,6 +3415,8 @@ class GeminiExtension(ComfyExtension):
             GeminiDecisionChoice,
             GeminiDecisionPickImage,
             GeminiDecisionScore,
+            GeminiTextToSpeech,
+            GeminiTextToDialog,
         ]
 
 

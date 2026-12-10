@@ -1,4 +1,3 @@
-import asyncio
 import re
 
 import torch
@@ -45,6 +44,7 @@ _AVATARS_PATH = "/proxy/heygen/v3/avatars"
 _LOOKS_PATH = "/proxy/heygen/v3/avatars/looks"
 _MODEL_VOICES_PATH = "/proxy/heygen/v3/models/audio/voices"
 _MODEL_TTS_PATH = "/proxy/heygen/v3/models/audio/tts"
+_MODEL_CLONE_TTS_PATH = "/proxy/heygen/v3/models/audio/clone-tts"
 _MODEL_AVATARS_PATH = "/proxy/heygen/v3/models/avatars"
 _MODEL_DECISIONS_PATH = "/proxy/heygen/v3/models/decisions"
 
@@ -65,7 +65,18 @@ _DECISION_PRICE_BADGE = IO.PriceBadge(
 
 _DEFAULT_VOICE_OPTION = "(avatar's default voice)"
 _VOICE_LANGUAGE_OPTIONS = ["auto", *HEYGEN_VOICE_LANGUAGES]
-_NEW_VOICE_RETRIES = 5
+_VOICE_TTS_PRICE_BADGE = IO.PriceBadge(
+    depends_on=IO.PriceBadgeDepends(widgets=["model", "model.text"]),
+    expr="""
+    (
+      $t := $lookup(widgets, "model.text");
+      $rate := widgets.model = "heygen-voice-1-turbo" ? 0.010725 : 0.0429;
+      $type($t) = "string" and $length($t) > 0
+        ? {"type":"usd","usd": $length($t) * $rate / 1000}
+        : {"type":"usd","usd": $rate, "format":{"approximate":true,"suffix":"/1K chars"}}
+    )
+    """,
+)
 
 _AVATARS_BY_ENGINE = {
     e: [label for label, (_aid, _atype, engines) in HEYGEN_AVATAR_MAP.items() if e in engines]
@@ -126,18 +137,11 @@ async def _create_and_poll_video(
     cls: type[IO.ComfyNode], create_path: str, payload: dict, max_poll_attempts: int
 ) -> dict:
     """POST a video payload, poll /v3/videos until terminal, and return the final video data."""
-    for attempt in range(_NEW_VOICE_RETRIES + 1):
-        try:
-            created = await sync_op_raw(
-                cls,
-                ApiEndpoint(path=create_path, method="POST"),
-                data=payload,
-            )
-            break
-        except Exception as e:
-            if attempt == _NEW_VOICE_RETRIES or "Invalid voice_id" not in str(e):
-                raise
-            await asyncio.sleep(3)
+    created = await sync_op_raw(
+        cls,
+        ApiEndpoint(path=create_path, method="POST"),
+        data=payload,
+    )
     video_id = (created.get("data") or {}).get("video_id")
     if not video_id:
         raise ValueError(f"HeyGen did not return a video_id: {created}")
@@ -976,15 +980,9 @@ class HeyGenReferenceToVideoNode(IO.ComfyNode):
                   $imgs := $imgsRaw ? $imgsRaw : 0;
                   $vidsRaw := $lookup(inputGroups, "model.reference_videos");
                   $vids := $vidsRaw ? $vidsRaw : 0;
-                  $promo := $now() < "2026-12-01T00:00:00.000Z";
-                  $rate := $lookup($promo
-                    ? {"480p": 0.0143, "768p": 0.02574, "1080p": 0.0572, "2k": 0.0715}
-                    : {"480p": 0.0286, "768p": 0.05148, "1080p": 0.1144, "2k": 0.143}, $res);
-                  $longRate := $lookup({"480p": 0.06435, "768p": 0.10725, "1080p": 0.15015, "2k": 0.15015}, $res);
-                  $refRate := $lookup($promo
-                    ? {"480p": 0.05005, "768p": 0.0715, "1080p": 0.1287, "2k": 0.1287}
-                    : {"480p": 0.1001, "768p": 0.143, "1080p": 0.2574, "2k": 0.2574}, $res);
-                  $extraImgs := $imgs > 2 ? ($imgs - 2) * ($promo ? 0.0286 : 0.0572) : 0;
+                  $rate := $lookup({"480p": 0.0286, "768p": 0.05005, "1080p": 0.10725, "2k": 0.10725}, $res);
+                  $refRate := $lookup({"480p": 0.03575, "768p": 0.0715, "1080p": 0.1144, "2k": 0.13585}, $res);
+                  $extraImgs := $imgs > 2 ? ($imgs - 2) * 0.0572 : 0;
                   ($imgs + $vids) > 0
                     ? (
                         ($auto or $vids > 0)
@@ -997,8 +995,8 @@ class HeyGenReferenceToVideoNode(IO.ComfyNode):
                       )
                     : (
                         $auto
-                          ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $longRate * 30}
-                          : {"type":"usd","usd": ($dur > 15 ? $longRate : $rate) * $dur}
+                          ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $rate * 30}
+                          : {"type":"usd","usd": $rate * $dur}
                       )
                 )
                 """,
@@ -1143,13 +1141,10 @@ class HeyGenImageToVideoNode(IO.ComfyNode):
                 (
                   $dur := $lookup(widgets, "model.duration");
                   $res := $lookup(widgets, "model.resolution");
-                  $rate := $lookup($now() < "2026-12-01T00:00:00.000Z"
-                    ? {"480p": 0.0143, "768p": 0.02574, "1080p": 0.0572, "2k": 0.0715}
-                    : {"480p": 0.0286, "768p": 0.05148, "1080p": 0.1144, "2k": 0.143}, $res);
-                  $longRate := $lookup({"480p": 0.06435, "768p": 0.10725, "1080p": 0.15015, "2k": 0.15015}, $res);
+                  $rate := $lookup({"480p": 0.0286, "768p": 0.05005, "1080p": 0.10725, "2k": 0.10725}, $res);
                   $lookup(widgets, "model.auto_duration") = "enabled"
-                    ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $longRate * 30}
-                    : {"type":"usd","usd": ($dur > 15 ? $longRate : $rate) * $dur}
+                    ? {"type":"range_usd","min_usd": $rate * 8, "max_usd": $rate * 30}
+                    : {"type":"usd","usd": $rate * $dur}
                 )
                 """,
             ),
@@ -1177,6 +1172,30 @@ class HeyGenImageToVideoNode(IO.ComfyNode):
         }
         video = await _create_and_poll_video(cls, _MODEL_VIDEOS_PATH, payload, max_poll_attempts=480)
         return IO.NodeOutput(await download_url_to_video_output(video["video_url"]))
+
+
+async def _upload_voice_recording(cls: type[IO.ComfyNode], audio: Input.Audio) -> str:
+    sample_rate = audio["sample_rate"]
+    return await upload_audio_to_comfyapi(
+        cls,
+        {"waveform": audio["waveform"][..., : 180 * sample_rate], "sample_rate": sample_rate},
+        container_format="mp3",
+        codec_name="libmp3lame",
+        mime_type="audio/mpeg",
+    )
+
+
+async def _synthesize_speech(cls: type[IO.ComfyNode], path: str, payload: dict) -> IO.NodeOutput:
+    response = await sync_op_raw(
+        cls,
+        ApiEndpoint(path=path, method="POST"),
+        data=payload,
+    )
+    audio_url = (response.get("data") or {}).get("audio_url")
+    if not audio_url:
+        raise ValueError(f"HeyGen did not return an audio_url: {response}")
+    audio_bytes = await download_url_as_bytesio(audio_url)
+    return IO.NodeOutput(audio_bytes_to_audio_input(audio_bytes.getvalue()))
 
 
 class HeyGenVoiceCloneNode(IO.ComfyNode):
@@ -1224,6 +1243,7 @@ class HeyGenVoiceCloneNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0}"""),
+            is_deprecated=True,
         )
 
     @classmethod
@@ -1235,18 +1255,10 @@ class HeyGenVoiceCloneNode(IO.ComfyNode):
         remove_background_noise: bool,
         seed: int,
     ) -> IO.NodeOutput:
-        sample_rate = audio["sample_rate"]
-        audio_url = await upload_audio_to_comfyapi(
-            cls,
-            {"waveform": audio["waveform"][..., : 180 * sample_rate], "sample_rate": sample_rate},
-            container_format="mp3",
-            codec_name="libmp3lame",
-            mime_type="audio/mpeg",
-        )
         payload = {
             "mode": "instant",
             "name": "ComfyUI Voice",
-            "audio": [{"type": "url", "url": audio_url}],
+            "audio": [{"type": "url", "url": await _upload_voice_recording(cls, audio)}],
             "similarity": similarity,
             "remove_background_noise": remove_background_noise,
         }
@@ -1271,20 +1283,11 @@ class HeyGenVoiceCloneNode(IO.ComfyNode):
             raise ValueError(
                 f"HeyGen could not create a voice from this recording ({final['data'].get('failure_reason')})."
             )
-        PromptServer.instance.send_progress_text(
-            f"Please save the voice_id for reuse.\n\nvoice_id: {voice_id}",
-            cls.hidden.unique_id,
-        )
         return IO.NodeOutput(voice_id)
 
 
-def _voice_tts_inputs() -> list:
+def _speech_text_inputs() -> list:
     return [
-        IO.String.Input(
-            "voice_id",
-            default="",
-            tooltip="Voice from HeyGen Voice 1.0 Instant Clone.",
-        ),
         IO.String.Input(
             "text",
             multiline=True,
@@ -1309,6 +1312,17 @@ def _voice_tts_inputs() -> list:
     ]
 
 
+def _voice_tts_inputs() -> list:
+    return [
+        IO.String.Input(
+            "voice_id",
+            default="",
+            tooltip="ID of a HeyGen voice, for example from HeyGen's voice library.",
+        ),
+        *_speech_text_inputs(),
+    ]
+
+
 class HeyGenVoiceTextToSpeechNode(IO.ComfyNode):
 
     @classmethod
@@ -1317,7 +1331,8 @@ class HeyGenVoiceTextToSpeechNode(IO.ComfyNode):
             node_id="HeyGenVoiceTextToSpeechNode",
             display_name="HeyGen Voice 1.0 Text to Speech",
             category="partner/audio/HeyGen",
-            description="Speak text in a voice cloned with HeyGen Voice 1.0 Instant Clone.",
+            description="Speak text in a HeyGen voice with HeyGen Voice 1.0. "
+            "To speak in a voice cloned from a recording, use HeyGen Voice 1.0 Instant Clone Text to Speech.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
@@ -1334,28 +1349,14 @@ class HeyGenVoiceTextToSpeechNode(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
-            price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["model", "model.text"]),
-                expr="""
-                (
-                  $t := $lookup(widgets, "model.text");
-                  $promo := $now() < "2026-11-01T00:00:00.000Z";
-                  $rate := widgets.model = "heygen-voice-1-turbo"
-                    ? ($promo ? 0.00572 : 0.010725)
-                    : ($promo ? 0.02145 : 0.0429);
-                  $type($t) = "string" and $length($t) > 0
-                    ? {"type":"usd","usd": $length($t) * $rate / 1000}
-                    : {"type":"usd","usd": $rate, "format":{"approximate":true,"suffix":"/1K chars"}}
-                )
-                """,
-            ),
+            price_badge=_VOICE_TTS_PRICE_BADGE,
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
         voice_id = model["voice_id"].strip()
         if not voice_id:
-            raise ValueError("Connect a voice_id from HeyGen Voice 1.0 Instant Clone.")
+            raise ValueError("Enter a HeyGen voice_id.")
         text = model["text"].strip()
         validate_string(text, field_name="text", min_length=1, max_length=5000)
         payload = {
@@ -1366,16 +1367,85 @@ class HeyGenVoiceTextToSpeechNode(IO.ComfyNode):
         }
         if model["language"] != "auto":
             payload["language"] = HEYGEN_VOICE_LANGUAGES[model["language"]]
-        response = await sync_op_raw(
-            cls,
-            ApiEndpoint(path=_MODEL_TTS_PATH, method="POST"),
-            data=payload,
+        return await _synthesize_speech(cls, _MODEL_TTS_PATH, payload)
+
+
+def _clone_tts_inputs() -> list:
+    return [
+        IO.Audio.Input(
+            "audio",
+            tooltip="Recording of one speaker. Use at least 10 seconds of clear speech; "
+            "only the first 3 minutes are used.",
+        ),
+        *_speech_text_inputs(),
+        IO.Combo.Input(
+            "recording_language",
+            options=_VOICE_LANGUAGE_OPTIONS,
+            tooltip="Language spoken in the recording.",
+        ),
+        IO.Combo.Input(
+            "similarity",
+            options=["medium", "high", "extra_high", "max"],
+            default="max",
+            tooltip="How closely the voice follows the recording.",
+        ),
+        IO.Boolean.Input("remove_background_noise", default=True),
+        IO.Int.Input(
+            "seed",
+            default=42,
+            min=0,
+            max=2147483647,
+            control_after_generate=IO.ControlAfterGenerate.fixed,
+            tooltip="Seed controls whether the node should re-run; results are non-deterministic regardless of seed.",
+        ),
+    ]
+
+
+class HeyGenVoiceCloneTextToSpeechNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="HeyGenVoiceCloneTextToSpeechNode",
+            display_name="HeyGen Voice 1.0 Instant Clone Text to Speech",
+            category="partner/audio/HeyGen",
+            description="Clone a voice from a recording of one speaker and speak text in it with HeyGen Voice 1.0.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option("heygen-voice-1", _clone_tts_inputs()),
+                        IO.DynamicCombo.Option("heygen-voice-1-turbo", _clone_tts_inputs()),
+                    ],
+                ),
+            ],
+            outputs=[IO.Audio.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=_VOICE_TTS_PRICE_BADGE,
         )
-        audio_url = (response.get("data") or {}).get("audio_url")
-        if not audio_url:
-            raise ValueError(f"HeyGen did not return an audio_url: {response}")
-        audio_bytes = await download_url_as_bytesio(audio_url)
-        return IO.NodeOutput(audio_bytes_to_audio_input(audio_bytes.getvalue()))
+
+    @classmethod
+    async def execute(cls, model: dict) -> IO.NodeOutput:
+        text = model["text"].strip()
+        validate_string(text, field_name="text", min_length=1, max_length=5000)
+        payload = {
+            "model": model["model"],
+            "reference_audio": {"type": "url", "url": await _upload_voice_recording(cls, model["audio"])},
+            "similarity": model["similarity"],
+            "remove_background_noise": model["remove_background_noise"],
+            "text": text,
+            "expressiveness_boost": model["expressiveness_boost"],
+        }
+        if model["recording_language"] != "auto":
+            payload["reference_language"] = HEYGEN_VOICE_LANGUAGES[model["recording_language"]]
+        if model["language"] != "auto":
+            payload["language"] = HEYGEN_VOICE_LANGUAGES[model["language"]]
+        return await _synthesize_speech(cls, _MODEL_CLONE_TTS_PATH, payload)
 
 
 def _avatar6_reference_inputs() -> list:
@@ -1834,7 +1904,7 @@ class HeyGenDecisionYesNo(IO.ComfyNode):
 
 def _parse_decision_options(options: str) -> list[str]:
     names: list[str] = []
-    folded: dict[str, str] = {}
+    folded: dict[tuple[str, ...], str] = {}
     for number, line in enumerate(options.splitlines(), 1):
         name = line.strip()
         if not name:
@@ -1845,9 +1915,10 @@ def _parse_decision_options(options: str) -> list[str]:
             raise ValueError(f"The option on line {number} contains an invisible or control character.")
         if name in names:
             raise ValueError(f"The option '{name}' is listed twice.")
-        if name.casefold() in folded:
-            raise ValueError(f"The options '{folded[name.casefold()]}' and '{name}' differ only in letter case.")
-        folded[name.casefold()] = name
+        key = tuple(map(str.casefold, name))
+        if key in folded:
+            raise ValueError(f"The options '{folded[key]}' and '{name}' differ only in letter case.")
+        folded[key] = name
         names.append(name)
     if not 2 <= len(names) <= 255:
         raise ValueError(f"Give 2 to 255 options, one per line. Got {len(names)}.")
@@ -2011,6 +2082,7 @@ class HeyGenExtension(ComfyExtension):
             HeyGenImageToVideoNode,
             HeyGenVoiceCloneNode,
             HeyGenVoiceTextToSpeechNode,
+            HeyGenVoiceCloneTextToSpeechNode,
             HeyGenAvatar6ReferenceToVideoNode,
             HeyGenAvatar6IdentityToVideoNode,
             HeyGenDecisionYesNo,
