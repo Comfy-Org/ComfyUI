@@ -225,6 +225,29 @@ class TestCliFeatureFlagRegistry:
         )
         assert _server_feature_flags()[key] is expected
 
+    @pytest.mark.parametrize(
+        "flags, expected",
+        [
+            (
+                {"assets": True, "asset_management": True, "asset_folders": True, "asset_search": False},
+                {"asset_management": True, "asset_folders": True, "asset_search": False},
+            ),
+            (
+                {"assets": False, "asset_management": True, "asset_folders": True, "asset_search": True},
+                {"asset_management": False, "asset_folders": False, "asset_search": False},
+            ),
+            (
+                {"assets": True, "asset_management": False, "asset_folders": True, "asset_search": True},
+                {"asset_management": False, "asset_folders": False, "asset_search": False},
+            ),
+        ],
+    )
+    def test_asset_flags_are_off_without_the_flag_they_require(self, monkeypatch, flags, expected):
+        for key, value in flags.items():
+            monkeypatch.setitem(SERVER_FEATURE_FLAGS, key, value)
+        features = get_server_features()
+        assert {key: features[key] for key in expected} == expected
+
     def test_server_features_report_registry_defaults(self, monkeypatch):
         monkeypatch.setattr("comfy_api.feature_flags.args", type("Args", (), {"feature_flag": []})())
         features = _server_feature_flags()
