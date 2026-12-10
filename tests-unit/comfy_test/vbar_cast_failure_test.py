@@ -641,3 +641,107 @@ def test_resolve_failure_does_not_record_the_new_signature():
     with pytest.raises(RuntimeError, match="LoRA patch failed"):
         comfy.ops.resolve_cast_module_with_vbar(s, torch.float32, torch.device("cpu"), torch.float32, None, False)
     assert s._v_signature is None
+
+
+def test_cast_buffer_lowvram_patch_not_double_applied_within_same_prefetch_scope():
+    s = _module("weight", signature=None)
+    s.weight = torch.ones((4, 4), dtype=torch.bfloat16)
+    s.bias = None
+    geometry = comfy.memory_management.tensors_to_geometries([s.weight, s.bias])
+    xfer_dest = torch.empty(comfy.memory_management.vram_aligned_size([s.weight, s.bias]), dtype=torch.uint8)
+    comfy.memory_management.interpret_gathered_like(geometry, xfer_dest)[0].copy_(s.weight)
+
+    calls = []
+
+    def lowvram(x):
+        calls.append(1)
+        x.add_(0.5)
+        return x
+
+    s.weight_lowvram_function = lowvram
+    s._prefetch = {
+        "signature": None,
+        "resident": False,
+        "xfer_dest": xfer_dest,
+        "cast_dest": None,
+        "cast_geometry": geometry,
+        "needs_cast": False,
+    }
+
+    w1, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False)
+    w2, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False)
+
+    expected = torch.full((4, 4), 1.5, dtype=torch.bfloat16)
+    torch.testing.assert_close(w1, expected, rtol=0, atol=0)
+    torch.testing.assert_close(w2, expected, rtol=0, atol=0)
+    assert len(calls) == 1
+    assert s._v_signature is None
+    assert not hasattr(s, "_v_weight")
+
+
+def test_cast_buffer_lowvram_patch_still_applied_when_needs_cast_copies_buffer():
+    s = _module("weight", signature=None)
+    s.weight = torch.ones((4, 4), dtype=torch.float16)
+    s.bias = None
+    cast_geometry = comfy.memory_management.tensors_to_geometries([torch.empty((4, 4), dtype=torch.bfloat16), None])
+    xfer_dest = torch.empty(comfy.memory_management.vram_aligned_size([s.weight, s.bias]), dtype=torch.uint8)
+    comfy.memory_management.interpret_gathered_like([s.weight, s.bias], xfer_dest)[0].copy_(s.weight)
+
+    calls = []
+
+    def lowvram(x):
+        calls.append(1)
+        x.add_(0.5)
+        return x
+
+    s.weight_lowvram_function = lowvram
+    s._prefetch = {
+        "signature": None,
+        "resident": False,
+        "xfer_dest": xfer_dest,
+        "cast_dest": None,
+        "cast_geometry": cast_geometry,
+        "needs_cast": True,
+    }
+
+    w1, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False)
+    w2, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False)
+
+    expected = torch.full((4, 4), 1.5, dtype=torch.bfloat16)
+    torch.testing.assert_close(w1, expected, rtol=0, atol=0)
+    torch.testing.assert_close(w2, expected, rtol=0, atol=0)
+    assert len(calls) == 2
+
+
+def test_cast_buffer_lowvram_patch_still_applied_when_dtype_conversion_allocates_copy():
+    s = _module("weight", signature=None)
+    s.weight = torch.ones((4, 4), dtype=torch.float16)
+    s.bias = None
+    geometry = comfy.memory_management.tensors_to_geometries([s.weight, s.bias])
+    xfer_dest = torch.empty(comfy.memory_management.vram_aligned_size([s.weight, s.bias]), dtype=torch.uint8)
+    comfy.memory_management.interpret_gathered_like(geometry, xfer_dest)[0].copy_(s.weight)
+
+    calls = []
+
+    def lowvram(x):
+        calls.append(1)
+        x.add_(0.5)
+        return x
+
+    s.weight_lowvram_function = lowvram
+    s._prefetch = {
+        "signature": None,
+        "resident": False,
+        "xfer_dest": xfer_dest,
+        "cast_dest": None,
+        "cast_geometry": geometry,
+        "needs_cast": False,
+    }
+
+    w1, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, torch.bfloat16, False)
+    w2, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, torch.bfloat16, False)
+
+    expected = torch.full((4, 4), 1.5, dtype=torch.bfloat16)
+    torch.testing.assert_close(w1, expected, rtol=0, atol=0)
+    torch.testing.assert_close(w2, expected, rtol=0, atol=0)
+    assert len(calls) == 2

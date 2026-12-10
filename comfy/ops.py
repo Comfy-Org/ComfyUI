@@ -350,6 +350,8 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
             return None
 
         orig = x
+        patched_key = "_lowvram_patched_" + param_key
+        already_patched = resident or prefetch.get(patched_key, False)
 
         def to_dequant(tensor, dtype):
             tensor = tensor.to(dtype=dtype)
@@ -359,9 +361,20 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
 
         if (return_weights and orig.dtype != dtype) or len(fns) > 0:
             x = to_dequant(x, dtype)
-        if not resident and lowvram_fn is not None:
+        if not already_patched and lowvram_fn is not None:
             x = to_dequant(x, dtype if compute_dtype is None else compute_dtype)
+            mutates_xfer_dest = (
+                not update_weight
+                and not prefetch["needs_cast"]
+                and not isinstance(orig, QuantizedTensor)
+                and x.data_ptr() == orig.data_ptr()
+            )
             x = lowvram_fn(x)
+            if mutates_xfer_dest:
+                if x.data_ptr() != orig.data_ptr() and x.shape == orig.shape and x.dtype == orig.dtype:
+                    orig.copy_(x)
+                if x.data_ptr() == orig.data_ptr() or (x.shape == orig.shape and x.dtype == orig.dtype):
+                    prefetch[patched_key] = True
             if (want_requant and len(fns) == 0 or update_weight):
                 seed = comfy.utils.string_to_seed(s.seed_key)
                 if isinstance(orig, QuantizedTensor):
