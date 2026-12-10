@@ -217,7 +217,7 @@ tailored to your platform and installation method:
 ### Vulkan (torchvulkan)
 
 [torchvulkan](https://github.com/zainsharief/torchvulkan) runs PyTorch on any GPU with a Vulkan driver, including
-ones ROCm doesn't support. It needs version 0.3.0 or later and the CPU build of PyTorch, which this installs with it:
+ones ROCm doesn't support. It needs version 0.3.2 or later and the CPU build of PyTorch, which this installs with it:
 
 ```
 pip install torchvulkan torchvision --extra-index-url https://download.pytorch.org/whl/cpu
