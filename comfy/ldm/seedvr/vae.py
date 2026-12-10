@@ -56,14 +56,14 @@ _CL = torch.channels_last_3d
 
 
 def _ck_eligible(x):
-    """fp16 on CUDA: the channels_last_3d path; the kitchen conv itself needs the fp16-accumulate opt-in."""
+    """fp16 on CUDA: the channels_last_3d path; the kitchen conv itself is gated by _fp16_accumulate_wanted."""
     return x.is_cuda and x.dtype == torch.float16 and x.dim() == 5
 
 
 def _fp16_accumulate_wanted(x):
-    """The kitchen conv accumulates in fp16 (1.4-1.9x over cuDNN on this decoder, 73.9 -> 58 dB
-    against fp32); it is taken only when the user opted into fp16 accumulation, as the MiniMax H3
-    VAE and the fp16 GEMMs do."""
+    """Same eligibility as the fp16 GEMMs. On CUDA the kitchen conv accumulates in fp16 (1.4-1.9x
+    over cuDNN on this decoder, 73.9 -> 58 dB against fp32), so it needs the fp16 accumulation
+    opt-in; on ROCm it accumulates in fp32 and is taken for any fp16 input."""
     return comfy.ops._fp16_linear_wanted(x)
 
 
