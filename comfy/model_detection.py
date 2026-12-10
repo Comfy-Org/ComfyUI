@@ -826,6 +826,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["guidance_embed"] = "{}guidance_in.in_layer.weight".format(key_prefix) in state_dict_keys
         return dit_config
 
+    if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
+        return {"image_model": "direct3d_v3"}
+
     if f"{key_prefix}t_embedder.mlp.2.weight" in state_dict_keys and f"{key_prefix}blocks.0.attn1.k_norm.weight" in state_dict_keys:  # Hunyuan 3D 2.1
         dit_config = {}
         dit_config["image_model"] = "hunyuan3d2_1"
@@ -1023,11 +1026,13 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
             dit_config["default_ref_method"] = "negative_index"
         return dit_config
 
-    if '{}embed_image_indicator.weight'.format(key_prefix) in state_dict_keys:  # Ideogram 4
+    if '{}embed_image_indicator.weight'.format(key_prefix) in state_dict_keys and '{}final_layer.linear.weight'.format(key_prefix) in state_dict_keys:  # Ideogram 4
         dit_config = {}
         dit_config["image_model"] = "ideogram4"
-        dit_config["in_channels"] = state_dict['{}input_proj.weight'.format(key_prefix)].shape[1]
+        dit_config["in_channels"] = state_dict['{}final_layer.linear.weight'.format(key_prefix)].shape[0]
         dit_config["num_layers"] = count_blocks(state_dict_keys, '{}layers.'.format(key_prefix) + '{}.')
+        if '{}ref_latent_proj.weight'.format(key_prefix) in state_dict_keys:  # Ideogram 4.6: reference tokens are 2x2 groups of latent tokens
+            dit_config["ref_in_channels"] = dit_config["in_channels"] * 4
         return dit_config
 
     if ('{}perceiver.latent_queries'.format(key_prefix) in state_dict_keys and '{}layers.0.attention.qkv.weight'.format(key_prefix) in state_dict_keys and '{}final_layer.linear.weight'.format(key_prefix) in state_dict_keys
@@ -1072,6 +1077,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         table_key = '{}adaln_t_table'.format(key_prefix)
         if table_key in state_dict_keys:  # adaln over a precomputed basis of the time-embedding curve, no time embedder
             dit_config["adaln_curve_grid"], dit_config["adaln_curve_dim"] = state_dict[table_key].shape
+        dit_config["gate_compress"] = '{}transformer_blocks.0.attn.to_gate_compress.weight'.format(key_prefix) in state_dict_keys  # VSA-trained
+        if metadata is not None and "config" in metadata:  # a PDD student declares its sigma grid (pdd_sigmas)
+            dit_config.update(json.loads(metadata["config"]).get("transformer", {}))
         return dit_config
 
     if '{}txtfusion.projector.weight'.format(key_prefix) in state_dict_keys:  # Krea 2 (K2)

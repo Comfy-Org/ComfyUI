@@ -2533,6 +2533,7 @@ async def init_builtin_extra_nodes():
         "nodes_replacements.py",
         "nodes_nag.py",
         "nodes_trellis2.py",
+        "nodes_direct3d_v3.py",
         "nodes_mesh_postprocess.py",
         "nodes_ultratex.py",
         "nodes_sdpose.py",
