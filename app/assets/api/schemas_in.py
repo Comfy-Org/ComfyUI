@@ -64,6 +64,7 @@ class ListAssetsQuery(BaseModel):
     tags_any: list[str] = Field(default_factory=list)
     tags_none: list[str] = Field(default_factory=list)
     name_contains: str | None = None
+    include_total: bool = True
 
     limit: conint(ge=1, le=500) = 20
     offset: conint(ge=0) = 0
