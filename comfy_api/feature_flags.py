@@ -51,6 +51,21 @@ CLI_FEATURE_FLAG_REGISTRY: dict[str, FeatureFlagInfo] = {
         "default": False,
         "description": "Show the Comfy MCP connect sidebar tab in the frontend",
     },
+    "asset_management": {
+        "type": "bool",
+        "default": False,
+        "description": "Enable asset management features in the frontend",
+    },
+    "asset_folders": {
+        "type": "bool",
+        "default": False,
+        "description": "Enable asset folders in the frontend",
+    },
+    "asset_search": {
+        "type": "bool",
+        "default": False,
+        "description": "Enable asset metadata search in the frontend",
+    },
 }
 
 
