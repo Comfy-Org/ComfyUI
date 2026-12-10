@@ -789,6 +789,12 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
             dit_config["model_type"] = "scail"
         elif '{}patch_embedding_global.weight'.format(key_prefix) in state_dict_keys:
             dit_config["model_type"] = "wandancer"
+        elif '{}segment_role_embedding.weight'.format(key_prefix) in state_dict_keys:
+            dit_config["model_type"] = "moback"
+            if metadata is not None and "vsa_sparsity" in metadata:
+                dit_config["vsa_sparsity"] = float(metadata["vsa_sparsity"])
+            else:
+                dit_config["vsa_sparsity"] = 0.9
         elif '{}lq_proj_in.conv1.weight'.format(key_prefix) in state_dict_keys:
             dit_config["model_type"] = "relayvsr"
             # the LQ frames go in pixel-unshuffled by 4 * upscale_factor

@@ -52,6 +52,7 @@ import comfy.ldm.wan.model
 import comfy.ldm.wan.model_animate
 import comfy.ldm.wan.model_animate2
 import comfy.ldm.wan.ar_model
+import comfy.ldm.wan.model_moback
 import comfy.ldm.wan.model_wandancer
 import comfy.ldm.wan.model_vsr
 import comfy.ldm.hunyuan3d.model
@@ -2191,6 +2192,27 @@ class WAN21_SCAIL2(WAN21_SCAIL):
     def scale_latent_inpaint(self, sigma, noise, latent_image, **kwargs):
         # Hold anchor constant across all sigmas instead of base sigma*noise + (1-sigma)*latent_image.
         return latent_image
+
+
+class WAN22_MoBack(WAN21):
+    def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
+        super(WAN21, self).__init__(model_config, model_type, device=device, unet_model=comfy.ldm.wan.model_moback.MoBackModel)
+        self.image_to_video = False
+        self.memory_usage_factor_conds = ("source_latents", "reference_latents")
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        source_latents = kwargs.get("source_latents", None)
+        if source_latents is not None:
+            out["source_latents"] = comfy.conds.CONDRegular(self.process_latent_in(source_latents))
+        reference_latents = kwargs.get("reference_latents", None)
+        if reference_latents is not None:
+            out["reference_latents"] = comfy.conds.CONDRegular(self.process_latent_in(reference_latents))
+        for k in ("reference_kind_ids", "anchor_latent_indices", "anchor_subframe_ids"):
+            v = kwargs.get(k, None)
+            if v is not None:
+                out[k] = comfy.conds.CONDConstant(v)
+        return out
 
 
 class WAN22_WanDancer(WAN21):

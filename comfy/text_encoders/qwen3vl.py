@@ -66,11 +66,16 @@ class Qwen3VL(BaseLlama, BaseQwen3, BaseGenerate, torch.nn.Module):
             image, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_images(embed["data"], patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
             merged, deepstack = self.visual(image.to(device, dtype=torch.float32), grid)
             return merged, {"grid": grid, "deepstack": deepstack}
+        if embed["type"] == "video":
+            height, width = embed["size"]
+            video, grid = comfy.text_encoders.qwen_vl.process_qwen2vl_video(embed["data"], height, width, patch_size=16, image_mean=[0.5, 0.5, 0.5], image_std=[0.5, 0.5, 0.5])
+            merged, deepstack = self.visual(video.to(device, dtype=torch.float32), grid)
+            return merged, {"grid": grid, "deepstack": deepstack}
         return None, None
 
     def build_image_inputs(self, embeds, embeds_info):
         # Returns (position_ids, visual_pos_masks, deepstack) for the prompt
-        images = sorted([e for e in embeds_info if e.get("type") == "image"], key=lambda e: e["index"])
+        images = sorted([e for e in embeds_info if e.get("type") in ("image", "video")], key=lambda e: e["index"])
         if len(images) == 0:
             return None, None, None
 
