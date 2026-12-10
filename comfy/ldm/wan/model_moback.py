@@ -18,6 +18,7 @@ import comfy.model_prefetch
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.modules.attention import (
     AttentionTensorContainer,
+    attention_pytorch,
     optimized_attention,
     optimized_attention_masked,
 )
@@ -48,6 +49,7 @@ class VSALayout:
     restore: torch.Tensor
     block_sizes: torch.Tensor
     segment_shapes: tuple
+    has_partial: bool
 
 
 def build_vsa_layout(segment_shapes: tuple, device: torch.device) -> VSALayout:
@@ -71,7 +73,13 @@ def build_vsa_layout(segment_shapes: tuple, device: torch.device) -> VSALayout:
     source[positions_t] = order_t
     restore = positions_t[torch.argsort(order_t)]
     block_sizes = torch.tensor(sizes, dtype=torch.int32, device=device)
-    return VSALayout(source=source, restore=restore, block_sizes=block_sizes, segment_shapes=segment_shapes)
+    return VSALayout(
+        source=source,
+        restore=restore,
+        block_sizes=block_sizes,
+        segment_shapes=segment_shapes,
+        has_partial=any(s < 64 for s in sizes),
+    )
 
 
 def _pack_and_mean(x: torch.Tensor, layout: VSALayout) -> tuple[torch.Tensor, torch.Tensor]:
@@ -87,6 +95,15 @@ def _pack_and_mean(x: torch.Tensor, layout: VSALayout) -> tuple[torch.Tensor, to
     sizes = layout.block_sizes.to(device=x.device, dtype=torch.float32).view(1, 1, num_blocks, 1)
     means = (packed.view(b, h, num_blocks, 64, d).float().sum(dim=3) / sizes).to(x.dtype)
     return packed, means
+
+
+class _MaskedPreferredAttention:
+    """Routes masked VSA chunks directly to SDPA when Flash Attention is active (avoiding per-chunk fallback warnings)."""
+
+    function = staticmethod(attention_pytorch)
+
+
+_MASKED_SDPA_PREFERRED = _MaskedPreferredAttention()
 
 
 def _segmented_vsa(
@@ -116,12 +133,23 @@ def _segmented_vsa(
     pq_blk = pq.reshape(bh, num_blocks, 64, d)
     pk_flat = pk.reshape(bh * num_blocks, 64, d)
     pv_flat = pv.reshape(bh * num_blocks, 64, d)
-    has_partial = bool((layout.block_sizes < 64).any().item())
-    if has_partial:
+    del pq, pk, pv, mq, mk, mv
+
+    if layout.has_partial:
         kv_valid = torch.arange(64, device=q.device)[None, :] < layout.block_sizes[:, None]
         kv_bias = torch.zeros((num_blocks, 64), device=q.device, dtype=q.dtype).masked_fill_(~kv_valid, float("-inf"))
+        del kv_valid
+        fine_preferred = (
+            _MASKED_SDPA_PREFERRED
+            if (
+                comfy.model_management.flash_attention_enabled()
+                and (preferred_attention is None or getattr(preferred_attention, "function", None) is None)
+            )
+            else preferred_attention
+        )
     else:
         kv_bias = None
+        fine_preferred = preferred_attention
 
     coarse_bh = torch.empty_like(mq_bh)
     fine_blk = torch.empty_like(pq_blk)
@@ -169,19 +197,21 @@ def _segmented_vsa(
                 mask=m_c,
                 skip_reshape=True,
                 skip_output_reshape=True,
-                preferred_attention=preferred_attention,
+                preferred_attention=fine_preferred,
                 transformer_options=transformer_options,
             )
             fine_blk[hs:he, qs:qe] = out_c.view(ch, cq, 64, d)
 
+    del pq_blk, pk_flat, pv_flat, mq_bh, mk_t_bh, mv_bh, kv_bias
     coarse = coarse_bh.view(b, h, num_blocks, d)
     fine = fine_blk.view(b, h, num_blocks * 64, d)
-    del pq, pk, pv, mq, mk, mv
+    del coarse_bh, fine_blk
 
     restore_idx = layout.restore
     tile_idx = torch.div(restore_idx, 64, rounding_mode="floor")
     f_unpacked = fine.index_select(2, restore_idx).permute(0, 2, 1, 3)
     c_unpacked = coarse.index_select(2, tile_idx).permute(0, 2, 1, 3)
+    del fine, coarse
     merged = f_unpacked + (gate * c_unpacked).to(gate.dtype)
     return merged.reshape(b, l, h * d)
 
@@ -244,13 +274,13 @@ class MoBackSelfAttention(WanSelfAttention):
                 transformer_options=transformer_options,
             )
         else:
-            q_c = AttentionTensorContainer(q.view(b, s, n * d))
-            k_c = AttentionTensorContainer(k.view(b, s, n * d))
-            v_c = AttentionTensorContainer(self.v(x).view(b, s, n * d))
+            q = AttentionTensorContainer(q.view(b, s, n * d))
+            k = AttentionTensorContainer(k.view(b, s, n * d))
+            v = AttentionTensorContainer(self.v(x).view(b, s, n * d))
             out = optimized_attention(
-                q_c,
-                k_c,
-                v_c,
+                q,
+                k,
+                v,
                 heads=self.num_heads,
                 preferred_attention=self.comfy_attention,
                 transformer_options=transformer_options,
@@ -593,51 +623,52 @@ class MoBackModel(WanModel):
         transformer_options["block_type"] = "double"
 
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
-        comfy.model_prefetch.malloc_graph_begin(device)
-        for i, block in enumerate(self.blocks):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
-            transformer_options["block_index"] = i
-            prune_slice = (first, end) if i == last_index else None
-            if ("double_block", i) in blocks_replace:
-                def block_wrap(args):
-                    return {
-                        "img": block(
-                            args["img"],
-                            context=args["txt"],
-                            e=args["vec"],
-                            freqs=args["pe"],
+        with comfy.model_prefetch.malloc_graph_scope(device):
+            try:
+                for i, block in enumerate(self.blocks):
+                    comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
+                    transformer_options["block_index"] = i
+                    prune_slice = (first, end) if i == last_index else None
+                    if ("double_block", i) in blocks_replace:
+                        def block_wrap(args):
+                            return {
+                                "img": block(
+                                    args["img"],
+                                    context=args["txt"],
+                                    e=args["vec"],
+                                    freqs=args["pe"],
+                                    vsa_layout=vsa_layout,
+                                    prune_slice=prune_slice,
+                                    transformer_options=args["transformer_options"],
+                                )
+                            }
+                        out = blocks_replace[("double_block", i)](
+                            {"img": hidden, "txt": context, "vec": e0, "pe": freqs, "transformer_options": transformer_options},
+                            {"original_block": block_wrap},
+                        )
+                        hidden = out["img"]
+                    else:
+                        hidden = block(
+                            hidden,
+                            e=e0,
+                            freqs=freqs,
+                            context=context,
                             vsa_layout=vsa_layout,
                             prune_slice=prune_slice,
-                            transformer_options=args["transformer_options"],
+                            transformer_options=transformer_options,
                         )
-                    }
-                out = blocks_replace[("double_block", i)](
-                    {"img": hidden, "txt": context, "vec": e0, "pe": freqs, "transformer_options": transformer_options},
-                    {"original_block": block_wrap},
-                )
-                hidden = out["img"]
-            else:
-                hidden = block(
-                    hidden,
-                    e=e0,
-                    freqs=freqs,
-                    context=context,
-                    vsa_layout=vsa_layout,
-                    prune_slice=prune_slice,
-                    transformer_options=transformer_options,
-                )
 
-            # Ensure target-only selection even if a block replacement (e.g. SkipLayerGuidanceDiT) skipped block_wrap.
-            if i == last_index and hidden.shape[1] != target_token_count:
-                hidden = hidden[:, first:end].contiguous()
+                    # Ensure target-only selection even if a block replacement (e.g. SkipLayerGuidanceDiT) skipped block_wrap.
+                    if i == last_index and hidden.shape[1] != target_token_count:
+                        hidden = hidden[:, first:end].contiguous()
 
-            if "double_block" in patches:
-                img_offset = 0 if i == last_index else first
-                for p in patches["double_block"]:
-                    out = p({"img": hidden, "x": x, "vec": e, "block_index": i, "img_offset": img_offset, "transformer_options": transformer_options})
-                    hidden = out["img"]
-        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
-        comfy.model_prefetch.malloc_graph_end()
+                    if "double_block" in patches:
+                        img_offset = 0 if i == last_index else first
+                        for p in patches["double_block"]:
+                            out = p({"img": hidden, "x": x, "vec": e, "block_index": i, "img_offset": img_offset, "transformer_options": transformer_options})
+                            hidden = out["img"]
+            finally:
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
 
         hidden = self.head(hidden, e)
         out_latent = self.unpatchify(hidden, grid_sizes)

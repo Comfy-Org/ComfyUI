@@ -2218,9 +2218,17 @@ class WAN22_MoBack(WAN21):
 
     def extra_metadata_for_saving(self):
         vsa_sparsity = getattr(self.diffusion_model, "vsa_sparsity", None)
-        if vsa_sparsity is not None:
-            return {"vsa_sparsity": str(float(vsa_sparsity))}
-        return {}
+        if vsa_sparsity is None:
+            return {"vsa_sparsity": "none"}
+        return {"vsa_sparsity": str(float(vsa_sparsity))}
+
+    def extra_conds_shapes(self, **kwargs):
+        out = {}
+        for k in ("source_latents", "moback_reference_latents"):
+            v = kwargs.get(k, None)
+            if v is not None:
+                out[k] = list(v.size())
+        return out
 
     def extra_conds(self, **kwargs):
         if kwargs.get("reference_latents", None) is not None:

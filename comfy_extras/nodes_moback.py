@@ -46,19 +46,13 @@ def _list_query_weight_files() -> list[str]:
 def _resolve_query_weight_path(selection: str) -> str:
     if "/" in selection:
         category, rel = selection.split("/", 1)
-        try:
-            path = folder_paths.get_full_path(category, rel)
-            if path is not None:
-                return path
-        except KeyError:
-            pass
+        path = folder_paths.get_full_path(category, rel)
+        if path is not None:
+            return path
     for category in ("model_patches", "text_encoders", "loras"):
-        try:
-            path = folder_paths.get_full_path(category, selection)
-            if path is not None:
-                return path
-        except KeyError:
-            continue
+        path = folder_paths.get_full_path(category, selection)
+        if path is not None:
+            return path
     raise FileNotFoundError(
         f"MoBack query weights '{selection}' not found. Place query_ema.safetensors in ComfyUI/models/model_patches/."
     )
@@ -101,14 +95,33 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
         )
 
     prefix_src = "backbone.language_model.base_model.model."
+    model_sd = cond_model.state_dict()
     patches = {}
     for key, down in sd.items():
         if not key.startswith(prefix_src) or not key.endswith(".lora_A.default.weight"):
             continue
         base = key[len(prefix_src) : -len(".lora_A.default.weight")]
         up_key = f"{prefix_src}{base}.lora_B.default.weight"
+        if up_key not in sd:
+            raise ValueError(f"MoBack query checkpoint is missing matching LoRA up weight '{up_key}'.")
         up = sd[up_key]
         target_key = f"{clip_attr}.transformer.model.{base}.weight"
+        if target_key not in model_sd:
+            raise ValueError(
+                f"MoBack query LoRA target '{target_key}' not found on CLIP '{clip_attr}'. "
+                "Ensure Qwen3-VL-8B-Instruct is loaded via Load CLIP (type 'stable_diffusion')."
+            )
+        target_weight = model_sd[target_key]
+        if (
+            down.ndim != 2
+            or up.ndim != 2
+            or up.shape[1] != down.shape[0]
+            or (up.shape[0], down.shape[1]) != tuple(target_weight.shape)
+        ):
+            raise ValueError(
+                f"MoBack query LoRA shape mismatch for '{target_key}': "
+                f"up={tuple(up.shape)}, down={tuple(down.shape)}, target={tuple(target_weight.shape)}."
+            )
         adapter = comfy.weight_adapter.LoRAAdapter(
             {key, up_key}, (up, down, float(lora_alpha), None, None, None)
         )
@@ -320,6 +333,15 @@ class MoBackConditioning(io.ComfyNode):
         ref_count = 0 if reference_images is None else int(reference_images.shape[0])
 
         if source_video is not None:
+            vae_dim = getattr(vae, "latent_dim", None)
+            vae_channels = getattr(vae, "latent_channels", None)
+            vae_downscale = getattr(vae, "downscale_index_formula", None)
+            if vae_dim != 3 or vae_channels != 16 or (vae_downscale is not None and tuple(vae_downscale) != (4, 8, 8)):
+                raise ValueError(
+                    f"MoBack requires a 16-channel Wan 2.1 video VAE (4x8x8 downscale), "
+                    f"got latent_dim={vae_dim}, latent_channels={vae_channels}, downscale={vae_downscale}. "
+                    "Load wan_2.1_vae.safetensors (not the 48-channel Wan 2.2 VAE)."
+                )
             expected_counts = (0,) if task_code == "A" else (1, 2, 3)
             if ref_count != len(anchors) or ref_count not in expected_counts:
                 raise ValueError(
