@@ -161,7 +161,17 @@ class TestParseCliFeatureFlags:
         result = _parse_cli_feature_flags()
         assert result == {"show_signin_button": True}
 
-    @pytest.mark.parametrize("key", ["partner_node_token", "local_web_sso", "local_mcp_connect"])
+    @pytest.mark.parametrize(
+        "key",
+        [
+            "partner_node_token",
+            "local_web_sso",
+            "local_mcp_connect",
+            "asset_management",
+            "asset_folders",
+            "asset_search",
+        ],
+    )
     def test_frontend_strict_bool_flags_parse_to_bool(self, monkeypatch, key):
         monkeypatch.setattr("comfy_api.feature_flags.args", type("Args", (), {"feature_flag": [f"{key}=true"]})())
         assert _parse_cli_feature_flags()[key] is True
@@ -200,6 +210,20 @@ class TestCliFeatureFlagRegistry:
 
     def test_local_mcp_connect_is_off_by_default(self):
         assert CLI_FEATURE_FLAG_REGISTRY["local_mcp_connect"]["default"] is False
+
+    @pytest.mark.parametrize("key", ["asset_management", "asset_folders", "asset_search"])
+    def test_asset_flags_are_off_by_default(self, monkeypatch, key):
+        monkeypatch.setattr("comfy_api.feature_flags.args", type("Args", (), {"feature_flag": []})())
+        assert _server_feature_flags()[key] is False
+
+    @pytest.mark.parametrize("key", ["asset_management", "asset_folders", "asset_search"])
+    @pytest.mark.parametrize("raw_value, expected", [("true", True), ("false", False)])
+    def test_asset_flags_report_boolean_values(self, monkeypatch, key, raw_value, expected):
+        monkeypatch.setattr(
+            "comfy_api.feature_flags.args",
+            type("Args", (), {"feature_flag": [f"{key}={raw_value}"]})(),
+        )
+        assert _server_feature_flags()[key] is expected
 
     def test_server_features_report_registry_defaults(self, monkeypatch):
         monkeypatch.setattr("comfy_api.feature_flags.args", type("Args", (), {"feature_flag": []})())
