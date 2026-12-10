@@ -638,7 +638,7 @@ if DISABLE_SMART_MEMORY:
 
 def get_torch_device_name(device):
     if hasattr(device, 'type'):
-        if device.type == "vulkan":
+        if device.type == "vulkan" and is_vulkan():
             return f"Vulkan {device.index}: {torchvulkan.get_device_name(device)}"
         elif device.type == "cuda":
             try:
