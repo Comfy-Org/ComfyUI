@@ -46,6 +46,23 @@ from comfy.aimdo_io_bridge import (
     read_host_ram_pressure,
 )
 
+_TMPFS_MAGIC = 0x01021994
+
+
+def _is_tmpfs_path(path: Path) -> bool:
+    """Return True if path resides on Linux tmpfs (where DONTNEED cannot drop RAM-backed pages)."""
+    if platform.system() != "Linux":
+        return False
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        buf = ctypes.create_string_buffer(256)
+        if libc.statfs(os.fsencode(path), buf) != 0:
+            return False
+        f_type = ctypes.c_long.from_buffer(buf, 0).value
+        return (f_type & 0xFFFFFFFF) == _TMPFS_MAGIC
+    except Exception:
+        return False
+
 
 def test_ram_cache_hooks_real_comfy_extra_ram_release():
     avail_ram = [64 * MIB]
@@ -78,8 +95,9 @@ def test_ram_cache_hooks_real_comfy_extra_ram_release():
             got, used_direct = pager.read_aligned_direct(0, aligned_len)
             assert got[: len(payload)] == payload
             if platform.system() == "Linux":
-                assert used_direct is True
-                assert check_file_mincore_resident_pages(cold_path) == 0
+                if not _is_tmpfs_path(cold_path):
+                    assert used_direct is True
+                    assert check_file_mincore_resident_pages(cold_path) == 0
     finally:
         mgr.close()
 
@@ -277,7 +295,8 @@ def test_zero_commit_ple_mmap_reader_integrity_and_dontneed():
                 assert reader.dontneed_calls == 1
                 assert rel["madvise_ok"] is True
                 assert rel["fadvise_ok"] is True
-                assert reader.resident_pages() == 0
+                if not _is_tmpfs_path(ple_path):
+                    assert reader.resident_pages() == 0
             else:
                 assert reader.dontneed_calls == 0
 
