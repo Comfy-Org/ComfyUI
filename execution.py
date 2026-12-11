@@ -43,7 +43,7 @@ from comfy_execution.graph import (
 from comfy_execution.graph_utils import GraphBuilder, is_link
 from comfy_execution.validation import LoopValidationError, validate_loops, validate_node_input
 from comfy_execution.progress import get_progress_state, reset_progress_state, activate_progress_state, clear_progress_state, add_progress_handler, WebUIProgressHandler
-from comfy_execution.utils import CurrentNodeContext, current_prompt_id
+from comfy_execution.utils import CurrentNodeContext, current_prompt_id, async_pending_callback
 from comfy_execution.asset_enrichment import register_executed_outputs, emit_cached_output, take_asset_previews
 from comfy_execution.media_enrichment import enrich_output_with_media_metadata
 from comfy_api.internal import _ComfyNodeInternal, _NodeOutputInternal, first_real_override, is_class, make_locked_method_func
@@ -304,6 +304,9 @@ async def _async_map_node_over_list(prompt_id, unique_id, obj, input_data_all, f
                     with CurrentNodeContext(prompt_id, unique_id, list_index):
                         return await f(**args)
                 task = asyncio.create_task(async_wrapper(f, prompt_id, unique_id, index, args=inputs))
+                pending_callback = async_pending_callback.get()
+                if pending_callback is not None:
+                    task.add_done_callback(lambda task: pending_callback(task, False))
                 # Give the task a chance to execute without yielding
                 await asyncio.sleep(0)
                 if task.done():
@@ -693,6 +696,8 @@ class PromptRun:
         self.prompt_id = prompt_id
         self.client_id = client_id
         self.blocked = False
+        self.pending = False
+        self.pending_tasks = set()
         self.interrupted = False
         self.last_node_id = None
         self.model_tracker = comfy.model_patcher.PromptModelTracker()
@@ -720,6 +725,7 @@ class PromptExecutor:
         self.runs = []
         self.turn_holder = None
         self.turn_changed = asyncio.Condition()
+        self.on_pending = lambda prompt_id, pending: None
         self.reset()
 
     def reset(self):
@@ -742,6 +748,21 @@ class PromptExecutor:
         async with self.turn_changed:
             await self.turn_changed.wait_for(self.can_start)
 
+    def _update_pending(self, run):
+        tasks = [task for results in run.pending_async_nodes.values() for task in results
+                 if isinstance(task, asyncio.Task) and not task.done()]
+        pending = run.blocked and bool(tasks) and all(task in run.pending_tasks for task in tasks)
+        if run.pending != pending:
+            run.pending = pending
+            self.on_pending(run.prompt_id, pending)
+
+    def _set_async_pending(self, run, task, pending):
+        if pending:
+            run.pending_tasks.add(task)
+        else:
+            run.pending_tasks.discard(task)
+        self._update_pending(run)
+
     async def acquire_turn(self, run):
         # Let the loop process finished async work first so an earlier run that is ready reclaims the turn.
         await asyncio.sleep(0)
@@ -753,6 +774,7 @@ class PromptExecutor:
             await self.turn_changed.wait_for(earlier_runs_blocked)
             self.turn_holder = run
         run.blocked = False
+        self._update_pending(run)
         nodes.interrupt_processing(run.interrupted)
         activate_progress_state(run.prompt_id)
         self.server.client_id = run.client_id
@@ -761,6 +783,7 @@ class PromptExecutor:
 
     async def release_turn(self, run, blocked=False):
         run.blocked = blocked
+        self._update_pending(run)
         run.last_node_id = self.server.last_node_id
         run.interrupted = comfy.model_management.processing_interrupted()
         if self.turn_holder is run:
@@ -832,6 +855,7 @@ class PromptExecutor:
         dynamic_prompt = DynamicPrompt(prompt)
         reset_progress_state(prompt_id, dynamic_prompt, run.client_id)
         add_progress_handler(WebUIProgressHandler(self.server))
+        pending_token = async_pending_callback.set(lambda task, pending: self._set_async_pending(run, task, pending))
         try:
             await self.acquire_turn(run)
             set_preview_method(extra_data.get("preview_method"))
@@ -943,6 +967,7 @@ class PromptExecutor:
                 if comfy.model_management.DISABLE_SMART_MEMORY:
                     comfy.model_management.unload_all_models()
         finally:
+            async_pending_callback.reset(pending_token)
             self.runs.remove(run)
             for cache in self.caches.all:
                 cache.end_prompt()
@@ -1421,6 +1446,7 @@ class PromptQueue:
         self.task_counter = 0
         self.queue = []
         self.currently_running = {}
+        self.pending_runs = set()
         self.history = {}
         self.flags = {}
         # Hooks the worker installs: wake it on any change, and route interrupts to its executor.
@@ -1456,6 +1482,7 @@ class PromptQueue:
                   status: Optional['PromptQueue.ExecutionStatus'], process_item=None):
         with self.mutex:
             prompt = self.currently_running.pop(item_id)
+            self.pending_runs.discard(prompt[1])
             if len(self.history) > MAXIMUM_HISTORY_SIZE:
                 self.history.pop(next(iter(self.history)))
 
@@ -1489,6 +1516,23 @@ class PromptQueue:
             running = [x for x in self.currently_running.values()]
             queued = copy.copy(self.queue)
             return (running, queued)
+
+    def set_pending(self, prompt_id, pending):
+        with self.mutex:
+            if pending:
+                self.pending_runs.add(prompt_id)
+            else:
+                self.pending_runs.discard(prompt_id)
+            self.server.queue_updated()
+
+    def get_current_queue_status(self):
+        """Report pending async runs without changing their execution or cancellation."""
+        with self.mutex:
+            running = []
+            pending = list(self.queue)
+            for item in self.currently_running.values():
+                (pending if item[1] in self.pending_runs else running).append(item)
+            return running, pending
 
     def interrupt_if_running(self, prompt_id):
         """Interrupt the running prompt with this id, atomically.
