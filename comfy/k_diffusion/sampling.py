@@ -487,6 +487,36 @@ def sample_cfgpp_ud10_ab(model, x, sigmas, extra_args=None, callback=None, disab
     return _sample_cfgpp_history(model, x, sigmas, extra_args=extra_args, callback=callback, disable=disable, history_weight=0.25, zero_weight=1.0, uncond_history_weight=0.1)
 
 
+def sample_ab3(model, x, sigmas, extra_args=None, callback=None, disable=None):
+    """Third-order Adams–Bashforth in sigma space with an explicit midpoint first step."""
+    extra_args = {} if extra_args is None else extra_args
+    times = sigmas.tolist()
+    batch = x.new_ones(x.shape[0])
+    history = []
+    nodes = []
+    for i in trange(len(times) - 1, desc="AB3 sampling", unit="step", disable=disable):
+        t, end = times[i:i + 2]
+        if t == end:
+            continue
+        denoised = model(x, batch * sigmas[i], **extra_args)
+        d = to_d(x, sigmas[i], denoised)
+        if callback is not None:
+            callback(dict(x=x, i=i, sigma=sigmas[i], sigma_hat=sigmas[i], denoised=denoised))
+        history = [d, *history[:2]]
+        nodes = [*nodes[-2:], t]
+        if len(nodes) == 1:
+            mid = (t + end) / 2
+            x_mid = x + (mid - t) * d
+            d_mid = (x_mid - model(x_mid, batch * mid, **extra_args)) / mid
+            x = x + (end - t) * d_mid
+        else:
+            order = len(nodes)
+            grid = nodes + [end]
+            coeffs = [linear_multistep_coeff(order, grid, order - 1, j) for j in range(order)]
+            x = x + sum(weight * d for weight, d in zip(coeffs, history))
+    return x
+
+
 @torch.no_grad()
 def sample_lms(model, x, sigmas, extra_args=None, callback=None, disable=None, order=4):
     extra_args = {} if extra_args is None else extra_args

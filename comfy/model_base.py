@@ -23,6 +23,7 @@ import logging
 import comfy.ldm.lightricks.av_model
 import comfy.ldm.minimax.model
 import comfy.ldm.minimax.sampling
+import comfy.ldm.ace.music_flash
 import comfy.ldm.minimax_music.dit
 import comfy.ldm.yue2.model
 import comfy.nested_tensor
@@ -2693,6 +2694,25 @@ class YuE2(BaseModel):
     def memory_required(self, input_shape, cond_shapes={}):
         context_size = sum(math.prod(shape) for shape in cond_shapes.get("c_crossattn", []))
         return super().memory_required(input_shape, cond_shapes) + context_size * comfy.model_management.dtype_size(self.get_dtype_inference())
+
+
+class AceMusicFlash(BaseModel):
+    def __init__(self, model_config, device=None):
+        super().__init__(model_config, ModelType.FLOW, device=device, unet_model=comfy.ldm.ace.music_flash.AceMusicFlashDiT)
+
+    def get_dynamic_vram__units(self):
+        return list(self.diffusion_model.layers), []
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        device, dtype = kwargs["device"], self.get_dtype_inference()
+        text, fixed, music = self.diffusion_model.prepare(
+            kwargs["cross_attn"].to(device=device, dtype=dtype), kwargs["lyrics"].to(device=device, dtype=dtype),
+            kwargs["audio_codes"].to(device=device), kwargs["noise"].shape[-1])
+        out["c_crossattn"] = comfy.conds.CONDRegular(text)
+        out["fixed"] = comfy.conds.CONDRegular(fixed)
+        out["music"] = comfy.conds.CONDRegular(music)
+        return out
 
 
 class MiniMaxMusic3(BaseModel):
