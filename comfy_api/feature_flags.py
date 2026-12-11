@@ -207,8 +207,6 @@ def supports_feature(
     return get_connection_feature(sockets_metadata, sid, feature_name, False) is True
 
 
-# A flag here is reported as off unless the flag it requires is on.
-# Order matters: a flag is listed before the flags that require it.
 _REQUIRED_FEATURE_FLAGS: dict[str, str] = {
     "asset_management": "assets",
     "asset_folders": "asset_management",
