@@ -982,7 +982,7 @@ class PromptServer():
                         status=400
                     )
 
-            running, queued = self.prompt_queue.get_current_queue_volatile()
+            running, queued = self.prompt_queue.get_current_queue_status()
             history = self.prompt_queue.get_history()
 
             running = _remove_sensitive_from_queue(running)
@@ -1020,7 +1020,7 @@ class PromptServer():
                     status=400
                 )
 
-            running, queued = self.prompt_queue.get_current_queue_volatile()
+            running, queued = self.prompt_queue.get_current_queue_status()
             history = self.prompt_queue.get_history(prompt_id=job_id)
 
             running = _remove_sensitive_from_queue(running)
