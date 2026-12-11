@@ -141,6 +141,7 @@ def test_poll_failure_cancels_submitted_task(monkeypatch):
     cancel.assert_awaited_once()
     assert cancel.call_args.args[1].path == "/proxy/comfy-cloud/workflow/tasks/task%2F1/cancel"
     assert cancel.call_args.kwargs["max_retries"] == 0
+    assert cancel.call_args.kwargs["idempotent"] is False
 
 
 @pytest.mark.parametrize("response_model", [ComfyCloudGenerateResponse, ComfyCloudStatusResponse])
