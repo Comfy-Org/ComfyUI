@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 import torch
 from torch import nn
@@ -7,6 +9,7 @@ from comfy.cli_args import args
 if not torch.cuda.is_available():
     args.cpu = True
 
+import comfy.model_prefetch as prefetch
 import comfy.samplers
 import comfy.sd
 from comfy.ldm.wan.model_moback import MoBackModel
@@ -14,8 +17,8 @@ from comfy.ldm.wan.model_moback import MoBackModel
 CPU_OPTIONS = {"load_device": torch.device("cpu"), "offload_device": torch.device("cpu"), "dtype": torch.float32}
 
 
-def load_moback(sparsity):
-    dit = MoBackModel(dim=128, num_heads=1, num_layers=1, ffn_dim=64, operations=nn, device="meta")
+def load_moback(sparsity, num_layers=1):
+    dit = MoBackModel(dim=128, num_heads=1, num_layers=num_layers, ffn_dim=64, operations=nn, device="meta")
     weights = {key: torch.ones_like(tensor, device="cpu") for key, tensor in dit.state_dict().items()}
     return comfy.sd.load_diffusion_model_state_dict(
         weights, model_options=CPU_OPTIONS, metadata={"vsa_sparsity": sparsity}, disable_dynamic=True,
@@ -53,3 +56,27 @@ def test_checkpoint_round_trip_preserves_vsa_sparsity(tmp_path, metadata_value, 
     assert isinstance(dit, MoBackModel)
     assert dit.blocks[0].self_attn.vsa_sparsity == expected
     torch.testing.assert_close(dit.segment_role_embedding.weight, original.model.diffusion_model.segment_role_embedding.weight)
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_failed_block_cancels_prefetch(monkeypatch, cleanup_fails):
+    dit = load_moback("none", num_layers=2).model.diffusion_model
+    queue = [None, *dit.blocks, None]
+    pin = Mock(return_value=(None, False))
+    release = Mock(side_effect=RuntimeError("unpin failed") if cleanup_fails else None)
+    abort_graph = Mock(side_effect=RuntimeError("abort failed") if cleanup_fails else None)
+    monkeypatch.setattr(prefetch, "make_prefetch_queue", lambda *args: queue)
+    monkeypatch.setattr(prefetch, "pin_modules", pin)
+    monkeypatch.setattr(prefetch, "cleanup_prefetched_modules", release)
+    monkeypatch.setattr(prefetch, "cleanup_malloc_graph", abort_graph)
+    failure = RuntimeError("replacement block failed")
+    options = {"patches_replace": {"dit": {("double_block", 0): Mock(side_effect=failure)}}}
+
+    with pytest.raises(RuntimeError) as exc:
+        dit(torch.zeros(1, 16, 1, 2, 2), torch.ones(1), torch.zeros(1, 1, 4096), transformer_options=options)
+
+    assert exc.value is failure
+    pin.assert_called_once()
+    release.assert_called_once_with(dit.blocks[0], [])
+    abort_graph.assert_called_once()
+    assert not queue

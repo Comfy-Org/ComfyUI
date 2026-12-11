@@ -7,6 +7,7 @@ and three lightweight segment/reference/subframe embeddings.
 """
 
 from dataclasses import dataclass
+import logging
 import math
 
 import torch
@@ -667,8 +668,13 @@ class MoBackModel(WanModel):
                         for p in patches["double_block"]:
                             out = p({"img": hidden, "x": x, "vec": e, "block_index": i, "img_offset": img_offset, "transformer_options": transformer_options})
                             hidden = out["img"]
-            finally:
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+            except BaseException:
+                try:
+                    comfy.model_prefetch.cleanup_prefetch_queue(prefetch_queue, device)
+                except Exception:
+                    logging.exception("Failed to release MoBack prefetch queue while handling an exception")
+                raise
 
         hidden = self.head(hidden, e)
         out_latent = self.unpatchify(hidden, grid_sizes)
