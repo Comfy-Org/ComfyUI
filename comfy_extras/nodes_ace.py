@@ -125,7 +125,7 @@ def flash_sampling_inputs(stage):
 
 def flash_lm_inputs(*stages):
     inputs = [item for stage in stages for item in flash_sampling_inputs(stage)]
-    inputs.append(IO.Int.Input("loop_depth", default=2, min=1, max=3, optional=True, advanced=True,
+    inputs.append(IO.Int.Input("loop_depth", default=2, min=1, max=20, optional=True, advanced=True,
                                tooltip="Number of passes through the language model's shared layers for each generated token."))
     return inputs
 
