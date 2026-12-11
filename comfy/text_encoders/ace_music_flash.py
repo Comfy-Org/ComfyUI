@@ -192,6 +192,31 @@ class FlashLM(Qwen35Transformer):
                 scales = logits.new_tensor([penalty ** count if penalty <= 1.0 or count * math.log2(penalty) < 128 else math.inf for count in range(window + 1)])
                 one = torch.ones((1,), device=device, dtype=torch.long)
 
+            def sample():
+                if penalize:
+                    scale = scales[counts[:-1]]
+                    logits.copy_(torch.where(logits < 0, logits * scale, logits / scale))
+                if temperature > 0:
+                    probs = (logits / temperature).softmax(-1)
+                    values, order = probs.sort(descending=True, stable=True)
+                    keep = values.cumsum(0)[:k] - values[:k] < p * values.sum()
+                    values = values[:k] * keep
+                    distribution = probs.new_zeros(VOCAB)
+                    rows = ids[order[:k]] if music else order[:k]
+                    distribution.scatter_(0, rows, values / values.sum())
+                    tokens = torch.multinomial(distribution, 1, generator=generator).view(1, 1)
+                else:
+                    token = logits.argmax()
+                    tokens = (ids[token] if music else token).view(1, 1)
+                if penalize:
+                    slot = step_index % window
+                    counts.scatter_add_(0, recent.gather(0, slot), -one)
+                    row = torch.where(tokens >= MUSIC_START, tokens - MUSIC_START + len(STOPS), (tokens == STOPS[1]).long()) if music else tokens
+                    recent.scatter_(0, slot, row.flatten())
+                    counts.scatter_add_(0, row.flatten(), one)
+                step_index.add_(1)
+                return tokens
+
             bar = comfy.utils.ProgressBar(limit)
             label = {"plan": "plan", "abc": "ABC score", "music": "music tokens"}[stage]
             with tqdm(total=limit, desc=f"ACE Music Flash {label}", unit="token", disable=not comfy.utils.PROGRESS_BAR_ENABLED) as console:
@@ -206,28 +231,7 @@ class FlashLM(Qwen35Transformer):
                                 head_weight = weight[:STOPS[0]] if stage == "abc" else weight
                                 logits.copy_(F.linear(hidden, head_weight).flatten())
                         del hidden
-                    if penalize:
-                        scale = scales[counts[:-1]]
-                        logits.copy_(torch.where(logits < 0, logits * scale, logits / scale))
-                    if temperature > 0:
-                        probs = (logits / temperature).softmax(-1)
-                        values, order = probs.sort(descending=True, stable=True)
-                        keep = values.cumsum(0)[:k] - values[:k] < p * values.sum()
-                        values = values[:k] * keep
-                        distribution = probs.new_zeros(VOCAB)
-                        rows = ids[order[:k]] if music else order[:k]
-                        distribution.scatter_(0, rows, values / values.sum())
-                        tokens = torch.multinomial(distribution, 1, generator=generator).view(1, 1)
-                    else:
-                        token = logits.argmax()
-                        tokens = (ids[token] if music else token).view(1, 1)
-                    if penalize:
-                        slot = step_index % window
-                        counts.scatter_add_(0, recent.gather(0, slot), -one)
-                        row = torch.where(tokens >= MUSIC_START, tokens - MUSIC_START + len(STOPS), (tokens == STOPS[1]).long()) if music else tokens
-                        recent.scatter_(0, slot, row.flatten())
-                        counts.scatter_add_(0, row.flatten(), one)
-                    step_index.add_(1)
+                    tokens = sample()
                     token = tokens.item()
                     bar.update(1)
                     console.update(1)
