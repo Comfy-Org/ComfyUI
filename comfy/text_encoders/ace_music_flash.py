@@ -180,6 +180,7 @@ class FlashLM(Qwen35Transformer):
             if music:
                 ids = torch.cat((tokens.new_tensor(STOPS), torch.arange(MUSIC_START, VOCAB, device=device)))
                 head = self.embed_tokens(ids, out_dtype=dtype)
+            logits = torch.empty((len(ids) if music else STOPS[0] if stage == "abc" else VOCAB,), device=device, dtype=torch.float32)
             history = []
             limit = min(limit, capacity - len(prefix))
             bar = comfy.utils.ProgressBar(limit)
@@ -190,11 +191,12 @@ class FlashLM(Qwen35Transformer):
                     with prefetch.malloc_graph_scope(device) if i and prefetch.malloc_graph_enabled(device) else nullcontext():
                         hidden = self.step(tokens, layers, cache.caches, rotary, buffers)
                         if music:
-                            logits = F.linear(hidden, head).flatten().float()
+                            logits.copy_(F.linear(hidden, head).flatten())
                         else:
                             with comfy.ops.CastBiasWeightContext(self.embed_tokens, hidden, offloadable=True) as (weight, _):
                                 head_weight = weight[:STOPS[0]] if stage == "abc" else weight
-                                logits = F.linear(hidden, head_weight).flatten().float()
+                                logits.copy_(F.linear(hidden, head_weight).flatten())
+                        del hidden
                     if window and penalty != 1.0 and history:
                         counts = Counter(history[-window:])
                         rows = tokens.new_tensor(list(counts))
