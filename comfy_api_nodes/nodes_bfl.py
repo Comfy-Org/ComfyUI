@@ -1,5 +1,6 @@
 import json
 import math
+import re
 
 import torch
 from pydantic import BaseModel
@@ -11,38 +12,42 @@ from comfy_api_nodes.apis.bfl import (
     BFLFluxExpandImageRequest,
     BFLFluxFillImageRequest,
     BFLFluxKontextProGenerateRequest,
-    BFLFluxProGenerateResponse,
     BFLFluxProUltraGenerateRequest,
     BFLFluxStatusResponse,
     BFLFluxVideoEditRequest,
     BFLFluxVideoUpscaleRequest,
     BFLFluxVTORequest,
-    BFLStatus,
     Flux2ProGenerateRequest,
+    Flux31ImageRequest,
+    Flux31ImageToVideoRequest,
+    Flux31ReferenceToVideoRequest,
+    Flux31VideoReference,
+    Flux31VideoRequest,
     Flux3ImageRequest,
     Flux3ImageToVideoRequest,
     Flux3MaxKeyframe,
     Flux3MaxResult,
-    Flux3MaxStatusResponse,
-    Flux3MaxSubmitResponse,
     Flux3MaxVideoRequest,
     Flux3TextToVideoRequest,
     Flux3VideoContinuationRequest,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     convert_mask_to_image,
     download_url_to_image_tensor,
     downscale_video_to_max_pixels,
     download_url_to_video_output,
     get_number_of_images,
-    poll_op,
     resize_mask_to_image,
-    sync_op,
+    router_op,
     tensor_to_base64_string,
+    tensor_to_bytesio,
+    upload_audio_to_comfyapi,
+    upload_file_to_comfyapi,
+    upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
     validate_aspect_ratio_string,
+    validate_audio_duration,
     validate_image_dimensions,
     validate_string,
     validate_video_dimensions,
@@ -136,10 +141,12 @@ class FluxProUltraImageNode(IO.ComfyNode):
     ) -> IO.NodeOutput:
         if image_prompt is None:
             validate_string(prompt, strip_whitespace=False)
-        initial_response = await sync_op(
+        else:
+            validate_image_dimensions(image_prompt, min_width=256, min_height=256)
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/flux-pro-1.1-ultra/generate", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-pro-1.1-ultra",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxProUltraGenerateRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -149,21 +156,6 @@ class FluxProUltraImageNode(IO.ComfyNode):
                 image_prompt=(image_prompt if image_prompt is None else tensor_to_base64_string(image_prompt)),
                 image_prompt_strength=(None if image_prompt is None else round(image_prompt_strength, 2)),
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -232,7 +224,7 @@ class FluxKontextProImageNode(IO.ComfyNode):
             is_api_node=True,
         )
 
-    BFL_PATH = "/proxy/bfl/flux-kontext-pro/generate"
+    MODEL = "bfl/flux-kontext-pro"
     NODE_ID = "FluxKontextProImageNode"
     DISPLAY_NAME = "Flux.1 Kontext [pro] Image"
 
@@ -250,10 +242,10 @@ class FluxKontextProImageNode(IO.ComfyNode):
         validate_aspect_ratio_string(aspect_ratio, (1, 4), (4, 1))
         if input_image is None:
             validate_string(prompt, strip_whitespace=False)
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=cls.BFL_PATH, method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            cls.MODEL,
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxKontextProGenerateRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -264,28 +256,13 @@ class FluxKontextProImageNode(IO.ComfyNode):
                 input_image=(input_image if input_image is None else tensor_to_base64_string(input_image)),
             ),
         )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
-        )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
 class FluxKontextMaxImageNode(FluxKontextProImageNode):
 
     DESCRIPTION = "Edits images using Flux.1 Kontext [max] via api based on prompt and aspect ratio."
-    BFL_PATH = "/proxy/bfl/flux-kontext-max/generate"
+    MODEL = "bfl/flux-kontext-max"
     NODE_ID = "FluxKontextMaxImageNode"
     DISPLAY_NAME = "Flux.1 Kontext [max] Image"
 
@@ -392,10 +369,11 @@ class FluxProExpandNode(IO.ComfyNode):
         guidance: float,
         seed=0,
     ) -> IO.NodeOutput:
-        initial_response = await sync_op(
+        validate_image_dimensions(image, min_width=256, min_height=256)
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/flux-pro-1.0-expand/generate", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-pro-1.0-expand",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxExpandImageRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -408,21 +386,6 @@ class FluxProExpandNode(IO.ComfyNode):
                 seed=seed,
                 image=tensor_to_base64_string(image),
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -499,13 +462,14 @@ class FluxProFillNode(IO.ComfyNode):
         guidance: float,
         seed=0,
     ) -> IO.NodeOutput:
+        validate_image_dimensions(image, min_width=256, min_height=256)
         # prepare mask
         mask = resize_mask_to_image(mask, image)
         mask = tensor_to_base64_string(convert_mask_to_image(mask))
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/flux-pro-1.0-fill/generate", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-pro-1.0-fill",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxFillImageRequest(
                 prompt=prompt,
                 prompt_upsampling=prompt_upsampling,
@@ -515,21 +479,6 @@ class FluxProFillNode(IO.ComfyNode):
                 image=tensor_to_base64_string(image[:, :, :, :3]),  # make sure image will have alpha channel removed
                 mask=mask,
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -587,32 +536,16 @@ class FluxEraseNode(IO.ComfyNode):
         validate_image_dimensions(image, min_width=256, min_height=256)
         mask = resize_mask_to_image(mask, image)
         mask = tensor_to_base64_string(convert_mask_to_image(mask))
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/v1/flux-tools/erase-v1", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/erase-v1",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxEraseRequest(
                 image=tensor_to_base64_string(image[:, :, :, :3]),  # make sure image will have alpha channel removed
                 mask=mask,
                 dilate_pixels=dilate_pixels,
                 seed=seed,
             ),
-        )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -664,32 +597,16 @@ class FluxVTONode(IO.ComfyNode):
         prompt: str = "",
         seed: int = 0,
     ) -> IO.NodeOutput:
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/bfl/v1/flux-tools/vto-v1", method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/vto-v1",
+            response_model=BFLFluxStatusResponse,
             data=BFLFluxVTORequest(
                 prompt=prompt,
                 person=tensor_to_base64_string(person[:, :, :, :3]),
                 garment=tensor_to_base64_string(garment[:, :, :, :3]),
                 seed=seed,
             ),
-        )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
@@ -698,7 +615,7 @@ class Flux2ProImageNode(IO.ComfyNode):
 
     NODE_ID = "Flux2ProImageNode"
     DISPLAY_NAME = "Flux.2 [pro] Image"
-    API_ENDPOINT = "/proxy/bfl/flux-2-pro/generate"
+    MODEL = "bfl/flux-2-pro"
     PRICE_BADGE_EXPR = """
     (
       $MP := 1024 * 1024;
@@ -791,10 +708,10 @@ class Flux2ProImageNode(IO.ComfyNode):
             for image_index in range(images.shape[0]):
                 key_name = f"input_image_{image_index + 1}" if image_index else "input_image"
                 reference_images[key_name] = tensor_to_base64_string(images[image_index], total_pixels=2048 * 2048)
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=cls.API_ENDPOINT, method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            cls.MODEL,
+            response_model=BFLFluxStatusResponse,
             data=Flux2ProGenerateRequest(
                 prompt=prompt,
                 width=width,
@@ -804,22 +721,6 @@ class Flux2ProImageNode(IO.ComfyNode):
                 **reference_images,
             ),
         )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
-        )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
@@ -827,7 +728,7 @@ class Flux2MaxImageNode(Flux2ProImageNode):
 
     NODE_ID = "Flux2MaxImageNode"
     DISPLAY_NAME = "Flux.2 [max] Image"
-    API_ENDPOINT = "/proxy/bfl/flux-2-max/generate"
+    MODEL = "bfl/flux-2-max"
     PRICE_BADGE_EXPR = """
     (
       $MP := 1024 * 1024;
@@ -846,9 +747,9 @@ class Flux2MaxImageNode(Flux2ProImageNode):
     """
 
 
-_FLUX2_MODEL_ENDPOINTS = {
-    "Flux.2 [pro]": "/proxy/bfl/flux-2-pro/generate",
-    "Flux.2 [max]": "/proxy/bfl/flux-2-max/generate",
+_FLUX2_MODELS = {
+    "Flux.2 [pro]": "bfl/flux-2-pro",
+    "Flux.2 [max]": "bfl/flux-2-max",
 }
 
 
@@ -958,7 +859,7 @@ class Flux2ImageNode(IO.ComfyNode):
         seed: int,
     ) -> IO.NodeOutput:
         model_choice = model["model"]
-        endpoint = _FLUX2_MODEL_ENDPOINTS[model_choice]
+        model_id = _FLUX2_MODELS[model_choice]
         width = model["width"]
         height = model["height"]
         images_dict = model.get("images") or {}
@@ -980,10 +881,10 @@ class Flux2ImageNode(IO.ComfyNode):
             key_name = f"input_image_{idx + 1}" if idx else "input_image"
             reference_images[key_name] = tensor_to_base64_string(tensor, total_pixels=2048 * 2048)
 
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=endpoint, method="POST"),
-            response_model=BFLFluxProGenerateResponse,
+            model_id,
+            response_model=BFLFluxStatusResponse,
             data=Flux2ProGenerateRequest(
                 prompt=prompt,
                 width=width,
@@ -992,28 +893,13 @@ class Flux2ImageNode(IO.ComfyNode):
                 **reference_images,
             ),
         )
-
-        response = await poll_op(
-            cls,
-            ApiEndpoint(initial_response.polling_url),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
-            ],
-            queued_statuses=[],
-        )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
 _FLUX3_ASPECT_RATIOS = ["auto", "21:9", "2:1", "16:9", "4:3", "1:1", "3:4", "9:16"]
 _FLUX3_MIN_DURATION = 5
 _FLUX3_MAX_DURATION = 20
+_FLUX3_MAX_CONTINUATION_DURATION = 15
 _FLUX3_DURATIONS = ["auto"] + [str(i) for i in range(_FLUX3_MIN_DURATION, _FLUX3_MAX_DURATION + 1)]
 _FLUX3_RESOLUTIONS = {"720p": "hd", "1080p": "fhd", "1440p": "qhd", "2160p": "uhd"}
 _FLUX3_MAX_IMAGES = 10
@@ -1062,8 +948,8 @@ def _flux3_parse_times(value: str, image_count: int, duration: int | str) -> lis
         raise ValueError(f"Keyframe times must be numbers in seconds, comma-separated; got '{value}'.") from exc
     if not all(math.isfinite(time) for time in times):
         raise ValueError(f"Keyframe times must be finite numbers in seconds; got '{value}'.")
-    if any(later <= earlier for earlier, later in zip(times, times[1:])):
-        raise ValueError(f"Keyframe times must increase; got {times}.")
+    if any(later - earlier < 1 / 24 - 1e-9 for earlier, later in zip(times, times[1:])):
+        raise ValueError(f"Keyframe times must increase by at least 1/24 s (one frame); got {times}.")
     if times[0] < 0:
         raise ValueError(f"Keyframe times cannot be negative; got {times[0]}.")
     cap = _FLUX3_MAX_DURATION if duration == "auto" else int(duration)
@@ -1076,6 +962,7 @@ class Flux3VideoNodeBase(IO.ComfyNode):
     """Shared widgets, request plumbing and polling for the FLUX 3 generation modes."""
 
     RATES: dict[str, float]
+    DURATIONS = _FLUX3_DURATIONS
 
     @classmethod
     def common_inputs(cls) -> list:
@@ -1088,7 +975,7 @@ class Flux3VideoNodeBase(IO.ComfyNode):
             ),
             IO.Combo.Input(
                 "duration",
-                options=_FLUX3_DURATIONS,
+                options=cls.DURATIONS,
                 default="auto",
                 tooltip="Clip length in seconds. 'auto' fits the length to the content.",
             ),
@@ -1159,40 +1046,8 @@ class Flux3VideoNodeBase(IO.ComfyNode):
         )
 
 
-_FLUX3_VIDEO_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-3-video", method="POST")
-_FLUX_VIDEO_UPSCALE_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-tools/video-upscale-v1", method="POST")
-_FLUX_VIDEO_EDIT_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-tools/video-edit-v1", method="POST")
-_BFL_POLL_PROXY_PATH = "/proxy/bfl/v1/get_result"
-
-
-async def _bfl_video_execute(
-    cls: type[IO.ComfyNode], endpoint: ApiEndpoint, request: BaseModel, poll_via_proxy: bool = False
-) -> IO.NodeOutput:
-    initial_response = await sync_op(cls, endpoint, response_model=BFLFluxProGenerateResponse, data=request)
-    poll_endpoint = (
-        ApiEndpoint(path=_BFL_POLL_PROXY_PATH, query_params={"polling_url": initial_response.polling_url})
-        if poll_via_proxy
-        else ApiEndpoint(initial_response.polling_url)
-    )
-    response = await poll_op(
-        cls,
-        poll_endpoint,
-        response_model=BFLFluxStatusResponse,
-        status_extractor=lambda r: r.status,
-        progress_extractor=lambda r: r.progress,
-        completed_statuses=[BFLStatus.ready],
-        failed_statuses=[
-            BFLStatus.request_moderated,
-            BFLStatus.content_moderated,
-            BFLStatus.error,
-            BFLStatus.task_not_found,
-        ],
-        queued_statuses=[BFLStatus.pending],
-        poll_interval=8.0,
-        # a failed task answers the poll with a retryable-class HTTP 5xx (500 and 503 observed);
-        # a small retry budget surfaces real failures quickly
-        max_retries_per_poll=3,
-    )
+async def _bfl_video_execute(cls: type[IO.ComfyNode], model: str, request: BaseModel) -> IO.NodeOutput:
+    response = await router_op(cls, model, response_model=BFLFluxStatusResponse, data=request)
     return IO.NodeOutput(await download_url_to_video_output(response.result["sample"]))
 
 
@@ -1240,7 +1095,7 @@ class Flux3TextToVideoNode(Flux3VideoNodeBase):
         request = Flux3TextToVideoRequest(
             **cls.common_fields(prompt, aspect_ratio, duration, resolution, generate_audio, safety_tolerance)
         )
-        return await _bfl_video_execute(cls, _FLUX3_VIDEO_ENDPOINT, request)
+        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
 
 
 class Flux3ImageToVideoNode(Flux3VideoNodeBase):
@@ -1337,11 +1192,12 @@ class Flux3ImageToVideoNode(Flux3VideoNodeBase):
             keyframes=list(zip(times, urls)) if times is not None else urls,
             **fields,
         )
-        return await _bfl_video_execute(cls, _FLUX3_VIDEO_ENDPOINT, request)
+        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
 
 
 class Flux3VideoContinuationNode(Flux3VideoNodeBase):
     RATES = {"720p": 0.5863, "1080p": 0.7579, "1440p": 0.9295, "2160p": 1.3585}
+    DURATIONS = ["auto"] + [str(i) for i in range(_FLUX3_MIN_DURATION, _FLUX3_MAX_CONTINUATION_DURATION + 1)]
 
     @classmethod
     def define_schema(cls) -> IO.Schema:
@@ -1391,7 +1247,373 @@ class Flux3VideoContinuationNode(Flux3VideoNodeBase):
         video = downscale_video_to_max_pixels(video, _FLUX3_MAX_START_VIDEO_PIXELS)
         url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
         request = Flux3VideoContinuationRequest(start_video=url, **fields)
-        return await _bfl_video_execute(cls, _FLUX3_VIDEO_ENDPOINT, request)
+        return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
+
+
+_FLUX31_VIDEO_MODEL = "bfl/flux-3.1-video"
+_FLUX31_VIDEO_ASPECT_RATIOS = _FLUX3_ASPECT_RATIOS + ["9:21"]
+_FLUX31_VIDEO_DURATIONS = [str(i) for i in range(5, 21)]
+_FLUX31_VIDEO_MAX_PROMPT_LENGTH = 32768
+_FLUX31_VIDEO_MAX_REFERENCES = 8
+_FLUX31_VIDEO_MAX_AUDIO_DURATION = 60
+_FLUX31_VIDEO_PROMO_25_FROM = "2026-12-23T00:00:00.000Z"
+_FLUX31_VIDEO_LIST_FROM = "2027-01-06T00:00:00.000Z"
+_FLUX31_VIDEO_RATES = {
+    "promo50": {
+        "fast": {"720p": 0.0715, "1080p": 0.143, "1440p": 0.1859, "2160p": 0.27885},
+        "quality": {"720p": 0.0858, "1080p": 0.1573, "1440p": 0.2002, "2160p": 0.29315},
+    },
+    "promo25": {
+        "fast": {"720p": 0.10725, "1080p": 0.2145, "1440p": 0.27885, "2160p": 0.418275},
+        "quality": {"720p": 0.1287, "1080p": 0.23595, "1440p": 0.3003, "2160p": 0.439725},
+    },
+    "list": {
+        "fast": {"720p": 0.143, "1080p": 0.286, "1440p": 0.3718, "2160p": 0.5577},
+        "quality": {"720p": 0.1716, "1080p": 0.3146, "1440p": 0.4004, "2160p": 0.5863},
+    },
+}
+_FLUX31_VIDEO_REFERENCE_RATES = {
+    "promo50": {
+        "fast": {"720p": 0.07865, "1080p": 0.15015, "1440p": 0.2002, "2160p": 0.3003},
+        "quality": {"720p": 0.09295, "1080p": 0.16445, "1440p": 0.2145, "2160p": 0.3146},
+    },
+    "promo25": {
+        "fast": {"720p": 0.117975, "1080p": 0.225225, "1440p": 0.3003, "2160p": 0.45045},
+        "quality": {"720p": 0.139425, "1080p": 0.246675, "1440p": 0.32175, "2160p": 0.4719},
+    },
+    "list": {
+        "fast": {"720p": 0.1573, "1080p": 0.3003, "1440p": 0.4004, "2160p": 0.6006},
+        "quality": {"720p": 0.1859, "1080p": 0.3289, "1440p": 0.429, "2160p": 0.6292},
+    },
+}
+_FLUX31_VIDEO_REF_RE = re.compile(r"@(?P<kind>image|video|audio)(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
+
+
+def _flux31_video_slots(group: dict | None) -> list:
+    numbered = [(int(name.rsplit("_", 1)[1]), value) for name, value in (group or {}).items() if value is not None]
+    return [value for _, value in sorted(numbered)]
+
+
+def _flux31_video_resolve_refs(prompt: str, counts: dict[str, int]) -> str:
+    parts: list[str] = []
+    pos = 0
+    prev_end = -1
+    for match in _FLUX31_VIDEO_REF_RE.finditer(prompt):
+        start = match.start()
+        previous = prompt[start - 1] if start else ""
+        if start and start != prev_end and previous.isascii() and (previous.isalnum() or previous == "_"):
+            continue
+        kind = match.group("kind").lower()
+        index = int(match.group("idx") or 1)
+        if not 1 <= index <= counts[kind]:
+            raise ValueError(
+                f"The prompt references @{kind.capitalize()}{index}, but {kind}_{index} is not connected."
+            )
+        parts.append(prompt[pos:start])
+        parts.append(f"{kind} {index}")
+        pos = match.end()
+        prev_end = match.end()
+    parts.append(prompt[pos:])
+    return "".join(parts)
+
+
+class Flux31VideoNodeBase(IO.ComfyNode):
+    RATES: dict[str, dict[str, float]]
+
+    @classmethod
+    def common_inputs(cls) -> list:
+        return [
+            IO.Combo.Input(
+                "mode",
+                options=["fast", "quality"],
+                default="quality",
+                tooltip="'quality' gives the best result, especially with references; 'fast' returns "
+                "sooner and costs less per second.",
+            ),
+            IO.Combo.Input(
+                "aspect_ratio",
+                options=_FLUX31_VIDEO_ASPECT_RATIOS,
+                default="auto",
+                tooltip="Output aspect ratio. 'auto' is chosen from the prompt and any inputs.",
+            ),
+            IO.Combo.Input(
+                "duration",
+                options=_FLUX31_VIDEO_DURATIONS,
+                default="5",
+                tooltip="Clip length in seconds.",
+            ),
+            IO.Combo.Input(
+                "resolution",
+                options=list(_FLUX3_RESOLUTIONS),
+                default="720p",
+                tooltip="Output resolution. Sizes are multiples of 32, so 720p at 16:9 is 1280x704.",
+            ),
+            IO.Int.Input(
+                "safety_tolerance",
+                default=4,
+                min=0,
+                max=4,
+                advanced=True,
+                tooltip="Moderation tolerance, 0 is the strictest.",
+            ),
+            IO.Int.Input(
+                "seed",
+                default=42,
+                min=0,
+                max=0xFFFFFFFF,
+                control_after_generate=True,
+                tooltip="Seed to determine if node should re-run; FLUX picks its own seed, so "
+                "actual results are nondeterministic regardless of this value.",
+            ),
+        ]
+
+    @classmethod
+    def common_fields(
+        cls,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+    ) -> dict:
+        validate_string(prompt, field_name="prompt", min_length=1, max_length=_FLUX31_VIDEO_MAX_PROMPT_LENGTH)
+        return {
+            "prompt": prompt,
+            "mode": mode,
+            "aspect_ratio": aspect_ratio,
+            "duration": int(duration),
+            "resolution": _FLUX3_RESOLUTIONS[resolution],
+            "safety_tolerance": safety_tolerance,
+        }
+
+    @classmethod
+    def price_badge(cls) -> IO.PriceBadge:
+        return IO.PriceBadge(
+            depends_on=IO.PriceBadgeDepends(widgets=["mode", "resolution", "duration"]),
+            expr=f"""
+                (
+                  $phase := $now() < "{_FLUX31_VIDEO_PROMO_25_FROM}" ? "promo50"
+                    : $now() < "{_FLUX31_VIDEO_LIST_FROM}" ? "promo25" : "list";
+                  $tier := $lookup({json.dumps(cls.RATES)}, $phase);
+                  $rate := $lookup($lookup($tier, widgets.mode), widgets.resolution);
+                  {{"type":"usd","usd": $rate * $number(widgets.duration)}}
+                )
+                """,
+        )
+
+
+class Flux31TextToVideoNode(Flux31VideoNodeBase):
+    RATES = _FLUX31_VIDEO_RATES
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31TextToVideoNode",
+            display_name="Flux 3.1 Text to Video",
+            category="partner/video/BFL",
+            description="Generates a video with synchronized audio from a text prompt via FLUX 3.1.",
+            inputs=[
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="What you want, in plain language; the prompt is interpreted and expanded "
+                    "before generation. Describe ambient sound, music and speech separately for layered audio.",
+                ),
+                *cls.common_inputs(),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=cls.price_badge(),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        request = Flux31VideoRequest(
+            **cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
+        )
+        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+
+
+class Flux31ImageToVideoNode(Flux31VideoNodeBase):
+    RATES = _FLUX31_VIDEO_RATES
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31ImageToVideoNode",
+            display_name="Flux 3.1 Image to Video",
+            category="partner/video/BFL",
+            description="Animates an image with FLUX 3.1: it becomes the opening frame of a clip with "
+            "synchronized audio.",
+            inputs=[
+                IO.Image.Input("start_frame", tooltip="The opening frame of the clip."),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="How the scene should move and sound; the prompt is interpreted and "
+                    "expanded before generation.",
+                ),
+                *cls.common_inputs(),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=cls.price_badge(),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        start_frame: torch.Tensor,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        fields = cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
+        url = await upload_image_to_comfyapi(cls, start_frame, wait_label="Uploading start frame")
+        request = Flux31ImageToVideoRequest(start_frame=url, **fields)
+        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+
+
+class Flux31ReferenceToVideoNode(Flux31VideoNodeBase):
+    RATES = _FLUX31_VIDEO_REFERENCE_RATES
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31ReferenceToVideoNode",
+            display_name="Flux 3.1 Reference to Video",
+            category="partner/video/BFL",
+            description="Generates a video with synchronized audio from 1 to 8 references via FLUX 3.1: "
+            "images carry subjects and settings, a clip lends its motion or is edited in place, and "
+            "audio becomes the score or the voice. Refer to them in the prompt as @Image1, @Video1 "
+            "and @Audio1.",
+            inputs=[
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, _FLUX31_VIDEO_MAX_REFERENCES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Reference images, addressed in the prompt as @Image1, @Image2 and so on.",
+                ),
+                IO.Autogrow.Input(
+                    "videos",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Video.Input("video"),
+                        names=[f"video_{i}" for i in range(1, _FLUX31_VIDEO_MAX_REFERENCES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Reference clips, addressed as @Video1, @Video2 and so on. Only the first "
+                    "20 seconds of each are used.",
+                ),
+                IO.Autogrow.Input(
+                    "audios",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Audio.Input("audio"),
+                        names=[f"audio_{i}" for i in range(1, _FLUX31_VIDEO_MAX_REFERENCES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Reference audio of up to 60 seconds each, addressed as @Audio1, @Audio2 "
+                    "and so on.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="What the clip should show and sound like, and what each reference is for; "
+                    "address them as @Image1, @Video1 and @Audio1. To edit a clip, connect it as a "
+                    "video and say what changes and what stays.",
+                ),
+                *cls.common_inputs(),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=cls.price_badge(),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        images: IO.Autogrow.Type,
+        videos: IO.Autogrow.Type,
+        audios: IO.Autogrow.Type,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        fields = cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
+        image_tensors: list[torch.Tensor] = []
+        for tensor in _flux31_video_slots(images):
+            if tensor.ndim == 4:
+                image_tensors.extend(tensor[i] for i in range(tensor.shape[0]))
+            else:
+                image_tensors.append(tensor)
+        video_inputs = _flux31_video_slots(videos)
+        audio_inputs = _flux31_video_slots(audios)
+        total = len(image_tensors) + len(video_inputs) + len(audio_inputs)
+        if not 1 <= total <= _FLUX31_VIDEO_MAX_REFERENCES:
+            raise ValueError(
+                f"Connect 1 to {_FLUX31_VIDEO_MAX_REFERENCES} references in total across images, videos "
+                f"and audio; got {total}."
+            )
+        for audio in audio_inputs:
+            validate_audio_duration(audio, max_duration=_FLUX31_VIDEO_MAX_AUDIO_DURATION)
+        fields["prompt"] = _flux31_video_resolve_refs(
+            fields["prompt"],
+            {"image": len(image_tensors), "video": len(video_inputs), "audio": len(audio_inputs)},
+        )
+        references: list[Flux31VideoReference] = []
+        if image_tensors:
+            urls = await upload_images_to_comfyapi(
+                cls, image_tensors, max_images=_FLUX31_VIDEO_MAX_REFERENCES, wait_label="Uploading images"
+            )
+            references.extend(Flux31VideoReference(type="image", url=url) for url in urls)
+        for index, video in enumerate(video_inputs, start=1):
+            url = await upload_video_to_comfyapi(cls, video, wait_label=f"Uploading video {index}")
+            references.append(Flux31VideoReference(type="video", url=url))
+        for index, audio in enumerate(audio_inputs, start=1):
+            url = await upload_audio_to_comfyapi(
+                cls, audio, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
+            )
+            references.append(Flux31VideoReference(type="audio", url=url))
+        request = Flux31ReferenceToVideoRequest(references=references, **fields)
+        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
 
 
 _FLUX_VIDEO_UPSCALE_MODES = {"creative": 1, "precise": 0}
@@ -1446,7 +1668,7 @@ async def _flux_video_upscale(
         prompt=prompt.strip() or None,
         safety_tolerance=safety_tolerance,
     )
-    return await _bfl_video_execute(cls, _FLUX_VIDEO_UPSCALE_ENDPOINT, request, poll_via_proxy=True)
+    return await _bfl_video_execute(cls, "bfl/video-upscale-v1", request)
 
 
 class FluxVideoUpscaleNode(IO.ComfyNode):
@@ -1781,10 +2003,9 @@ class FluxVideoEditNode(IO.ComfyNode):
             prompt=prompt.strip(),
             safety_tolerance=safety_tolerance,
         )
-        return await _bfl_video_execute(cls, _FLUX_VIDEO_EDIT_ENDPOINT, request, poll_via_proxy=True)
+        return await _bfl_video_execute(cls, "bfl/video-edit-v1", request)
 
 
-_FLUX3_IMAGE_ENDPOINT = ApiEndpoint(path="/proxy/bfl/v1/flux-3-image", method="POST")
 _FLUX3_IMAGE_ASPECT_RATIOS = [
     "auto", "21:9", "2:1", "16:9", "3:2", "7:5", "4:3", "5:4", "1:1", "4:5", "3:4", "5:7", "2:3", "9:16", "1:2", "9:21"
 ]
@@ -1922,10 +2143,10 @@ class Flux3ImageNode(IO.ComfyNode):
             image_urls = await upload_images_to_comfyapi(
                 cls, reference_images, max_images=_FLUX3_MAX_IMAGES, wait_label="Uploading references"
             )
-        initial_response = await sync_op(
+        response = await router_op(
             cls,
-            _FLUX3_IMAGE_ENDPOINT,
-            response_model=BFLFluxProGenerateResponse,
+            "bfl/flux-3-image",
+            response_model=BFLFluxStatusResponse,
             data=Flux3ImageRequest(
                 prompt=prompt,
                 images=image_urls,
@@ -1935,26 +2156,267 @@ class Flux3ImageNode(IO.ComfyNode):
                 safety_tolerance=safety_tolerance,
             ),
         )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=_BFL_POLL_PROXY_PATH, query_params={"polling_url": initial_response.polling_url}),
-            response_model=BFLFluxStatusResponse,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-            completed_statuses=[BFLStatus.ready],
-            failed_statuses=[
-                BFLStatus.request_moderated,
-                BFLStatus.content_moderated,
-                BFLStatus.error,
-                BFLStatus.task_not_found,
+        return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
+
+
+_FLUX31_MATCH_IMAGE = "match image 1"
+_FLUX31_IMAGE_RESOLUTIONS = {
+    "1K": "1MP",
+    "1.5K": "2MP",
+    "2K": "4MP",
+    "2.5K": "8MP",
+    "3.5K": "12MP",
+    "4K": "16MP",
+}
+_FLUX31_MAX_IMAGES = 10
+_FLUX31_MAX_BOXES = 32
+_FLUX31_MAX_PROMPT_LENGTH = 32768
+_FLUX31_FIRST_IMAGE_PIXELS = 4096 * 4096
+_FLUX31_MAX_IMAGE_BYTES = 20_000_000
+_FLUX31_CLICK_BOX_SIZE = 0.1
+
+
+def _flux31_box_span(start: float, end: float) -> list[float]:
+    if end > start:
+        return [start, end]
+    start = min(max(start - _FLUX31_CLICK_BOX_SIZE / 2, 0.0), 1.0 - _FLUX31_CLICK_BOX_SIZE)
+    return [start, start + _FLUX31_CLICK_BOX_SIZE]
+
+
+def _flux31_box_rows(elements: list) -> list[dict]:
+    rows = _flux3_box_rows(elements)
+    for row in rows:
+        ymin, xmin, ymax, xmax = (float(v) / 1000.0 for v in row["bbox"])
+        top, bottom = _flux31_box_span(ymin, ymax)
+        left, right = _flux31_box_span(xmin, xmax)
+        row["bbox"] = [top, left, bottom, right]
+    return rows
+
+
+def _flux31_validate_inputs(
+    images: list[torch.Tensor], mask: torch.Tensor | None, aspect_ratio: str, resolution: str, box_count: int
+) -> None:
+    if len(images) > _FLUX31_MAX_IMAGES:
+        raise ValueError(f"FLUX 3.1 Image supports at most {_FLUX31_MAX_IMAGES} images, got {len(images)}.")
+    if box_count > _FLUX31_MAX_BOXES:
+        raise ValueError(f"FLUX 3.1 Image supports at most {_FLUX31_MAX_BOXES} bounding boxes, got {box_count}.")
+    match_image = _FLUX31_MATCH_IMAGE in (aspect_ratio, resolution)
+    if not images:
+        if match_image or mask is not None:
+            raise ValueError("Connect image_1: 'match image 1' and the mask apply to it.")
+        return
+    height, width = images[0].shape[0], images[0].shape[1]
+    if match_image and max(width, height) > 8 * min(width, height):
+        raise ValueError(f"'match image 1' supports image_1 up to 8:1, got {width}x{height}.")
+    if resolution == _FLUX31_MATCH_IMAGE and width * height < 250000:
+        raise ValueError(f"resolution 'match image 1' needs image_1 of at least 0.25 megapixels, got {width}x{height}.")
+    if mask is None:
+        return
+    if len(images) > _FLUX31_MAX_IMAGES - 1:
+        raise ValueError(f"With a mask, connect at most {_FLUX31_MAX_IMAGES - 1} images.")
+    if aspect_ratio not in ("auto", _FLUX31_MATCH_IMAGE):
+        raise ValueError(f"With a mask, set aspect_ratio to auto or {_FLUX31_MATCH_IMAGE}.")
+    mask_height, mask_width = mask.shape[-2], mask.shape[-1]
+    if abs(mask_width * height - width * mask_height) > 0.03 * width * mask_height:
+        raise ValueError(
+            f"The mask must have the aspect ratio of image_1 ({width}x{height}), got {mask_width}x{mask_height}."
+        )
+    target = _FLUX31_IMAGE_RESOLUTIONS.get(resolution)
+    if target and int(target[:-2]) * 1_000_000 > 9 * min(width * height, _FLUX31_FIRST_IMAGE_PIXELS):
+        raise ValueError(
+            f"With a mask, the result can be at most 3x the size of image_1 ({width}x{height}). "
+            f"Pick a lower resolution or '{_FLUX31_MATCH_IMAGE}'."
+        )
+
+
+def _flux31_match_size(image: torch.Tensor, aspect_ratio: str) -> tuple[int, int]:
+    height, width = image.shape[0], image.shape[1]
+    pixels = min(width * height, _FLUX31_FIRST_IMAGE_PIXELS)
+    if aspect_ratio in ("auto", _FLUX31_MATCH_IMAGE):
+        if pixels == width * height:
+            return width, height
+        ratio = width / height
+    else:
+        ratio_width, ratio_height = aspect_ratio.split(":")
+        ratio = int(ratio_width) / int(ratio_height)
+    if ratio >= 1:
+        height = math.ceil(math.sqrt(pixels / ratio))
+        return math.ceil(height * ratio), height
+    width = math.ceil(math.sqrt(pixels * ratio))
+    return width, math.ceil(width / ratio)
+
+
+async def _flux31_upload_full_size(cls: type[IO.ComfyNode], image: torch.Tensor, wait_label: str) -> str:
+    pixels = min(image.shape[0] * image.shape[1], _FLUX31_FIRST_IMAGE_PIXELS)
+    data = tensor_to_bytesio(image, total_pixels=pixels)
+    while data.getbuffer().nbytes > _FLUX31_MAX_IMAGE_BYTES:
+        pixels = int(pixels * 0.9 * _FLUX31_MAX_IMAGE_BYTES / data.getbuffer().nbytes)
+        data = tensor_to_bytesio(image, total_pixels=pixels)
+    return await upload_file_to_comfyapi(cls, data, data.name, "image/png", wait_label)
+
+
+class Flux31ImageNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31ImageNode",
+            display_name="FLUX 3.1 Image",
+            category="partner/image/BFL",
+            description="Generates an image with FLUX 3.1 Image from a prompt, or edits and combines up to 10 "
+            "reference images. Refer to the references in the prompt as image 1, image 2, and so on.",
+            inputs=[
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="What to generate, or the edit to make. Refer to references as image 1, image 2, "
+                    "and to boxes as <box_1>, <box_2>.",
+                ),
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, _FLUX31_MAX_IMAGES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Optional reference images, up to 10 (9 with a mask). "
+                    "The mask and 'match image 1' apply to image 1.",
+                ),
+                IO.Mask.Input(
+                    "mask",
+                    optional=True,
+                    tooltip="White areas of image 1 may change, black areas stay as they are. "
+                    "Must have image 1's aspect ratio.",
+                ),
+                IO.Array.Input(
+                    "bounding_boxes",
+                    optional=True,
+                    tooltip="Optional boxes from Create Bounding Boxes that place objects or text. Positions are "
+                    "relative to the output frame. A click places an object at that point, about 10% of the frame.",
+                ),
+                IO.Combo.Input(
+                    "mode",
+                    options=["fast", "quality"],
+                    default="quality",
+                    tooltip="quality is better at text, many references and fine detail; fast costs less.",
+                ),
+                IO.Combo.Input(
+                    "aspect_ratio",
+                    options=["auto", _FLUX31_MATCH_IMAGE, *_FLUX3_IMAGE_ASPECT_RATIOS[1:]],
+                    default="auto",
+                    tooltip="'auto' picks from the prompt or follows a single reference; "
+                    "'match image 1' keeps image 1's framing.",
+                ),
+                IO.Combo.Input(
+                    "resolution",
+                    options=[*_FLUX31_IMAGE_RESOLUTIONS, _FLUX31_MATCH_IMAGE],
+                    default="2K",
+                    tooltip="'match image 1' keeps image 1's size, up to 4K.",
+                ),
+                IO.Combo.Input(
+                    "grounding",
+                    options=["off", "auto", "force"],
+                    default="auto",
+                    tooltip="Let the model search the web for facts and reference images. "
+                    "'auto' searches when the prompt needs it; 'force' always does.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=0xFFFFFFFF,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+                IO.Int.Input(
+                    "safety_tolerance",
+                    default=4,
+                    min=0,
+                    max=4,
+                    advanced=True,
+                    tooltip="Moderation tolerance, 0 is the strictest.",
+                ),
             ],
-            queued_statuses=[BFLStatus.pending],
-            max_retries_per_poll=3,
+            outputs=[IO.Image.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["mode", "resolution"]),
+                expr="""
+                (
+                  $prices := {
+                    "fast": {"1k": 0.02145, "1.5k": 0.03432, "2k": 0.0572, "2.5k": 0.09438, "3.5k": 0.12727, "4k": 0.1573},
+                    "quality": {"1k": 0.0429, "1.5k": 0.06006, "2k": 0.0858, "2.5k": 0.1859, "3.5k": 0.29029, "4k": 0.4004}
+                  };
+                  $mode := $lookup($prices, widgets.mode);
+                  $usd := $lookup($mode, widgets.resolution);
+                  $usd ? {"type": "usd", "usd": $usd}
+                       : {"type": "range_usd", "min_usd": $lookup($mode, "1k"), "max_usd": $lookup($mode, "4k")}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        images: IO.Autogrow.Type,
+        mode: str,
+        aspect_ratio: str,
+        resolution: str,
+        grounding: str,
+        seed: int,
+        safety_tolerance: int,
+        mask: Input.Mask | None = None,
+        bounding_boxes: list | None = None,
+    ) -> IO.NodeOutput:
+        validate_string(prompt, field_name="prompt", min_length=1, max_length=_FLUX31_MAX_PROMPT_LENGTH)
+        reference_images = [image for tensor in (images or {}).values() if tensor is not None for image in tensor]
+        _flux31_validate_inputs(
+            reference_images, mask, aspect_ratio, resolution, len(bounding_boxes) if bounding_boxes else 0
+        )
+        image_urls = None
+        if reference_images:
+            image_urls = [await _flux31_upload_full_size(cls, reference_images[0], "Uploading image 1")]
+            if len(reference_images) > 1:
+                image_urls += await upload_images_to_comfyapi(
+                    cls, reference_images[1:], max_images=_FLUX31_MAX_IMAGES - 1, wait_label="Uploading references"
+                )
+        mask_url = None
+        if mask is not None:
+            mask_url = await _flux31_upload_full_size(cls, convert_mask_to_image(mask[:1])[0], "Uploading mask")
+        width = height = None
+        if resolution == _FLUX31_MATCH_IMAGE:
+            width, height = _flux31_match_size(reference_images[0], aspect_ratio)
+        response = await router_op(
+            cls,
+            "bfl/flux-3.1-image",
+            response_model=BFLFluxStatusResponse,
+            data=Flux31ImageRequest(
+                prompt=prompt,
+                images=image_urls,
+                mask=mask_url,
+                bounding_boxes=_flux31_box_rows(bounding_boxes) if bounding_boxes else None,
+                mode=mode,
+                aspect_ratio="match_first_image" if aspect_ratio == _FLUX31_MATCH_IMAGE else aspect_ratio,
+                resolution=_FLUX31_IMAGE_RESOLUTIONS.get(resolution),
+                width=width,
+                height=height,
+                grounding=grounding,
+                safety_tolerance=safety_tolerance,
+                output_format="png",
+            ),
         )
         return IO.NodeOutput(await download_url_to_image_tensor(response.result["sample"]))
 
 
-_FLUX3MAX_ENDPOINT = "/proxy/fal/blackforestlabs/flux-3-max"
 _FLUX3MAX_FPS = 24
 _FLUX3MAX_MAX_PROMPT_LENGTH = 50000
 
@@ -2043,28 +2505,8 @@ class Flux3MaxVideoNodeBase(IO.ComfyNode):
         )
 
 
-async def _flux3max_execute(
-    cls: type[IO.ComfyNode], route: str, request: Flux3MaxVideoRequest
-) -> IO.NodeOutput:
-    submit = await sync_op(
-        cls,
-        ApiEndpoint(path=f"{_FLUX3MAX_ENDPOINT}/{route}", method="POST"),
-        response_model=Flux3MaxSubmitResponse,
-        data=request,
-    )
-    await poll_op(
-        cls,
-        ApiEndpoint(path=f"{_FLUX3MAX_ENDPOINT}/requests/{submit.request_id}/status"),
-        response_model=Flux3MaxStatusResponse,
-        status_extractor=lambda r: r.status,
-        completed_statuses=["COMPLETED"],
-        queued_statuses=["IN_QUEUE"],
-    )
-    result = await sync_op(
-        cls,
-        ApiEndpoint(path=f"{_FLUX3MAX_ENDPOINT}/requests/{submit.request_id}"),
-        response_model=Flux3MaxResult,
-    )
+async def _flux3max_execute(cls: type[IO.ComfyNode], model: str, request: Flux3MaxVideoRequest) -> IO.NodeOutput:
+    result = await router_op(cls, model, response_model=Flux3MaxResult, data=request)
     return IO.NodeOutput(await download_url_to_video_output(result.video.url))
 
 
@@ -2111,7 +2553,7 @@ class Flux3MaxTextToVideoNode(Flux3MaxVideoNodeBase):
         request = Flux3MaxVideoRequest(
             **cls.common_fields(prompt, aspect_ratio, duration, resolution, reasoning_level, generate_audio, seed)
         )
-        return await _flux3max_execute(cls, "text-to-video", request)
+        return await _flux3max_execute(cls, "fal/flux-3-max", request)
 
 
 class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
@@ -2207,7 +2649,7 @@ class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
             request = Flux3MaxVideoRequest(
                 image_url=urls[0], end_image_url=urls[1] if len(urls) == 2 else None, **fields
             )
-            return await _flux3max_execute(cls, "image-to-video", request)
+            return await _flux3max_execute(cls, "fal/flux-3-max-i2v", request)
         if times is None:
             last_frame = fields["duration"] * _FLUX3MAX_FPS
             frames = [round(i * last_frame / (len(urls) - 1)) for i in range(len(urls))]
@@ -2217,7 +2659,7 @@ class Flux3MaxImageToVideoNode(Flux3MaxVideoNodeBase):
             keyframes=[Flux3MaxKeyframe(image_url=url, frame_index=frame) for url, frame in zip(urls, frames)],
             **fields,
         )
-        return await _flux3max_execute(cls, "keyframes-to-video", request)
+        return await _flux3max_execute(cls, "fal/flux-3-max-keyframes", request)
 
 
 class BFLExtension(ComfyExtension):
@@ -2237,10 +2679,14 @@ class BFLExtension(ComfyExtension):
             Flux3TextToVideoNode,
             Flux3ImageToVideoNode,
             Flux3VideoContinuationNode,
+            Flux31TextToVideoNode,
+            Flux31ImageToVideoNode,
+            Flux31ReferenceToVideoNode,
             FluxVideoUpscaleNode,
             FluxVideoUpscaleNodeV2,
             FluxVideoEditNode,
             Flux3ImageNode,
+            Flux31ImageNode,
             Flux3MaxTextToVideoNode,
             Flux3MaxImageToVideoNode,
         ]
