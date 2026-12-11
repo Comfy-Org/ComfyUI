@@ -244,12 +244,17 @@ class ElevenLabsVoiceSelector(IO.ComfyNode):
             node_id="ElevenLabsVoiceSelector",
             display_name="ElevenLabs Voice Selector",
             category="partner/audio/ElevenLabs",
-            description="Select a predefined ElevenLabs voice for text-to-speech generation.",
+            description="Select a predefined ElevenLabs voice for text-to-speech generation. "
+            "Legacy pre-Dec-31 default voice names are retained as backwards-compatible aliases "
+            "that resolve to their official ElevenLabs Infinity replacement voices.",
             inputs=[
                 IO.Combo.Input(
                     "voice",
                     options=ELEVENLABS_VOICE_OPTIONS + list(_LEGACY_ELEVENLABS_VOICE_MAP.keys()),
-                    tooltip="Choose a voice from the predefined ElevenLabs voices.",
+                    tooltip="Choose a predefined ElevenLabs voice. Legacy pre-Dec-31 names at the end of the list "
+                    "(Roger, Sarah, Laura, Charlie, George, River, Harry, Liam, Alice, Matilda, Will, Jessica, "
+                    "Eric, Chris, Brian, Daniel, Lily, Bill, Adam) are backwards-compatible aliases mapped to their "
+                    "replacement Infinity voices for saved workflows.",
                 ),
             ],
             outputs=[
