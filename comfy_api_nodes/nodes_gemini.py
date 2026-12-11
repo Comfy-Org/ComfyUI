@@ -72,6 +72,7 @@ from comfy_api_nodes.util import (
     download_url_to_bytesio,
     download_url_to_image_tensor,
     download_url_to_video_output,
+    downscale_image_tensor,
     get_number_of_images,
     pad_images_to_common_channels,
     pil_to_bytesio,
@@ -81,8 +82,10 @@ from comfy_api_nodes.util import (
     sync_op,
     sync_op_raw,
     tensor_to_base64_string,
+    tensor_to_bytesio,
     tensor_to_pil,
     upload_audio_to_comfyapi,
+    upload_file_to_comfyapi,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
@@ -95,6 +98,7 @@ from comfy_extras.nodes_images import SVG
 from server import PromptServer
 
 GEMINI_BASE_ENDPOINT = "/proxy/vertexai/gemini"
+GEMINI_FILE_URI_MAX_BYTES = 15 * 1024 * 1024
 GEMINI_INTERACTIONS_ENDPOINT = "/proxy/gemini-interactions"
 GEMINI_DECISIONS_ENDPOINT = "/proxy/gemini-decisions"
 GEMINI_MAX_INPUT_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
@@ -1946,11 +1950,14 @@ def _standard_aspect_ratio(image: Input.Image) -> str | None:
 
 
 def _fit_nano_banana_3_mask_base(image: Input.Image) -> Input.Image:
+    image = image[..., :3]
     height, width = image.shape[1:3]
-    if math.ceil(width / 32) * math.ceil(height / 32) <= 4096:
+    tiles = math.ceil(width / 32) * math.ceil(height / 32)
+    if 256 <= tiles <= 4096:
         return image
-    scale = math.sqrt(4096 * 32 * 32 / (width * height))
-    new_width, new_height = int(width * scale) // 32 * 32, int(height * scale) // 32 * 32
+    scale = math.sqrt((4096 if tiles > 4096 else 256) * 32 * 32 / (width * height))
+    round_side = math.floor if tiles > 4096 else math.ceil
+    new_width, new_height = (round_side(side * scale / 32) * 32 for side in (width, height))
     return common_upscale(image.movedim(-1, 1), new_width, new_height, "lanczos", "disabled").movedim(1, -1)
 
 
@@ -2000,8 +2007,8 @@ class GeminiNanoBanana3(IO.ComfyNode):
                     "mask",
                     optional=True,
                     tooltip="White areas of image 1 may change, black areas stay as they are. "
-                    "The output keeps image 1's size, so resolution is ignored. "
-                    "Image 1 is downscaled to fit 2048 x 2048 pixels in total if needed.",
+                    "The output keeps image 1's size, so resolution is ignored. Image 1 is resized "
+                    "into the 512 x 512 to 2048 x 2048 pixel range if needed, and its transparency is ignored.",
                 ),
                 IO.String.Input(
                     "prompt",
@@ -2206,8 +2213,8 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                     "resolution",
                     options=["2K", "4K", "8K"],
                     default="4K",
-                    tooltip="Upscales up to that size. 8K needs an input larger than about 2 MP "
-                    "(for example 1448 x 1448).",
+                    tooltip="Upscales by up to 4x (2x for 2K), capped at that size: larger inputs come back "
+                    "at that size. 8K needs an input larger than about 2 MP (for example 1448 x 1448).",
                 ),
                 IO.Int.Input(
                     "seed",
@@ -2250,6 +2257,8 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
     @classmethod
     async def execute(cls, image: Input.Image, resolution: str, seed: int) -> IO.NodeOutput:
         height, width = image.shape[1:3]
+        if max(width, height) > 8 * min(width, height):
+            raise ValueError(f"Image {width}x{height} is too elongated: the aspect ratio must not exceed 8:1.")
         if resolution == "8K" and math.ceil(width / 32) * math.ceil(height / 32) <= 2048:
             raise ValueError(
                 f"8K needs an input larger than about 2 MP (for example 1448 x 1448), got {width}x{height}. "
@@ -2257,7 +2266,13 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
             )
         output_images: list[Input.Image] = []
         for i in range(image.shape[0]):
-            image_url = await upload_image_to_comfyapi(cls, image[i : i + 1], total_pixels=None)
+            frame = image[i : i + 1]
+            png = tensor_to_bytesio(frame, total_pixels=None)
+            while png.getbuffer().nbytes > GEMINI_FILE_URI_MAX_BYTES:
+                pixels = frame.shape[1] * frame.shape[2] * GEMINI_FILE_URI_MAX_BYTES / png.getbuffer().nbytes
+                frame = downscale_image_tensor(frame, total_pixels=int(pixels * 0.9))
+                png = tensor_to_bytesio(frame, total_pixels=None)
+            image_url = await upload_file_to_comfyapi(cls, png, png.name, "image/png")
             response = await sync_op(
                 cls,
                 ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
