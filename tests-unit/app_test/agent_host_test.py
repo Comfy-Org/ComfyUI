@@ -608,3 +608,35 @@ def test_activation_with_the_package_still_missing_reports_it(monkeypatch):
     agent_host.load()
     agent_host.register(web.Application())
     assert agent_host.activate() == {"state": "failed", "reason": "package_missing"}
+
+
+def test_a_status_that_exits_does_not_escape_progress_or_activation(monkeypatch):
+    first = HandlingHost()
+    _entry_points(monkeypatch, {"v1": lambda: first})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    monkeypatch.setattr(first, "status", _exit)
+    assert agent_host.report_install_progress(40) == {"state": "failed", "reason": "unknown"}
+    monkeypatch.setattr(agent_host, "_failure", None)
+    _entry_points(monkeypatch, {"v1": HandlingHost})
+    assert agent_host.activate() == {"state": "starting"}
+    assert first.stopped == 1 and agent_host._host is not first
+
+
+@pytest.mark.parametrize("body", ["[1]", '"x"', "null"])
+def test_progress_needs_an_object(monkeypatch, body):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+
+    async def go():
+        client = await _client(app)
+        try:
+            resp = await client.post(agent_host.PROGRESS_PATH, data=body, headers={"Content-Type": "application/json"})
+            assert resp.status == 400
+        finally:
+            await client.close()
+
+    _run(go())

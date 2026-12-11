@@ -201,9 +201,12 @@ async def _progress_route(request):
     if not _from_installer(request):
         return web.json_response({"error": "forbidden"}, status=403)
     try:
-        progress = (await request.json()).get("progress")
-    except Exception:
+        payload = await request.json()
+    except ValueError:  # includes json.JSONDecodeError and a body that isn't UTF-8
+        payload = None
+    if not isinstance(payload, dict):
         return web.json_response({"error": "expected {\"progress\": 0-100}"}, status=400)
+    progress = payload.get("progress")
     if progress is not None and (isinstance(progress, bool) or not isinstance(progress, (int, float)) or not 0 <= progress <= 100):
         return web.json_response({"error": "progress must be 0-100 or null"}, status=400)
     return web.json_response(report_install_progress(progress))
@@ -217,7 +220,7 @@ def _waiting_for_install() -> bool:
         return False
     try:
         status = _host.status()
-    except Exception:
+    except (Exception, SystemExit):  # feature_flag() reports a broken host; this probe only decides "installing"
         return False
     return status.get("state") == "failed" and status.get("reason") == "not_found"
 
@@ -245,7 +248,7 @@ def activate() -> dict | None:
         if _host is not None and _failure is None:
             try:
                 running = _host.status().get("state") != "failed"
-            except Exception:
+            except (Exception, SystemExit):  # a host that exits is replaced, not fatal
                 running = False
             if running:
                 return feature_flag()
