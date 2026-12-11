@@ -20,7 +20,6 @@ import comfy.ldm.common_dit
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.quant_ops
-from comfy.cli_args import args, PerformanceFeature
 
 class CompressedTimestep:
     """Store video timestep embeddings in compressed form using per-frame indexing."""
@@ -466,7 +465,7 @@ class LTXAVModel(LTXVModel):
             operations=operations,
             **kwargs,
         )
-        self.diffusion_graphs = PerformanceFeature.DiffusionGraphs in args.fast
+        self.diffusion_graphs = comfy.model_prefetch.diffusion_graphs_enabled()
 
     def _init_model_components(self, device, dtype, **kwargs):
         """Initialize LTXAV-specific components."""
