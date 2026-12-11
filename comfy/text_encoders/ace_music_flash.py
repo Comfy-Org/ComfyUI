@@ -141,7 +141,9 @@ class FlashLM(Qwen35Transformer):
         for segment, group in enumerate(groups):
             visit = segment * width
             if not whole_loop and visit in core_starts:
-                inject(visit)
+                # The projection and its norm live across separately compiled groups.
+                with prefetch.pause_malloc_graph():
+                    inject(visit)
             for _, kv in group:
                 kv.prepare(length)
 
