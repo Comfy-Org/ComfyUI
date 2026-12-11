@@ -745,3 +745,39 @@ def test_cast_buffer_lowvram_patch_still_applied_when_dtype_conversion_allocates
     torch.testing.assert_close(w1, expected, rtol=0, atol=0)
     torch.testing.assert_close(w2, expected, rtol=0, atol=0)
     assert len(calls) == 2
+
+
+def test_cast_buffer_inplace_weight_function_does_not_corrupt_cached_lora():
+    s = _module("weight", signature=None)
+    s.weight = torch.ones((4, 4), dtype=torch.bfloat16)
+    s.bias = None
+    geometry = comfy.memory_management.tensors_to_geometries([s.weight, s.bias])
+    xfer_dest = torch.empty(comfy.memory_management.vram_aligned_size([s.weight, s.bias]), dtype=torch.uint8)
+    comfy.memory_management.interpret_gathered_like(geometry, xfer_dest)[0].copy_(s.weight)
+
+    calls = []
+
+    def lowvram(x):
+        calls.append(1)
+        return x + 0.5  # distinct equal-shape tensor, copied back to xfer_dest
+
+    s.weight_lowvram_function = lowvram
+    s.weight_function = [lambda x: x.mul_(2.0)]
+    s._prefetch = {
+        "signature": None,
+        "resident": False,
+        "xfer_dest": xfer_dest,
+        "cast_dest": None,
+        "cast_geometry": geometry,
+        "needs_cast": False,
+    }
+
+    w1, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False)
+    w2, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False)
+    w3, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.bfloat16, torch.device("cpu"), torch.bfloat16, None, False)
+
+    expected = torch.full((4, 4), 3.0, dtype=torch.bfloat16)
+    torch.testing.assert_close(w1, expected, rtol=0, atol=0)
+    torch.testing.assert_close(w2, expected, rtol=0, atol=0)
+    torch.testing.assert_close(w3, expected, rtol=0, atol=0)
+    assert len(calls) == 1

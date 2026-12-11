@@ -385,6 +385,8 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
                 x = y
             if update_weight:
                 orig.copy_(y)
+        if len(fns) > 0 and x.data_ptr() == orig.data_ptr() and (resident or prefetch.get(patched_key, False)):
+            x = x.clone()
         for f in fns:
             x = f(x)
         return x
