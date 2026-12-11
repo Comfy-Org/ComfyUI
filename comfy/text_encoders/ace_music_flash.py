@@ -182,6 +182,7 @@ class FlashLM(Qwen35Transformer):
             logits = torch.empty((len(ids) if music else STOPS[0] if stage == "abc" else VOCAB,), device=device, dtype=torch.float32)
             history = []
             limit = min(limit, capacity - len(prefix))
+            generated = torch.empty((limit,), device=device, dtype=torch.long)
             step_index = torch.zeros((1,), device=device, dtype=torch.long)
             next_token = torch.empty((1, 1), device=device, dtype=torch.long)
             head_input = torch.empty_like(buffers[0])
@@ -216,6 +217,7 @@ class FlashLM(Qwen35Transformer):
                 else:
                     token = logits.argmax()
                     next_token.copy_((ids[token] if music else token).view(1, 1))
+                generated.index_copy_(0, step_index, next_token.flatten())
                 if penalize:
                     slot = step_index % window
                     counts.scatter_add_(0, recent.gather(0, slot), -one)
@@ -235,16 +237,23 @@ class FlashLM(Qwen35Transformer):
                         prefetch.prefetch_queue_pop(queue, device, self.embed_tokens, dtype, core=sample, enable_graph=True, generator=generator, malloc_scope="head")
                         prefetch.prefetch_queue_pop(queue, device, None, malloc_scope="head")
                     tokens = next_token
-                    token = tokens.item()
-                    bar.update(1)
-                    console.update(1)
-                    if token in STOPS:
-                        break
-                    history.append(token - MUSIC_START + len(STOPS) if music else token)
-                    if stage == "plan" and token == THINK_END:
-                        break
-                    if stage == "abc" and "</abc>" in tokenizer.decode(history[-8:], skip_special_tokens=False):
-                        break
+                    if (i + 1) % 8 == 0 or i + 1 == limit:
+                        stopped = False
+                        for token in generated[len(history):i + 1].tolist():
+                            bar.update(1)
+                            console.update(1)
+                            if token in STOPS:
+                                stopped = True
+                                break
+                            history.append(token - MUSIC_START + len(STOPS) if music else token)
+                            if stage == "plan" and token == THINK_END:
+                                stopped = True
+                                break
+                            if stage == "abc" and "</abc>" in tokenizer.decode(history[-8:], skip_special_tokens=False):
+                                stopped = True
+                                break
+                        if stopped:
+                            break
                 console.total = console.n
             return [v - len(STOPS) for v in history] if music else history
         finally:
