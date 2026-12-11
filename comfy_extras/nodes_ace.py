@@ -143,7 +143,7 @@ def flash_plan_input():
 def flash_plan_text(plan_mode, widgets):
     if plan_mode and plan_mode["plan_mode"] == "generate":
         widgets.update({key: value for key, value in plan_mode.items() if key != "plan_mode" and value is not None})
-        return None
+        return ""
     return (plan_mode or {}).get("plan") or ""
 
 
