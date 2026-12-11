@@ -1,7 +1,12 @@
 import pytest
 import torch
 
-from comfy_extras.nodes_custom_sampler import SplitSigmasDenoise
+from comfy.cli_args import args as cli_args
+
+if not torch.cuda.is_available():
+    cli_args.cpu = True
+
+from comfy_extras.nodes_custom_sampler import SplitSigmasDenoise  # noqa: E402
 
 
 @pytest.mark.parametrize("denoise", [0.0, 0.05, 0.1, 0.5, 0.9, 1.0])
