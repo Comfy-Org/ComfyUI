@@ -82,7 +82,12 @@ class MeshyRiggingRequest(BaseModel):
 
 class MeshyAnimationRequest(BaseModel):
     rig_task_id: str = Field(...)
-    action_id: int = Field(...)
+    action_id: int | None = Field(None)
+    motion_task_id: str | None = Field(None)
+
+
+class MeshyVideoToMotionRequest(BaseModel):
+    video_url: str = Field(...)
 
 
 class MeshyTextureRequest(BaseModel):
@@ -142,6 +147,7 @@ class MeshyV2TaskOutput(BaseModel):
     rigged_character_fbx_url: str | None = Field(None)
     animation_glb_url: str | None = Field(None)
     animation_fbx_url: str | None = Field(None)
+    motion_url: str | None = Field(None)
 
 
 class MeshyV2Task(BaseModel):

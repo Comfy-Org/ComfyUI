@@ -21,6 +21,7 @@ from comfy_api_nodes.apis.meshy import (
     MeshyTextToModelRequest,
     MeshyTextureRequest,
     MeshyV2Task,
+    MeshyVideoToMotionRequest,
 )
 from comfy_api_nodes.util import (
     download_url_to_bytesio,
@@ -31,7 +32,10 @@ from comfy_api_nodes.util import (
     upload_3d_model_to_comfyapi,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
+    upload_video_to_comfyapi,
     validate_string,
+    validate_video_dimensions,
+    validate_video_duration,
 )
 
 RELIEF_FORMATS = ("glb", "stl", "obj", "fbx", "usdz", "3mf")
@@ -995,7 +999,7 @@ class MeshyAnimateModelNode(IO.ComfyNode):
             node_id="MeshyAnimateModelNode",
             display_name="Meshy: Animate Model",
             category="partner/3d/Meshy",
-            description="Apply a specific animation action to a previously rigged character.",
+            description="Apply a library animation or a Video to Motion clip to a previously rigged character.",
             inputs=[
                 IO.Custom("MESHY_RIGGED_TASK_ID,STRING").Input("rig_task_id"),
                 IO.Int.Input(
@@ -1004,6 +1008,12 @@ class MeshyAnimateModelNode(IO.ComfyNode):
                     min=0,
                     max=1264,
                     tooltip="Visit https://docs.meshy.ai/en/api/animation-library for a list of available values.",
+                    optional=True,
+                ),
+                IO.Custom("MESHY_MOTION_TASK_ID,STRING").Input(
+                    "motion_task_id",
+                    optional=True,
+                    tooltip="A Video to Motion clip to play instead of action_id. The rig must be biped.",
                 ),
             ],
             outputs=[
@@ -1027,7 +1037,8 @@ class MeshyAnimateModelNode(IO.ComfyNode):
     async def execute(
         cls,
         rig_task_id: str,
-        action_id: int,
+        action_id: int = 0,
+        motion_task_id: str = "",
     ) -> IO.NodeOutput:
         response = await router_op(
             cls,
@@ -1035,14 +1046,61 @@ class MeshyAnimateModelNode(IO.ComfyNode):
             response_model=MeshyV2Task,
             data=MeshyAnimationRequest(
                 rig_task_id=rig_task_id,
-                action_id=action_id,
+                action_id=None if motion_task_id else action_id,
+                motion_task_id=motion_task_id or None,
             ),
         )
         task_id = response.id
+        fbx = response.output.animation_fbx_url
         return IO.NodeOutput(
             f"{task_id}.glb",
             await download_url_to_file_3d(response.output.animation_glb_url, "glb", task_id=task_id),
-            await download_url_to_file_3d(response.output.animation_fbx_url, "fbx", task_id=task_id),
+            await download_url_to_file_3d(fbx, "fbx", task_id=task_id) if fbx else None,
+        )
+
+
+class MeshyVideoToMotionNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MeshyVideoToMotionNode",
+            display_name="Meshy: Video to Motion",
+            category="partner/3d/Meshy",
+            description="Turns a video of one person into a motion clip for Animate Model. "
+            "Film one person with the whole body in frame, 2 to 60 seconds.",
+            inputs=[
+                IO.Video.Input("video"),
+            ],
+            outputs=[
+                IO.Custom("MESHY_MOTION_TASK_ID,STRING").Output(display_name="motion_task_id"),
+                IO.File3DGLB.Output(display_name="GLB"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            is_output_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"usd","usd":0.286,"format":{"suffix":"/second"}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, video: Input.Video) -> IO.NodeOutput:
+        validate_video_duration(video, min_duration=2, max_duration=60)
+        validate_video_dimensions(video, min_width=300, max_width=4096, min_height=300, max_height=4096)
+        response = await router_op(
+            cls,
+            "meshy/video-to-motion",
+            response_model=MeshyV2Task,
+            data=MeshyVideoToMotionRequest(video_url=await upload_video_to_comfyapi(cls, video)),
+        )
+        return IO.NodeOutput(
+            response.id,
+            await download_url_to_file_3d(response.output.motion_url, "glb", task_id=response.id),
         )
 
 
@@ -1684,6 +1742,7 @@ class MeshyExtension(ComfyExtension):
             MeshyImageToModelSmartTopologyNode,
             MeshyRigModelNode,
             MeshyAnimateModelNode,
+            MeshyVideoToMotionNode,
             MeshyTextureNode,
             MeshyTextureMultiViewNode,
             MeshyTextureN1Node,
