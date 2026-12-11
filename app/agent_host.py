@@ -34,6 +34,7 @@ import os
 import threading
 from types import SimpleNamespace
 
+from aiohttp import web
 from packaging.version import InvalidVersion, Version
 
 import folder_paths
@@ -171,7 +172,6 @@ def register(app) -> None:
 
 async def _dispatch(request):
     """Forward to the active host, or say why there is none."""
-    from aiohttp import web
     host = _host
     if host is not None and _failure is None and callable(getattr(host, "handle", None)):
         return await host.handle(request)
@@ -191,7 +191,6 @@ def _from_installer(request) -> bool:
 
 
 async def _activate_route(request):
-    from aiohttp import web
     if not _from_installer(request):
         return web.json_response({"error": "forbidden"}, status=403)
     flag = await asyncio.get_running_loop().run_in_executor(None, activate)
@@ -199,7 +198,6 @@ async def _activate_route(request):
 
 
 async def _progress_route(request):
-    from aiohttp import web
     if not _from_installer(request):
         return web.json_response({"error": "forbidden"}, status=403)
     try:
