@@ -1,4 +1,3 @@
-from collections import Counter
 from contextlib import nullcontext
 import math
 import re
@@ -183,6 +182,16 @@ class FlashLM(Qwen35Transformer):
             logits = torch.empty((len(ids) if music else STOPS[0] if stage == "abc" else VOCAB,), device=device, dtype=torch.float32)
             history = []
             limit = min(limit, capacity - len(prefix))
+            step_index = torch.zeros((1,), device=device, dtype=torch.long)
+            penalize = window > 0 and penalty != 1.0
+            if penalize:
+                window = min(window, limit)
+                # The extra count slot pads the window without penalizing a real token.
+                recent = torch.full((window,), logits.numel(), device=device, dtype=torch.long)
+                counts = torch.zeros((logits.numel() + 1,), device=device, dtype=torch.long)
+                scales = logits.new_tensor([penalty ** count if penalty <= 1.0 or count * math.log2(penalty) < 128 else math.inf for count in range(window + 1)])
+                one = torch.ones((1,), device=device, dtype=torch.long)
+
             bar = comfy.utils.ProgressBar(limit)
             label = {"plan": "plan", "abc": "ABC score", "music": "music tokens"}[stage]
             with tqdm(total=limit, desc=f"ACE Music Flash {label}", unit="token", disable=not comfy.utils.PROGRESS_BAR_ENABLED) as console:
@@ -197,11 +206,9 @@ class FlashLM(Qwen35Transformer):
                                 head_weight = weight[:STOPS[0]] if stage == "abc" else weight
                                 logits.copy_(F.linear(hidden, head_weight).flatten())
                         del hidden
-                    if window and penalty != 1.0 and history:
-                        counts = Counter(history[-window:])
-                        rows = tokens.new_tensor(list(counts))
-                        scale = logits.new_tensor([penalty ** count for count in counts.values()])
-                        logits[rows] = torch.where(logits[rows] < 0, logits[rows] * scale, logits[rows] / scale)
+                    if penalize:
+                        scale = scales[counts[:-1]]
+                        logits.copy_(torch.where(logits < 0, logits * scale, logits / scale))
                     if temperature > 0:
                         probs = (logits / temperature).softmax(-1)
                         values, order = probs.sort(descending=True, stable=True)
@@ -214,6 +221,13 @@ class FlashLM(Qwen35Transformer):
                     else:
                         token = logits.argmax()
                         tokens = (ids[token] if music else token).view(1, 1)
+                    if penalize:
+                        slot = step_index % window
+                        counts.scatter_add_(0, recent.gather(0, slot), -one)
+                        row = torch.where(tokens >= MUSIC_START, tokens - MUSIC_START + len(STOPS), (tokens == STOPS[1]).long()) if music else tokens
+                        recent.scatter_(0, slot, row.flatten())
+                        counts.scatter_add_(0, row.flatten(), one)
+                    step_index.add_(1)
                     token = tokens.item()
                     bar.update(1)
                     console.update(1)
