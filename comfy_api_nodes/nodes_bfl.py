@@ -1,5 +1,6 @@
 import json
 import math
+import re
 
 import torch
 from pydantic import BaseModel
@@ -18,6 +19,10 @@ from comfy_api_nodes.apis.bfl import (
     BFLFluxVTORequest,
     Flux2ProGenerateRequest,
     Flux31ImageRequest,
+    Flux31ImageToVideoRequest,
+    Flux31ReferenceToVideoRequest,
+    Flux31VideoReference,
+    Flux31VideoRequest,
     Flux3ImageRequest,
     Flux3ImageToVideoRequest,
     Flux3MaxKeyframe,
@@ -36,10 +41,13 @@ from comfy_api_nodes.util import (
     router_op,
     tensor_to_base64_string,
     tensor_to_bytesio,
+    upload_audio_to_comfyapi,
     upload_file_to_comfyapi,
+    upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
     validate_aspect_ratio_string,
+    validate_audio_duration,
     validate_image_dimensions,
     validate_string,
     validate_video_dimensions,
@@ -1242,6 +1250,372 @@ class Flux3VideoContinuationNode(Flux3VideoNodeBase):
         return await _bfl_video_execute(cls, "bfl/flux-3-video", request)
 
 
+_FLUX31_VIDEO_MODEL = "bfl/flux-3.1-video"
+_FLUX31_VIDEO_ASPECT_RATIOS = _FLUX3_ASPECT_RATIOS + ["9:21"]
+_FLUX31_VIDEO_DURATIONS = [str(i) for i in range(5, 21)]
+_FLUX31_VIDEO_MAX_PROMPT_LENGTH = 32768
+_FLUX31_VIDEO_MAX_REFERENCES = 8
+_FLUX31_VIDEO_MAX_AUDIO_DURATION = 60
+_FLUX31_VIDEO_PROMO_25_FROM = "2026-12-23T00:00:00.000Z"
+_FLUX31_VIDEO_LIST_FROM = "2027-01-06T00:00:00.000Z"
+_FLUX31_VIDEO_RATES = {
+    "promo50": {
+        "fast": {"720p": 0.0715, "1080p": 0.143, "1440p": 0.1859, "2160p": 0.27885},
+        "quality": {"720p": 0.0858, "1080p": 0.1573, "1440p": 0.2002, "2160p": 0.29315},
+    },
+    "promo25": {
+        "fast": {"720p": 0.10725, "1080p": 0.2145, "1440p": 0.27885, "2160p": 0.418275},
+        "quality": {"720p": 0.1287, "1080p": 0.23595, "1440p": 0.3003, "2160p": 0.439725},
+    },
+    "list": {
+        "fast": {"720p": 0.143, "1080p": 0.286, "1440p": 0.3718, "2160p": 0.5577},
+        "quality": {"720p": 0.1716, "1080p": 0.3146, "1440p": 0.4004, "2160p": 0.5863},
+    },
+}
+_FLUX31_VIDEO_REFERENCE_RATES = {
+    "promo50": {
+        "fast": {"720p": 0.07865, "1080p": 0.15015, "1440p": 0.2002, "2160p": 0.3003},
+        "quality": {"720p": 0.09295, "1080p": 0.16445, "1440p": 0.2145, "2160p": 0.3146},
+    },
+    "promo25": {
+        "fast": {"720p": 0.117975, "1080p": 0.225225, "1440p": 0.3003, "2160p": 0.45045},
+        "quality": {"720p": 0.139425, "1080p": 0.246675, "1440p": 0.32175, "2160p": 0.4719},
+    },
+    "list": {
+        "fast": {"720p": 0.1573, "1080p": 0.3003, "1440p": 0.4004, "2160p": 0.6006},
+        "quality": {"720p": 0.1859, "1080p": 0.3289, "1440p": 0.429, "2160p": 0.6292},
+    },
+}
+_FLUX31_VIDEO_REF_RE = re.compile(r"@(?P<kind>image|video|audio)(?P<idx>\d*)(?!\w)", re.IGNORECASE | re.ASCII)
+
+
+def _flux31_video_slots(group: dict | None) -> list:
+    numbered = [(int(name.rsplit("_", 1)[1]), value) for name, value in (group or {}).items() if value is not None]
+    return [value for _, value in sorted(numbered)]
+
+
+def _flux31_video_resolve_refs(prompt: str, counts: dict[str, int]) -> str:
+    parts: list[str] = []
+    pos = 0
+    prev_end = -1
+    for match in _FLUX31_VIDEO_REF_RE.finditer(prompt):
+        start = match.start()
+        previous = prompt[start - 1] if start else ""
+        if start and start != prev_end and previous.isascii() and (previous.isalnum() or previous == "_"):
+            continue
+        kind = match.group("kind").lower()
+        index = int(match.group("idx") or 1)
+        if not 1 <= index <= counts[kind]:
+            raise ValueError(
+                f"The prompt references @{kind.capitalize()}{index}, but {kind}_{index} is not connected."
+            )
+        parts.append(prompt[pos:start])
+        parts.append(f"{kind} {index}")
+        pos = match.end()
+        prev_end = match.end()
+    parts.append(prompt[pos:])
+    return "".join(parts)
+
+
+class Flux31VideoNodeBase(IO.ComfyNode):
+    RATES: dict[str, dict[str, float]]
+
+    @classmethod
+    def common_inputs(cls) -> list:
+        return [
+            IO.Combo.Input(
+                "mode",
+                options=["fast", "quality"],
+                default="quality",
+                tooltip="'quality' gives the best result, especially with references; 'fast' returns "
+                "sooner and costs less per second.",
+            ),
+            IO.Combo.Input(
+                "aspect_ratio",
+                options=_FLUX31_VIDEO_ASPECT_RATIOS,
+                default="auto",
+                tooltip="Output aspect ratio. 'auto' is chosen from the prompt and any inputs.",
+            ),
+            IO.Combo.Input(
+                "duration",
+                options=_FLUX31_VIDEO_DURATIONS,
+                default="5",
+                tooltip="Clip length in seconds.",
+            ),
+            IO.Combo.Input(
+                "resolution",
+                options=list(_FLUX3_RESOLUTIONS),
+                default="720p",
+                tooltip="Output resolution. Sizes are multiples of 32, so 720p at 16:9 is 1280x704.",
+            ),
+            IO.Int.Input(
+                "safety_tolerance",
+                default=4,
+                min=0,
+                max=4,
+                advanced=True,
+                tooltip="Moderation tolerance, 0 is the strictest.",
+            ),
+            IO.Int.Input(
+                "seed",
+                default=42,
+                min=0,
+                max=0xFFFFFFFF,
+                control_after_generate=True,
+                tooltip="Seed to determine if node should re-run; FLUX picks its own seed, so "
+                "actual results are nondeterministic regardless of this value.",
+            ),
+        ]
+
+    @classmethod
+    def common_fields(
+        cls,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+    ) -> dict:
+        validate_string(prompt, field_name="prompt", min_length=1, max_length=_FLUX31_VIDEO_MAX_PROMPT_LENGTH)
+        return {
+            "prompt": prompt,
+            "mode": mode,
+            "aspect_ratio": aspect_ratio,
+            "duration": int(duration),
+            "resolution": _FLUX3_RESOLUTIONS[resolution],
+            "safety_tolerance": safety_tolerance,
+        }
+
+    @classmethod
+    def price_badge(cls) -> IO.PriceBadge:
+        return IO.PriceBadge(
+            depends_on=IO.PriceBadgeDepends(widgets=["mode", "resolution", "duration"]),
+            expr=f"""
+                (
+                  $phase := $now() < "{_FLUX31_VIDEO_PROMO_25_FROM}" ? "promo50"
+                    : $now() < "{_FLUX31_VIDEO_LIST_FROM}" ? "promo25" : "list";
+                  $tier := $lookup({json.dumps(cls.RATES)}, $phase);
+                  $rate := $lookup($lookup($tier, widgets.mode), widgets.resolution);
+                  {{"type":"usd","usd": $rate * $number(widgets.duration)}}
+                )
+                """,
+        )
+
+
+class Flux31TextToVideoNode(Flux31VideoNodeBase):
+    RATES = _FLUX31_VIDEO_RATES
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31TextToVideoNode",
+            display_name="Flux 3.1 Text to Video",
+            category="partner/video/BFL",
+            description="Generates a video with synchronized audio from a text prompt via FLUX 3.1.",
+            inputs=[
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="What you want, in plain language; the prompt is interpreted and expanded "
+                    "before generation. Describe ambient sound, music and speech separately for layered audio.",
+                ),
+                *cls.common_inputs(),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=cls.price_badge(),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        request = Flux31VideoRequest(
+            **cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
+        )
+        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+
+
+class Flux31ImageToVideoNode(Flux31VideoNodeBase):
+    RATES = _FLUX31_VIDEO_RATES
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31ImageToVideoNode",
+            display_name="Flux 3.1 Image to Video",
+            category="partner/video/BFL",
+            description="Animates an image with FLUX 3.1: it becomes the opening frame of a clip with "
+            "synchronized audio.",
+            inputs=[
+                IO.Image.Input("start_frame", tooltip="The opening frame of the clip."),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="How the scene should move and sound; the prompt is interpreted and "
+                    "expanded before generation.",
+                ),
+                *cls.common_inputs(),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=cls.price_badge(),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        start_frame: torch.Tensor,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        fields = cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
+        url = await upload_image_to_comfyapi(cls, start_frame, wait_label="Uploading start frame")
+        request = Flux31ImageToVideoRequest(start_frame=url, **fields)
+        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+
+
+class Flux31ReferenceToVideoNode(Flux31VideoNodeBase):
+    RATES = _FLUX31_VIDEO_REFERENCE_RATES
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Flux31ReferenceToVideoNode",
+            display_name="Flux 3.1 Reference to Video",
+            category="partner/video/BFL",
+            description="Generates a video with synchronized audio from 1 to 8 references via FLUX 3.1: "
+            "images carry subjects and settings, a clip lends its motion or is edited in place, and "
+            "audio becomes the score or the voice. Refer to them in the prompt as @Image1, @Video1 "
+            "and @Audio1.",
+            inputs=[
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, _FLUX31_VIDEO_MAX_REFERENCES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Reference images, addressed in the prompt as @Image1, @Image2 and so on.",
+                ),
+                IO.Autogrow.Input(
+                    "videos",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Video.Input("video"),
+                        names=[f"video_{i}" for i in range(1, _FLUX31_VIDEO_MAX_REFERENCES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Reference clips, addressed as @Video1, @Video2 and so on. Only the first "
+                    "20 seconds of each are used.",
+                ),
+                IO.Autogrow.Input(
+                    "audios",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Audio.Input("audio"),
+                        names=[f"audio_{i}" for i in range(1, _FLUX31_VIDEO_MAX_REFERENCES + 1)],
+                        min=0,
+                    ),
+                    tooltip="Reference audio of up to 60 seconds each, addressed as @Audio1, @Audio2 "
+                    "and so on.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="What the clip should show and sound like, and what each reference is for; "
+                    "address them as @Image1, @Video1 and @Audio1. To edit a clip, connect it as a "
+                    "video and say what changes and what stays.",
+                ),
+                *cls.common_inputs(),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=cls.price_badge(),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        images: IO.Autogrow.Type,
+        videos: IO.Autogrow.Type,
+        audios: IO.Autogrow.Type,
+        prompt: str,
+        mode: str,
+        aspect_ratio: str,
+        duration: str,
+        resolution: str,
+        safety_tolerance: int,
+        seed: int,
+    ) -> IO.NodeOutput:
+        fields = cls.common_fields(prompt, mode, aspect_ratio, duration, resolution, safety_tolerance)
+        image_tensors: list[torch.Tensor] = []
+        for tensor in _flux31_video_slots(images):
+            if tensor.ndim == 4:
+                image_tensors.extend(tensor[i] for i in range(tensor.shape[0]))
+            else:
+                image_tensors.append(tensor)
+        video_inputs = _flux31_video_slots(videos)
+        audio_inputs = _flux31_video_slots(audios)
+        total = len(image_tensors) + len(video_inputs) + len(audio_inputs)
+        if not 1 <= total <= _FLUX31_VIDEO_MAX_REFERENCES:
+            raise ValueError(
+                f"Connect 1 to {_FLUX31_VIDEO_MAX_REFERENCES} references in total across images, videos "
+                f"and audio; got {total}."
+            )
+        for audio in audio_inputs:
+            validate_audio_duration(audio, max_duration=_FLUX31_VIDEO_MAX_AUDIO_DURATION)
+        fields["prompt"] = _flux31_video_resolve_refs(
+            fields["prompt"],
+            {"image": len(image_tensors), "video": len(video_inputs), "audio": len(audio_inputs)},
+        )
+        references: list[Flux31VideoReference] = []
+        if image_tensors:
+            urls = await upload_images_to_comfyapi(
+                cls, image_tensors, max_images=_FLUX31_VIDEO_MAX_REFERENCES, wait_label="Uploading images"
+            )
+            references.extend(Flux31VideoReference(type="image", url=url) for url in urls)
+        for index, video in enumerate(video_inputs, start=1):
+            url = await upload_video_to_comfyapi(cls, video, wait_label=f"Uploading video {index}")
+            references.append(Flux31VideoReference(type="video", url=url))
+        for index, audio in enumerate(audio_inputs, start=1):
+            url = await upload_audio_to_comfyapi(
+                cls, audio, container_format="mp3", codec_name="libmp3lame", mime_type="audio/mpeg"
+            )
+            references.append(Flux31VideoReference(type="audio", url=url))
+        request = Flux31ReferenceToVideoRequest(references=references, **fields)
+        return await _bfl_video_execute(cls, _FLUX31_VIDEO_MODEL, request)
+
+
 _FLUX_VIDEO_UPSCALE_MODES = {"creative": 1, "precise": 0}
 _FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS = 2560 * 1440
 _FLUX_VIDEO_UPSCALE_MAX_ASPECT_RATIO = 4.0
@@ -2305,6 +2679,9 @@ class BFLExtension(ComfyExtension):
             Flux3TextToVideoNode,
             Flux3ImageToVideoNode,
             Flux3VideoContinuationNode,
+            Flux31TextToVideoNode,
+            Flux31ImageToVideoNode,
+            Flux31ReferenceToVideoNode,
             FluxVideoUpscaleNode,
             FluxVideoUpscaleNodeV2,
             FluxVideoEditNode,

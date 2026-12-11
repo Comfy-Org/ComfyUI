@@ -315,7 +315,7 @@ def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, init
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     last_recurrent_state = (
-        torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim).to(value)
+        value.new_zeros((batch_size, num_heads, k_head_dim, v_head_dim))
         if initial_state is None
         else initial_state.to(value)
     )
@@ -1254,12 +1254,17 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return ids
 
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, mtp=False):
-        model_config = self.model.config
+        past_key_values = self.init_layer_caches(self.model.config, self.model.layers, batch, max_cache_len, device, execution_dtype)
+        extra = [self.mtp.layers[0].self_attn.init_kv_cache(batch, max_cache_len, device, execution_dtype, {}, storage_device="meta")] if mtp else []
+        return KVCacheModel(past_key_values, extra)
+
+    @staticmethod
+    def init_layer_caches(model_config, layers, batch, max_cache_len, device, execution_dtype):
         past_key_values = []
         shared = {}
         tracker = LinearKV.deferred_tracker(device)
-        for i in range(model_config.num_hidden_layers):
-            if model_config.layer_types[i] == "linear_attention":
+        for layer in layers:
+            if layer.layer_type == "linear_attention":
                 recurrent_state = torch.zeros(
                     [batch, model_config.linear_num_value_heads, model_config.linear_key_head_dim, model_config.linear_value_head_dim],
                     device="meta", dtype=torch.float32
@@ -1275,9 +1280,8 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
                 kv.ctl, kv.ctl_tracker = tracker["ctl"], tracker
                 past_key_values.append(kv)
             else:
-                past_key_values.append(self.model.layers[i].self_attn.init_kv_cache(batch, max_cache_len, device, execution_dtype, shared, storage_device="meta"))
-        extra = [self.mtp.layers[0].self_attn.init_kv_cache(batch, max_cache_len, device, execution_dtype, {}, storage_device="meta")] if mtp else []
-        return KVCacheModel(past_key_values, extra)
+                past_key_values.append(layer.self_attn.init_kv_cache(batch, max_cache_len, device, execution_dtype, shared, storage_device="meta"))
+        return past_key_values
 
 # Tokenizer and Text Encoder Wrappers
 
@@ -1392,13 +1396,16 @@ class Qwen35ClipModel(sd1_clip.SDClipModel):
         state = self.model_state.metadata
         resume = "pending" in state
         if resume:
-            if len(tokens_only) != 1 or any(not isinstance(t, int) for t in tokens_only[0]):
-                raise ValueError("Continuing a saved generation supports one text sequence")
+            if len(tokens_only) != 1:
+                raise ValueError("Continuing a saved generation supports one sequence")
             tokens_only[0] = state["pending"] + tokens_only[0]
         embeds, _, _, embeds_info = self.process_tokens(tokens_only, self.execution_device)
         position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
         if resume:
-            position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+            if position_ids is None:
+                position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+            else:
+                position_ids += state["position"]
         return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed,
                                          presence_penalty=presence_penalty, position_ids=position_ids, mtp=mtp,
                                          model_state=self.model_state)

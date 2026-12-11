@@ -16,6 +16,7 @@ import comfy.text_encoders.genmo
 import comfy.text_encoders.lt
 import comfy.text_encoders.hunyuan_video
 import comfy.text_encoders.minimax
+import comfy.text_encoders.ace_music_flash
 import comfy.text_encoders.minimax_music
 import comfy.text_encoders.cosmos
 import comfy.text_encoders.lumina2
@@ -1692,6 +1693,21 @@ class Hunyuan3Dv2mini(Hunyuan3Dv2):
 
     latent_format = latent_formats.Hunyuan3Dv2mini
 
+class Direct3DV3(supported_models_base.BASE):
+    unet_config = {
+        "image_model": "direct3d_v3",
+    }
+
+    unet_extra_config = {}
+    memory_usage_factor = 3.0
+    latent_format = latent_formats.Direct3DV3
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.Direct3DV3(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
 class TripoSplat(supported_models_base.BASE):
     # Image -> 3D gaussian splat flow denoiser
     unet_config = {
@@ -2023,6 +2039,14 @@ class Ideogram4(supported_models_base.BASE):
         pref = self.text_encoder_key_prefix[0]
         hunyuan_detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, "{}qwen3vl_8b.transformer.".format(pref))
         return supported_models_base.ClipTarget(comfy.text_encoders.ideogram4.Ideogram4Tokenizer, comfy.text_encoders.ideogram4.te(**hunyuan_detect))
+
+class Ideogram46(Ideogram4):
+    unet_config = {
+        "image_model": "ideogram4",
+        "ref_in_channels": 512,
+    }
+
+    latent_format = latent_formats.Ideogram46
 
 
 class Krea2(supported_models_base.BASE):
@@ -2467,6 +2491,23 @@ class YuE2(supported_models_base.BASE):
         return supported_models_base.ClipTarget(comfy.text_encoders.yue2.YuE2Tokenizer, comfy.text_encoders.yue2.te(**detect))
 
 
+class AceMusicFlash(supported_models_base.BASE):
+    unet_config = {"audio_model": "ace_music_flash"}
+    unet_extra_config = {}
+    latent_format = comfy.latent_formats.AceMusicFlash
+    supported_inference_dtypes = [torch.bfloat16, torch.float32]
+    sampling_settings = {"multiplier": 1.0}
+    vae_key_prefix = ["vae."]
+    text_encoder_key_prefix = ["text_encoders."]
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.AceMusicFlash(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return supported_models_base.ClipTarget(comfy.text_encoders.ace_music_flash.AceMusicFlashTokenizer,
+                                                comfy.text_encoders.ace_music_flash.AceMusicFlashTextEncoder)
+
+
 class MiniMaxMusic3(supported_models_base.BASE):
     unet_config = {
         "audio_model": "minimax_music3",
@@ -2787,6 +2828,7 @@ models = [
     ChromaRadiance,
     ACEStep,
     ACEStep15,
+    AceMusicFlash,
     MiniMaxMusic3,
     YuE2,
     Omnigen2,
@@ -2795,6 +2837,7 @@ models = [
     QwenImage,
     QwenImage21,
     JoyImage,
+    Ideogram46,
     Ideogram4,
     Krea2,
     MOSSImage,
@@ -2815,5 +2858,6 @@ models = [
     CogVideoX_T2V,
     SVD_img2vid,
     Trellis2,
+    Direct3DV3,
     DepthAnything3,
 ]
