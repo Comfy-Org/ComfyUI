@@ -1392,13 +1392,16 @@ class Qwen35ClipModel(sd1_clip.SDClipModel):
         state = self.model_state.metadata
         resume = "pending" in state
         if resume:
-            if len(tokens_only) != 1 or any(not isinstance(t, int) for t in tokens_only[0]):
-                raise ValueError("Continuing a saved generation supports one text sequence")
+            if len(tokens_only) != 1:
+                raise ValueError("Continuing a saved generation supports one sequence")
             tokens_only[0] = state["pending"] + tokens_only[0]
         embeds, _, _, embeds_info = self.process_tokens(tokens_only, self.execution_device)
         position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
         if resume:
-            position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+            if position_ids is None:
+                position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+            else:
+                position_ids += state["position"]
         return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed,
                                          presence_penalty=presence_penalty, position_ids=position_ids, mtp=mtp,
                                          model_state=self.model_state)

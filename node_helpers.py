@@ -83,9 +83,10 @@ def string_to_torch_dtype(string):
         return torch.bfloat16
 
 def image_alpha_fix(destination, source):
+    if source.shape[-1] < 3 <= destination.shape[-1]:
+        source = torch.cat((source[..., :1].expand(*source.shape[:-1], 3), source[..., 1:]), dim=-1)
     if destination.shape[-1] < source.shape[-1]:
         source = source[...,:destination.shape[-1]]
     elif destination.shape[-1] > source.shape[-1]:
-        source = torch.nn.functional.pad(source, (0, 1))
-        source[..., -1] = 1.0
+        source = torch.nn.functional.pad(source, (0, 1), value=1.0)
     return destination, source

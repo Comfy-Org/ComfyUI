@@ -5,25 +5,29 @@ import torch
 from PIL import Image
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.meshy import (
     InputShouldRemesh,
     InputShouldTexture,
     MeshyAnimationRequest,
     MeshyAnimationResult,
     MeshyImageToModelRequest,
+    MeshyModelEditRequest,
     MeshyModelResult,
     MeshyMultiImageToModelRequest,
     MeshyRefineTask,
     MeshyReliefRequest,
     MeshyReliefResult,
     MeshyRiggedResult,
+    MeshyRiggingCheckRequest,
+    MeshyRiggingCheckTask,
     MeshyRiggingRequest,
     MeshySmartTopologyImageToModelRequest,
     MeshySmartTopologyTextToModelRequest,
     MeshyTaskResponse,
     MeshyTextToModelRequest,
     MeshyTextureRequest,
+    MeshyV2Task,
 )
 from comfy_api_nodes.util import (
     ApiEndpoint,
@@ -32,7 +36,9 @@ from comfy_api_nodes.util import (
     download_url_to_image_tensor,
     get_output_consumers,
     poll_op,
+    router_op,
     sync_op,
+    upload_3d_model_to_comfyapi,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     validate_string,
@@ -41,13 +47,13 @@ from comfy_api_nodes.util import (
 RELIEF_FORMATS = ("glb", "stl", "obj", "fbx", "usdz", "3mf")
 
 
-def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str = "2k") -> None:
+def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str) -> None:
     if not ultra_mode:
         return
-    if model not in ("meshy-7.1", "meshy-7", "latest"):
-        raise ValueError("ultra_mode requires the meshy-7.1, meshy-7 or latest model")
-    if ultra_resolution == "4k" and model not in ("meshy-7.1", "latest"):
-        raise ValueError("4k ultra_resolution requires the meshy-7.1 or latest model")
+    if model not in ("meshy-7.5", "meshy-7.1", "meshy-7", "latest"):
+        raise ValueError("ultra_mode requires the meshy-7.5, meshy-7.1, meshy-7 or latest model")
+    if ultra_resolution == "4k" and model not in ("meshy-7.5", "meshy-7.1", "latest"):
+        raise ValueError("4k ultra_resolution requires the meshy-7.5, meshy-7.1 or latest model")
 
 
 def depth_map_to_tensor(data: BytesIO) -> torch.Tensor:
@@ -83,7 +89,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
             display_name="Meshy: Text to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
                 IO.String.Input("prompt", multiline=True, default=""),
                 IO.Combo.Input("style", options=["realistic"]),
                 IO.DynamicCombo.Input(
@@ -132,7 +138,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                     "ultra_resolution",
                     options=["2k", "4k"],
                     tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
-                    "surface detail. 4k requires meshy-7.1 or latest. Used only when ultra_mode is enabled.",
+                    "surface detail. 4k requires meshy-7.5, meshy-7.1 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
@@ -154,7 +160,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                 expr="""
                 (
                   $credits := 20
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -220,7 +226,7 @@ class MeshyRefineNode(IO.ComfyNode):
             category="partner/3d/Meshy",
             description="Refine a previously created draft model.",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_pbr",
@@ -325,7 +331,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
                 IO.Image.Input("image"),
                 IO.DynamicCombo.Input(
                     "should_remesh",
@@ -411,7 +417,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                     "ultra_resolution",
                     options=["2k", "4k"],
                     tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
-                    "surface detail. 4k requires meshy-7.1 or latest. Used only when ultra_mode is enabled.",
+                    "surface detail. 4k requires meshy-7.5, meshy-7.1 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
@@ -438,7 +444,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -520,7 +526,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Multi-Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input("model", options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"]),
                 IO.Autogrow.Input(
                     "images",
                     template=IO.Autogrow.TemplatePrefix(IO.Image.Input("image"), prefix="image", min=2, max=4),
@@ -603,8 +609,14 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                 IO.Boolean.Input(
                     "ultra_mode",
                     default=False,
-                    tooltip="Run an extra refinement pass at 2048³ for higher-fidelity geometry "
-                    "with finer surface detail.",
+                    tooltip="Run an extra refinement pass for higher-fidelity geometry with finer surface detail.",
+                    optional=True,
+                ),
+                IO.Combo.Input(
+                    "ultra_resolution",
+                    options=["2k", "4k"],
+                    tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
+                    "surface detail. 4k requires meshy-7.5 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
@@ -631,7 +643,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -649,8 +661,11 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
         pose_mode: str,
         seed: int,
         ultra_mode: bool = False,
+        ultra_resolution: str = "2k",
     ) -> IO.NodeOutput:
-        validate_ultra_mode(model, ultra_mode)
+        if ultra_mode and ultra_resolution == "4k" and model not in ("meshy-7.5", "latest"):
+            raise ValueError("4k ultra_resolution with multiple images requires the meshy-7.5 or latest model")
+        validate_ultra_mode(model, ultra_mode, ultra_resolution)
         texture = should_texture["should_texture"] == "true"
         texture_image_url = texture_prompt = None
         if texture:
@@ -683,7 +698,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                 texture_resolution=should_texture.get("texture_resolution", None),
                 pose_mode=pose_mode.lower(),
                 ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution="2k" if ultra_mode and model != "meshy-7" else None,
+                geometry_resolution=ultra_resolution if ultra_mode and model != "meshy-7" else None,
                 texture_prompt=texture_prompt,
                 texture_image_url=texture_image_url,
                 seed=seed,
@@ -957,6 +972,12 @@ class MeshyRigModelNode(IO.ComfyNode):
                     tooltip="The model's UV-unwrapped base color texture image.",
                     optional=True,
                 ),
+                IO.Combo.Input(
+                    "animation_type",
+                    options=["biped", "quadruped"],
+                    optional=True,
+                    tooltip="biped for a humanoid, quadruped for a four-legged animal. Rigging Check tells which one fits.",
+                ),
             ],
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
@@ -982,6 +1003,7 @@ class MeshyRigModelNode(IO.ComfyNode):
         meshy_task_id: str,
         height_meters: float,
         texture_image: Input.Image | None = None,
+        animation_type: str = "biped",
     ) -> IO.NodeOutput:
         texture_image_url = None
         if texture_image is not None:
@@ -994,6 +1016,7 @@ class MeshyRigModelNode(IO.ComfyNode):
                 input_task_id=meshy_task_id,
                 height_meters=height_meters,
                 texture_image_url=texture_image_url,
+                animation_type=animation_type if animation_type == "quadruped" else None,
             ),
         )
         task_id = response.result
@@ -1571,6 +1594,166 @@ class MeshyImageToReliefNode(IO.ComfyNode):
         )
 
 
+class MeshyEditModelNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MeshyEditModelNode",
+            display_name="Meshy: Edit Model",
+            category="partner/3d/Meshy",
+            description="Reshape an untextured Meshy model from a one-sentence prompt. "
+            "The result is a new untextured high-poly GLB.",
+            search_aliases=["meshy model edit", "meshy edit"],
+            inputs=[
+                IO.Custom("MESHY_TASK_ID,STRING").Input(
+                    "meshy_task_id",
+                    optional=True,
+                    tooltip="Task id of an untextured Meshy model: Text to Model, Image or Multi-Image to Model with "
+                    "texture off, or an earlier edit. Textured, Smart Topology and low-poly models are refused. "
+                    "Link either this or model_3d.",
+                ),
+                IO.MultiType.Input(
+                    IO.File3DGLB.Input(
+                        "model_3d",
+                        optional=True,
+                        tooltip="An untextured, watertight GLB file to edit instead of a task id; Meshy refuses textured "
+                        "files and files with holes. Link either this or meshy_task_id.",
+                    ),
+                    types=[IO.File3DAny],
+                ),
+                IO.Autogrow.Input(
+                    "reference_images",
+                    template=IO.Autogrow.TemplatePrefix(IO.Image.Input("image"), prefix="image", min=0, max=5),
+                    optional=True,
+                    tooltip="Up to 5 images showing what the change should look like.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    tooltip="One sentence describing a change of shape: add, remove, enlarge or reshape a part. "
+                    "The whole model may change. For colour or material use Texture Model.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Not sent to Meshy. Change it to run the edit again with the same inputs.",
+                ),
+            ],
+            outputs=[
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
+                IO.File3DGLB.Output(
+                    display_name="GLB",
+                    tooltip="Untextured high-poly GLB. Texture Model takes it as is; it is above the rigging limit, "
+                    "so Rig Model refuses it.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(expr='{"type":"usd","usd":1.144}'),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        reference_images: IO.Autogrow.Type,
+        prompt: str,
+        seed: int,
+        meshy_task_id: str | None = None,
+        model_3d: Types.File3D | None = None,
+    ) -> IO.NodeOutput:
+        if (not meshy_task_id) == (model_3d is None):
+            raise ValueError("Link exactly one of meshy_task_id and model_3d")
+        if model_3d is not None and model_3d.format not in ("", "glb"):
+            raise ValueError(f"model_3d must be a GLB file, got {model_3d.format}")
+        prompt = prompt.strip()
+        validate_string(prompt, field_name="prompt", min_length=1, max_length=600)
+        images = [i for i in reference_images.values() if i is not None]
+        if sum(i.shape[0] for i in images) > 5:
+            raise ValueError("reference_images must contain at most 5 images in total")
+        response = await router_op(
+            cls,
+            "meshy/model-edit",
+            response_model=MeshyV2Task,
+            data=MeshyModelEditRequest(
+                input_task_id=meshy_task_id or None,
+                model_url=await upload_3d_model_to_comfyapi(cls, model_3d, "glb") if model_3d else None,
+                prompt=prompt,
+                reference_image_urls=await upload_images_to_comfyapi(
+                    cls, images, max_images=5, wait_label="Uploading reference images"
+                )
+                or None,
+            ),
+        )
+        return IO.NodeOutput(response.id, await download_url_to_file_3d(response.output.model_urls.glb, "glb"))
+
+
+class MeshyRiggingCheckNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MeshyRiggingCheckNode",
+            display_name="Meshy: Rigging Check",
+            category="partner/3d/Meshy",
+            description="Ask Meshy whether a finished model can be rigged and animated, and which animation type fits, "
+            "before running Rig Model.",
+            search_aliases=["meshy rig check", "meshy riggable"],
+            inputs=[
+                IO.Custom("MESHY_TASK_ID,STRING").Input(
+                    "meshy_task_id",
+                    tooltip="Task id of a finished Meshy model: Text, Image or Multi-Image to Model, Texture Model or "
+                    "Edit Model output.",
+                ),
+            ],
+            outputs=[
+                IO.Boolean.Output(display_name="riggable"),
+                IO.Boolean.Output(
+                    display_name="animatable", tooltip="Whether Animate Model can animate the model once it is rigged."
+                ),
+                IO.String.Output(
+                    display_name="animation_type",
+                    tooltip="biped, quadruped or other. Set animation_type on Rig Model to quadruped when it says so.",
+                ),
+                IO.String.Output(
+                    display_name="reasons",
+                    tooltip="Why the model cannot be rigged or animated, one reason per line. Empty when it can.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(expr='{"type":"usd","usd":0.0572}'),
+        )
+
+    @classmethod
+    async def execute(cls, meshy_task_id: str) -> IO.NodeOutput:
+        response = await router_op(
+            cls,
+            "meshy/rigging-check",
+            response_model=MeshyRiggingCheckTask,
+            data=MeshyRiggingCheckRequest(input_task_id=meshy_task_id),
+        )
+        out = response.output
+        return IO.NodeOutput(
+            out.riggable,
+            out.animatable,
+            out.animation_type,
+            "\n".join(r.message for r in out.reasons if r.message),
+        )
+
+
 class MeshyExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1587,6 +1770,8 @@ class MeshyExtension(ComfyExtension):
             MeshyTextureMultiViewNode,
             MeshyTextureN1Node,
             MeshyImageToReliefNode,
+            MeshyEditModelNode,
+            MeshyRiggingCheckNode,
         ]
 
 
