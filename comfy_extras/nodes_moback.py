@@ -99,6 +99,7 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
         )
 
     prefix_src = "backbone.language_model.base_model.model."
+    target_weights = dict(cond_model.named_parameters(remove_duplicate=False))
     patches = {}
     for key, down in sd.items():
         if not key.startswith(prefix_src) or not key.endswith(".lora_A.default.weight"):
@@ -109,10 +110,7 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
             raise ValueError(f"MoBack query checkpoint is missing matching LoRA up weight '{up_key}'.")
         up = sd[up_key]
         target_key = f"{clip_attr}.transformer.model.{base}.weight"
-        try:
-            target_weight = comfy.utils.get_attr(cond_model, target_key)
-        except (AttributeError, IndexError):
-            target_weight = None
+        target_weight = target_weights.get(target_key)
         if target_weight is None:
             raise ValueError(
                 f"MoBack query LoRA target '{target_key}' not found on CLIP '{clip_attr}'. "
