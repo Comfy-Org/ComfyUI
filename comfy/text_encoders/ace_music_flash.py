@@ -183,6 +183,8 @@ class FlashLM(Qwen35Transformer):
             history = []
             limit = min(limit, capacity - len(prefix))
             step_index = torch.zeros((1,), device=device, dtype=torch.long)
+            next_token = torch.empty((1, 1), device=device, dtype=torch.long)
+            head_input = torch.empty_like(buffers[0])
             penalize = window > 0 and penalty != 1.0
             if penalize:
                 window = min(window, limit)
@@ -193,6 +195,12 @@ class FlashLM(Qwen35Transformer):
                 one = torch.ones((1,), device=device, dtype=torch.long)
 
             def sample():
+                if music:
+                    logits.copy_(F.linear(head_input, head).flatten())
+                else:
+                    with comfy.ops.CastBiasWeightContext(self.embed_tokens, head_input, offloadable=True) as (weight, _):
+                        head_weight = weight[:STOPS[0]] if stage == "abc" else weight
+                        logits.copy_(F.linear(head_input, head_weight).flatten())
                 if penalize:
                     scale = scales[counts[:-1]]
                     logits.copy_(torch.where(logits < 0, logits * scale, logits / scale))
@@ -204,18 +212,17 @@ class FlashLM(Qwen35Transformer):
                     distribution = probs.new_zeros(VOCAB)
                     rows = ids[order[:k]] if music else order[:k]
                     distribution.scatter_(0, rows, values / values.sum())
-                    tokens = torch.multinomial(distribution, 1, generator=generator).view(1, 1)
+                    next_token.copy_(torch.multinomial(distribution, 1, generator=generator).view(1, 1))
                 else:
                     token = logits.argmax()
-                    tokens = (ids[token] if music else token).view(1, 1)
+                    next_token.copy_((ids[token] if music else token).view(1, 1))
                 if penalize:
                     slot = step_index % window
                     counts.scatter_add_(0, recent.gather(0, slot), -one)
-                    row = torch.where(tokens >= MUSIC_START, tokens - MUSIC_START + len(STOPS), (tokens == STOPS[1]).long()) if music else tokens
+                    row = torch.where(next_token >= MUSIC_START, next_token - MUSIC_START + len(STOPS), (next_token == STOPS[1]).long()) if music else next_token
                     recent.scatter_(0, slot, row.flatten())
                     counts.scatter_add_(0, row.flatten(), one)
                 step_index.add_(1)
-                return tokens
 
             bar = comfy.utils.ProgressBar(limit)
             label = {"plan": "plan", "abc": "ABC score", "music": "music tokens"}[stage]
@@ -223,15 +230,11 @@ class FlashLM(Qwen35Transformer):
                 for i in range(limit):
                     mm.throw_exception_if_processing_interrupted()
                     with prefetch.malloc_graph_scope(device) if i and prefetch.malloc_graph_enabled(device) else nullcontext():
-                        hidden = self.step(tokens, layers, cache.caches, rotary, buffers)
-                        if music:
-                            logits.copy_(F.linear(hidden, head).flatten())
-                        else:
-                            with comfy.ops.CastBiasWeightContext(self.embed_tokens, hidden, offloadable=True) as (weight, _):
-                                head_weight = weight[:STOPS[0]] if stage == "abc" else weight
-                                logits.copy_(F.linear(hidden, head_weight).flatten())
-                        del hidden
-                    tokens = sample()
+                        head_input.copy_(self.step(tokens, layers, cache.caches, rotary, buffers))
+                        queue = prefetch.make_prefetch_queue([self.embed_tokens], device, {"prefetch_dynamic_vbars": True})
+                        prefetch.prefetch_queue_pop(queue, device, self.embed_tokens, dtype, core=sample, enable_graph=True, generator=generator, malloc_scope="head")
+                        prefetch.prefetch_queue_pop(queue, device, None, malloc_scope="head")
+                    tokens = next_token
                     token = tokens.item()
                     bar.update(1)
                     console.update(1)
@@ -262,7 +265,7 @@ class AceMusicFlashTextEncoder(nn.Module):
         self.execution_device = device
 
     def get_dynamic_vram__units(self):
-        return [self.lm.projection, *self.lm.layers, *self.prompt_encoder.layers, *self.lyrics_encoder.layers], []
+        return [self.lm.embed_tokens, self.lm.projection, *self.lm.layers, *self.prompt_encoder.layers, *self.lyrics_encoder.layers], []
 
     def set_clip_options(self, options):
         self.execution_device = options.get("execution_device", self.execution_device)
