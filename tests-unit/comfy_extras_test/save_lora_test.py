@@ -22,7 +22,7 @@ def test_save_lora_reports_saved_file(tmp_path, monkeypatch):
 
     out = nodes_train.SaveLoRA.execute(lora, "loras/test_lora")
 
-    assert out.ui == {"files": [{"filename": "test_lora_00001_.safetensors", "subfolder": "loras", "type": "output"}]}
+    assert out.ui == {"files": [{"filename": "test_lora_00001_.safetensors", "subfolder": "loras", "type": "output", "tags": ["models", "loras"]}]}
     assert out.result is None
     saved = safetensors.torch.load_file(str(out_dir / "loras" / "test_lora_00001_.safetensors"))
     assert set(saved) == set(lora)
@@ -75,7 +75,7 @@ def test_save_lora_empty_prefix_uses_default_name(tmp_path, monkeypatch, steps, 
     files = [nodes_train.SaveLoRA.execute(_lora(i), "", steps=steps).ui["files"][0] for i in range(2)]
 
     names = [f"{stem}_{c:05}_.safetensors" for c in (1, 2)]
-    assert files == [{"filename": name, "subfolder": "", "type": "output"} for name in names]
+    assert files == [{"filename": name, "subfolder": "", "type": "output", "tags": ["models", "loras"]} for name in names]
     assert sorted(p.name for p in out_dir.iterdir()) == names
     for i, name in enumerate(names):
         _assert_holds(out_dir / name, i)
@@ -86,7 +86,7 @@ def test_save_lora_directory_prefix_uses_default_name(tmp_path, monkeypatch):
 
     out = nodes_train.SaveLoRA.execute(lora, "loras/")
 
-    assert out.ui == {"files": [{"filename": "ComfyUI_trained_lora_00001_.safetensors", "subfolder": "loras", "type": "output"}]}
+    assert out.ui == {"files": [{"filename": "ComfyUI_trained_lora_00001_.safetensors", "subfolder": "loras", "type": "output", "tags": ["models", "loras"]}]}
     assert (out_dir / "loras" / "ComfyUI_trained_lora_00001_.safetensors").is_file()
 
 
@@ -97,7 +97,7 @@ def test_save_lora_parent_dir_prefix_uses_default_name(tmp_path, monkeypatch, st
     files = [nodes_train.SaveLoRA.execute(_lora(i), "run/..", steps=steps).ui["files"][0] for i in range(2)]
 
     names = [f"{stem}_{c:05}_.safetensors" for c in (1, 2)]
-    assert files == [{"filename": name, "subfolder": "", "type": "output"} for name in names]
+    assert files == [{"filename": name, "subfolder": "", "type": "output", "tags": ["models", "loras"]} for name in names]
     assert sorted(p.name for p in out_dir.iterdir()) == names
     for i, name in enumerate(names):
         _assert_holds(out_dir / name, i)
@@ -108,7 +108,7 @@ def test_save_lora_nested_parent_dir_prefix_uses_default_name(tmp_path, monkeypa
 
     out = nodes_train.SaveLoRA.execute(lora, "loras/run/..")
 
-    assert out.ui == {"files": [{"filename": "ComfyUI_trained_lora_00001_.safetensors", "subfolder": "loras", "type": "output"}]}
+    assert out.ui == {"files": [{"filename": "ComfyUI_trained_lora_00001_.safetensors", "subfolder": "loras", "type": "output", "tags": ["models", "loras"]}]}
     assert (out_dir / "loras" / "ComfyUI_trained_lora_00001_.safetensors").is_file()
 
 
