@@ -369,6 +369,8 @@ def is_oom(e):
     if isinstance(e, ACCELERATOR_ERROR) and (getattr(e, 'error_code', None) == 2 or "out of memory" in str(e).lower()):
         discard_cuda_async_error()
         return True
+    if isinstance(e, RuntimeError) and "mps backend out of memory" in str(e).lower():
+        return True
     return False
 
 def raise_non_oom(e):
@@ -470,6 +472,9 @@ try:
                 ENABLE_PYTORCH_ATTENTION = True
     if is_intel_xpu() or is_ascend_npu() or is_mlu() or is_ixuca():
         if args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
+            ENABLE_PYTORCH_ATTENTION = True
+    if cpu_state == CPUState.MPS and torch_version_numeric >= (2, 5):
+        if ENABLE_PYTORCH_ATTENTION == False and args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
             ENABLE_PYTORCH_ATTENTION = True
 except:
     pass

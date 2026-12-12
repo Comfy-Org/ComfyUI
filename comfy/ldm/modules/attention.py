@@ -596,6 +596,58 @@ else:
     #TODO: other GPUs ?
     SDP_BATCH_LIMIT = 2**31
 
+# PyTorch MPS kernels use 32-bit indexing internally; score matrices exceeding
+# 2^31 - 1 elements can silently corrupt output on older PyTorch 2.x releases.
+_MPS_SDPA_MAX_SCORE_ELEMENTS = (1 << 31) - 1
+# PyTorch 2.x MPS SDPA can materialize the per-call score matrix. Cap each
+# query chunk's estimated score buffer to 1/4 of free memory and halve on OOM.
+_MPS_SDPA_SCORE_MEM_FRACTION = 4
+_MPS_SDPA_MEM_CHECK_THRESHOLD_BYTES = 64 * 1024 * 1024
+
+
+def _mps_sdpa_max_q(b, h, seq_q, seq_k, elem_size, device):
+    elems_per_q = max(1, b * h * seq_k)
+    max_q = max(1, _MPS_SDPA_MAX_SCORE_ELEMENTS // elems_per_q)
+    bytes_per_q = elems_per_q * max(4, elem_size)
+    if seq_q * bytes_per_q > _MPS_SDPA_MEM_CHECK_THRESHOLD_BYTES:
+        free_mem = model_management.get_free_memory(device)
+        mem_budget = max(bytes_per_q, free_mem // _MPS_SDPA_SCORE_MEM_FRACTION)
+        max_q = min(max_q, max(1, int(mem_budget // bytes_per_q)))
+    return max_q
+
+
+def mps_scaled_dot_product_attention(q, k, v, mask=None, sdpa_extra=None):
+    sdpa_extra = sdpa_extra or {}
+    b, h, seq_q, _ = q.shape
+    seq_k = k.shape[2]
+    cur_q = min(seq_q, _mps_sdpa_max_q(b, h, seq_q, seq_k, q.element_size(), q.device))
+    out = None
+
+    while True:
+        try:
+            if cur_q >= seq_q:
+                return comfy.ops.scaled_dot_product_attention(
+                    q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False, **sdpa_extra
+                )
+            if out is None:
+                out = torch.empty((b, h, seq_q, v.shape[-1]), dtype=q.dtype, layout=q.layout, device=q.device)
+            for start in range(0, seq_q, cur_q):
+                end = min(seq_q, start + cur_q)
+                m = mask
+                if mask is not None and mask.ndim >= 2 and mask.shape[-2] > 1:
+                    m = mask[..., start:end, :]
+                out[:, :, start:end, :] = comfy.ops.scaled_dot_product_attention(
+                    q[:, :, start:end, :], k, v, attn_mask=m, dropout_p=0.0, is_causal=False, **sdpa_extra
+                )
+            return out
+        except Exception as e:
+            model_management.raise_non_oom(e)
+            if cur_q <= 1:
+                raise
+            cur_q = max(1, cur_q // 2)
+            model_management.soft_empty_cache()
+
+
 @wrap_attn
 def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
     if skip_reshape:
@@ -618,7 +670,10 @@ def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_resha
     sdpa_extra = {k: v for k, v in kwargs.items() if k in sdpa_keys}
 
     if SDP_BATCH_LIMIT >= b:
-        out = comfy.ops.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False, **sdpa_extra)
+        if q.device.type == "mps":
+            out = mps_scaled_dot_product_attention(q, k, v, mask=mask, sdpa_extra=sdpa_extra)
+        else:
+            out = comfy.ops.scaled_dot_product_attention(q, k, v, attn_mask=mask, dropout_p=0.0, is_causal=False, **sdpa_extra)
         if not skip_output_reshape:
             out = (
                 out.transpose(1, 2).reshape(b, -1, heads * dim_head)
