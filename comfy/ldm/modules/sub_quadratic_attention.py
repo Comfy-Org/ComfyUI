@@ -82,11 +82,16 @@ def _summarize_chunk(
             alpha=scale,
             beta=0,
         )
-    max_score, _ = torch.max(attn_weights, -1, keepdim=True)
-    max_score = max_score.detach()
-    attn_weights -= max_score
+    # mask first, so that a masked key cannot set the chunk's maximum (in fp16
+    # the allowed keys of the other chunks would then underflow to zero)
     if mask is not None:
         attn_weights += mask
+    max_score, _ = torch.max(attn_weights, -1, keepdim=True)
+    max_score = max_score.detach()
+    # a row whose keys in this chunk are all masked can reach -inf in fp16:
+    # subtract 0 there, so its weights come out 0 (not -inf - -inf = nan); its
+    # -inf maximum then gives the chunk no weight in _query_chunk_attention
+    attn_weights -= torch.where(max_score == float("-inf"), torch.zeros_like(max_score), max_score)
     torch.exp(attn_weights, out=attn_weights)
     exp_weights = attn_weights.to(value.dtype)
     exp_values = torch.bmm(exp_weights, value)
