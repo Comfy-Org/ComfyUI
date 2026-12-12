@@ -83,6 +83,13 @@ _TYPES = {
     "U32": torch.uint32,
     "U16": torch.uint16,
 }
+if hasattr(torch, "float8_e8m0fnu"):
+    _TYPES["F8_E8M0"] = torch.float8_e8m0fnu
+if hasattr(torch, "float4_e2m1fn_x2"):
+    _TYPES["F4"] = torch.float4_e2m1fn_x2
+
+# Sub-byte dtypes: the safetensors shape counts elements, torch packs this many per item along the last dim.
+_PACKED_TYPES = {"F4": 2}
 
 _SAFETENSORS_MAX_HEADER_SIZE = 100_000_000
 
@@ -94,7 +101,11 @@ def create_safetensors(tensors, metadata=None):
     offset = 0
     for name, tensor in sorted(tensors.items(), key=lambda item: (-item[1].element_size(), item[0])):
         size = tensor.numel() * tensor.element_size()
-        header[name] = {"dtype": types[tensor.dtype], "shape": list(tensor.shape), "data_offsets": [offset, offset + size]}
+        dtype_name = types[tensor.dtype]
+        shape = list(tensor.shape)
+        if dtype_name in _PACKED_TYPES:
+            shape[-1] *= _PACKED_TYPES[dtype_name]
+        header[name] = {"dtype": dtype_name, "shape": shape, "data_offsets": [offset, offset + size]}
         offset += size
 
     encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
@@ -164,21 +175,29 @@ def load_safetensors(ckpt):
             continue
 
         start, end = info["data_offsets"]
-        dtype = _TYPES[info["dtype"]]
+        dtype = _TYPES.get(info["dtype"])
+        if dtype is None:
+            raise _invalid_safetensors_error("Tensor '{}' has dtype '{}', which is not supported by this version of PyTorch/ComfyUI.".format(name, info["dtype"]), ckpt)
+        shape = list(info["shape"])
+        packing = _PACKED_TYPES.get(info["dtype"], 1)
+        if packing > 1:
+            if len(shape) == 0 or shape[-1] % packing != 0:
+                raise _invalid_safetensors_error("Tensor '{}' has a shape that cannot be packed as {}.".format(name, info["dtype"]), ckpt)
+            shape[-1] //= packing
         if start < 0 or end < start:
             raise _invalid_safetensors_error("Tensor '{}' has invalid data offsets.".format(name), ckpt)
         if end > data_size:
             raise _incomplete_safetensors_error("Tensor '{}' extends past the end of the file.".format(name), ckpt)
-        if math.prod(info["shape"]) * dtype.itemsize != end - start:
+        if math.prod(shape) * dtype.itemsize != end - start:
             raise _invalid_safetensors_error("Tensor '{}' does not match its declared shape and dtype.".format(name), ckpt)
 
         if start == end:
-            sd[name] = torch.empty(info["shape"], dtype=dtype)
+            sd[name] = torch.empty(shape, dtype=dtype)
         else:
             with warnings.catch_warnings():
                 #We are working with read-only RAM by design
                 warnings.filterwarnings("ignore", message="The given buffer is not writable")
-                tensor = torch.frombuffer(mv[start:end], dtype=dtype).view(info["shape"])
+                tensor = torch.frombuffer(mv[start:end], dtype=dtype).view(shape)
                 storage = tensor.untyped_storage()
                 setattr(storage,
                         "_comfy_tensor_file_slice",
