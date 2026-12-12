@@ -355,6 +355,8 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
             tensor = tensor.to(dtype=dtype)
             if isinstance(tensor, QuantizedTensor):
                 tensor = tensor.dequantize()
+                if dtype is not None and tensor.dtype != dtype:
+                    tensor = tensor.to(dtype=dtype)
             return tensor
 
         if (return_weights and orig.dtype != dtype) or len(fns) > 0:
@@ -418,6 +420,8 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
         weight = s.weight.to(dtype=dtype, copy=True)
         if isinstance(weight, QuantizedTensor):
             weight = weight.dequantize()
+            if dtype is not None and weight.dtype != dtype:
+                weight = weight.to(dtype=dtype)
         bias = s.bias.to(dtype=bias_dtype, copy=True) if s.bias is not None else None
         return format_return((weight, bias, (None, None, None)), offloadable)
 
@@ -490,6 +494,8 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
         weight = weight.to(dtype=dtype)
         if isinstance(weight, QuantizedTensor):
             weight = weight.dequantize()
+            if dtype is not None and weight.dtype != dtype:
+                weight = weight.to(dtype=dtype)
         for f in s.weight_function:
             weight = f(weight)
 
