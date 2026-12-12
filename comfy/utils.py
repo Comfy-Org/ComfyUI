@@ -1150,10 +1150,11 @@ def common_upscale(samples, width, height, upscale_method, crop):
             new_aspect = width / height
             x = 0
             y = 0
+            # Rounding a symmetric crop can remove the entire axis at extreme aspect ratios.
             if old_aspect > new_aspect:
-                x = round((old_width - old_width * (new_aspect / old_aspect)) / 2)
+                x = min(round((old_width - old_width * (new_aspect / old_aspect)) / 2), (old_width - 1) // 2)
             elif old_aspect < new_aspect:
-                y = round((old_height - old_height * (old_aspect / new_aspect)) / 2)
+                y = min(round((old_height - old_height * (old_aspect / new_aspect)) / 2), (old_height - 1) // 2)
             s = samples.narrow(-2, y, old_height - y * 2).narrow(-1, x, old_width - x * 2)
         else:
             s = samples
