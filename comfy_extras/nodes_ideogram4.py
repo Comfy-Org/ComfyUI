@@ -212,10 +212,13 @@ class Ideogram46Snapback(io.ComfyNode):
             mask = mask.reshape(-1, *mask.shape[-2:]).to(image.device)
             if mask.shape[-2:] != image.shape[1:3]:
                 mask = F.interpolate(mask[:, None], size=image.shape[1:3], mode="nearest")[:, 0]
-        reference = reference[0].to(image)
-        out = [snapback(image[i], reference, None if mask is None else mask[min(i, mask.shape[0] - 1)], change_threshold, blur, feather, shade_match)
+        reference = reference[0, ..., :3].to(image)
+        out = [snapback(image[i, ..., :3], reference, None if mask is None else mask[min(i, mask.shape[0] - 1)], change_threshold, blur, feather, shade_match)
                for i in range(image.shape[0])]
-        return io.NodeOutput(torch.stack(out))
+        out = torch.stack(out)
+        if image.shape[-1] == 4:
+            out = torch.cat((out, image[..., 3:]), dim=-1)
+        return io.NodeOutput(out)
 
 
 class Ideogram4Extension(ComfyExtension):
