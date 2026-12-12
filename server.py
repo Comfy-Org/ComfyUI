@@ -249,6 +249,7 @@ class PromptServer():
         self.app = web.Application(client_max_size=max_upload_size, middlewares=middlewares)
         self.sockets = dict()
         self.sockets_metadata = dict()
+        self._websocket_close_tasks = set()
         self.web_root = (
             FrontendManager.init_frontend(args.front_end_version)
             if args.front_end_root is None
@@ -268,6 +269,7 @@ class PromptServer():
 
         @routes.get('/ws')
         async def websocket_handler(request):
+            """Register the active socket and handle messages for its client ID."""
             ws = web.WebSocketResponse()
             await ws.prepare(request)
             sid = request.rel_url.query.get('clientId', '')
@@ -285,13 +287,16 @@ class PromptServer():
 
             try:
                 if old_socket is not None:
-                    await old_socket.close()
-
-                if self.sockets.get(sid) is not ws:
-                    return ws
+                    # The old peer may never respond to the close handshake.
+                    close_task = asyncio.create_task(old_socket.close())
+                    self._websocket_close_tasks.add(close_task)
+                    close_task.add_done_callback(self._websocket_close_tasks.discard)
 
                 # Send initial state to the new client
                 await self.send("status", {"status": self.get_queue_info(), "sid": sid}, sid)
+                if self.sockets.get(sid) is not ws:
+                    return ws
+
                 # On reconnect if we are the currently executing client send the current node
                 if self.client_id == sid and self.last_node_id is not None:
                     await self.send("executing", { "node": self.last_node_id }, sid)

@@ -11,6 +11,7 @@ import websocket
 
 @pytest.fixture(scope="module", autouse=True)
 def server(args_pytest):
+    """Run a CPU server for the live WebSocket test."""
     process = subprocess.Popen([
         sys.executable,
         "main.py",
@@ -42,6 +43,7 @@ def server(args_pytest):
 
 
 def connect(args_pytest, client_id):
+    """Open a WebSocket for the given client ID."""
     ws = websocket.WebSocket()
     ws.settimeout(5)
     ws.connect(f"ws://{args_pytest['listen']}:{args_pytest['port']}/ws?clientId={client_id}")
@@ -49,6 +51,7 @@ def connect(args_pytest, client_id):
 
 
 def receive_message(ws, expected_type):
+    """Read the next WebSocket frame and verify its event type."""
     message = json.loads(ws.recv())
     assert message["type"] == expected_type
     return message
@@ -56,14 +59,17 @@ def receive_message(ws, expected_type):
 
 @pytest.mark.execution
 def test_reconnect_retires_stale_socket_and_keeps_replacement(args_pytest):
+    """Check that the replacement receives status before the old peer acknowledges closure."""
     client_id = "reconnecting-client"
     first = connect(args_pytest, client_id)
     receive_message(first, "status")
 
     second = connect(args_pytest, client_id)
+    status = receive_message(second, "status")
+    assert status["data"]["sid"] == client_id
+
     assert first.recv() == ""
     assert not first.connected
-    receive_message(second, "status")
 
     second.send(json.dumps({
         "type": "feature_flags",
