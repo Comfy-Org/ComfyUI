@@ -1,7 +1,7 @@
 import comfy.options
 comfy.options.enable_args_parsing()
 
-from comfy.cli_args import args
+from comfy.cli_args import args, parser
 from comfy.cli_args import get_console_log_level, get_file_log_outputs
 
 if args.list_feature_flags:
@@ -9,6 +9,15 @@ if args.list_feature_flags:
     from comfy_api.feature_flags import CLI_FEATURE_FLAG_REGISTRY
     print(json.dumps(CLI_FEATURE_FLAG_REGISTRY, indent=2))  # noqa: T201
     raise SystemExit(0)
+
+import faulthandler
+import sys
+
+if __name__ == "__main__" and args.debug_hang_interval is not None:
+    try:
+        faulthandler.dump_traceback_later(args.debug_hang_interval, repeat=True, file=sys.stderr)
+    except (ValueError, OverflowError) as error:
+        parser.error(f"--debug-hang-interval: {error}")
 
 import os
 import importlib.util
@@ -31,10 +40,8 @@ from app.assets.lifecycle import cleanup_temp_filesystem
 import itertools
 import utils.extra_config
 from utils.mime_types import init_mime_types
-import faulthandler
 import logging
 import signal
-import sys
 from comfy_execution.progress import get_progress_state
 from comfy_execution.utils import get_executing_context
 from comfy_api import feature_flags
