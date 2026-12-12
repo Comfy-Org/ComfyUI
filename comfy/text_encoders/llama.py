@@ -13,7 +13,6 @@ from comfy.ldm.modules.attention import optimized_attention_for_device
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
-import comfy.quant_ops
 import comfy.ldm.common_dit
 import comfy.clip_model
 
@@ -992,14 +991,9 @@ class TransformerBlockGemma2(nn.Module):
 
         return x, present_key_value
 
-def _make_scaled_embedding(ops, vocab_size, hidden_size, scale, device, dtype, host_lookup=False):
+def _make_scaled_embedding(ops, vocab_size, hidden_size, scale, device, dtype):
     class ScaledEmbedding(ops.Embedding):
         def forward(self, input_ids, out_dtype=None):
-            if (host_lookup and input_ids.is_cuda and hasattr(self, "_v") and self._v_signature is None
-                    and self.weight.device.type == "cpu" and self.weight.dtype == torch.bfloat16
-                    and not isinstance(self.weight, comfy.quant_ops.QuantizedTensor)
-                    and self.weight_lowvram_function is None and not self.weight_function):
-                return self.host_rows(input_ids, out_dtype=out_dtype)
             return super().forward(input_ids, out_dtype=out_dtype) * scale
 
         def host_rows(self, input_ids, out_dtype=None):

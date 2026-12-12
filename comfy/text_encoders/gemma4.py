@@ -373,9 +373,7 @@ class Gemma4Transformer(nn.Module):
         self.prefetch_dynamic_vbars = True
         self.graph_dynamic_vbar_blocks = True
 
-        self.host_head = comfy.model_management.DISABLE_PINNED_MEMORY and comfy.model_management.is_nvidia()
-        self.embed_tokens = _make_scaled_embedding(ops, config.vocab_size, config.hidden_size, config.hidden_size ** 0.5,
-                                                   device, dtype, host_lookup=self.host_head)
+        self.embed_tokens = _make_scaled_embedding(ops, config.vocab_size, config.hidden_size, config.hidden_size ** 0.5, device, dtype)
 
         self.layers = nn.ModuleList([
             TransformerBlockGemma4(config, index=i, device=device, dtype=dtype, ops=ops)
@@ -422,19 +420,8 @@ class Gemma4Transformer(nn.Module):
                 self.hidden_size_per_layer_input, eps=config.rms_norm_eps,
                 device=device, dtype=dtype)
 
-    def can_use_host_head(self):
-        weight = self.embed_tokens.weight
-        return (self.host_head and weight.device.type == "cpu" and weight.dtype == torch.bfloat16
-                and not isinstance(weight, comfy.quant_ops.QuantizedTensor))
-
     def get_dynamic_vram__units(self):
-        if not self.graph_dynamic_vbar_blocks:
-            return [], []
-        # A host projection leaves room for more transformer layers. Otherwise
-        # prioritize the tied output head so it isn't streamed on every token.
-        if self.can_use_host_head():
-            return list(self.layers), [self.embed_tokens]
-        return [self.embed_tokens, *self.layers], []
+        return (list(self.layers), []) if self.graph_dynamic_vbar_blocks else ([], [])
 
     def get_past_len(self, past_key_values):
         for kv in past_key_values:
@@ -678,12 +665,14 @@ class Gemma4Base(BaseLlama, BaseGenerate, torch.nn.Module):
 
     def logits(self, x):
         head = self.model.embed_tokens
-        if (x.is_cuda and x.dtype == torch.bfloat16 and x.shape[0] == 1
-                and hasattr(head, "_v") and self.model.can_use_host_head()
+        if (comfy.model_management.args.disable_pinned_memory and x.is_cuda and comfy.model_management.is_nvidia()
+                and x.dtype == torch.bfloat16 and x.shape[0] == 1 and hasattr(head, "_v")
+                and head.weight.device.type == "cpu" and head.weight.dtype == x.dtype
+                and not isinstance(head.weight, comfy.quant_ops.QuantizedTensor)
                 and head.weight_lowvram_function is None and not head.weight_function
                 and comfy.ops.vbar_above_watermark(head)):
-            # Only the last hidden state and the resulting scores cross PCIe.
-            logits = torch.nn.functional.linear(x[:, -1:].cpu(), head.weight).to(x.device)
+            # Use a 2D input so batched matmul doesn't copy the entire transposed table on prefill.
+            logits = torch.nn.functional.linear(x[:, -1].cpu(), head.weight).unsqueeze(1).to(x.device)
         else:
             logits = super().logits(x)
         cap = self.model.config.final_logit_softcapping
