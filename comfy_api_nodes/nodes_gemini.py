@@ -2069,7 +2069,8 @@ class GeminiNanoBanana3(IO.ComfyNode):
                     multiline=True,
                     default=GEMINI_IMAGE_SYS_PROMPT,
                     optional=True,
-                    tooltip="Foundational instructions that dictate an AI's behavior.",
+                    tooltip="Foundational instructions that dictate an AI's behavior. "
+                    "Not sent with a mask: Google's mask edits do not accept a system prompt.",
                     advanced=True,
                 ),
                 IO.Combo.Input(
@@ -2142,12 +2143,13 @@ class GeminiNanoBanana3(IO.ComfyNode):
         if mask is not None:
             if not image_tensors:
                 raise ValueError("A mask needs image 1 to edit.")
-            if not (mask[:1] > 0.5).any():
-                raise ValueError("The mask is empty: paint the area to change in white.")
             height, width = image_tensors[0].shape[1:3]
             if max(width, height) > 8 * min(width, height):
                 raise ValueError(f"Image 1 ({width}x{height}) is too elongated for a mask edit: the aspect ratio must not exceed 8:1.")
             image_tensors[0] = _fit_nano_banana_3_mask_base(image_tensors[0])
+            mask = resize_mask_to_image(mask[:1], image_tensors[0][:1], allow_gradient=False)
+            if not mask.any():
+                raise ValueError("The mask is empty: paint the area to change in white.")
         elif resolution["resolution"] == "custom":
             width, height = resolution["width"], resolution["height"]
             if width * height > 2048 * 2048:
@@ -2170,11 +2172,11 @@ class GeminiNanoBanana3(IO.ComfyNode):
         if image_tensors:
             image_parts = await create_image_parts(cls, image_tensors)
             if input_detail != "auto":
-                for part in image_parts:
+                for part in (image_parts[1:] if mask is not None else image_parts):
                     part.mediaResolution = GeminiMediaResolution(level=f"MEDIA_RESOLUTION_{input_detail.upper()}")
             if mask is not None:
                 image_parts[0].imageMetadata = GeminiImageMetadata(referenceType="BASE_IMAGE")
-                mask_image = convert_mask_to_image(resize_mask_to_image(mask[:1], image_tensors[0][:1]))
+                mask_image = convert_mask_to_image(mask)
                 image_parts.append(
                     GeminiPart(
                         inlineData=GeminiInlineData(
@@ -2187,7 +2189,7 @@ class GeminiNanoBanana3(IO.ComfyNode):
             parts.extend(image_parts)
 
         gemini_system_prompt = None
-        if system_prompt:
+        if system_prompt and mask is None:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
         response = await sync_op(
@@ -2225,8 +2227,8 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                     options=["2K", "4K", "8K"],
                     default="4K",
                     tooltip="2K: 2x, up to about 4 MP. 4K: 4x for inputs up to about 2 MP, otherwise 2x, up to "
-                    "about 16.7 MP. 8K: 4x, needs an input larger than about 2 MP. Inputs already at the limit "
-                    "come back at the limit size, which can be smaller than the input.",
+                    "about 16.7 MP. 8K: 4x, needs an input larger than about 2 MP or with a 4096 px long side. "
+                    "Inputs already at the limit come back at the limit size, which can be smaller than the input.",
                 ),
             ],
             outputs=[
@@ -2266,11 +2268,6 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
         height, width = image.shape[1:3]
         if max(width, height) > 8 * min(width, height):
             raise ValueError(f"Image {width}x{height} is too elongated: the aspect ratio must not exceed 8:1.")
-        if resolution == "8K" and math.ceil(width / 32) * math.ceil(height / 32) <= 2048:
-            raise ValueError(
-                f"8K needs an input larger than about 2 MP (for example 1448 x 1448), got {width}x{height}. "
-                "Use 4K for smaller images."
-            )
         output_options = GeminiImageOutputOptions()
         if resolution == "8K" and image.shape[-1] == 3:
             output_options = GeminiImageOutputOptions(mimeType="image/jpeg", compressionQuality=95)
@@ -2305,9 +2302,23 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                     ),
                     response_model=GeminiGenerateContentResponse,
                 )
+                if not response.candidates or not get_parts_by_type(response, "image/*"):
+                    reason = "no image returned"
+                    if response.candidates:
+                        first = response.candidates[0]
+                        reason = get_text_from_response(response).strip() or first.finishMessage or first.finishReason or reason
+                    elif response.promptFeedback and response.promptFeedback.blockReason:
+                        reason = response.promptFeedback.blockReasonMessage or response.promptFeedback.blockReason
+                    raise ValueError(f"Gemini did not upscale the image: {reason}")
                 return await get_images_from_response(response, thought=False)
 
-        results = await asyncio.gather(*(upscale(image[i : i + 1]) for i in range(image.shape[0])))
+        tasks = [asyncio.create_task(upscale(image[i : i + 1])) for i in range(image.shape[0])]
+        try:
+            results = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         return IO.NodeOutput(_nano_banana_3_batches([output for outputs in results for output in outputs]))
 
 
