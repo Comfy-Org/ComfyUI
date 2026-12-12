@@ -172,6 +172,7 @@ def string_to_seed(data):
 
 class LowVramPatch:
     is_lowvram_patch = True
+    upcast_fp16 = False
 
     def __init__(self, key, patches, convert_func=None, set_func=None):
         self.key = key
@@ -201,7 +202,8 @@ class LowVramPatch:
 
     def __call__(self, weight):
         patches = self.prepared_patches if self.prepared_patches is not None else self.patches[self.key]
-        return comfy.lora.calculate_weight(patches, weight, self.key, intermediate_dtype=weight.dtype)
+        dtype = torch.float32 if self.upcast_fp16 and weight.dtype == torch.float16 else weight.dtype
+        return comfy.lora.calculate_weight(patches, weight, self.key, intermediate_dtype=dtype)
 
 LOWVRAM_PATCH_ESTIMATE_MATH_FACTOR = 2
 
@@ -2020,6 +2022,7 @@ class ModelPatcherDynamic(ModelPatcher):
                         if comfy.lora.calculate_shape(self.patches[key], weight, key) != weight.shape:
                             return (True, 0)
                         lowvram_patch = LowVramPatch(key, self.patches)
+                        lowvram_patch.upcast_fp16 = isinstance(weight, QuantizedTensor) and getattr(weight._params, "convrot", False)
                         lowvram_patch._pin_state = pin_state
                         setattr(m, param_key + "_lowvram_function", lowvram_patch)
                         num_patches += 1
