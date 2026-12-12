@@ -51,6 +51,21 @@ CLI_FEATURE_FLAG_REGISTRY: dict[str, FeatureFlagInfo] = {
         "default": False,
         "description": "Show the Comfy MCP connect sidebar tab in the frontend",
     },
+    "asset_management": {
+        "type": "bool",
+        "default": False,
+        "description": "Enable asset management features in the frontend",
+    },
+    "asset_folders": {
+        "type": "bool",
+        "default": False,
+        "description": "Enable asset folders in the frontend",
+    },
+    "asset_search": {
+        "type": "bool",
+        "default": False,
+        "description": "Enable asset metadata search in the frontend",
+    },
 }
 
 
@@ -192,6 +207,13 @@ def supports_feature(
     return get_connection_feature(sockets_metadata, sid, feature_name, False) is True
 
 
+_REQUIRED_FEATURE_FLAGS: dict[str, str] = {
+    "asset_management": "assets",
+    "asset_folders": "asset_management",
+    "asset_search": "asset_management",
+}
+
+
 def get_server_features() -> dict[str, Any]:
     """
     Get the server's feature flags.
@@ -199,7 +221,11 @@ def get_server_features() -> dict[str, Any]:
     Returns:
         Dictionary of server feature flags
     """
-    return SERVER_FEATURE_FLAGS.copy()
+    features = SERVER_FEATURE_FLAGS.copy()
+    for name, required in _REQUIRED_FEATURE_FLAGS.items():
+        if features.get(name) is True and features.get(required) is not True:
+            features[name] = False
+    return features
 
 
 def set_server_feature(name: str, value: Any) -> None:
