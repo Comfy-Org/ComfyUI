@@ -65,11 +65,12 @@ def apply_mask_(scores: Tensor, mask: Tensor) -> Tensor:
     return scores.add_(mask)
 
 
-def zero_fully_masked_(probs: Tensor, mask) -> Tensor:
+def zero_fully_masked(probs: Tensor, mask) -> Tensor:
     """Softmax over a row whose keys a boolean mask masks entirely is nan
-    (all -inf); scaled_dot_product_attention gives such a row 0."""
+    (all -inf); scaled_dot_product_attention gives such a row 0. Out of
+    place: softmax saves its output for backward."""
     if mask is not None and mask.dtype == torch.bool:
-        probs.masked_fill_(~mask.any(dim=-1, keepdim=True), 0.0)
+        return probs.masked_fill(~mask.any(dim=-1, keepdim=True), 0.0)
     return probs
 
 def _summarize_chunk(
@@ -204,7 +205,7 @@ def _get_attention_scores_no_kv_chunking(
         summed = torch.sum(attn_scores, dim=-1, keepdim=True)
         attn_scores /= summed
         attn_probs = attn_scores
-    zero_fully_masked_(attn_probs, mask)
+    attn_probs = zero_fully_masked(attn_probs, mask)
 
     hidden_states_slice = torch.bmm(attn_probs.to(value.dtype), value)
     return hidden_states_slice
