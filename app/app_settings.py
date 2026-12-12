@@ -8,15 +8,18 @@ class AppSettings():
     def __init__(self, user_manager):
         self.user_manager = user_manager
 
-    def get_settings(self, request):
+    def _settings_path(self, request):
         try:
-            file = self.user_manager.get_request_user_filepath(
+            return self.user_manager.get_request_user_filepath(
                 request,
                 "comfy.settings.json"
             )
         except KeyError as e:
             logging.error("User settings not found.")
             raise web.HTTPUnauthorized() from e
+
+    @staticmethod
+    def _read_settings(file):
         if os.path.isfile(file):
             try:
                 with open(file) as f:
@@ -26,6 +29,9 @@ class AppSettings():
                 return {}
         else:
             return {}
+
+    def get_settings(self, request):
+        return self._read_settings(self._settings_path(request))
 
     def save_settings(self, request, settings):
         file = self.user_manager.get_request_user_filepath(
@@ -49,8 +55,9 @@ class AppSettings():
 
         @routes.post("/settings")
         async def post_settings(request):
-            settings = self.get_settings(request)
+            file = self._settings_path(request)
             new_settings = await request.json()
+            settings = self._read_settings(file)
             self.save_settings(request, {**settings, **new_settings})
             return web.Response(status=200)
 
@@ -59,7 +66,9 @@ class AppSettings():
             setting_id = request.match_info.get("id", None)
             if not setting_id:
                 return web.Response(status=400)
-            settings = self.get_settings(request)
-            settings[setting_id] = await request.json()
+            file = self._settings_path(request)
+            value = await request.json()
+            settings = self._read_settings(file)
+            settings[setting_id] = value
             self.save_settings(request, settings)
             return web.Response(status=200)
