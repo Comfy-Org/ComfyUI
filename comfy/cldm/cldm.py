@@ -350,7 +350,7 @@ class ControlNet(nn.Module):
             self.task_embedding = None
             self.control_add_embedding = None
 
-    def union_controlnet_merge(self, hint, control_type, emb, context):
+    def union_controlnet_merge(self, hint, control_type, emb, context, sample=None):
         # Equivalent to: https://github.com/xinsir6/ControlNetPlus/tree/main
         inputs = []
         condition_list = []
@@ -363,6 +363,15 @@ class ControlNet(nn.Module):
 
             inputs.append(feat_seq.unsqueeze(1))
             condition_list.append(controlnet_cond)
+
+        if sample is not None and inputs:
+            sample_token = torch.mean(sample, dim=(2, 3)).to(dtype=inputs[0].dtype, device=inputs[0].device).unsqueeze(1)
+            batch = max(inputs[0].shape[0], sample_token.shape[0])
+            if inputs[0].shape[0] == 1 and batch > 1:
+                inputs = [t.expand(batch, -1, -1) for t in inputs]
+            if sample_token.shape[0] == 1 and batch > 1:
+                sample_token = sample_token.expand(batch, -1, -1)
+            inputs.append(sample_token)
 
         x = torch.cat(inputs, dim=1)
         x = self.transformer_layes(x)
@@ -384,6 +393,7 @@ class ControlNet(nn.Module):
         t_emb = timestep_embedding(timesteps, self.model_channels, repeat_only=False).to(x.dtype)
         emb = self.time_embed(t_emb)
 
+        h_0 = None
         guided_hint = None
         if self.control_add_embedding is not None: #Union Controlnet
             control_type = kwargs.get("control_type", [])
@@ -404,7 +414,8 @@ class ControlNet(nn.Module):
             if len(control_type) > 0:
                 if len(hint.shape) < 5:
                     hint = hint.unsqueeze(dim=0)
-                guided_hint = self.union_controlnet_merge(hint, control_type, emb, context)
+                h_0 = self.input_blocks[0](x, emb, context)
+                guided_hint = self.union_controlnet_merge(hint, control_type, emb, context, sample=h_0)
 
         if guided_hint is None:
             guided_hint = self.input_hint_block(hint, emb, context)
@@ -418,13 +429,11 @@ class ControlNet(nn.Module):
             emb = emb + self.label_emb(y)
 
         h = x
-        for module, zero_conv in zip(self.input_blocks, self.zero_convs):
+        for i, (module, zero_conv) in enumerate(zip(self.input_blocks, self.zero_convs)):
+            h = h_0 if (i == 0 and h_0 is not None) else module(h, emb, context)
             if guided_hint is not None:
-                h = module(h, emb, context)
-                h += guided_hint
+                h = h + guided_hint
                 guided_hint = None
-            else:
-                h = module(h, emb, context)
             out_output.append(zero_conv(h, emb, context))
 
         h = self.middle_block(h, emb, context)
