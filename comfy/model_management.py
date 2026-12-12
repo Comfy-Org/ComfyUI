@@ -982,14 +982,39 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
             models_to_load.append(loaded_model)
 
     for loaded_model in models_to_load:
-        to_unload = []
-        for i in range(len(current_loaded_models)):
-            if loaded_model.model.is_clone(current_loaded_models[i].model):
-                to_unload = [i] + to_unload
-        for i in to_unload:
-            model_to_unload = current_loaded_models.pop(i)
-            model_to_unload.model.detach(unpatch_all=False)
-            model_to_unload.model_finalizer.detach()
+        to_unload = {}
+        for cur in list(current_loaded_models):
+            if loaded_model.model.is_clone(cur.model):
+                to_unload[id(cur)] = cur
+
+        current_ids = {id(cur) for cur in current_loaded_models}
+        to_unload = {model_id: cur for model_id, cur in to_unload.items() if model_id in current_ids}
+        if not to_unload:
+            continue
+        finalizers = {}
+        error = None
+        for model_to_unload in reversed(list(to_unload.values())):
+            current_loaded_models[:] = [cur for cur in current_loaded_models if cur is not model_to_unload]
+            try:
+                if model_to_unload.model is not None:
+                    model_to_unload.model.detach(unpatch_all=False)
+            except Exception as exc:
+                error = exc
+                break
+            if model_to_unload.model_finalizer is not None:
+                finalizers[id(model_to_unload.model_finalizer)] = model_to_unload.model_finalizer
+
+        retained_finalizers = {id(cur.model_finalizer) for cur in current_loaded_models if cur.model_finalizer is not None}
+        for finalizer_id, finalizer in finalizers.items():
+            if finalizer_id in retained_finalizers:
+                continue
+            try:
+                finalizer.detach()
+            except Exception as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
 
     total_memory_required = {}
     total_pins_required = {}
@@ -1057,11 +1082,12 @@ def loaded_models(only_currently_used=False):
 
 def cleanup_models_gc():
     do_gc = False
+    first_dead = None
 
-    for i in range(len(current_loaded_models)):
-        cur = current_loaded_models[i]
+    for cur in list(current_loaded_models):
         if cur.is_dead():
             logging.info("Potential memory leak detected with model {}, doing a full garbage collect, for maximum performance avoid circular references in the model code.".format(cur.real_model().__class__.__name__))
+            first_dead = cur
             do_gc = True
             break
 
@@ -1069,10 +1095,33 @@ def cleanup_models_gc():
         gc.collect()
         soft_empty_cache()
 
-        for i in range(len(current_loaded_models)):
-            cur = current_loaded_models[i]
-            if cur.is_dead():
+        to_delete = {}
+        for cur in list(current_loaded_models):
+            is_dead = cur.is_dead()
+            if cur is first_dead or is_dead:
                 logging.warning("WARNING, memory leak with model {}. Please make sure it is not being referenced from somewhere.".format(cur.real_model().__class__.__name__))
+                to_delete[id(cur)] = cur
+
+        if to_delete:
+            current_loaded_models[:] = [cur for cur in current_loaded_models if id(cur) not in to_delete]
+
+        finalizers = {}
+        for cur in to_delete.values():
+            if cur.model_finalizer is not None:
+                finalizers[id(cur.model_finalizer)] = cur.model_finalizer
+
+        retained_finalizers = {id(cur.model_finalizer) for cur in current_loaded_models if cur.model_finalizer is not None}
+        error = None
+        for finalizer_id, finalizer in finalizers.items():
+            if finalizer_id in retained_finalizers:
+                continue
+            try:
+                finalizer.detach()
+            except Exception as exc:
+                if error is None:
+                    error = exc
+        if error is not None:
+            raise error
 
 
 def archive_model_dtypes(model):
