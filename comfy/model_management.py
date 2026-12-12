@@ -97,6 +97,7 @@ FLOAT8_TYPES = get_supported_float8_types()
 
 xpu_available = False
 torch_version = ""
+torch_version_numeric = (0, 0)
 try:
     torch_version = torch.version.__version__
     temp = torch_version.split(".")
@@ -294,6 +295,21 @@ def cuda_device_context(device):
         if prev is not None:
             torch.cuda.set_device(prev)
 
+def xpu_get_memory_info(dev, mem_reserved):
+    if torch_version_numeric >= (2, 16):
+        try:
+            mem_free_xpu, mem_total_xpu = torch.xpu.mem_get_info(dev)
+            if (
+                mem_total_xpu > 0
+                and 0 <= mem_free_xpu <= mem_total_xpu
+                and mem_total_xpu - mem_free_xpu >= mem_reserved
+            ):
+                return mem_free_xpu, mem_total_xpu
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+    mem_total_xpu = torch.xpu.get_device_properties(dev).total_memory
+    return mem_total_xpu - mem_reserved, mem_total_xpu
+
 def get_total_memory(dev=None, torch_total_too=False):
     if dev is None:
         dev = get_torch_device()
@@ -305,7 +321,7 @@ def get_total_memory(dev=None, torch_total_too=False):
         if is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)
             mem_reserved = stats['reserved_bytes.all.current']
-            mem_total_xpu = torch.xpu.get_device_properties(dev).total_memory
+            _, mem_total_xpu = xpu_get_memory_info(dev, mem_reserved)
             mem_total_torch = mem_reserved
             mem_total = mem_total_xpu
         elif is_ascend_npu():
@@ -1939,9 +1955,9 @@ def get_free_memory(dev=None, torch_free_too=False):
             stats = torch.xpu.memory_stats(dev)
             mem_active = stats['active_bytes.all.current']
             mem_reserved = stats['reserved_bytes.all.current']
-            mem_free_xpu = torch.xpu.get_device_properties(dev).total_memory - mem_reserved
+            mem_free_xpu, mem_total_xpu = xpu_get_memory_info(dev, mem_reserved)
             mem_free_torch = mem_reserved - mem_active
-            mem_free_total = mem_free_xpu + mem_free_torch
+            mem_free_total = min(mem_free_xpu + mem_free_torch, mem_total_xpu)
         elif is_ascend_npu():
             stats = torch.npu.memory_stats(dev)
             mem_active = stats['active_bytes.all.current']
