@@ -118,3 +118,18 @@ def test_fully_masked_rows_give_zero_as_sdpa_through_attention(function):
     out = function(q, k, v, 4, mask=mask)
     assert not out.isnan().any()
     torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("function", [attention.attention_split, attention.attention_sub_quad])
+@pytest.mark.parametrize("fully_masked_row", [False, True])
+def test_boolean_mask_keeps_backward_working(function, fully_masked_row):
+    q, k, v = (t.requires_grad_() for t in _qkv(batch=1, q_tokens=4, k_tokens=8, seed=8))
+    mask = torch.ones(1, 1, 4, 8, dtype=torch.bool)
+    mask[..., 5:] = False
+    if fully_masked_row:
+        mask[..., 1, :] = False
+    function(q, k, v, 4, mask=mask).sum().backward()
+    qr, kr, vr = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    attention.attention_pytorch(qr, kr, vr, 4, mask=mask).sum().backward()
+    for got, want in ((q.grad, qr.grad), (k.grad, kr.grad), (v.grad, vr.grad)):
+        torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-5)
