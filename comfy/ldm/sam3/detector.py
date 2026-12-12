@@ -22,12 +22,19 @@ def box_cxcywh_to_xyxy(x):
 
 
 def gen_sineembed_for_position(pos_tensor, num_feats=256):
-    """Per-coordinate sinusoidal embedding: (..., N) -> (..., N * num_feats)."""
+    """Per-coordinate sinusoidal embedding: (..., N) -> (..., N * num_feats).
+
+    The x and y embeddings are swapped, as in DAB-DETR and SAM 3: for boxes
+    (cx, cy, w, h) the result is (y, x, w, h). The ref_point_head weights
+    expect that order; with (x, y, ...) the query positions are transposed
+    and some objects are missed or boxed wrongly.
+    """
     assert num_feats % 2 == 0
     hdim = num_feats // 2
     freqs = 10000.0 ** (2 * (torch.arange(hdim, dtype=torch.float32, device=pos_tensor.device) // 2) / hdim)
+    n = pos_tensor.shape[-1]
     embeds = []
-    for c in range(pos_tensor.shape[-1]):
+    for c in ([1, 0] + list(range(2, n)) if n >= 2 else range(n)):
         raw = (pos_tensor[..., c].float() * 2 * math.pi).unsqueeze(-1) / freqs
         embeds.append(torch.stack([raw[..., 0::2].sin(), raw[..., 1::2].cos()], dim=-1).flatten(-2))
     return torch.cat(embeds, dim=-1).to(pos_tensor.dtype)
