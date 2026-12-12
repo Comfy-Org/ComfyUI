@@ -545,6 +545,8 @@ class VideoFromFile(VideoInput):
             for stream in container.streams:
                 if stream.type == 'video':
                     assert isinstance(stream, av.VideoStream)
+                    if stream.codec_context is None:
+                        raise ValueError(f"Unsupported file format '{container.format.name}': no decoder is available for '{self.__file}'")
                     width, height = stream.width, stream.height
                     try:
                         frame = next(container.decode(stream), None)
@@ -1360,7 +1362,13 @@ class VideoFromFile(VideoInput):
 
     def _get_first_video_stream(self, container: InputContainer):
         if len(container.streams.video):
-            return container.streams.video[0]
+            video_stream = container.streams.video[0]
+            # A demuxer can recognise a format FFmpeg has no decoder for (SVG via
+            # svg_pipe), leaving no codec context. Decoding such a stream segfaults
+            # older PyAV builds, so fail with a Python error before touching it.
+            if video_stream.codec_context is None:
+                raise ValueError(f"Unsupported file format '{container.format.name}': no decoder is available for '{self.__file}'")
+            return video_stream
         raise ValueError(f"No video stream found in file '{self.__file}'")
 
     def as_trimmed(
