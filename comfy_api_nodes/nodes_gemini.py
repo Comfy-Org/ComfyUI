@@ -37,6 +37,7 @@ from comfy_api_nodes.apis.gemini import (
     GeminiImageGenerateContentRequest,
     GeminiImageGenerationConfig,
     GeminiImageMetadata,
+    GeminiImageOutputOptions,
     GeminiInlineData,
     GeminiInteraction,
     GeminiInteractionGenerationConfig,
@@ -1953,11 +1954,15 @@ def _fit_nano_banana_3_mask_base(image: Input.Image) -> Input.Image:
     image = image[..., :3]
     height, width = image.shape[1:3]
     tiles = math.ceil(width / 32) * math.ceil(height / 32)
-    if 256 <= tiles <= 4096:
+    if tiles > 4096:
+        scale = math.sqrt(4096 * 32 * 32 / (width * height))
+        new_width, new_height = int(width * scale) // 32 * 32, int(height * scale) // 32 * 32
+        new_width, new_height = min(new_width, 8 * new_height), min(new_height, 8 * new_width)
+    elif tiles < 256:
+        scale = math.sqrt(256 * 32 * 32 / (width * height))
+        new_width, new_height = math.ceil(width * scale), math.ceil(height * scale)
+    else:
         return image
-    scale = math.sqrt((4096 if tiles > 4096 else 256) * 32 * 32 / (width * height))
-    round_side = math.floor if tiles > 4096 else math.ceil
-    new_width, new_height = (round_side(side * scale / 32) * 32 for side in (width, height))
     return common_upscale(image.movedim(-1, 1), new_width, new_height, "lanczos", "disabled").movedim(1, -1)
 
 
@@ -2006,9 +2011,10 @@ class GeminiNanoBanana3(IO.ComfyNode):
                 IO.Mask.Input(
                     "mask",
                     optional=True,
-                    tooltip="White areas of image 1 may change, black areas stay as they are. "
-                    "The output keeps image 1's size, so resolution is ignored. Image 1 is resized "
-                    "into the 512 x 512 to 2048 x 2048 pixel range if needed, and its transparency is ignored.",
+                    tooltip="Paint what should change in image 1 in white, including shadows, and describe only "
+                    "that change. Gray above 50% counts as white, so soft edges have no effect, and the edit can "
+                    "blend slightly past the edge. The output keeps image 1's size, resized into the 512 x 512 to "
+                    "2048 x 2048 range if needed - resolution is ignored.",
                 ),
                 IO.String.Input(
                     "prompt",
@@ -2071,8 +2077,9 @@ class GeminiNanoBanana3(IO.ComfyNode):
                     options=["auto", "low", "medium", "high", "ultra_high"],
                     default="auto",
                     optional=True,
-                    tooltip="How much detail the model reads from each input image. Higher levels cost more "
-                    "input tokens. 'auto' uses Google's default (high). With a mask, image 1 always uses the default.",
+                    tooltip="How much detail the model reads from each input image. It rarely changes results; "
+                    "higher levels cost slightly more. 'auto' uses Google's default (high). "
+                    "With a mask, image 1 always uses the default.",
                     advanced=True,
                 ),
             ],
@@ -2137,6 +2144,9 @@ class GeminiNanoBanana3(IO.ComfyNode):
                 raise ValueError("A mask needs image 1 to edit.")
             if not (mask[:1] > 0.5).any():
                 raise ValueError("The mask is empty: paint the area to change in white.")
+            height, width = image_tensors[0].shape[1:3]
+            if max(width, height) > 8 * min(width, height):
+                raise ValueError(f"Image 1 ({width}x{height}) is too elongated for a mask edit: the aspect ratio must not exceed 8:1.")
             image_tensors[0] = _fit_nano_banana_3_mask_base(image_tensors[0])
         elif resolution["resolution"] == "custom":
             width, height = resolution["width"], resolution["height"]
@@ -2206,23 +2216,17 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
             node_id="GeminiNanoBanana3Upscale",
             display_name="Gemini Nano Banana 3 Upscale",
             category="partner/image/Gemini",
-            description="Upscale images with Gemini Nano Banana 3.",
+            description="Upscale images with Gemini Nano Banana 3. The model redraws fine detail, "
+            "so small text and textures can change.",
             inputs=[
                 IO.Image.Input("image", tooltip="Each image of a batch is upscaled and billed separately."),
                 IO.Combo.Input(
                     "resolution",
                     options=["2K", "4K", "8K"],
                     default="4K",
-                    tooltip="Upscales by up to 4x (2x for 2K), capped at that size: larger inputs come back "
-                    "at that size. 8K needs an input larger than about 2 MP (for example 1448 x 1448).",
-                ),
-                IO.Int.Input(
-                    "seed",
-                    default=42,
-                    min=0,
-                    max=0xFFFFFFFFFFFFFFFF,
-                    control_after_generate=True,
-                    tooltip="The model ignores the seed. Change it to run the node again with the same inputs.",
+                    tooltip="2K: 2x, up to about 4 MP. 4K: 4x for inputs up to about 2 MP, otherwise 2x, up to "
+                    "about 16.7 MP. 8K: 4x, needs an input larger than about 2 MP. Inputs already at the limit "
+                    "come back at the limit size, which can be smaller than the input.",
                 ),
             ],
             outputs=[
@@ -2243,19 +2247,22 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                 depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
                 expr="""
                 (
-                  $image := {"2k": 0.072072, "4k": 0.162162, "8k": 0.486486};
-                  {
-                    "type":"usd",
-                    "usd": $lookup($image, widgets.resolution),
-                    "format":{"suffix":"/Image","approximate":true}
-                  }
+                  $range := {"2k": [0.048048, 0.072072], "4k": [0.072072, 0.162162]};
+                  widgets.resolution = "8k"
+                    ? {"type":"usd","usd": 0.486486,"format":{"suffix":"/Image","approximate":true}}
+                    : {
+                        "type":"range_usd",
+                        "min_usd": $lookup($range, widgets.resolution)[0],
+                        "max_usd": $lookup($range, widgets.resolution)[1],
+                        "format":{"suffix":"/Image","approximate":true}
+                      }
                 )
                 """,
             ),
         )
 
     @classmethod
-    async def execute(cls, image: Input.Image, resolution: str, seed: int) -> IO.NodeOutput:
+    async def execute(cls, image: Input.Image, resolution: str) -> IO.NodeOutput:
         height, width = image.shape[1:3]
         if max(width, height) > 8 * min(width, height):
             raise ValueError(f"Image {width}x{height} is too elongated: the aspect ratio must not exceed 8:1.")
@@ -2264,34 +2271,44 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                 f"8K needs an input larger than about 2 MP (for example 1448 x 1448), got {width}x{height}. "
                 "Use 4K for smaller images."
             )
-        output_images: list[Input.Image] = []
-        for i in range(image.shape[0]):
-            frame = image[i : i + 1]
-            png = tensor_to_bytesio(frame, total_pixels=None)
-            while png.getbuffer().nbytes > GEMINI_FILE_URI_MAX_BYTES:
-                pixels = frame.shape[1] * frame.shape[2] * GEMINI_FILE_URI_MAX_BYTES / png.getbuffer().nbytes
-                frame = downscale_image_tensor(frame, total_pixels=int(pixels * 0.9))
+        output_options = GeminiImageOutputOptions()
+        if resolution == "8K" and image.shape[-1] == 3:
+            output_options = GeminiImageOutputOptions(mimeType="image/jpeg", compressionQuality=95)
+        semaphore = asyncio.Semaphore(4)
+
+        async def upscale(frame: Input.Image) -> list[Input.Image]:
+            async with semaphore:
                 png = tensor_to_bytesio(frame, total_pixels=None)
-            image_url = await upload_file_to_comfyapi(cls, png, png.name, "image/png")
-            response = await sync_op(
-                cls,
-                ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
-                data=GeminiImageGenerateContentRequest(
-                    contents=[
-                        GeminiContent(
-                            role=GeminiRole.user,
-                            parts=[GeminiPart(fileData=GeminiFileData(mimeType=GeminiMimeType.image_png, fileUri=image_url))],
-                        )
-                    ],
-                    generationConfig=GeminiImageGenerationConfig(
-                        responseModalities=["IMAGE"],
-                        imageConfig=GeminiImageConfig(task="UPSCALE", imageSize=resolution),
+                while png.getbuffer().nbytes > GEMINI_FILE_URI_MAX_BYTES:
+                    pixels = frame.shape[1] * frame.shape[2] * GEMINI_FILE_URI_MAX_BYTES / png.getbuffer().nbytes
+                    frame = downscale_image_tensor(frame, total_pixels=int(pixels * 0.9))
+                    png = tensor_to_bytesio(frame, total_pixels=None)
+                image_url = await upload_file_to_comfyapi(cls, png, png.name, "image/png")
+                response = await sync_op(
+                    cls,
+                    ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+                    data=GeminiImageGenerateContentRequest(
+                        contents=[
+                            GeminiContent(
+                                role=GeminiRole.user,
+                                parts=[
+                                    GeminiPart(fileData=GeminiFileData(mimeType=GeminiMimeType.image_png, fileUri=image_url))
+                                ],
+                            )
+                        ],
+                        generationConfig=GeminiImageGenerationConfig(
+                            responseModalities=["IMAGE"],
+                            imageConfig=GeminiImageConfig(
+                                task="UPSCALE", imageSize=resolution, imageOutputOptions=output_options
+                            ),
+                        ),
                     ),
-                ),
-                response_model=GeminiGenerateContentResponse,
-            )
-            output_images.extend(await get_images_from_response(response, thought=False))
-        return IO.NodeOutput(_nano_banana_3_batches(output_images))
+                    response_model=GeminiGenerateContentResponse,
+                )
+                return await get_images_from_response(response, thought=False)
+
+        results = await asyncio.gather(*(upscale(image[i : i + 1]) for i in range(image.shape[0])))
+        return IO.NodeOutput(_nano_banana_3_batches([output for outputs in results for output in outputs]))
 
 
 async def _image_from_part(part: GeminiPart) -> Image.Image:
