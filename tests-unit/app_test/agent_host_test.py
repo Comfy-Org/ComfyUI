@@ -11,6 +11,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 import folder_paths
 from app import agent_host
@@ -48,6 +50,9 @@ def _reset(monkeypatch):
     monkeypatch.setattr(agent_host, "_failure", None)
     monkeypatch.setattr(agent_host, "_status_logged", False)
     monkeypatch.setattr(agent_host, "_frontend_outdated", False)
+    monkeypatch.setattr(agent_host, "_dispatching", False)
+    monkeypatch.setattr(agent_host, "_install_progress", None)
+    monkeypatch.setattr(agent_host, "_start_args", None)
     # The loader publishes the agent flag by mutating this shared dict; keep that
     # leakage out of other tests.
     feature_flags.SERVER_FEATURE_FLAGS.pop("agent", None)
@@ -181,7 +186,7 @@ def test_a_status_that_exits_during_load_fails_the_agent_not_comfyui(monkeypatch
     _entry_points(monkeypatch, {"v1": ExitingHost})
     assert agent_host.load() is False
     assert feature_flags.get_server_features()["agent"] == {"state": "failed", "reason": "unknown"}
-    agent_host.register(object())
+    agent_host.register(web.Application())
     agent_host.start(SimpleNamespace(loop=None, send_sync=lambda *a: None), "http", "127.0.0.1", 8188)
     assert agent_host._host.registered == [] and agent_host._host.started is None, "a host that exits is disabled"
 
@@ -237,7 +242,7 @@ def test_register_hands_the_host_comfyuis_app(monkeypatch):
 def test_register_without_a_loaded_package_is_a_noop():
     # package_missing / outdated / broken: load() left _host None, so there is
     # nothing to mount and add_routes must carry on.
-    agent_host.register(object())
+    agent_host.register(web.Application())
 
 
 def test_a_register_failure_fails_the_agent_not_comfyui(monkeypatch, caplog):
@@ -417,3 +422,221 @@ def test_the_install_hint_upgrades_from_agent_requirements(monkeypatch, caplog, 
         agent_host.load()
     req = os.path.join(root, "agent_requirements.txt")
     assert any(f'pip install -U -r "{req}"' in r.getMessage() for r in caplog.records)
+
+
+# Same-session activation: ComfyUI fronts the agent's routes itself and forwards
+# to a host that has handle(), so an agent installed after startup can start
+# without a restart.
+
+
+class HandlingHost(FakeHost):
+    def __init__(self):
+        super().__init__()
+        self.handled = []
+
+    async def handle(self, request):
+        self.handled.append(request.path_qs)
+        return web.json_response({"agent": request.path_qs})
+
+
+def _server(sent):
+    return SimpleNamespace(loop=None, send_sync=lambda event, data: sent.append((event, data)))
+
+
+async def _client(app):
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    return client
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def test_a_host_with_handle_is_fronted_by_comfyuis_routes(monkeypatch):
+    _entry_points(monkeypatch, {"v1": HandlingHost})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+    assert agent_host._host.registered == [], "a host with handle() does not mount its own routes"
+
+    async def go():
+        client = await _client(app)
+        try:
+            for path in ("/api/agent", "/api/agent/sessions?x=1", "/api/workflows", "/api/workflows/a/b"):
+                resp = await client.get(path)
+                assert resp.status == 200 and (await resp.json()) == {"agent": path}
+            assert (await client.get("/api/agentx")).status == 404
+        finally:
+            await client.close()
+
+    _run(go())
+
+
+def test_a_host_without_handle_keeps_the_register_path(monkeypatch):
+    _entry_points(monkeypatch, {"v1": FakeHost})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+    assert agent_host._host.registered == [app]
+    assert not any(getattr(r, "canonical", "").startswith("/internal/agent") for r in app.router.resources())
+    assert agent_host.activate() == {"state": "starting"}, "no activation without ComfyUI's own routes"
+
+
+def test_with_no_package_the_routes_answer_503_with_the_reason(monkeypatch):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+
+    async def go():
+        client = await _client(app)
+        try:
+            resp = await client.get("/api/agent/sessions")
+            assert resp.status == 503
+            assert await resp.json() == {"state": "failed", "reason": "package_missing"}
+        finally:
+            await client.close()
+
+    _run(go())
+
+
+def test_install_progress_is_published_while_the_package_is_missing(monkeypatch):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+    sent = []
+    agent_host.start(_server(sent), "http", "127.0.0.1", 8188)
+
+    async def go():
+        client = await _client(app)
+        try:
+            resp = await client.post(agent_host.PROGRESS_PATH, json={"progress": 40})
+            assert resp.status == 200 and await resp.json() == {"state": "installing", "progress": 40}
+            resp = await client.get("/api/agent/x")
+            assert resp.status == 503 and resp.headers.get("Retry-After") == "2"
+            assert (await client.post(agent_host.PROGRESS_PATH, json={"progress": 140})).status == 400
+            assert (await client.post(agent_host.PROGRESS_PATH, json={"progress": True})).status == 400
+            assert (await client.post(agent_host.PROGRESS_PATH, data="nope")).status == 400
+        finally:
+            await client.close()
+
+    _run(go())
+    assert sent == [("agent_status", {"state": "installing", "progress": 40})]
+    assert feature_flags.get_server_features()["agent"] == {"state": "installing", "progress": 40}
+
+
+@pytest.mark.parametrize("headers", [{"Origin": "http://127.0.0.1:8188"}, {"Origin": "https://evil.example"}, {"Sec-Fetch-Site": "same-origin"}])
+@pytest.mark.parametrize("path", [agent_host.ACTIVATE_PATH, agent_host.PROGRESS_PATH])
+def test_browser_pages_cannot_drive_activation(monkeypatch, headers, path):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+
+    async def go():
+        client = await _client(app)
+        try:
+            assert (await client.post(path, json={"progress": 1}, headers=headers)).status == 403
+        finally:
+            await client.close()
+
+    _run(go())
+    assert agent_host.feature_flag() == {"state": "failed", "reason": "package_missing"}
+
+
+def test_a_host_installed_after_startup_activates_without_a_restart(monkeypatch):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+    sent = []
+    agent_host.start(_server(sent), "http", "0.0.0.0", 8188)
+    agent_host.report_install_progress(90)
+    _entry_points(monkeypatch, {"v1": HandlingHost})  # the installer finished
+
+    async def go():
+        client = await _client(app)
+        try:
+            resp = await client.post(agent_host.ACTIVATE_PATH)
+            assert resp.status == 200 and await resp.json() == {"state": "starting"}
+            resp = await client.get("/api/agent/sessions")
+            assert resp.status == 200 and await resp.json() == {"agent": "/api/agent/sessions"}
+        finally:
+            await client.close()
+
+    _run(go())
+    host = agent_host._host
+    assert host.started["comfy_url"] == "http://127.0.0.1:8188"
+    assert sent[-1] == ("agent_status", {"state": "starting"})
+    host.state = {"state": "ready", "url": None, "reason": None}
+    host.on_change()
+    assert sent[-1] == ("agent_status", {"state": "ready"})
+    assert agent_host.activate() == {"state": "ready"}, "a running host is left alone"
+    assert agent_host._host is host and host.stopped == 0
+
+
+def test_activation_replaces_a_host_that_could_not_find_its_tools(monkeypatch):
+    first = HandlingHost()
+    first.state = {"state": "failed", "url": None, "reason": "not_found"}
+    _entry_points(monkeypatch, {"v1": lambda: first})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    assert agent_host.report_install_progress(10) == {"state": "installing", "progress": 10}
+    _entry_points(monkeypatch, {"v1": HandlingHost})
+    assert agent_host.activate() == {"state": "starting"}
+    assert first.stopped == 1, "the old host releases the agent store"
+    assert agent_host._host is not first and agent_host._host.started is not None
+
+
+def test_activating_a_host_without_handle_asks_for_a_restart(monkeypatch, caplog):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    _entry_points(monkeypatch, {"v1": FakeHost})
+    with caplog.at_level(logging.INFO):
+        assert agent_host.activate() == {"state": "failed", "reason": "restart_required"}
+    assert agent_host._host.started is None
+    assert "[agent-event] agent_error reason=restart_required" in _agent_records(caplog)
+
+
+def test_activation_with_the_package_still_missing_reports_it(monkeypatch):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    agent_host.register(web.Application())
+    assert agent_host.activate() == {"state": "failed", "reason": "package_missing"}
+
+
+def test_a_status_that_exits_does_not_escape_progress_or_activation(monkeypatch):
+    first = HandlingHost()
+    _entry_points(monkeypatch, {"v1": lambda: first})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    monkeypatch.setattr(first, "status", _exit)
+    assert agent_host.report_install_progress(40) == {"state": "failed", "reason": "unknown"}
+    monkeypatch.setattr(agent_host, "_failure", None)
+    _entry_points(monkeypatch, {"v1": HandlingHost})
+    assert agent_host.activate() == {"state": "starting"}
+    assert first.stopped == 1 and agent_host._host is not first
+
+
+@pytest.mark.parametrize("body", ["[1]", '"x"', "null"])
+def test_progress_needs_an_object(monkeypatch, body):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    app = web.Application()
+    agent_host.register(app)
+
+    async def go():
+        client = await _client(app)
+        try:
+            resp = await client.post(agent_host.PROGRESS_PATH, data=body, headers={"Content-Type": "application/json"})
+            assert resp.status == 400
+        finally:
+            await client.close()
+
+    _run(go())

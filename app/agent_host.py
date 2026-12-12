@@ -14,14 +14,27 @@ A v1 host must provide:
     start(*, comfy_url: str, comfy_path: str, logger, on_change=None) -> None
     stop(timeout: float = ...) -> None
     status() -> {"state": "starting"|"ready"|"failed", "reason": str | None, ...}
+and may provide:
+    async handle(request) -> web.StreamResponse
+
+When the host has ``handle`` (or no host loaded at startup), ComfyUI mounts its
+own stable /api/agent and /api/workflows routes and forwards to the host, so an
+agent installed after startup can be activated without a restart (see
+``activate()``). A host without ``handle`` keeps the ``register(app)`` path.
 """
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import importlib.metadata
+import ipaddress
 import logging
 import os
+import threading
+from types import SimpleNamespace
 
+from aiohttp import web
 from packaging.version import InvalidVersion, Version
 
 import folder_paths
@@ -41,6 +54,18 @@ _failure = None
 _status_logged = False
 # Set when the served frontend predates the agent panel. The host keeps running.
 _frontend_outdated = False
+# True once ComfyUI's own routes front the agent (the host is reached through
+# handle()); False when the host mounted its routes itself via register(app).
+_dispatching = False
+# Install progress (0-100) reported by the installer while no host is running.
+_install_progress = None
+# What start() was called with, so activate() can start a host loaded later.
+_start_args = None
+_activate_lock = threading.Lock()
+
+_ROUTES = ("/api/agent", "/api/workflows")
+ACTIVATE_PATH = "/internal/agent/activate"
+PROGRESS_PATH = "/internal/agent/install-progress"
 
 
 def emit_event(event, /, **fields) -> None:
@@ -119,26 +144,150 @@ def check_frontend(served: str | None, pinned: str | None, front_end_root: str |
 
 
 def register(app) -> None:
-    """Mount the agent's own API routes onto ComfyUI's aiohttp ``app``.
+    """Front the agent's API routes on ComfyUI's aiohttp ``app``.
 
     ComfyUI calls this once while it registers its routes (before the router
-    freezes); the host mounts /api/agent and /api/workflows onto the live app.
-    No-op when the package did not load; a failure here disables the agent, not
-    ComfyUI's startup."""
-    global _failure
-    if _host is None or _failure is not None:
+    freezes). A host with ``handle`` -- or no host at all yet -- gets ComfyUI's
+    own stable routes that forward to whatever host is active, so ``activate()``
+    can bring up an agent installed after startup. An older host without
+    ``handle`` mounts its routes itself (``register(app)``) as before. A failure
+    here disables the agent, not ComfyUI's startup."""
+    global _failure, _dispatching
+    if _host is not None and _failure is None and not callable(getattr(_host, "handle", None)):
+        try:
+            _host.register(app)
+        except (Exception, SystemExit):  # a broken wheel must not end ComfyUI's startup
+            logging.exception("The local agent's routes could not be registered; it is disabled.")
+            _failure = {"state": "failed", "reason": "unknown"}
+            emit_event("agent_error", reason="unknown")
+            _publish_flag()
         return
+    for prefix in _ROUTES:
+        app.router.add_route("*", prefix, _dispatch)
+        app.router.add_route("*", prefix + "/{tail:.*}", _dispatch)
+    app.router.add_post(ACTIVATE_PATH, _activate_route)
+    app.router.add_post(PROGRESS_PATH, _progress_route)
+    _dispatching = True
+
+
+async def _dispatch(request):
+    """Forward to the active host, or say why there is none."""
+    host = _host
+    if host is not None and _failure is None and callable(getattr(host, "handle", None)):
+        return await host.handle(request)
+    flag = feature_flag() or {"state": "failed", "reason": "unknown"}
+    return web.json_response(flag, status=503, headers={"Retry-After": "2"} if flag.get("state") == "installing" else None)
+
+
+def _from_installer(request) -> bool:
+    """Only a local process may drive activation: a loopback peer, and no
+    browser page (browsers always send Origin or Sec-Fetch-Site on a POST)."""
+    if "Origin" in request.headers or "Sec-Fetch-Site" in request.headers:
+        return False
     try:
-        _host.register(app)
-    except (Exception, SystemExit):  # a broken wheel must not end ComfyUI's startup
-        logging.exception("The local agent's routes could not be registered; it is disabled.")
-        _failure = {"state": "failed", "reason": "unknown"}
-        emit_event("agent_error", reason="unknown")
-        _publish_flag()
+        return ipaddress.ip_address((request.remote or "").split("%", 1)[0]).is_loopback
+    except ValueError:
+        return False
+
+
+async def _activate_route(request):
+    if not _from_installer(request):
+        return web.json_response({"error": "forbidden"}, status=403)
+    flag = await asyncio.get_running_loop().run_in_executor(None, activate)
+    return web.json_response(flag or {"state": "failed", "reason": "unknown"})
+
+
+async def _progress_route(request):
+    if not _from_installer(request):
+        return web.json_response({"error": "forbidden"}, status=403)
+    try:
+        payload = await request.json()
+    except ValueError:  # includes json.JSONDecodeError and a body that isn't UTF-8
+        payload = None
+    if not isinstance(payload, dict):
+        return web.json_response({"error": "expected {\"progress\": 0-100}"}, status=400)
+    progress = payload.get("progress")
+    if progress is not None and (isinstance(progress, bool) or not isinstance(progress, (int, float)) or not 0 <= progress <= 100):
+        return web.json_response({"error": "progress must be 0-100 or null"}, status=400)
+    return web.json_response(report_install_progress(progress))
+
+
+def _waiting_for_install() -> bool:
+    """No usable host because a package is still missing (the installer's job)."""
+    if _host is None:
+        return _failure is None or _failure.get("reason") == "package_missing"
+    if _failure is not None:
+        return False
+    try:
+        status = _host.status()
+    except (Exception, SystemExit):  # feature_flag() reports a broken host; this probe only decides "installing"
+        return False
+    return status.get("state") == "failed" and status.get("reason") == "not_found"
+
+
+def report_install_progress(progress) -> dict | None:
+    """The installer reports download/install progress (None clears it). Shown
+    as ``{"state": "installing", "progress": N}`` while no host can run."""
+    global _install_progress
+    _install_progress = None if progress is None else int(progress)
+    _notify()
+    return feature_flag()
+
+
+def activate() -> dict | None:
+    """Load and start a host installed after startup, without a restart.
+
+    Re-reads the ``comfyui.agent`` entry points and starts the new host behind
+    ComfyUI's stable routes. A running host is left alone. Needs the routes
+    ComfyUI mounted itself and a host with ``handle``; otherwise the agent
+    reports ``restart_required``. Blocking: call it off the event loop."""
+    global _host, _failure, _install_progress, _status_logged, _start_args
+    with _activate_lock:
+        if not _dispatching:
+            return feature_flag()
+        if _host is not None and _failure is None:
+            try:
+                running = _host.status().get("state") != "failed"
+            except (Exception, SystemExit):  # a host that exits is replaced, not fatal
+                running = False
+            if running:
+                return feature_flag()
+        old = _host
+        if old is not None:
+            try:
+                old.stop()  # releases its claim on the agent store
+            except (Exception, SystemExit):
+                logging.exception("The previous local agent could not be stopped.")
+        importlib.invalidate_caches()
+        _host, _failure, _status_logged, _install_progress = None, None, False, None
+        emit_event("activate")
+        if load():
+            if not callable(getattr(_host, "handle", None)):
+                logging.warning("The installed comfy-agent can't be started in this session; restart ComfyUI to use the agent.")
+                _failure = {"state": "failed", "reason": "restart_required"}
+                emit_event("agent_error", reason="restart_required")
+            elif _start_args is not None:
+                # Already off the event loop: run the host's start() inline here.
+                server, scheme, address, port = _start_args
+                start(SimpleNamespace(loop=None, send_sync=server.send_sync), scheme, address, port)
+                _start_args = (server, scheme, address, port)
+        _notify()
+        return feature_flag()
+
+
+def _notify() -> None:
+    flag = _publish_flag()
+    if _start_args is not None:
+        try:
+            _start_args[0].send_sync("agent_status", flag)
+        except Exception:
+            logging.exception("Could not send the agent status.")
 
 
 def start(server, scheme: str, address: str, port: int) -> None:
     """Start the loaded host once the server is listening. Main thread only."""
+    global _start_args
+    _start_args = (server, scheme, address, port)
     # register() may have failed after load(): _host stays set but _failure is
     # now recorded. Starting then would spawn an agent with no routes mounted
     # (claiming its data dir) while the flag reports failed, so bail out too.
@@ -200,6 +349,8 @@ def _publish_flag():
 def feature_flag():
     """The `agent` feature flag: the host's state, and its reason when it has one."""
     global _failure, _status_logged
+    if _install_progress is not None and _waiting_for_install():
+        return {"state": "installing", "progress": _install_progress}
     if _failure is not None or _host is None:
         return _failure
     try:

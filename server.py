@@ -1322,10 +1322,10 @@ class PromptServer():
         self.client_session = aiohttp.ClientSession(timeout=timeout)
 
     def add_routes(self):
-        # The comfy-agent host mounts its own /api/agent and /api/workflows
-        # routes (the proxy + trust boundary now live in the wheel). Do it before
-        # the '/' static catch-all below so those prefixes win, and before the
-        # router freezes in start_multi_address().
+        # Front /api/agent and /api/workflows (ComfyUI's own forwarding routes,
+        # or an older comfy-agent host's mounted ones; the proxy + trust boundary
+        # live in the wheel). Do it before the '/' static catch-all below so those
+        # prefixes win, and before the router freezes in start_multi_address().
         if args.enable_agent:
             agent_host.register(self.app)
             agent_host.check_frontend(
