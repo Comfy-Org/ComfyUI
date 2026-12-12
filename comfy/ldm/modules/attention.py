@@ -14,7 +14,7 @@ import functools
 import comfy_kitchen
 
 from .diffusionmodules.util import AlphaBlender, timestep_embedding
-from .sub_quadratic_attention import efficient_dot_product_attention
+from .sub_quadratic_attention import efficient_dot_product_attention, apply_mask_
 
 from comfy import model_management
 from comfy.configurable import ConfigurableModule
@@ -141,12 +141,14 @@ def exists(val):
 
 def additive_mask(mask, dtype):
     """A boolean attention mask (True: attend, as scaled_dot_product_attention
-    takes it) as the additive bias the split, sub-quadratic and xformers paths
-    add to the scores. Added as it is, a boolean mask gives the attended keys
-    +1 and leaves the masked ones in."""
+    takes it) as the additive bias xformers takes (attn_bias): 0 where
+    attended, -inf elsewhere. Copied into a float bias as it is, a boolean
+    mask gives the attended keys +1 and leaves the masked ones in; a finite
+    bias such as the dtype's lowest value does not mask fp16 scores near the
+    dtype's highest."""
     if mask is None or mask.dtype != torch.bool:
         return mask
-    return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill_(~mask, -torch.finfo(dtype).max)
+    return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill_(~mask, float("-inf"))
 
 
 def default(val, d):
@@ -386,7 +388,6 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
         query_chunk_size = 512
 
     if mask is not None:
-        mask = additive_mask(mask, query.dtype)
         if len(mask.shape) == 2:
             bs = 1
         else:
@@ -464,7 +465,6 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
                             f'Need: {mem_required/64/gb:0.1f}GB free, Have:{mem_free_total/gb:0.1f}GB free')
 
     if mask is not None:
-        mask = additive_mask(mask, q.dtype)
         if len(mask.shape) == 2:
             bs = 1
         else:
@@ -487,12 +487,12 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
 
                 if mask is not None:
                     if len(mask.shape) == 2:
-                        s1 += mask[i:end]
+                        apply_mask_(s1, mask[i:end])
                     else:
                         if mask.shape[1] == 1:
-                            s1 += mask
+                            apply_mask_(s1, mask)
                         else:
-                            s1 += mask[:, i:end]
+                            apply_mask_(s1, mask[:, i:end])
 
                 s2 = s1.softmax(dim=-1).to(v.dtype)
                 del s1
