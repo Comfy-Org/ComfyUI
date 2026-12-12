@@ -802,7 +802,7 @@ def _render_gaussian(xyz, rgb, opacity, scale, rot, width, height, splat_scale, 
                 nacc.addcmul_(front[:, None], nslab / ainv[:, None])
         trans.mul_(1 - slab_a)
         if si % 8 == 7:                    # checkpoint every 8 slabs (a per-slab GPU sync would cost more)
-            if float(front.max()) < 1e-3:  # this checkpoint slab is fully occluded by what is in front
+            if float(trans.max()) < 1e-3:  # remaining contribution is negligible at every pixel
                 stale += 1
                 if stale >= 2:             # two occluded checkpoints running -> the rest are too -> stop
                     break
