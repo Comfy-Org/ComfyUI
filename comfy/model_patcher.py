@@ -2163,6 +2163,8 @@ class ModelPatcherDynamic(ModelPatcher):
 
     def unregister_inactive_pins(self, ram_to_unload, subsets=[ "weights-loaded", "patches-loaded", "weights", "patches" ]):
         freed = 0
+        # A pin can still be the source of a queued copy, and unregistering it makes that copy fault.
+        comfy.model_management.sync_all_offload_streams()
         pin_state = self.model.dynamic_pins[self.load_device]
         for subset in subsets:
             hostbuf, stack, stack_split, pinned_size, *_ = pin_state[subset]
@@ -2189,6 +2191,8 @@ class ModelPatcherDynamic(ModelPatcher):
         return freed
 
     def partially_unload_ram(self, ram_to_unload, subsets=[ "weights-fast", "patches-fast", "weights-loaded", "patches-loaded", "weights", "patches" ]):
+        # A pin can still be the source of a queued copy, and truncating its host buffer makes that copy fault.
+        comfy.model_management.sync_all_offload_streams()
         pin_state = self.model.dynamic_pins[self.load_device]
         if ram_to_unload > 0 and any(pin_state[subset][1] for subset in subsets):
             for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
