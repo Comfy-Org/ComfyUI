@@ -16,17 +16,17 @@ class Load3D(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
         input_dir = os.path.join(folder_paths.get_input_directory(), "3d")
-
-        os.makedirs(input_dir, exist_ok=True)
-
         input_path = Path(input_dir)
         base_path = Path(folder_paths.get_input_directory())
 
-        files = [
-            normalize_path(str(file_path.relative_to(base_path)))
-            for file_path in input_path.rglob("*")
-            if file_path.suffix.lower() in {'.gltf', '.glb', '.obj', '.fbx', '.stl', '.spz', '.splat', '.ply', '.ksplat'}
-        ]
+        if input_path.is_dir():
+            files = [
+                normalize_path(str(file_path.relative_to(base_path)))
+                for file_path in input_path.rglob("*")
+                if file_path.suffix.lower() in {'.gltf', '.glb', '.obj', '.fbx', '.stl', '.spz', '.splat', '.ply', '.ksplat'}
+            ]
+        else:
+            files = []
         return IO.Schema(
             node_id="Load3D",
             display_name="Load 3D & Animation",
@@ -329,16 +329,17 @@ class Load3DAdvanced(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
         input_dir = os.path.join(folder_paths.get_input_directory(), "3d")
-        os.makedirs(input_dir, exist_ok=True)
-
         input_path = Path(input_dir)
         base_path = Path(folder_paths.get_input_directory())
 
-        files = [
-            normalize_path(str(file_path.relative_to(base_path)))
-            for file_path in input_path.rglob("*")
-            if file_path.suffix.lower() in MESH_EXTENSIONS
-        ]
+        if input_path.is_dir():
+            files = [
+                normalize_path(str(file_path.relative_to(base_path)))
+                for file_path in input_path.rglob("*")
+                if file_path.suffix.lower() in MESH_EXTENSIONS
+            ]
+        else:
+            files = []
         return IO.Schema(
             node_id="Load3DAdvanced",
             display_name="Load 3D (Advanced)",
