@@ -5,6 +5,10 @@ concatenated into one sequence and run through ``layers`` shared transformer blo
 AdaLN-single modulation, GQA + per-head QK-norm + sigmoid-gated attention, SwiGLU MLP, and 3-axis RoPE.
 """
 
+import contextlib
+import functools
+import logging
+import os
 from typing import Optional
 
 import torch
@@ -14,6 +18,7 @@ from einops import rearrange
 
 import comfy.model_management
 import comfy.model_prefetch
+import comfy.ops
 import comfy.patcher_extension
 import comfy.ldm.common_dit
 import comfy.utils
@@ -47,6 +52,60 @@ class QKNorm(nn.Module):
         return self.qnorm(q), self.knorm(k)
 
 
+_SHARE_INT8 = os.getenv("COMFY_KREA2_SHARED_INT8") == "1"
+_GATED_INT8 = os.getenv("COMFY_KREA2_GATED_INT8", "").lower()
+
+
+_NVTX = os.getenv("COMFY_KREA2_NVTX") == "1"
+
+
+def _range(x, name):
+    if _NVTX and x.is_cuda and not torch.compiler.is_compiling() and not torch.cuda.is_current_stream_capturing():
+        return torch.cuda.nvtx.range("Krea2/" + name)
+    return contextlib.nullcontext()
+
+
+@functools.lru_cache(maxsize=16)
+def _report_group(width, count, active):
+    logging.info("Krea 2 shared INT8 requested for width=%d, %d projections, route=%s",
+                 width, count, "shared" if active else "standard")
+
+
+def _project_group(x, *linears):
+    if torch.compiler.is_compiling() or not x.is_cuda or torch.cuda.is_current_stream_capturing():
+        return NotImplemented
+    if not isinstance(linears[0], comfy.ops.MixedPrecisionOp):
+        return NotImplemented
+    project = getattr(type(linears[0]), "shared_int8_input", None)
+    outputs = project(x, linears) if project is not None else NotImplemented
+    _report_group(x.shape[-1], len(linears), outputs is not NotImplemented)
+    return outputs
+
+
+@functools.lru_cache(maxsize=32)
+def _report_gate(transform, width, reason):
+    logging.info("Krea 2 gated INT8 requested: transform=%s width=%d route=%s",
+                 transform, width, reason)
+
+
+def _prepare_gate(x, other, linear, transform):
+    if _GATED_INT8 not in ("1", transform):
+        return contextlib.nullcontext(("disabled", NotImplemented))
+    if torch.compiler.is_compiling() or not x.is_cuda:
+        return contextlib.nullcontext(("device_or_compile", NotImplemented))
+    with torch.cuda.device(x.device):
+        if torch.cuda.is_current_stream_capturing():
+            return contextlib.nullcontext(("stream_capture", NotImplemented))
+    if not isinstance(linear, comfy.ops.MixedPrecisionOp) or not hasattr(linear, "gated_int8_input"):
+        return contextlib.nullcontext(("module_type", NotImplemented))
+    return linear.gated_int8_input(x, other, transform)
+
+
+def _gate_result(transform, width, reason):
+    if reason != "disabled" and not torch.compiler.is_compiling():
+        _report_gate(transform, width, reason)
+
+
 class SwiGLU(nn.Module):
     def __init__(self, features: int, multiplier: int, bias: bool = False, multiple: int = 128,
                  device=None, dtype=None, operations=None):
@@ -58,7 +117,25 @@ class SwiGLU(nn.Module):
         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x):
-        return self.down(F.silu(self.gate(x)).mul_(self.up(x)))
+        with _range(x, "mlp_gate_up"):
+            pair = _project_group(x, self.gate, self.up) if _SHARE_INT8 else NotImplemented
+            if pair is NotImplemented:
+                active = F.silu(self.gate(x)).mul_(self.up(x))
+            else:
+                with _prepare_gate(*pair, self.down, "swiglu") as (reason, project):
+                    if project is not NotImplemented:
+                        del pair
+                        with _range(x, "mlp_down"):
+                            out = project()
+                        _gate_result("swiglu", self.down.in_features, "fused")
+                        return out
+                _gate_result("swiglu", pair[0].shape[-1], reason)
+                # The shared projections produce fresh, private allocations.
+                active = F.silu(pair[0], inplace=True).mul_(pair[1])
+                del pair
+        with _range(x, "mlp_down"):
+            return self.down(active)
+
 
 
 class Attention(nn.Module):
@@ -79,11 +156,18 @@ class Attention(nn.Module):
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         transformer_patches = transformer_options.get("patches", {})
         extra_options = transformer_options.copy()
-        q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+        with _range(x, "qkv_gate"):
+            group = _project_group(x, self.wq, self.wk, self.wv, self.gate) if _SHARE_INT8 else NotImplemented
+            if group is NotImplemented:
+                q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+            else:
+                q, k, v, gate = group
+                del group
         q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
         k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
         v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
-        q, k = self.qknorm(q, k)
+        with _range(x, "qk_norm"):
+            q, k = self.qknorm(q, k)
 
         if "block_index" in transformer_options and "attn1_patch" in transformer_patches:
             for p in transformer_patches["attn1_patch"]:
@@ -91,12 +175,13 @@ class Attention(nn.Module):
                 q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
                 freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
 
-        if freqs is not None:
-            q, k = apply_rope(q, k, freqs)
-        if self.kvheads != self.heads:
-            rep = self.heads // self.kvheads
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
+        with _range(x, "rope_and_gqa"):
+            if freqs is not None:
+                q, k = apply_rope(q, k, freqs)
+            if self.kvheads != self.heads:
+                rep = self.heads // self.kvheads
+                k = k.repeat_interleave(rep, dim=1)
+                v = v.repeat_interleave(rep, dim=1)
         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         out = optimized_attention_masked(q, k, v, self.heads, mask=mask, skip_reshape=True,
                                          preferred_attention=self.comfy_attention, transformer_options=transformer_options)
@@ -105,7 +190,15 @@ class Attention(nn.Module):
             for p in transformer_patches["attn1_output_patch"]:
                 out = p(out, extra_options)
 
-        return self.wo(out * F.sigmoid(gate))
+        with _range(x, "attention_out"):
+            with _prepare_gate(out, gate, self.wo, "sigmoid_gate") as (reason, project):
+                if project is not NotImplemented:
+                    del out, gate
+                    projected = project()
+                    _gate_result("sigmoid_gate", x.shape[-1], "fused")
+                    return projected
+            _gate_result("sigmoid_gate", x.shape[-1], reason)
+            return self.wo(out * F.sigmoid(gate))
 
 
 class SimpleModulation(nn.Module):
@@ -299,6 +392,10 @@ class SingleStreamDiT(nn.Module):
         return img, img_ids.reshape(1, h * w, 3).repeat(x.shape[0], 1, 1), h, w
 
     def _forward(self, x, timesteps, context, attention_mask=None, ref_latents=None, transformer_options={}, **kwargs):
+        with _range(x, "native_forward"):
+            return self._forward_native(x, timesteps, context, attention_mask, ref_latents, transformer_options, **kwargs)
+
+    def _forward_native(self, x, timesteps, context, attention_mask, ref_latents, transformer_options, **kwargs):
         transformer_options = transformer_options.copy()
         temporal = x.ndim == 5
         if temporal:

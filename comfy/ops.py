@@ -1672,6 +1672,81 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 return output
 
+            # The grouped path must never bypass an overridden forward.
+            _shared_methods = (forward, forward_comfy_cast_weights, _forward)
+
+            @staticmethod
+            def _resident_int8_modules(x, linears):
+                """Check whether module-owned input processing can use prepared INT8 rows."""
+                hooks = torch.nn.modules.module
+                if (torch.compiler.is_compiling() or not torch.is_inference_mode_enabled()
+                        or comfy.model_management.in_training or hooks._global_forward_hooks
+                        or hooks._global_forward_pre_hooks or type(x) is not torch.Tensor
+                        or torch.is_autocast_enabled(x.device.type)):
+                    return False
+                for m in linears:
+                    if (type(m) is not MixedPrecisionOps.Linear or m.quant_format != "int8_tensorwise"
+                            or not getattr(m, "layout_type", None) or m._full_precision_mm
+                            or m.bias is not None or not isinstance(m.weight, QuantizedTensor)
+                            or getattr(m, "pre_quant_scale", None) is not None
+                            or getattr(m, "comfy_force_cast_weights", False)
+                            or getattr(m, "comfy_force_forward", False)
+                            or m.weight_function or m.bias_function
+                            or m._forward_hooks or m._forward_pre_hooks or m._compiled_call_impl
+                            or getattr(m, "_combined_linear", None) is not None
+                            or any(name in vars(m) for name in ("forward", "_forward", "forward_comfy_cast_weights"))
+                            or m._shared_methods != (type(m).forward, type(m).forward_comfy_cast_weights, type(m)._forward)):
+                        return False
+                    # Offload buffers can be reused by the next cast. A prefetched
+                    # VBAR resident is owned by the block until prefetch pop.
+                    if m.weight.device != x.device:
+                        prefetch = getattr(m, "_prefetch", None)
+                        if not (hasattr(m, "_v") and prefetch and prefetch["resident"]
+                                and prefetch["signature"] is not None):
+                            return False
+                return True
+
+            @staticmethod
+            def shared_int8_input(x, linears):
+                """Run one bias-free projection group while all weights are resident."""
+                if not MixedPrecisionOps.Linear._resident_int8_modules(x, linears):
+                    return NotImplemented
+                project = getattr(linears[0].weight.layout_cls, "linear_shared_input", None)
+                if project is None:
+                    return NotImplemented
+                with contextlib.ExitStack() as stack:
+                    weights = []
+                    for m in linears:
+                        run_every_op()
+                        weight, bias = stack.enter_context(CastBiasWeightContext(
+                            m, input=None, dtype=m.weight.dtype, device=x.device, bias_dtype=x.dtype,
+                            offloadable=True, compute_dtype=x.dtype, want_requant=True))
+                        if bias is not None or not isinstance(weight, QuantizedTensor):
+                            return NotImplemented
+                        weights.append(weight.to(dtype=x.dtype))
+                    return project(x, tuple(weights))
+
+            @contextlib.contextmanager
+            def gated_int8_input(self, x, other, transform):
+                """Keep cast ownership until the prepared projection is consumed."""
+                if not self._resident_int8_modules(x, (self,)):
+                    yield "module_policy", NotImplemented
+                    return
+                prepare = getattr(self.weight.layout_cls, "prepare_gated_linear", None)
+                if prepare is None:
+                    yield "layout_api_missing", NotImplemented
+                    return
+                run_every_op()
+                with CastBiasWeightContext(
+                    self, input=None, dtype=self.weight.dtype, device=x.device, bias_dtype=x.dtype,
+                    offloadable=True, compute_dtype=x.dtype, want_requant=True,
+                ) as (weight, bias):
+                    project = NotImplemented
+                    if bias is None and isinstance(weight, QuantizedTensor):
+                        project = prepare(x, other, weight.to(dtype=x.dtype), transform)
+                    del x, other
+                    yield "backend_or_layout_ineligible", project
+
             def convert_weight(self, weight, inplace=False, **kwargs):
                 if isinstance(weight, QuantizedTensor):
                     return weight.dequantize()
