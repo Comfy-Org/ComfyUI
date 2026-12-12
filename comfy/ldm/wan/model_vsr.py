@@ -38,6 +38,17 @@ def relay_latent_size(height, width, latent_stride):
     return math.ceil(height / stride) * 2, math.ceil(width / stride) * 2
 
 
+def relay_chunk_size(frames, tokens, chunk_tokens=None, cache_keyframes=None):
+    if chunk_tokens is None:
+        chunk_tokens = RELAY_WAN_CHUNK_TOKENS
+    if cache_keyframes is None:
+        cache_keyframes = RELAY_WAN_CACHE_KEYFRAMES
+    chunk = max(1, chunk_tokens // tokens)
+    if frames <= chunk + cache_keyframes:
+        chunk = frames
+    return chunk
+
+
 class RelayLQProjection(nn.Module):
     def __init__(self, upscale_factor, hidden_dim=768, hidden_dim2=3072, out_dim=3072, eps=1e-6, device=None, dtype=None, operations=None):
         super().__init__()
@@ -111,7 +122,7 @@ class RelayVSRWanModel(WanModel):
         self.lq_proj_in = RelayLQProjection(upscale_factor, out_dim=self.dim, device=device, dtype=dtype, operations=operations)
         self.latent_stride = 16 // upscale_factor
 
-    def forward_orig(self, x, t, context, freqs=None, lq_pixels=None, transformer_options={}, **kwargs):
+    def forward_orig(self, x, t, context, freqs=None, lq_pixels=None, transformer_options={}, chunk_tokens=None, cache_keyframes=None, **kwargs):
         b, frames = x.shape[0], x.shape[2]
         height, width = x.shape[3] // self.patch_size[1], x.shape[4] // self.patch_size[2]
         tokens = height * width
@@ -121,9 +132,7 @@ class RelayVSRWanModel(WanModel):
         context = self.text_embedding(context)
 
         # keyframes go through in chunks, every layer's cache carries the keys and values of the last ones across
-        chunk = max(1, RELAY_WAN_CHUNK_TOKENS // tokens)
-        if frames <= chunk + RELAY_WAN_CACHE_KEYFRAMES:
-            chunk = frames
+        chunk = relay_chunk_size(frames, tokens, chunk_tokens=chunk_tokens, cache_keyframes=cache_keyframes)
         shape = (2, b, RELAY_WAN_CONTEXT - 1, height, width, self.num_heads, self.dim // self.num_heads)
         caches = [(torch.empty(shape, device=x.device, dtype=torch.int8), torch.empty((*shape[:-1], 1), device=x.device, dtype=x.dtype)) if frames > chunk else None for _ in self.blocks]
         out = torch.empty((b, self.out_dim, *x.shape[2:]), device=x.device, dtype=x.dtype)
