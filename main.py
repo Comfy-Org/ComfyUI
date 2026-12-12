@@ -448,7 +448,11 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
             flags = q.get_flags()
             free_memory = flags.get("free_memory", False)
 
-            if flags.get("unload_models", free_memory):
+            unload = flags.get("unload_models", free_memory)
+            if unload and args.gpu_only:
+                # The offload device is the main GPU in --gpu-only mode: drop cached models instead of moving them there.
+                free_memory = True
+            elif unload:
                 comfy.model_management.unload_all_models()
                 need_gc = True
                 last_gc_collect = 0

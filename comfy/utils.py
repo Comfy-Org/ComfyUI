@@ -1445,9 +1445,13 @@ def upscale_dit_mask(mask: torch.Tensor, img_size_in, img_size_out):
 def pack_latents(latents):
     latent_shapes = []
     tensors = []
+    device = None
     for tensor in latents:
         latent_shapes.append(tensor.shape)
-        tensors.append(tensor.reshape(tensor.shape[0], 1, -1))
+        if device is None:
+            device = tensor.device
+        # Parts can sit on different devices in --gpu-only mode (e.g. an audio latent returned on the CPU).
+        tensors.append(tensor.reshape(tensor.shape[0], 1, -1).to(device))
 
     latent = torch.cat(tensors, dim=-1)
     return latent, latent_shapes
