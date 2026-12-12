@@ -27,15 +27,21 @@ class ChangeState:
 
 
 @pytest.mark.parametrize("cache_type", [HierarchicalCache, LRUCache, RAMPressureCache])
-@pytest.mark.parametrize("left,right", [(64, 64.0), (1, True), (False, 0.0), (0.0, -0.0)])
-def test_numeric_input_changes_miss_without_disabling_cache(monkeypatch, cache_type, left, right):
+@pytest.mark.parametrize(
+    "left,right", [(64, 64.0), (1, True), (False, 0.0), (0.0, -0.0)]
+)
+def test_numeric_input_changes_miss_without_disabling_cache(
+    monkeypatch, cache_type, left, right
+):
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "CacheNumericProbe", NumericProbe)
 
     async def run():
         cache = cache_type(CacheKeySetInputSignature)
 
         async def bind(value):
-            prompt = DynamicPrompt({"1": {"class_type": "CacheNumericProbe", "inputs": {"value": value}}})
+            prompt = DynamicPrompt(
+                {"1": {"class_type": "CacheNumericProbe", "inputs": {"value": value}}}
+            )
             await cache.set_prompt(prompt, ["1"], ChangeState())
 
         await bind(left)
@@ -60,7 +66,9 @@ def test_nested_numeric_changes_and_nan_invalidation(monkeypatch):
         cache = HierarchicalCache(CacheKeySetInputSignature)
 
         async def bind(value, changed=False):
-            prompt = DynamicPrompt({"1": {"class_type": "CacheNumericProbe", "inputs": {"value": value}}})
+            prompt = DynamicPrompt(
+                {"1": {"class_type": "CacheNumericProbe", "inputs": {"value": value}}}
+            )
             await cache.set_prompt(prompt, ["1"], ChangeState(changed))
 
         await bind({"nested": [64]})
