@@ -40,7 +40,7 @@ class RefinerBlock(Qwen35TransformerBlock):
                 q = query.peek().transpose(1, 2)
                 return optimized_attention(query, key, value, *args, **kwargs)
             h, _ = self.self_attn(h, freqs_cis=freqs, optimized_attention=attend)
-        q = q[:, audio_start:].transpose(1, 2)
+        q = q[:, audio_start:].transpose(1, 2).contiguous()
         batch, heads, _, width = q.shape
 
         def bank(weight):
