@@ -126,3 +126,41 @@ def virtual_memory_available():
         used = _working_set_in(directory)
         available = min(available, limit if used is None else limit - used)
     return max(0, available)
+
+
+def cgroup_memory_stats():
+    """Read diagnostic counters from the v2 scope with the smallest configured limit."""
+    if not sys.platform.startswith("linux"):
+        return None
+
+    scopes = []
+    for directory in _cgroup_directories():
+        limit = _read_int(os.path.join(directory, "memory.max"))
+        if limit is None or limit <= 0:
+            continue
+        current = _read_int(os.path.join(directory, "memory.current"))
+        if current is not None and current >= 0:
+            scopes.append((limit, directory, current))
+    if not scopes:
+        return None
+
+    limit, directory, current = min(scopes, key=lambda scope: scope[0])
+    stats = {"limit": limit, "current": current}
+    peak = _read_int(os.path.join(directory, "memory.peak"))
+    if peak is not None and peak >= 0:
+        stats["peak"] = peak
+
+    events = {}
+    raw = _read_text(os.path.join(directory, "memory.events")) or ""
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] in ("high", "max", "oom", "oom_kill"):
+            try:
+                value = int(fields[1])
+            except ValueError:
+                continue
+            if value >= 0:
+                events[fields[0]] = value
+    if events:
+        stats["events"] = events
+    return stats
