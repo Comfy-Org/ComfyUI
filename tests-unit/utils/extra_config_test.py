@@ -301,3 +301,24 @@ def test_load_extra_path_config_no_base_path(
     actual_diffusion = folder_paths.folder_names_and_paths["diffusion_models"][0]
     assert len(actual_diffusion) == 1, "Should have one path for 'diffusion_models'."
     assert actual_diffusion[0] == os.path.abspath(expected_unet)
+
+
+@patch("builtins.open", new_callable=mock_open, read_data="dummy yaml content")
+@patch("yaml.safe_load")
+def test_load_extra_path_config_no_base_path_expands_user_and_vars(
+    mock_yaml_load, _mock_file, clear_folder_paths, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("MODELS_DIR", str(tmp_path / "models"))
+    mock_yaml_load.return_value = {
+        "no_base": {
+            "loras": "~/loras",
+            "checkpoints": "$MODELS_DIR/checkpoints",
+        }
+    }
+
+    load_extra_path_config("dummy.yaml")
+
+    assert folder_paths.folder_names_and_paths["loras"][0] == [str(tmp_path / "loras")]
+    assert folder_paths.folder_names_and_paths["checkpoints"][0] == [str(tmp_path / "models" / "checkpoints")]
