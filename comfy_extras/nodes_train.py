@@ -1402,7 +1402,9 @@ class SaveLoRA(io.ComfyNode):
         )
         file = f"{filename}_{counter:05}_.safetensors"
         safetensors.torch.save_file(lora, os.path.join(full_output_folder, file))
-        return io.NodeOutput(ui={"files": [ui.SavedResult(file, subfolder, io.FolderType.output)]})
+        result = ui.SavedResult(file, subfolder, io.FolderType.output)
+        result["tags"] = ["models", "loras"]
+        return io.NodeOutput(ui={"files": [result]})
 
 
 class LossGraphNode(io.ComfyNode):

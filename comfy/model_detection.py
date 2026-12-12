@@ -1129,6 +1129,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["num_dit_layers"] = count_blocks(state_dict_keys, '{}decoder.layers.'.format(key_prefix) + '{}.')
         return dit_config
 
+    if '{}embeddings.hk_music_token_pair_proj.weight'.format(key_prefix) in state_dict_keys and '{}layers.23.refiner_key'.format(key_prefix) in state_dict_keys:
+        return {"audio_model": "ace_music_flash"}
+
     if '{}encoder.pan_blocks.1.cv4.conv.weight'.format(key_prefix) in state_dict_keys: # RT-DETR_v4
         dit_config = {}
         dit_config["image_model"] = "RT_DETR_v4"
