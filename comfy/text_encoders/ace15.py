@@ -104,7 +104,11 @@ def sample_manual_loop_no_classes(
     device = model.execution_device
 
     if execution_dtype is None:
-        if comfy.model_management.should_use_bf16(device):
+        # When --bf16-text-enc-compute is set, use BF16 even on CPU.
+        # Otherwise, preserve the existing device-based selection.
+        if comfy.model_management.args.bf16_text_enc_compute:
+            execution_dtype = torch.bfloat16
+        elif comfy.model_management.should_use_bf16(device):
             execution_dtype = torch.bfloat16
         else:
             execution_dtype = torch.float32

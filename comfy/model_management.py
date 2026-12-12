@@ -1275,6 +1275,12 @@ def text_encoder_dtype(device=None):
     return torch.float16
 
 
+def text_encoder_compute_dtype():
+    if args.bf16_text_enc_compute:
+        return torch.bfloat16
+    return torch.float32
+
+
 def intermediate_device():
     if args.gpu_only:
         return get_torch_device()
