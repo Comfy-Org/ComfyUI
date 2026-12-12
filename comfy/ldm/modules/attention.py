@@ -874,8 +874,11 @@ try:
 
     @flash_attn_wrapper.register_fake
     def flash_attn_fake(q, k, v, dropout_p=0.0, causal=False, softmax_scale=-1.0):
-        # Output shape is the same as q
-        return q.new_empty(q.shape)
+        if q.stride(-1) != 1:
+            # Match contiguous output for non-unit last stride
+            return q.new_empty(q.shape)
+        # Preserve output layout matching q
+        return torch.empty_like(q)
 except AttributeError as error:
     FLASH_ATTN_ERROR = error
 
