@@ -198,8 +198,8 @@
         "E minor",
         true,
         2,
-        null,
-        null,
+        0,
+        "randomize",
         "acestep_v1.5_turbo.safetensors",
         "qwen_0.6b_ace15.safetensors",
         "qwen_4b_ace15.safetensors",
@@ -1072,8 +1072,8 @@
               "secondTabWidth": 65
             },
             "widgets_values": [
-              "",
-              "",
+              "raw vocals, soulful vocals, Delta blues, country blues, haunting, longing, sorrowful, acoustic guitar, slide guitar, harmonica, upright bass, handclaps",
+              "[Intro]\nInstrumental slide guitar and harmonica call\n\n[Verse]\nI woke up this mornin', devil was callin' my name  \nCrossroads wind was whisperin', never leave me the same  \nMy heart's got a hole, baby, burned by a flame  \nLookin' for redemption, but it ain't no easy game  \n\n[Chorus]\nOh, these blues got me shackled, chains around my soul  \nPlayin' on six strings, tryin' to make me whole  \nEvery note a confession, every tear a toll  \nSingin' for salvation as I lose control  \n\n[Verse]\nMidnight train departed, left me standin' in the rain  \nGot nothin' but my shadow and this growin' pain  \nDevil keeps a-knockin', tellin' me to swear his name  \nBut I keep strummin' truth to fight his claim  \n\n[Bridge]\nSlide that bottle 'til the whole world fades  \nDrownin' in regret through these endless shades  \n\n[Guitar Solo]\nInstrumental weepin' slide guitar, answered by mournful harmonica, rhythm slow and heavy  \n\n[Chorus]\nOh, these blues got me shackled, chains around my soul  \nPlayin' on six strings, tryin' to make me whole  \nEvery note a confession, every tear a toll  \nSingin' for salvation as I lose control  \n\n[Outro]\nSun's risin' slowly, but the pain stays near  \nCarryin' these blues down a lonesome frontier  \n\n[abrupt silence]",
               0,
               "fixed",
               190,
@@ -1502,7 +1502,7 @@
         "extra": {
           "workflowRendererVersion": "LG"
         },
-        "category": "Audio/Music generation",
+        "category": "Audio",
         "description": "Generates audio/music from text prompts using ACE-Step 1.5, a diffusion-based audio generation model."
       }
     ]
