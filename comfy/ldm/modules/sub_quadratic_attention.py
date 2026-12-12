@@ -58,11 +58,19 @@ class ComputeQueryChunkAttn(Protocol):
 def apply_mask_(scores: Tensor, mask: Tensor) -> Tensor:
     """Apply an attention mask to `scores` in place. A boolean mask (True:
     attend, as scaled_dot_product_attention takes it) sets the masked scores
-    to their dtype's lowest value, as attention_basic does, so no masked key
-    can outscore an allowed one; a float mask is added."""
+    to -inf, so no masked key can outscore or tie an allowed one (a finite
+    value such as the dtype's lowest can, in fp16); a float mask is added."""
     if mask.dtype == torch.bool:
-        return scores.masked_fill_(~mask, -torch.finfo(scores.dtype).max)
+        return scores.masked_fill_(~mask, float("-inf"))
     return scores.add_(mask)
+
+
+def zero_fully_masked_(probs: Tensor, mask) -> Tensor:
+    """Softmax over a row whose keys a boolean mask masks entirely is nan
+    (all -inf); scaled_dot_product_attention gives such a row 0."""
+    if mask is not None and mask.dtype == torch.bool:
+        probs.masked_fill_(~mask.any(dim=-1, keepdim=True), 0.0)
+    return probs
 
 def _summarize_chunk(
     query: Tensor,
@@ -97,9 +105,9 @@ def _summarize_chunk(
         apply_mask_(attn_weights, mask)
     max_score, _ = torch.max(attn_weights, -1, keepdim=True)
     max_score = max_score.detach()
-    # a row whose keys in this chunk are all masked with -inf (a float mask):
-    # subtract 0 there, so its weights come out 0 (not -inf - -inf = nan); its
-    # -inf maximum then gives the chunk no weight in _query_chunk_attention
+    # a row whose keys in this chunk are all masked (-inf): subtract 0 there,
+    # so its weights come out 0 (not -inf - -inf = nan); its -inf maximum then
+    # gives the chunk no weight in _query_chunk_attention
     attn_weights -= torch.where(max_score == float("-inf"), torch.zeros_like(max_score), max_score)
     torch.exp(attn_weights, out=attn_weights)
     exp_weights = attn_weights.to(value.dtype)
@@ -141,13 +149,18 @@ def _query_chunk_attention(
     chunk_values, chunk_weights, chunk_max = acc_chunk
 
     global_max, _ = torch.max(chunk_max, 0, keepdim=True)
+    # a row whose keys are all masked has a -inf maximum in every chunk: use 0
+    # (not -inf - -inf = nan); all its chunks then get no weight
+    global_max = torch.where(global_max == float("-inf"), torch.zeros_like(global_max), global_max)
     max_diffs = torch.exp(chunk_max - global_max)
     chunk_values *= torch.unsqueeze(max_diffs, -1)
     chunk_weights *= max_diffs
 
     all_values = chunk_values.sum(dim=0)
     all_weights = torch.unsqueeze(chunk_weights, -1).sum(dim=0)
-    return all_values / all_weights
+    # such a row has no weight and no values: 0, as scaled_dot_product_attention
+    # gives it (any other row has a weight of at least 1, its maximum's)
+    return all_values / all_weights.masked_fill(all_weights == 0, 1.0)
 
 # TODO: refactor CrossAttention#get_attention_scores to share code with this
 def _get_attention_scores_no_kv_chunking(
@@ -191,6 +204,7 @@ def _get_attention_scores_no_kv_chunking(
         summed = torch.sum(attn_scores, dim=-1, keepdim=True)
         attn_scores /= summed
         attn_probs = attn_scores
+    zero_fully_masked_(attn_probs, mask)
 
     hidden_states_slice = torch.bmm(attn_probs.to(value.dtype), value)
     return hidden_states_slice
