@@ -373,7 +373,9 @@ class Gemma4Transformer(nn.Module):
         self.prefetch_dynamic_vbars = True
         self.graph_dynamic_vbar_blocks = True
 
-        self.embed_tokens = _make_scaled_embedding(ops, config.vocab_size, config.hidden_size, config.hidden_size ** 0.5, device, dtype)
+        self.host_head = comfy.model_management.DISABLE_PINNED_MEMORY and comfy.model_management.is_nvidia()
+        self.embed_tokens = _make_scaled_embedding(ops, config.vocab_size, config.hidden_size, config.hidden_size ** 0.5,
+                                                   device, dtype, host_lookup=self.host_head)
 
         self.layers = nn.ModuleList([
             TransformerBlockGemma4(config, index=i, device=device, dtype=dtype, ops=ops)
@@ -420,8 +422,19 @@ class Gemma4Transformer(nn.Module):
                 self.hidden_size_per_layer_input, eps=config.rms_norm_eps,
                 device=device, dtype=dtype)
 
+    def can_use_host_head(self):
+        weight = self.embed_tokens.weight
+        return (self.host_head and weight.device.type == "cpu" and weight.dtype == torch.bfloat16
+                and not isinstance(weight, comfy.quant_ops.QuantizedTensor))
+
     def get_dynamic_vram__units(self):
-        return (list(self.layers), []) if self.graph_dynamic_vbar_blocks else ([], [])
+        if not self.graph_dynamic_vbar_blocks:
+            return [], []
+        # A host projection leaves room for more transformer layers. Otherwise
+        # prioritize the tied output head so it isn't streamed on every token.
+        if self.can_use_host_head():
+            return list(self.layers), [self.embed_tokens]
+        return [self.embed_tokens, *self.layers], []
 
     def get_past_len(self, past_key_values):
         for kv in past_key_values:
@@ -664,7 +677,15 @@ class Gemma4Base(BaseLlama, BaseGenerate, torch.nn.Module):
         self.vision_model = Gemma4VisionEncoder(config.vision_config, dtype=dtype, device=device, ops=operations)
 
     def logits(self, x):
-        logits = super().logits(x)
+        head = self.model.embed_tokens
+        if (x.is_cuda and x.dtype == torch.bfloat16 and x.shape[0] == 1
+                and hasattr(head, "_v") and self.model.can_use_host_head()
+                and head.weight_lowvram_function is None and not head.weight_function
+                and comfy.ops.vbar_above_watermark(head)):
+            # Only the last hidden state and the resulting scores cross PCIe.
+            logits = torch.nn.functional.linear(x[:, -1:].cpu(), head.weight).to(x.device)
+        else:
+            logits = super().logits(x)
         cap = self.model.config.final_logit_softcapping
         if cap:
             logits = cap * torch.tanh(logits / cap)
