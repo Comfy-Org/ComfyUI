@@ -886,6 +886,11 @@ class PromptServer():
 
             info['search_aliases'] = getattr(obj_class, 'SEARCH_ALIASES', [])
 
+            if getattr(obj_class, 'SUPERSEDED_BY', None):
+                info['superseded_by'] = obj_class.SUPERSEDED_BY
+            if getattr(obj_class, 'SUNSET_DATE', None):
+                info['sunset_date'] = obj_class.SUNSET_DATE
+
             if hasattr(obj_class, 'ESSENTIALS_CATEGORY'):
                 info['essentials_category'] = obj_class.ESSENTIALS_CATEGORY
 
