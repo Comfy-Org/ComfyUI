@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import copy_context
 from time import monotonic
 from typing_extensions import override
 
@@ -7,6 +6,7 @@ import comfy.model_state
 import comfy.model_management
 from comfy.text_encoders.token_stream import stream_generated_tokens
 from comfy_api.latest import ComfyExtension, io
+from comfy_execution.utils import current_prompt_id
 from server import PromptServer
 
 VIDEO_TOOLTIP = "Video frames as image batch. Assumed to be 24 FPS; subsampled to the model's frame rate internally."
@@ -23,8 +23,7 @@ def _generate_text(clip, tokens, node_id, **sampling):
         server.send_progress_text(text if final else text.rstrip("\ufffd"), node_id, client_id)
         return text
 
-    prompt_context = copy_context()
-    with ThreadPoolExecutor(max_workers=1) as decoder:
+    with ThreadPoolExecutor(max_workers=1, initializer=current_prompt_id.set, initargs=(current_prompt_id.get(),)) as decoder:
         pending = None
         next_preview = 0.0
 
@@ -39,13 +38,13 @@ def _generate_text(clip, tokens, node_id, **sampling):
                     return
                 pending.result()
             # Generation keeps appending to this list while the worker decodes.
-            pending = decoder.submit(prompt_context.run, decode_and_send, ids[:])
+            pending = decoder.submit(decode_and_send, ids[:])
 
         with stream_generated_tokens(preview_tokens):
             generated_ids = clip.generate(tokens, **sampling)
         if pending is not None:
             pending.result()
-        return decoder.submit(prompt_context.run, decode_and_send, generated_ids, final=True).result()
+        return decoder.submit(decode_and_send, generated_ids, final=True).result()
 
 
 class TextGenerateV2(io.ComfyNode):
