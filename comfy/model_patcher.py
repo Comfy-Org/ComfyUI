@@ -37,6 +37,7 @@ import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
+import comfy.pinned_memory
 import comfy.storage
 import comfy.utils
 import comfy_aimdo.host_buffer
@@ -1809,12 +1810,12 @@ class ModelPatcherDynamic(ModelPatcher):
         """
         if device not in self.model.dynamic_pins:
             self.model.dynamic_pins[device] = {
-                "weights": (comfy_aimdo.host_buffer.HostBuffer(0, 0, 0), [], [-1], [0], [0], {}),
-                "patches": (comfy_aimdo.host_buffer.HostBuffer(0, 0, 0), [], [-1], [0], [0], {}),
-                "weights-loaded": (comfy_aimdo.host_buffer.HostBuffer(0, 0, 0), [], [-1], [0], [0], {}),
-                "patches-loaded": (comfy_aimdo.host_buffer.HostBuffer(0, 0, 0), [], [-1], [0], [0], {}),
-                "weights-fast": (comfy_aimdo.host_buffer.HostBuffer(0, 0, 0), [], [-1], [0], [0], {}),
-                "patches-fast": (comfy_aimdo.host_buffer.HostBuffer(0, 0, 0), [], [-1], [0], [0], {}),
+                "weights": comfy.pinned_memory.create_pin_state_entry(0, 0),
+                "patches": comfy.pinned_memory.create_pin_state_entry(0, 0),
+                "weights-loaded": comfy.pinned_memory.create_pin_state_entry(0, 0),
+                "patches-loaded": comfy.pinned_memory.create_pin_state_entry(0, 0),
+                "weights-fast": comfy.pinned_memory.create_pin_state_entry(0, 0),
+                "patches-fast": comfy.pinned_memory.create_pin_state_entry(0, 0),
                 "fast_disk": self.fast_disk,
                 "writable": self.model.comfy_writable,
                 "hostbufs_initialized": False,
@@ -1956,12 +1957,12 @@ class ModelPatcherDynamic(ModelPatcher):
             pin_state = self.model.dynamic_pins[self.load_device]
             if not pin_state["hostbufs_initialized"]:
                 hostbuf_size = comfy.model_management.pinned_hostbuf_size(self.model_size())
-                pin_state["weights"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["patches"] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["weights-loaded"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["patches-loaded"] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["weights-fast"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
-                pin_state["patches-fast"] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
+                pin_state["weights"] = comfy.pinned_memory.create_pin_state_entry(64 * 1024 * 1024, hostbuf_size)
+                pin_state["patches"] = comfy.pinned_memory.create_pin_state_entry(8 * 1024 * 1024, hostbuf_size)
+                pin_state["weights-loaded"] = comfy.pinned_memory.create_pin_state_entry(64 * 1024 * 1024, hostbuf_size)
+                pin_state["patches-loaded"] = comfy.pinned_memory.create_pin_state_entry(8 * 1024 * 1024, hostbuf_size)
+                pin_state["weights-fast"] = comfy.pinned_memory.create_pin_state_entry(64 * 1024 * 1024, hostbuf_size)
+                pin_state["patches-fast"] = comfy.pinned_memory.create_pin_state_entry(8 * 1024 * 1024, hostbuf_size)
                 pin_state["hostbufs_initialized"] = True
             pin_state["failed"] = False
             pin_state["active"] = True

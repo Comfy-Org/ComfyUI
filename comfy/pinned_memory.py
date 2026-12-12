@@ -76,6 +76,12 @@ def get_pin(module, subset="weights"):
     pinned_size[0] += size
     return pin
 
+def create_pin_state_entry(prewarm=0, max_grow_size=0):
+    hostbuf = comfy_aimdo.host_buffer.HostBuffer(0, prewarm, max_grow_size)
+    hostbuf._comfy_reserved_limit = max(0, int(prewarm)) + max(0, int(max_grow_size))
+    return (hostbuf, [], [-1], [0], [0], {})
+
+
 def pin_memory(module, subset="weights", size=None):
     pin_state = module._pin_state
     if comfy.model_management.DISABLE_PINNED_MEMORY:
@@ -108,6 +114,10 @@ def pin_memory(module, subset="weights", size=None):
         return _steal_pin(module, stack, buckets, size, priority, subset)
 
     offset = hostbuf.size
+    reserved_limit = getattr(hostbuf, "_comfy_reserved_limit", None)
+    if reserved_limit is not None and offset + size > reserved_limit:
+        return _steal_pin(module, stack, buckets, size, priority, subset)
+
     extended = False
     try:
         hostbuf.extend(size=size, register=False)
@@ -125,6 +135,11 @@ def pin_memory(module, subset="weights", size=None):
     except RuntimeError:
         if extended:
             hostbuf.truncate(offset, do_unregister=False)
+        else:
+            cap = max(0, offset + size - 1)
+            hostbuf._comfy_reserved_limit = (
+                cap if reserved_limit is None else min(reserved_limit, cap)
+            )
         return _steal_pin(module, stack, buckets, size, priority, subset)
 
     module_pin["pin"] = pin
