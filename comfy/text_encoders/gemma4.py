@@ -664,7 +664,17 @@ class Gemma4Base(BaseLlama, BaseGenerate, torch.nn.Module):
         self.vision_model = Gemma4VisionEncoder(config.vision_config, dtype=dtype, device=device, ops=operations)
 
     def logits(self, x):
-        logits = super().logits(x)
+        head = self.model.embed_tokens
+        if (comfy.model_management.args.disable_pinned_memory and x.is_cuda and comfy.model_management.is_nvidia()
+                and x.dtype == torch.bfloat16 and x.shape[0] == 1 and hasattr(head, "_v")
+                and head.weight.device.type == "cpu" and head.weight.dtype == x.dtype
+                and not isinstance(head.weight, comfy.quant_ops.QuantizedTensor)
+                and head.weight_lowvram_function is None and not head.weight_function
+                and comfy.ops.vbar_above_watermark(head)):
+            # Use a 2D input so batched matmul doesn't copy the entire transposed table on prefill.
+            logits = torch.nn.functional.linear(x[:, -1].cpu(), head.weight).unsqueeze(1).to(x.device)
+        else:
+            logits = super().logits(x)
         cap = self.model.config.final_logit_softcapping
         if cap:
             logits = cap * torch.tanh(logits / cap)
