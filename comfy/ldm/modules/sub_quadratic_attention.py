@@ -82,11 +82,12 @@ def _summarize_chunk(
             alpha=scale,
             beta=0,
         )
-    max_score, _ = torch.max(attn_weights, -1, keepdim=True)
-    max_score = max_score.detach()
-    attn_weights -= max_score
     if mask is not None:
         attn_weights += mask
+    max_score, _ = torch.max(attn_weights, -1, keepdim=True)
+    # a chunk whose keys are all masked (-inf) gets the lowest finite maximum, so it gets no weight instead of nan
+    max_score = max_score.detach().clamp_min(torch.finfo(attn_weights.dtype).min)
+    attn_weights -= max_score
     torch.exp(attn_weights, out=attn_weights)
     exp_weights = attn_weights.to(value.dtype)
     exp_values = torch.bmm(exp_weights, value)
