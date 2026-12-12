@@ -878,6 +878,7 @@ class disable_weight_init:
             output_dtype = out_dtype
             if (
                 len(self.weight_function) == 0
+                and getattr(self, "weight_lowvram_function", None) is None
                 and self.padding_idx is None
                 and self.max_norm is None
                 and not self.scale_grad_by_freq
@@ -888,17 +889,20 @@ class disable_weight_init:
                 and self.weight.untyped_storage().nbytes() > 0
                 and input.numel() * 16 < self.weight.shape[0]
             ):
-                return self.host_rows(input, out_dtype=output_dtype)
+                return self._host_rows(input, out_dtype=output_dtype)
             if self.weight.dtype == torch.float16 or self.weight.dtype == torch.bfloat16:
                 out_dtype = None
             with CastBiasWeightContext(self, device=input.device, dtype=out_dtype, offloadable=True) as (weight, bias):
                 return torch.nn.functional.embedding(input, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse).to(dtype=output_dtype)
 
-        def host_rows(self, input, out_dtype=None):
+        def _host_rows(self, input, out_dtype=None):
             # table not resident: gather the rows from the host copy instead of streaming the table
             x = self.weight[input.reshape(-1).cpu()].to(input.device)
             x = x.view(*input.shape, x.shape[-1])
             return x if out_dtype is None else x.to(dtype=out_dtype)
+
+        def host_rows(self, input, out_dtype=None):
+            return self._host_rows(input, out_dtype=out_dtype)
 
         def forward(self, *args, **kwargs):
             run_every_op()
@@ -1915,10 +1919,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 sd = destination if destination is not None else {}
                 return _quantized_weight_state_dict(self, sd, prefix)
 
-            def host_rows(self, input, out_dtype=None):
+            def _host_rows(self, input, out_dtype=None):
                 weight = self.weight
                 if not isinstance(weight, QuantizedTensor):
-                    return super().host_rows(input, out_dtype=out_dtype)
+                    return super()._host_rows(input, out_dtype=out_dtype)
                 if self.quant_format != "int8_tensorwise":
                     # TODO: fp8 tables still stream through the cast buffer
                     return self.forward_comfy_cast_weights(input, out_dtype=out_dtype)
@@ -1931,6 +1935,9 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 x = x.view(*input.shape, x.shape[-1])
                 return x if out_dtype is None else x.to(dtype=out_dtype)
 
+            def host_rows(self, input, out_dtype=None):
+                return self._host_rows(input, out_dtype=out_dtype)
+
             def forward_comfy_cast_weights(self, input, out_dtype=None):
                 weight = self.weight
 
@@ -1938,13 +1945,14 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 if isinstance(weight, QuantizedTensor) and len(self.weight_function) == 0:
                     if (
                         self.quant_format == "int8_tensorwise"
+                        and getattr(self, "weight_lowvram_function", None) is None
                         and getattr(self, "_v_weight", None) is None
                         and weight._qdata.device.type == "cpu"
                         and not weight._qdata.is_meta
                         and weight._qdata.untyped_storage().nbytes() > 0
                         and input.numel() * 16 < weight.shape[0]
                     ):
-                        return self.host_rows(input, out_dtype=out_dtype)
+                        return self._host_rows(input, out_dtype=out_dtype)
                     with CastBiasWeightContext(self, device=input.device, dtype=weight.dtype, offloadable=True) as (qdata, _bias):
                         if isinstance(qdata, QuantizedTensor):
                             params = qdata._params
