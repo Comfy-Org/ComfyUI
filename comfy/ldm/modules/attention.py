@@ -465,6 +465,13 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
     while True:
         try:
             slice_size = q.shape[1] // steps if (q.shape[1] % steps) == 0 else q.shape[1]
+            if q.device.type == "mps":
+                # Metal returns a wrong score matrix, and no error, once the
+                # matrix reaches 2**32 elements. The split above only looks at
+                # free memory, so a 256GB machine keeps the whole matrix.
+                max_slice = max(1, (2 ** 32 - 1) // max(1, q.shape[0] * k.shape[1]))
+                if slice_size > max_slice:
+                    slice_size = max_slice
             for i in range(0, q.shape[1], slice_size):
                 end = i + slice_size
                 if upcast:
