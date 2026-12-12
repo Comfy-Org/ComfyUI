@@ -1,3 +1,4 @@
+import os
 from abc import ABC, abstractmethod
 from enum import Enum
 import functools
@@ -21,6 +22,16 @@ import comfy.quant_ops
 from .symmetric_patchifier import SymmetricPatchifier, latent_to_pixel_coords
 
 logger = logging.getLogger(__name__)
+
+class ChunkedRopeMatrix:
+    """A RoPE matrix stored as token chunks to stay below XPU allocation limits."""
+
+    __slots__ = ("chunks", "shape")
+
+    def __init__(self, chunks, shape):
+        self.chunks = tuple(chunks)
+        self.shape = torch.Size(shape)
+
 
 def _log_base(x, base):
     return np.log(x) / np.log(base)
@@ -328,10 +339,27 @@ class FeedForward(nn.Module):
         # Dropout, so leave it to the stock path whenever it could be active.
         if comfy.model_management.in_training:
             return self.net(x)
+        if (x.device.type == "xpu" and os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1"
+                and x.ndim == 3 and x.dtype == torch.float32 and not torch.is_grad_enabled()):
+            # Xe-LP / torch 2.15 XPU: the full 105-frame HD FFN stalled at its
+            # output projection with a 3.49 GiB FP32 hidden activation. Each
+            # token is independent in this MLP; cap live hidden rows per call.
+            batch, tokens, _ = x.shape
+            row_bytes = batch * self.net[0].proj.out_features * x.element_size()
+            if row_bytes * tokens >= 2 * 1024**3:
+                chunk_tokens = max(1, (256 * 1024**2) // row_bytes)
+                out = x.new_empty((batch, tokens, self.net[2].out_features))
+                for start in range(0, tokens, chunk_tokens):
+                    end = min(start + chunk_tokens, tokens)
+                    hidden = self.net[0].proj(x[:, start:end].contiguous())
+                    out[:, start:end].copy_(comfy.ops.linear_input_act(self.net[2], hidden, "gelu_tanh"))
+                    # A tight async loop can accumulate pending work and stall i915.
+                    torch.xpu.current_stream(x.device).synchronize()
+                    del hidden
+                return out
         return comfy.ops.linear_input_act(self.net[2], self.net[0].proj(x), "gelu_tanh")
 
-def apply_rotary_emb(input_tensor, freqs_cis):
-    rotation_matrix, split_pe = freqs_cis
+def _apply_rotary_emb_dense(input_tensor, rotation_matrix, split_pe):
     original_shape = input_tensor.shape
     input_tensor = input_tensor.reshape(
         input_tensor.shape[0], input_tensor.shape[1], rotation_matrix.shape[2], -1
@@ -353,11 +381,32 @@ def apply_rotary_emb(input_tensor, freqs_cis):
         output = comfy.quant_ops.ck.apply_rope1(input_tensor, rotation_matrix)
     return output.reshape(original_shape)
 
+
+def apply_rotary_emb(input_tensor, freqs_cis):
+    rotation_matrix, split_pe = freqs_cis
+    if isinstance(rotation_matrix, ChunkedRopeMatrix):
+        if input_tensor.shape[1] != rotation_matrix.shape[1]:
+            raise ValueError(
+                f"Chunked RoPE token count {rotation_matrix.shape[1]} does not match "
+                f"input token count {input_tensor.shape[1]}"
+            )
+        outputs = []
+        start = 0
+        for matrix_chunk in rotation_matrix.chunks:
+            end = start + matrix_chunk.shape[1]
+            outputs.append(_apply_rotary_emb_dense(input_tensor[:, start:end], matrix_chunk, split_pe))
+            start = end
+        return torch.cat(outputs, dim=1)
+    return _apply_rotary_emb_dense(input_tensor, rotation_matrix, split_pe)
+
+
 def apply_rotary_emb_qk(q, k, freqs_cis):
     if comfy.model_management.in_training:
         return apply_rotary_emb(q, freqs_cis), apply_rotary_emb(k, freqs_cis)
 
     rotation_matrix, split_pe = freqs_cis
+    if isinstance(rotation_matrix, ChunkedRopeMatrix):
+        return apply_rotary_emb(q, freqs_cis), apply_rotary_emb(k, freqs_cis)
     q_shape = q.shape
     k_shape = k.shape
     q = q.reshape(q.shape[0], q.shape[1], rotation_matrix.shape[2], -1)
@@ -1146,6 +1195,14 @@ class LTXVModel(LTXBaseModel):
             # their pre_filter_counts partition the kf_grid_mask.
             guide_entries = kwargs.get("guide_attention_entries", None)
             if guide_entries:
+                # PyTorch 2.15.0+xpu on Iris Xe can raise Level Zero error 45 in this mask reduction and .item().
+                # Count on CPU, but keep kf_grid_mask on XPU for subsequent indexing.
+                if (kf_grid_mask.device.type == "xpu"
+                        and os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1"):
+                    kf_grid_mask_for_counts = kf_grid_mask.detach().to(device="cpu")
+                else:
+                    kf_grid_mask_for_counts = kf_grid_mask
+
                 total_pfc = sum(e["pre_filter_count"] for e in guide_entries)
                 if total_pfc != len(kf_grid_mask):
                     raise ValueError(
@@ -1156,7 +1213,7 @@ class LTXVModel(LTXBaseModel):
                 offset = 0
                 for entry in guide_entries:
                     pfc = entry["pre_filter_count"]
-                    entry_mask = kf_grid_mask[offset:offset + pfc]
+                    entry_mask = kf_grid_mask_for_counts[offset:offset + pfc]
                     surviving = int(entry_mask.sum().item())
                     resolved_entries.append({
                         **entry,
@@ -1228,7 +1285,13 @@ class LTXVModel(LTXBaseModel):
         if self.keyframes_abs_pos_embedding is None:
             return x
 
-        mask = self.keyframes_abs_pos_mask(pixel_coords, orig_shape, grid_mask, num_guide_tokens, generated_keyframes)
+        # PyTorch 2.15.0+xpu on Iris Xe raises Level Zero error 45 casting the boolean keyframe mask to float32.
+        if pixel_coords.device.type == "xpu" and os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1":
+            cpu_grid = None if grid_mask is None else grid_mask.cpu()
+            mask = self.keyframes_abs_pos_mask(pixel_coords.cpu(), orig_shape, cpu_grid, num_guide_tokens, generated_keyframes)
+            mask = mask.to(x.dtype).to(x.device)
+        else:
+            mask = self.keyframes_abs_pos_mask(pixel_coords, orig_shape, grid_mask, num_guide_tokens, generated_keyframes)
         embedding = self.keyframes_abs_pos_embedding.to(device=x.device, dtype=x.dtype)
         return x + mask.unsqueeze(-1).to(x.dtype) * embedding
 
