@@ -1604,6 +1604,24 @@ class WAN22_RelayVSR(WAN21_T2V):
         return out
 
 
+class WAN22_MoBack(WAN21_T2V):
+    unet_config = {
+        "image_model": "wan2.1",
+        "model_type": "moback",
+    }
+
+    sampling_settings = {
+        "shift": 5.0,
+    }
+
+    def __init__(self, unet_config):
+        super().__init__(unet_config)
+        self.memory_usage_factor = 1.6
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.WAN22_MoBack(self, device=device)
+
+
 class WAN22_WanDancer(WAN21_T2V):
     unet_config = {
         "image_model": "wan2.1",
@@ -2815,6 +2833,7 @@ models = [
     WAN21_SCAIL,
     WAN21_SCAIL2,
     WAN22_RelayVSR,
+    WAN22_MoBack,
     WAN22_WanDancer,
     Hunyuan3Dv2mini,
     Hunyuan3Dv2,

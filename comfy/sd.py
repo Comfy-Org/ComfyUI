@@ -2647,6 +2647,10 @@ def save_checkpoint(output_path, model, clip=None, vae=None, clip_vision=None, m
 
     if metadata is None:
         metadata = {}
+    else:
+        metadata = metadata.copy()
+    if hasattr(model.model, "extra_metadata_for_saving"):
+        metadata.update(model.model.extra_metadata_for_saving())
     if clip is not None:
         metadata = {**metadata, **clip.tokenizer_metadata}
 
