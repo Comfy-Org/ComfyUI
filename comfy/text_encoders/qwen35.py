@@ -433,17 +433,27 @@ class GatedDeltaNet(nn.Module):
         query = query.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         key = key.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         value = value.reshape(batch_size, seq_len, self.num_value_heads, self.value_head_dim)
-        if self.num_value_heads != self.num_key_heads:
-            rep = self.num_value_heads // self.num_key_heads
-            query = query.repeat_interleave(rep, dim=2)
-            key = key.repeat_interleave(rep, dim=2)
 
         # Delta rule
-        core_attn_out, last_recurrent_state = torch_chunk_gated_delta_rule(
-            query, key, value, g=g, beta=beta,
-            initial_state=None,
-            output_final_state=past_key_value is not None,
-        )
+        if (
+            hasattr(comfy_kitchen, "gated_delta_rule_is_available")
+            and comfy_kitchen.gated_delta_rule_is_available(x.device, self.key_head_dim, self.value_head_dim)
+        ):
+            core_attn_out, last_recurrent_state = comfy_kitchen.gated_delta_rule(
+                query, key, value, g=g, beta=beta,
+                initial_state=None,
+                output_final_state=past_key_value is not None,
+            )
+        else:
+            if self.num_value_heads != self.num_key_heads:
+                rep = self.num_value_heads // self.num_key_heads
+                query = query.repeat_interleave(rep, dim=2)
+                key = key.repeat_interleave(rep, dim=2)
+            core_attn_out, last_recurrent_state = torch_chunk_gated_delta_rule(
+                query, key, value, g=g, beta=beta,
+                initial_state=None,
+                output_final_state=past_key_value is not None,
+            )
 
         present_key_value = None
         if past_key_value is not None:

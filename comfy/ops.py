@@ -876,6 +876,19 @@ class disable_weight_init:
 
         def forward_comfy_cast_weights(self, input, out_dtype=None):
             output_dtype = out_dtype
+            if (
+                len(self.weight_function) == 0
+                and self.padding_idx is None
+                and self.max_norm is None
+                and not self.scale_grad_by_freq
+                and not self.sparse
+                and getattr(self, "_v_weight", None) is None
+                and self.weight.device.type == "cpu"
+                and not self.weight.is_meta
+                and self.weight.untyped_storage().nbytes() > 0
+                and input.numel() * 16 < self.weight.shape[0]
+            ):
+                return self.host_rows(input, out_dtype=output_dtype)
             if self.weight.dtype == torch.float16 or self.weight.dtype == torch.bfloat16:
                 out_dtype = None
             with CastBiasWeightContext(self, device=input.device, dtype=out_dtype, offloadable=True) as (weight, bias):
@@ -1923,6 +1936,15 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
                 # Optimized path: lookup in fp8/int8, dequantize only the selected rows.
                 if isinstance(weight, QuantizedTensor) and len(self.weight_function) == 0:
+                    if (
+                        self.quant_format == "int8_tensorwise"
+                        and getattr(self, "_v_weight", None) is None
+                        and weight._qdata.device.type == "cpu"
+                        and not weight._qdata.is_meta
+                        and weight._qdata.untyped_storage().nbytes() > 0
+                        and input.numel() * 16 < weight.shape[0]
+                    ):
+                        return self.host_rows(input, out_dtype=out_dtype)
                     with CastBiasWeightContext(self, device=input.device, dtype=weight.dtype, offloadable=True) as (qdata, _bias):
                         if isinstance(qdata, QuantizedTensor):
                             params = qdata._params
