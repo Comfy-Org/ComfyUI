@@ -83,3 +83,38 @@ def test_fully_masked_chunk_of_a_float_mask_at_minus_inf():
     expected = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=bias)
     out = _chunked(query, key, value, bias, torch.float32, kv_chunk_size=8)
     torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("upcast", [False, True])
+def test_masked_chunk_does_not_tie_an_allowed_key_at_the_lowest_fp16_score(upcast):
+    # one key per chunk, scores [-65504, 1], only the first key attended: the
+    # masked chunk must get no weight (masked with -65504 it would tie: 0.5)
+    query = torch.ones(1, 1, 1)
+    key = torch.tensor([[[-65504.0], [1.0]]])
+    value = torch.tensor([[[0.0], [1.0]]])
+    mask = torch.tensor([[[True, False]]])
+    out = _chunked(query, key, value, mask, torch.float16, upcast)
+    assert out.item() == 0.0
+
+
+@pytest.mark.parametrize("kv_chunk_size", [4, 16])    # chunked keys, and one chunk (no key chunking)
+def test_fully_masked_rows_give_zero_as_sdpa(kv_chunk_size):
+    g = torch.Generator().manual_seed(6)
+    query, key, value = torch.randn(2, 3, 8, generator=g), torch.randn(2, 16, 8, generator=g), torch.randn(2, 16, 8, generator=g)
+    keep = torch.ones(2, 3, 16, dtype=torch.bool)
+    keep[0, 1] = False                       # one query row attends to nothing
+    expected = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=keep)
+    out = _chunked(query, key, value, keep, torch.float32, kv_chunk_size=kv_chunk_size)
+    assert not out.isnan().any()
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("function", [attention.attention_split, attention.attention_sub_quad])
+def test_fully_masked_rows_give_zero_as_sdpa_through_attention(function):
+    q, k, v = _qkv(batch=1, q_tokens=4, k_tokens=8, seed=7)
+    mask = torch.ones(1, 1, 4, 8, dtype=torch.bool)
+    mask[..., 2, :] = False
+    expected = attention.attention_pytorch(q, k, v, 4, mask=mask)
+    out = function(q, k, v, 4, mask=mask)
+    assert not out.isnan().any()
+    torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
