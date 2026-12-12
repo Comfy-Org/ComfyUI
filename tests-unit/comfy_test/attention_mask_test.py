@@ -1,0 +1,94 @@
+"""Boolean attention masks in the split and sub-quadratic paths, against scaled_dot_product_attention."""
+import pytest
+import torch
+
+from comfy.cli_args import args as cli_args
+
+if not torch.cuda.is_available():
+    cli_args.cpu = True
+
+import comfy.ldm.modules.attention as attention  # noqa: E402
+from comfy.ldm.modules.sub_quadratic_attention import efficient_dot_product_attention  # noqa: E402
+
+BACKENDS = [attention.attention_split, attention.attention_sub_quad]
+
+
+def _qkv(q_tokens=6, k_tokens=24, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    return [torch.randn(2, t, 32, generator=g) for t in (q_tokens, k_tokens, k_tokens)]  # 4 heads of 8
+
+
+def _padding_mask(valid, k_tokens=24):
+    mask = torch.zeros(len(valid), 1, 1, k_tokens, dtype=torch.bool)  # as SAM 3 passes its text mask
+    for i, n in enumerate(valid):
+        mask[i, ..., :n] = True
+    return mask
+
+
+def _chunked(query, key, value, mask, dtype, upcast=False, kv_chunk_size=1):
+    return efficient_dot_product_attention(query.to(dtype), key.transpose(1, 2).to(dtype), value.to(dtype),
+                                           kv_chunk_size=kv_chunk_size, use_checkpoint=False,
+                                           upcast_attention=upcast, mask=mask).float()
+
+
+@pytest.mark.parametrize("function", BACKENDS)
+def test_boolean_mask(function):
+    q, k, v = _qkv()
+    mask = _padding_mask((3, 10))
+    torch.testing.assert_close(function(q, k, v, 4, mask=mask), attention.attention_pytorch(q, k, v, 4, mask=mask))
+
+
+@pytest.mark.parametrize("function", BACKENDS)
+def test_float_mask(function):
+    q, k, v = _qkv(seed=1)
+    bias = torch.randn(2, 1, 6, 24, generator=torch.Generator().manual_seed(2))
+    torch.testing.assert_close(function(q, k, v, 4, mask=bias), attention.attention_pytorch(q, k, v, 4, mask=bias))
+
+
+@pytest.mark.parametrize("upcast", [False, True])
+@pytest.mark.parametrize("scores", [[-32.0, 65504.0], [-65504.0, 1.0]])
+def test_masked_key_gets_no_weight_in_fp16_chunks(scores, upcast):
+    # one key per chunk, only the first attended: the masked key must neither set the
+    # maximum (65504) nor tie the attended one at the lowest fp16 score (-65504)
+    query = torch.ones(1, 1, 1)
+    key = torch.tensor(scores).reshape(1, 2, 1)
+    value = torch.tensor([0.0, 1.0]).reshape(1, 2, 1)
+    mask = attention.bool_mask_to_bias(torch.tensor([[[True, False]]]), torch.float16)
+    assert _chunked(query, key, value, mask, torch.float16, upcast).item() == 0.0
+
+
+@pytest.mark.parametrize("dtype,upcast", [(torch.float32, False), (torch.float16, False), (torch.float16, True)])
+def test_fully_masked_key_chunks(dtype, upcast):
+    g = torch.Generator().manual_seed(3)
+    query, key, value = (torch.randn(2, n, 16, generator=g) for n in (4, 32, 32))
+    key[:, 3] = query.mean(1) * 30          # a masked key with a very high score
+    keep = torch.zeros(2, 1, 32, dtype=torch.bool)
+    keep[:, :, 18] = True                   # key chunks 0 and 1 (of 8 keys) fully masked
+    keep[:, :, 20:] = True
+    expected = torch.nn.functional.scaled_dot_product_attention(query, key, value, attn_mask=keep)
+    out = _chunked(query, key, value, attention.bool_mask_to_bias(keep, dtype), dtype, upcast, kv_chunk_size=8)
+    tolerance = 1e-5 if dtype == torch.float32 else 5e-3
+    torch.testing.assert_close(out, expected, rtol=tolerance, atol=tolerance)
+
+
+@pytest.mark.parametrize("function", BACKENDS)
+def test_query_with_no_key_to_attend_is_not_nan(function):
+    q, k, v = _qkv(q_tokens=4, k_tokens=8, seed=4)
+    mask = torch.ones(2, 1, 4, 8, dtype=torch.bool)
+    mask[..., 5:] = False
+    mask[..., 2, :] = False
+    out = function(q, k, v, 4, mask=mask)
+    assert not out.isnan().any()
+    keep = slice(None), [0, 1, 3]
+    torch.testing.assert_close(out[keep], attention.attention_pytorch(q, k, v, 4, mask=mask)[keep])
+
+
+@pytest.mark.parametrize("function", BACKENDS)
+def test_boolean_mask_backward(function):
+    q, k, v = (t.requires_grad_() for t in _qkv(q_tokens=4, k_tokens=8, seed=5))
+    mask = _padding_mask((5, 8), k_tokens=8)
+    function(q, k, v, 4, mask=mask).sum().backward()
+    qr, kr, vr = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    attention.attention_pytorch(qr, kr, vr, 4, mask=mask).sum().backward()
+    for got, want in ((q.grad, qr.grad), (k.grad, kr.grad), (v.grad, vr.grad)):
+        torch.testing.assert_close(got, want)
