@@ -250,14 +250,29 @@ class ModelState:
                 comfy.model_management.unload_model_and_clones(patcher, all_devices=True)
                 patcher = None
         resident = patcher is not None and previous is not None and previous.version == self._values.version
+        dynamic = comfy.memory_management.aimdo_enabled and not comfy.model_management.is_device_cpu(device)
+        reuse_in_place = (
+            not resident
+            and patcher is not None
+            and not dynamic
+            and not patcher.is_dynamic()
+            and patcher.current_loaded_device() == device
+            and not patcher.patches
+            and all(v.device == device for v in patcher.model.state_dict().values())
+        )
         if patcher is not None:
-            if not resident:
+            if not resident and not reuse_in_place:
                 patcher.unpatch_model(patcher.offload_device)
             model = patcher.model
         self._values.version = next(_STATE_VERSIONS)
         if not resident:
-            dynamic = comfy.memory_management.aimdo_enabled and not comfy.model_management.is_device_cpu(device)
-            if dynamic:
+            if reuse_in_place:
+                for name, value in model.state_dict().items():
+                    if self.tensors:
+                        value.copy_(self.tensors[name])
+                    else:
+                        value.zero_()
+            elif dynamic:
                 tensors, _ = comfy.utils.create_safetensors(model.state_dict())
                 for name, value in self.tensors.items():
                     comfy.memory_management.write_tensor_file_slice(tensors[name], value)
