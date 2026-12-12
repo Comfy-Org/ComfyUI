@@ -21,6 +21,8 @@ import comfy.text_encoders.qwen_vl
 from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
 from .token_stream import report_generated_tokens
 
+RESUME_ROWS = 2048
+
 
 @dataclass
 class LinearKV(FixedKV):
@@ -415,12 +417,16 @@ class GatedDeltaNet(nn.Module):
         b = self.in_proj_b(x)
         a = self.in_proj_a(x)
 
-        # Conv1d
+        # Conv1d; a prefill continuing a resumed state starts its window from the saved one
+        continuing = past_key_value is not None and past_key_value.index > 0
+        if continuing:
+            mixed_qkv = torch.cat([past_key_value.conv_state, mixed_qkv], dim=-1)
         if past_key_value is not None:
             conv_state = past_key_value.conv_state
             conv_state_init = F.pad(mixed_qkv, (self.conv_kernel_size - mixed_qkv.shape[-1], 0))
             conv_state.copy_(conv_state_init[:, :, -conv_state.shape[-1]:])
-        mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, :seq_len])
+        start = mixed_qkv.shape[-1] - seq_len
+        mixed_qkv = F.silu(self.conv1d(mixed_qkv)[:, :, start:start + seq_len])
 
         # Split QKV and compute beta/g
         mixed_qkv = mixed_qkv.transpose(1, 2)  # [B, seq_len, conv_dim]
@@ -441,7 +447,7 @@ class GatedDeltaNet(nn.Module):
         # Delta rule
         core_attn_out, last_recurrent_state = torch_chunk_gated_delta_rule(
             query, key, value, g=g, beta=beta,
-            initial_state=None,
+            initial_state=past_key_value.recurrent_state if continuing else None,
             output_final_state=past_key_value is not None,
         )
 
@@ -921,12 +927,22 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return super().forward(x, attention_mask=attention_mask, embeds=embeds, num_tokens=num_tokens, intermediate_output=intermediate_output, final_layer_norm_intermediate=final_layer_norm_intermediate, dtype=dtype, position_ids=position_ids, past_key_values=past_key_values)
 
     def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
+        # A resumed state continues in one batched forward unless its DeltaNet layers still hold uncommitted
+        # decode rows or an INT8 attention cache would re-pack its prefix from the new rows alone.
+        batched = embeds.shape[1] > SPEC_ROWS and not any(isinstance(kv, Int8FixedKVCache) or isinstance(kv, LinearKV) and kv.uncommitted for kv in past_key_values)
         if past_key_values[0].index == 0:
             return super().prefill(embeds, past_key_values, position_ids, **kwargs)
-        # Resumed DeltaNet must preserve its recurrent and convolution state, so the new
-        # tokens go through the deferred decode kernels in rows of 1, 4 or 8. A multi-row
-        # chunk is a verify tree that is one chain: each row attends and commits after the
-        # row before it.
+        if batched:
+            # in equal pieces of at most RESUME_ROWS: one long forward can change which projections stay combined in
+            # VRAM, and CombinedLinear rounds differently from the split path, so its reply would change run to run
+            pieces = -(-embeds.shape[1] // RESUME_ROWS)
+            bounds = [embeds.shape[1] * k // pieces for k in range(pieces + 1)]
+            for a, b in zip(bounds, bounds[1:]):
+                result = super().prefill(embeds[:, a:b], past_key_values, position_ids[..., a:b] if position_ids is not None else None, **kwargs)
+            return result
+        # Otherwise the new tokens go through the deferred decode kernels in rows of 1, 4 or 8.
+        # A multi-row chunk is a verify tree that is one chain: each row attends and commits
+        # after the row before it.
         kwargs.pop("decode_buffers", None)
         trackers = [kv.ctl_tracker if isinstance(kv, LinearKV) else kv.tracker for kv in past_key_values]
         start = 0
@@ -946,11 +962,23 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return result
 
     def cache_capacity(self, needed, state):
-        # a saved state fixes its capacity when first created, rounded up so later turns fit
-        capacity = state.get("capacity", (needed + 4095) // 4096 * 4096)
-        if needed > capacity:
-            raise ValueError(f"The saved cache holds {capacity} tokens but this generation needs {needed}")
-        return capacity
+        # a saved state keeps its capacity until a turn needs more, rounded up so later turns fit
+        capacity = state.get("capacity", 0)
+        return capacity if needed <= capacity else (needed + 4095) // 4096 * 4096
+
+    def save_generation_state(self, state, cache, ids, generator, capacity, position):
+        # The last decode step leaves its accepted rows uncommitted in the DeltaNet state. Save the state before them
+        # and feed them again with the next turn, so it can continue in one batched forward.
+        rows = next(kv.uncommitted for kv in cache.caches if isinstance(kv, LinearKV))
+        # with no generated token before them, the rows are prompt tokens: save the state as it is
+        rewind = rows < len(ids)
+        if rewind:
+            for kv in cache.caches:
+                kv.rollback(rows)
+            position -= rows
+        super().save_generation_state(state, cache, ids, generator, capacity, position)
+        if rewind:
+            state["pending"] = ids[-rows - 1:]
 
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
@@ -979,7 +1007,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         past_length = state.get("length", 0)
         cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + 7, state)
         generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
-        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, mtp=True).load(model_state, device)
+        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, mtp=True).load(model_state, device, cap)
         self.restore_generation_state(state, cache, generator)
         pkv = cache.caches
         # repair window: drafting ahead plus a near-full rollback
