@@ -1,9 +1,12 @@
+import asyncio
 from unittest.mock import Mock
 
 import pytest
 import torch
 
 from comfy.cli_args import args
+from comfy_execution.jobs import CANCEL_RUNNING, cancel_job, get_all_jobs, get_job
+from comfy_execution.utils import pending_async_yield
 
 # Must precede the import: comfy.model_management picks its device at import time, and a CUDA
 # build with no driver raises there.
@@ -53,6 +56,9 @@ class Queue:
 
     def get_flags(self):
         return {}
+
+    def set_pending(self, prompt_id, pending):
+        pass
 
 
 class Server:
@@ -189,3 +195,196 @@ def test_final_executing_event_has_workflow_metadata(monkeypatch):
     with pytest.raises(LoopEscape):
         main.prompt_worker(queue, server, AssetManager())
     assert server.workflow_metadata == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "error"])
+async def test_blocked_run_reports_pending_and_resumes(monkeypatch, outcome):
+    ready = asyncio.Event()
+    blocked = asyncio.Event()
+    calls = []
+
+    class AsyncOutput:
+        RETURN_TYPES = ()
+        FUNCTION = "execute"
+        OUTPUT_NODE = True
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {}}
+
+        async def execute(self):
+            calls.append("async")
+            with pending_async_yield():
+                await ready.wait()
+            if outcome == "error":
+                raise ValueError("async failure")
+            return ()
+
+    class ImmediateOutput(AsyncOutput):
+        def execute(self):
+            assert not queue.pending_runs
+            calls.append("immediate")
+            return ()
+
+    monkeypatch.setitem(main.nodes.NODE_CLASS_MAPPINGS, "TestAsyncOutput", AsyncOutput)
+    monkeypatch.setitem(main.nodes.NODE_CLASS_MAPPINGS, "TestImmediateOutput", ImmediateOutput)
+    server = Mock(last_node_id=None, sockets_metadata={})
+    queue = main.execution.PromptQueue(server)
+    executor = main.execution.PromptExecutor(
+        server, cache_type=main.execution.CacheType.NONE, cache_args={"ram": 0, "ram_inactive": 0}
+    )
+    executor.on_pending = queue.set_pending
+    queue.interrupt_prompt = executor.interrupt
+    prompt = {
+        "1": {"class_type": "TestAsyncOutput", "inputs": {}},
+        "2": {"class_type": "TestImmediateOutput", "inputs": {}},
+    }
+    queue.put((0, "blocked-job", prompt, {}, ["1", "2"], {}))
+    _, item_id = queue.get()
+    queue.put((1, "queued-job", {}, {}, [], {}))
+
+    def snapshot():
+        running, pending = queue.get_current_queue_status()
+        return [item[:5] for item in running], [item[:5] for item in pending]
+
+    states = []
+
+    def queue_updated():
+        states.append(get_job("blocked-job", *snapshot(), {})["status"])
+        if queue.pending_runs:
+            assert "immediate" in calls
+            blocked.set()
+
+    server.queue_updated.side_effect = queue_updated
+    task = asyncio.create_task(executor.execute_async(prompt, "blocked-job", execute_outputs=["1", "2"]))
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        assert states == ["pending"]
+        assert get_job("blocked-job", *snapshot(), {})["status"] == "pending"
+        jobs, total = get_all_jobs(*snapshot(), {}, status_filter=["pending"])
+        assert total == 2
+        assert {job["id"] for job in jobs} == {"blocked-job", "queued-job"}
+        assert get_all_jobs(*snapshot(), {}, status_filter=["in_progress"]) == ([], 0)
+        assert queue.get_tasks_remaining() == 2
+        running, queued = queue.get_current_queue()
+        assert [item[1] for item in running] == ["blocked-job"]
+        assert [item[1] for item in queued] == ["queued-job"]
+        ready.set()
+        run = await asyncio.wait_for(task, 5)
+        assert run.success == (outcome == "success")
+        assert states == ["pending", "in_progress"]
+        assert calls.count("async") == 1
+        assert not queue.pending_runs
+        server.queue_updated.side_effect = None
+        queue.task_done(item_id, run.history_result, main.execution.PromptQueue.ExecutionStatus(
+            "success" if run.success else "error", run.success, run.status_messages
+        ), process_item=lambda item: item[:5])
+        assert get_job("blocked-job", *snapshot(), queue.get_history())["status"] == {
+            "success": "completed", "error": "failed"
+        }[outcome]
+        assert queue.get_tasks_remaining() == 1
+    finally:
+        ready.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def test_cancel_blocked_job_interrupts_and_completion_clears_state():
+    queue = main.execution.PromptQueue(Mock())
+    queue.interrupt_prompt = Mock()
+    queue.put((0, "blocked-job", {}, {}, [], {}))
+    _, item_id = queue.get()
+    queue.set_pending("blocked-job", True)
+    running, queued = queue.get_current_queue()
+    assert cancel_job(
+        "blocked-job", running, queued, {}, queue.interrupt_if_running,
+        lambda prompt_id: queue.delete_queue_item(lambda item: item[1] == prompt_id),
+    ) == CANCEL_RUNNING
+    queue.interrupt_prompt.assert_called_once_with("blocked-job")
+    queue.task_done(item_id, {}, main.execution.PromptQueue.ExecutionStatus(
+        "error", False, [("execution_interrupted", {"prompt_id": "blocked-job"})]
+    ), process_item=lambda item: item[:5])
+    assert not queue.pending_runs
+    assert queue.get_current_queue_status() == ([], [])
+    assert get_job("blocked-job", [], [], queue.get_history())["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_all_batched_async_yields_must_be_pending(monkeypatch):
+    start_pending = [asyncio.Event(), asyncio.Event()]
+    entered_pending = [asyncio.Event(), asyncio.Event()]
+    resume = [asyncio.Event(), asyncio.Event()]
+    resumed = [asyncio.Event(), asyncio.Event()]
+    finish = [asyncio.Event(), asyncio.Event()]
+
+    class Values:
+        RETURN_TYPES = ("INT",)
+        OUTPUT_IS_LIST = (True,)
+        FUNCTION = "execute"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {}}
+
+        def execute(self):
+            return ([0, 1],)
+
+    class Work:
+        RETURN_TYPES = ()
+        FUNCTION = "execute"
+        OUTPUT_NODE = True
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"index": ("INT",)}}
+
+        async def execute(self, index):
+            await start_pending[index].wait()
+            with pending_async_yield():
+                entered_pending[index].set()
+                await resume[index].wait()
+            resumed[index].set()
+            await finish[index].wait()
+            return ()
+
+    monkeypatch.setitem(main.nodes.NODE_CLASS_MAPPINGS, "TestValues", Values)
+    monkeypatch.setitem(main.nodes.NODE_CLASS_MAPPINGS, "TestWork", Work)
+    executor = main.execution.PromptExecutor(
+        Mock(last_node_id=None, sockets_metadata={}),
+        cache_type=main.execution.CacheType.NONE, cache_args={"ram": 0, "ram_inactive": 0},
+    )
+    states = []
+    executor.on_pending = lambda prompt_id, pending: states.append(pending)
+    prompt = {
+        "1": {"class_type": "TestValues", "inputs": {}},
+        "2": {"class_type": "TestWork", "inputs": {"index": ["1", 0]}},
+    }
+    task = asyncio.create_task(executor.execute_async(prompt, "batch", execute_outputs=["2"]))
+    try:
+        async with asyncio.timeout(5):
+            while not executor.runs or not executor.runs[0].blocked:
+                await asyncio.sleep(0)
+            assert states == []
+            start_pending[0].set()
+            await entered_pending[0].wait()
+            assert states == []
+            start_pending[1].set()
+            await entered_pending[1].wait()
+            assert states == [True]
+            resume[0].set()
+            await resumed[0].wait()
+            assert states == [True, False]
+            finish[0].set()
+            # A completed active invocation leaves only the pending invocation.
+            while not executor.runs[0].pending:
+                await asyncio.sleep(0)
+            assert states == [True, False, True]
+            resume[1].set()
+            await resumed[1].wait()
+            assert states == [True, False, True, False]
+            finish[1].set()
+            assert (await task).success
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
