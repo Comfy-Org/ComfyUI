@@ -60,14 +60,15 @@ def test_cli_feature_flag_cannot_claim_server_reserved_flags(tmp_path):
     code = (
         "import sys, comfy.options; comfy.options.enable_args_parsing(); "
         "from comfy_api.feature_flags import get_server_features; f = get_server_features(); "
-        "print('deploy_to_cloud' in f, f.get('show_signin_button'), 'app.deploy_to_cloud' in sys.modules)"
+        "print('deploy_to_cloud' in f, 'template_catalog' in f, f.get('show_signin_button'), 'app.deploy_to_cloud' in sys.modules)"
     )
     out = subprocess.run(
         [sys.executable, "-c", code, "--base-directory", str(tmp_path),
-         "--feature-flag", "deploy_to_cloud=true", "--feature-flag", "show_signin_button=true"],
+         "--feature-flag", "deploy_to_cloud=true", "--feature-flag", "template_catalog=true",
+         "--feature-flag", "show_signin_button=true"],
         capture_output=True, text=True, check=True,
     )
-    assert out.stdout.split()[-3:] == ["False", "True", "False"]
+    assert out.stdout.split()[-4:] == ["False", "False", "True", "False"]
 
 
 @pytest.fixture
