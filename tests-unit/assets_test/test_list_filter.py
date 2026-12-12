@@ -332,3 +332,75 @@ async def test_missing_content_is_reachable_via_tags_all_missing(
     body = _asset_list_body(response)
     assert {asset["id"] for asset in body["assets"]} == {missing.id}
     assert body["total"] == 1
+
+
+@pytest.mark.parametrize("include_total", (None, "true", "false"))
+@pytest.mark.parametrize("sort", ("name", "created_at", "updated_at", "size", "last_access_time"))
+@pytest.mark.parametrize("order", ("asc", "desc"))
+@pytest.mark.asyncio
+async def test_list_optional_total(route_database, include_total, sort, order):
+    engine, session = route_database
+    for index in range(5):
+        _seed_record(session, RecordSeed(f"count-{index}.png", ("count-case",)))
+    _seed_record(session, RecordSeed("excluded.png"))
+    session.commit()
+
+    for offset in (0, 2, 3, 4, 5, 10):
+        params = dict(tags_all="count-case", sort=sort, order=order, limit=2, offset=offset)
+        baseline = _asset_list_body(await _request_assets(urllib.parse.urlencode(params)))
+        if include_total is not None:
+            params["include_total"] = include_total
+        statements = []
+
+        def capture(_, __, statement, ___, ____, _____):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            response = await _request_assets(urllib.parse.urlencode(params))
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+
+        assert response.status == 200
+        body = _asset_list_body(response)
+        assert sum("count(" in sql.lower() for sql in statements) == (include_total != "false")
+        assert body["total"] == (0 if include_total == "false" else 5)
+        assert body["assets"] == baseline["assets"]
+        assert body["has_more"] == baseline["has_more"]
+        assert body.get("next_cursor") == baseline.get("next_cursor")
+
+
+@pytest.mark.parametrize("sort", ("name", "created_at", "updated_at", "size"))
+@pytest.mark.parametrize("order", ("asc", "desc"))
+@pytest.mark.asyncio
+async def test_cursor_without_total(route_database, sort, order):
+    _, session = route_database
+    for index in range(5):
+        record = _seed_record(session, RecordSeed(f"cursor-{index}.png", ("count-cursor",)))
+        record.created_at = datetime(2026, 1, 1)
+        record.updated_at = datetime(2026, 1, 1)
+    session.commit()
+    params = dict(tags_all="count-cursor", sort=sort, order=order)
+    baseline = _asset_list_body(await _request_assets(urllib.parse.urlencode(dict(params, limit=50))))
+    ids = []
+    cursor = None
+    for index in range(3):
+        query = dict(params, limit=2, include_total="false")
+        if cursor:
+            query.update(after=cursor, offset=999)
+        response = await _request_assets(urllib.parse.urlencode(query))
+        assert response.status == 200
+        body = _asset_list_body(response)
+        ids.extend(asset["id"] for asset in body["assets"])
+        assert body["total"] == 0
+        assert body["has_more"] is (index < 2)
+        cursor = body.get("next_cursor")
+        assert bool(cursor) is (index < 2)
+    assert ids == [asset["id"] for asset in baseline["assets"]]
+
+
+@pytest.mark.asyncio
+async def test_invalid_include_total(route_database):
+    response = await _request_assets("include_total=invalid")
+    assert response.status == 400
+    assert _error_body(response)["error"]["code"] == "INVALID_QUERY"
