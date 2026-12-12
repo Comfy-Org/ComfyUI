@@ -1,5 +1,8 @@
+import errno
+import json
 import pytest
 import os
+import stat
 from aiohttp import web
 from app.user_manager import UserManager
 from unittest.mock import patch
@@ -25,6 +28,104 @@ def app(user_manager):
     user_manager.add_routes(routes)
     app.add_routes(routes)
     return app
+
+
+@pytest.mark.parametrize(
+    ("url", "body"),
+    [("/settings", '{"theme": "light"}'), ("/settings/theme", '"light"')],
+)
+async def test_failed_settings_save_preserves_previous_file(aiohttp_client, app, tmp_path, monkeypatch, url, body):
+    settings_file = tmp_path / "comfy.settings.json"
+    previous_settings = '{"theme": "dark", "zoom": 2}'
+    settings_file.write_text(previous_settings)
+    client = await aiohttp_client(app)
+
+    original_iterencode = json.JSONEncoder.iterencode
+
+    def interrupted_encode(encoder, value, _one_shot=False):
+        if value == {"theme": "light", "zoom": 2}:
+            yield "{"
+            raise OSError(errno.ENOSPC, "No space left on device")
+        yield from original_iterencode(encoder, value, _one_shot)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(json.JSONEncoder, "iterencode", interrupted_encode)
+        response = await client.post(url, data=body, headers={"Content-Type": "application/json"})
+
+    assert response.status == 500
+    assert settings_file.read_text() == previous_settings
+    assert list(tmp_path.iterdir()) == [settings_file]
+
+    response = await client.post(url, data=body, headers={"Content-Type": "application/json"})
+    assert response.status == 200
+    assert json.loads(settings_file.read_text()) == {"theme": "light", "zoom": 2}
+    assert list(tmp_path.iterdir()) == [settings_file]
+
+
+async def test_save_settings_preserves_symlink(aiohttp_client, app, tmp_path):
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    target = shared_dir / "settings.json"
+    target.write_text('{"theme": "dark", "zoom": 2}')
+    settings_file = tmp_path / "comfy.settings.json"
+    try:
+        settings_file.symlink_to(target.relative_to(tmp_path))
+    except OSError as error:
+        if getattr(error, "winerror", None) == 1314:
+            pytest.skip("creating symlinks requires additional privileges on Windows")
+        raise
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 200
+    assert settings_file.is_symlink()
+    assert json.loads(target.read_text()) == {"theme": "light", "zoom": 2}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+async def test_save_settings_preserves_file_mode(aiohttp_client, app, tmp_path):
+    settings_file = tmp_path / "comfy.settings.json"
+    settings_file.write_text('{"theme": "dark"}')
+    settings_file.chmod(0o640)
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 200
+    assert json.loads(settings_file.read_text()) == {"theme": "light"}
+    assert stat.S_IMODE(settings_file.stat().st_mode) == 0o640
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+async def test_first_settings_save_uses_default_file_mode(aiohttp_client, app, tmp_path):
+    control = tmp_path / "control.txt"
+    control.touch()
+    settings_file = tmp_path / "comfy.settings.json"
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 200
+    assert stat.S_IMODE(settings_file.stat().st_mode) == stat.S_IMODE(control.stat().st_mode)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+async def test_save_settings_respects_read_only_file(aiohttp_client, app, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root can write read-only files")
+
+    settings_file = tmp_path / "comfy.settings.json"
+    previous_settings = '{"theme": "dark"}'
+    settings_file.write_text(previous_settings)
+    settings_file.chmod(0o440)
+
+    client = await aiohttp_client(app)
+    response = await client.post("/settings", json={"theme": "light"})
+
+    assert response.status == 500
+    assert settings_file.read_text() == previous_settings
+    assert list(tmp_path.iterdir()) == [settings_file]
 
 
 async def test_listuserdata_empty_directory(aiohttp_client, app, tmp_path):
