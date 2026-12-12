@@ -14,7 +14,7 @@ import functools
 import comfy_kitchen
 
 from .diffusionmodules.util import AlphaBlender, timestep_embedding
-from .sub_quadratic_attention import efficient_dot_product_attention, apply_mask_, zero_fully_masked_
+from .sub_quadratic_attention import efficient_dot_product_attention, apply_mask_, zero_fully_masked
 
 from comfy import model_management
 from comfy.configurable import ConfigurableModule
@@ -496,7 +496,7 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
                             mask_slice = mask[:, i:end]
                     apply_mask_(s1, mask_slice)
 
-                s2 = zero_fully_masked_(s1.softmax(dim=-1), mask_slice).to(v.dtype)
+                s2 = zero_fully_masked(s1.softmax(dim=-1), mask_slice).to(v.dtype)
                 del s1
                 first_op_done = True
 
