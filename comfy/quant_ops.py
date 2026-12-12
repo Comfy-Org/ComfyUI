@@ -18,6 +18,7 @@ try:
         register_layout_class,
         get_layout_class,
     )
+    from comfy_kitchen.tensor.base import BaseLayoutParams
     _CK_AVAILABLE = True
     if torch.version.cuda is None:
         ck.registry.disable("cuda")
@@ -46,6 +47,12 @@ except ImportError as e:
     _CK_AVAILABLE = False
 
     class QuantizedTensor:
+        pass
+
+    class QuantizedLayout:
+        pass
+
+    class BaseLayoutParams:
         pass
 
     class _CKFp8Layout:
@@ -188,6 +195,45 @@ class TensorCoreFP8E5M2Layout(_TensorCoreFP8LayoutBase):
     FP8_DTYPE = torch.float8_e5m2
 
 
+class TensorBlockINT8Layout(QuantizedLayout):
+    """INT8 weights with one scale per 32 consecutive input features."""
+
+    GROUP_SIZE = 32
+    Params = BaseLayoutParams
+
+    @classmethod
+    def quantize(cls, tensor, stochastic_rounding=0, **kwargs):
+        if tensor.ndim != 2 or tensor.shape[1] % cls.GROUP_SIZE:
+            raise ValueError("Blockwise INT8 needs a 2D weight with a width divisible by 32")
+        rows = tensor.reshape(-1, cls.GROUP_SIZE)
+        codes, scales = ck.quantize_int8_rowwise(rows, stochastic_rounding=stochastic_rounding)
+        params = cls.Params(
+            scale=scales.reshape(tensor.shape[0], -1),
+            orig_dtype=tensor.dtype,
+            orig_shape=tuple(tensor.shape),
+        )
+        return codes.reshape_as(tensor), params
+
+    @classmethod
+    def dequantize(cls, qdata, params):
+        blocks = qdata.reshape(-1, cls.GROUP_SIZE)
+        scales = params.scale.reshape(-1, 1).float()
+        block_params = _CKTensorWiseINT8Layout.Params(scale=scales, orig_dtype=params.orig_dtype, orig_shape=blocks.shape)
+        return _CKTensorWiseINT8Layout.dequantize(blocks, block_params).reshape(params.orig_shape)
+
+    @classmethod
+    def get_plain_tensors(cls, qtensor):
+        return qtensor._qdata, qtensor._params.scale
+
+    @classmethod
+    def state_dict_tensors(cls, qdata, params):
+        return {"": qdata, "_scale": params.scale}
+
+    @classmethod
+    def supports_fast_matmul(cls):
+        return False
+
+
 # Backward compatibility alias - default to E4M3
 TensorCoreFP8Layout = TensorCoreFP8E4M3Layout
 TensorWiseINT8Layout = _CKTensorWiseINT8Layout
@@ -203,6 +249,7 @@ register_layout_class("TensorCoreFP8E4M3Layout", TensorCoreFP8E4M3Layout)
 register_layout_class("TensorCoreFP8E5M2Layout", TensorCoreFP8E5M2Layout)
 register_layout_class("TensorCoreNVFP4Layout", TensorCoreNVFP4Layout)
 register_layout_class("TensorWiseINT8Layout", _CKTensorWiseINT8Layout)
+register_layout_class("TensorBlockINT8Layout", TensorBlockINT8Layout)
 register_layout_class("TensorCoreConvRotW4A4Layout", _CKTensorCoreConvRotW4A4Layout)
 if _CK_MXFP8_AVAILABLE:
     register_layout_class("TensorCoreMXFP8Layout", TensorCoreMXFP8Layout)
@@ -239,6 +286,13 @@ QUANT_ALGOS["int8_tensorwise"] = {
     "storage_t": torch.int8,
     "parameters": {"weight_scale"},
     "comfy_tensor_layout": "TensorWiseINT8Layout",
+    "quantize_input": False,
+}
+
+QUANT_ALGOS["int8_blockwise"] = {
+    "storage_t": torch.int8,
+    "parameters": {"weight_scale"},
+    "comfy_tensor_layout": "TensorBlockINT8Layout",
     "quantize_input": False,
 }
 

@@ -50,6 +50,7 @@ size. Scales are FP32 unless another dtype is specified.
 | `nvfp4` | FP4 E2M1 packed into `uint8`, `[N, K/2]` before padding | `weight_scale`: FP8 E4M3FN block scales, groups of 16; `weight_scale_2`: global scalar |
 | `mxfp8` | FP8 E4M3FN, `[N, K]` before padding | `weight_scale`: E8M0 power-of-two block scales, groups of 32 |
 | `int8_tensorwise` | `int8`, `[N, K]` | `weight_scale`: scalar or per-row `[N, 1]` |
+| `int8_blockwise` | `int8`, `[N, K]` | `weight_scale`: FP16 or FP32 `[N, K/32]` |
 | `convrot_w4a4` | Signed INT4 packed into `int8`, `[N, K/2]` | `weight_scale`: per-row `[N]` |
 | `asym_w4a8_int8` | 4-bit codes packed into `int8`, `[N, K/2]` | `weight_s_rel`: FP8 E4M3FN or FP32 `[N, K/G]`; `weight_s_channel`: FP32 `[N]` |
 | `w6a8_int8` | Uniform 6-bit codes packed into `int8`, `[N, 3K/4]` | `weight_s_rel` and `weight_s_channel`, as above |
@@ -76,6 +77,11 @@ Options belong in the module's `comfy_quant` JSON:
 Linear/MoE loaders also accept rotation, group-size, and `linear_dtype` options
 inside a nested `params` object; top-level values take precedence. Embedding
 rotation options must be top-level.
+
+Blockwise INT8 stores one scale per 32 consecutive input features. It
+dequantizes to the compute dtype for matrix multiplication. The
+[Kandinsky ImageSR GGUF converter](script_examples/convert_kandinsky_imagesr_gguf.py)
+uses this layout to preserve Q8_0 codes and scales.
 
 `asym_w4a8_int8` optionally stores `weight_codebook`, a floating-point `[16]`
 lookup table; without it, codes use uniform levels. `w6a8_int8` has no codebook.

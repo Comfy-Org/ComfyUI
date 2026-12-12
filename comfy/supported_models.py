@@ -2377,6 +2377,20 @@ class HunyuanVideo15_SR_Distilled(HunyuanVideo):
         return supported_models_base.ClipTarget(comfy.text_encoders.hunyuan_video.HunyuanVideo15Tokenizer, comfy.text_encoders.hunyuan_image.te(**hunyuan_detect))
 
 
+class KandinskyImageSR(supported_models_base.BASE):
+    unet_config = {"image_model": "kandinsky_imagesr"}
+    unet_extra_config = {}
+    latent_format = latent_formats.KandinskyImageSR
+    supported_inference_dtypes = [torch.bfloat16, torch.float32]
+    memory_usage_factor = 1.25
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.KandinskyImageSR(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
+
 class Kandinsky5(supported_models_base.BASE):
     unet_config = {
         "image_model": "kandinsky5",
@@ -2846,6 +2860,7 @@ models = [
     Flux2,
     Flux3,
     Lens,
+    KandinskyImageSR,
     Kandinsky5Image,
     Kandinsky5,
     Anima,

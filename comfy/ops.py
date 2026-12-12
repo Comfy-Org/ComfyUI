@@ -1326,7 +1326,10 @@ def _quantized_apply(module, fn, recurse=True):
         p = fn(param)
         if (not torch.is_inference_mode_enabled()) and p.is_inference():
             p = p.clone()
-        module.register_parameter(key, torch.nn.Parameter(p, requires_grad=False))
+        # A no-op move can return a regular QuantizedTensor during inference.
+        # Rewrapping would detach it and try to share its version counter.
+        if p is not param or param.requires_grad:
+            module.register_parameter(key, torch.nn.Parameter(p, requires_grad=False))
     for key, buf in module._buffers.items():
         if buf is not None:
             module._buffers[key] = fn(buf)
@@ -1411,6 +1414,18 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
                 scales["convrot_groupsize"] = int(
                     layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
                 )
+        elif module.quant_format == "int8_blockwise":
+            scale = state_dict.get(f"{prefix}weight_scale")
+            group_size = layout_cls.GROUP_SIZE
+            if (weight.ndim != 2 or weight.dtype != torch.int8 or tuple(weight.shape) != module._orig_shape
+                    or weight.shape[1] % group_size or scale is None
+                    or scale.shape != (weight.shape[0], weight.shape[1] // group_size)
+                    or scale.dtype not in (torch.float16, torch.float32)):
+                raise ValueError(f"Invalid blockwise INT8 weight or scales for layer {layer_name}")
+            if not scale.is_meta and not torch.isfinite(scale).all():
+                raise ValueError(f"Non-finite blockwise INT8 scales for layer {layer_name}")
+            scales = {"scale": pop_scale("weight_scale")}
+            module._full_precision_mm = module._full_precision_mm_config = True
         elif module.quant_format == "convrot_w4a4":
             scale = pop_scale("weight_scale")
             if scale is None:
@@ -1952,7 +1967,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
     return MixedPrecisionOps
 
 def get_disabled_quant_formats(device=None):
-    disabled = set()
+    disabled = {"int8_blockwise"}
     if not comfy.model_management.supports_nvfp4_compute(device):
         disabled.add("nvfp4")
     if not comfy.model_management.supports_mxfp8_compute(device):
