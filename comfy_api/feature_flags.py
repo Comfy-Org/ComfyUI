@@ -123,6 +123,9 @@ _CORE_FEATURE_FLAGS: dict[str, Any] = {
     "supports_preview_metadata": True,
     "supports_progress_text_metadata": True,
     "supports_model_type_tags": True,
+    # Clients that also announce this flag get progress_state deltas
+    # (only the node that changed) instead of the full map on every event.
+    "supports_progress_state_delta": True,
     "max_upload_size": args.max_upload_size * 1024 * 1024, # Convert MB to bytes
     "extension": {"manager": {"supports_v4": True}},
     "node_replacements": True,
