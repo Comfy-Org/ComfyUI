@@ -519,6 +519,8 @@ class VAE:
 
         if model_management.is_amd():
             VAE_KL_MEM_RATIO = 2.73
+        elif model_management.is_vulkan():
+            VAE_KL_MEM_RATIO = 1.25  # torchvulkan's unfused Winograd convolutions use ~1.21x the decode estimate
         else:
             VAE_KL_MEM_RATIO = 1.0
 

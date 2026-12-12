@@ -113,6 +113,8 @@ parser.add_argument("--fp16-intermediates", action="store_true", help="Experimen
 
 parser.add_argument("--force-channels-last", action="store_true", help="Force channels last format when inferencing the models.")
 
+parser.add_argument("--vulkan", type=int, nargs="?", metavar="VULKAN_DEVICE", const=0, help="Use torchvulkan.")
+
 parser.add_argument("--oneapi-device-selector", type=str, default=None, metavar="SELECTOR_STRING", help="Sets the oneAPI device(s) this instance will use.")
 parser.add_argument("--supports-fp8-compute", action="store_true", help="ComfyUI will act like if the device supports fp8 compute.")
 parser.add_argument("--enable-triton-backend", action="store_true", help="ComfyUI will enable the use of Triton backend in comfy-kitchen. Is disabled at launch by default.")
@@ -339,6 +341,8 @@ else:
     args.fast = set(args.fast)
 
 def enables_dynamic_vram():
+    if args.vulkan is not None:  # comfy-aimdo manages CUDA and HIP devices only
+        return False
     if args.enable_dynamic_vram:
         return True
     return not args.disable_dynamic_vram and not args.highvram and not args.gpu_only and not args.novram and not args.cpu

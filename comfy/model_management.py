@@ -108,14 +108,27 @@ if args.deterministic:
     logging.info("Using deterministic algorithms for pytorch")
     torch.use_deterministic_algorithms(True, warn_only=True)
 
+vulkan_enabled = False
+if args.vulkan is not None and args.cpu:
+    logging.warning("--cpu is set, ignoring --vulkan")
+elif args.vulkan is not None:
+    import torchvulkan
+    if tuple(int(v) for v in torchvulkan.__version__.split(".")[:3]) < (0, 3, 2):
+        raise RuntimeError("--vulkan needs torchvulkan 0.3.2 or later, found {}".format(torchvulkan.__version__))
+    vulkan_enabled = True
+    default_vulkan_device = torch.device(f"vulkan:{args.vulkan}")
+    torch.set_default_device(default_vulkan_device)
+    torchvulkan.set_device(default_vulkan_device)
+    logging.info("Using vulkan with device: {}".format(args.vulkan))
+
 try:
     _ = torch.xpu.device_count()
-    xpu_available = torch.xpu.is_available()
+    xpu_available = torch.xpu.is_available() and (not vulkan_enabled)
 except:
     xpu_available = False
 
 try:
-    if torch.backends.mps.is_available():
+    if torch.backends.mps.is_available() and (not vulkan_enabled):
         cpu_state = CPUState.MPS
         import torch.mps
 except:
@@ -124,14 +137,14 @@ except:
 try:
     import torch_npu  # noqa: F401
     _ = torch.npu.device_count()
-    npu_available = torch.npu.is_available()
+    npu_available = torch.npu.is_available() and (not vulkan_enabled)
 except:
     npu_available = False
 
 try:
     import torch_mlu  # noqa: F401
     _ = torch.mlu.device_count()
-    mlu_available = torch.mlu.is_available()
+    mlu_available = torch.mlu.is_available() and (not vulkan_enabled)
 except:
     mlu_available = False
 
@@ -142,6 +155,13 @@ except:
 
 if args.cpu:
     cpu_state = CPUState.CPU
+
+def is_vulkan():
+    global cpu_state
+    global vulkan_enabled
+    if cpu_state == CPUState.GPU and vulkan_enabled:
+        return True
+    return False
 
 def is_intel_xpu():
     global cpu_state
@@ -184,14 +204,17 @@ def get_torch_device():
     if cpu_state == CPUState.CPU:
         return torch.device("cpu")
     else:
-        if is_intel_xpu():
+        if is_vulkan():
+            global default_vulkan_device
+            return default_vulkan_device
+        elif is_intel_xpu():
             return torch.device("xpu", torch.xpu.current_device())
         elif is_ascend_npu():
             return torch.device("npu", torch.npu.current_device())
         elif is_mlu():
             return torch.device("mlu", torch.mlu.current_device())
         else:
-            return torch.device(torch.cuda.current_device())
+            return torch.device("cuda", torch.cuda.current_device())
 
 def get_all_torch_devices(exclude_current=False):
     global cpu_state
@@ -200,7 +223,10 @@ def get_all_torch_devices(exclude_current=False):
         # NVIDIA + AMD/ROCm both expose their GPUs through torch.cuda.*;
         # without the AMD arm, single-GPU ROCm users get an empty list
         # which silently turns unload_all_models() into a no-op.
-        if is_nvidia() or is_amd():
+        if is_vulkan():
+            for i in range(torchvulkan.device_count()):
+                devices.append(torch.device("vulkan", i))
+        elif is_nvidia() or is_amd():
             for i in range(torch.cuda.device_count()):
                 devices.append(torch.device("cuda", i))
         elif is_intel_xpu():
@@ -302,7 +328,13 @@ def get_total_memory(dev=None, torch_total_too=False):
         mem_total = comfy.system_memory.virtual_memory_total()
         mem_total_torch = mem_total
     else:
-        if is_intel_xpu():
+        if is_vulkan():
+            stats = torchvulkan.memory_stats(dev)
+            mem_reserved = stats['reserved_bytes.all.current']
+            mem_total_vk = torchvulkan.get_device_properties(dev).total_memory
+            mem_total_torch = mem_reserved
+            mem_total = mem_total_vk
+        elif is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)
             mem_reserved = stats['reserved_bytes.all.current']
             mem_total_xpu = torch.xpu.get_device_properties(dev).total_memory
@@ -403,6 +435,8 @@ else:
 def is_nvidia():
     global cpu_state
     if cpu_state == CPUState.GPU:
+        if is_vulkan():
+            return False
         if torch.version.cuda:
             return True
     return False
@@ -410,6 +444,8 @@ def is_nvidia():
 def is_amd():
     global cpu_state
     if cpu_state == CPUState.GPU:
+        if is_vulkan():
+            return False
         if torch.version.hip:
             return True
     return False
@@ -471,6 +507,8 @@ try:
     if is_intel_xpu() or is_ascend_npu() or is_mlu() or is_ixuca():
         if args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
             ENABLE_PYTORCH_ATTENTION = True
+    if is_vulkan() and not args.use_pytorch_cross_attention:
+        ENABLE_PYTORCH_ATTENTION = False # Off unless asked for: torchvulkan releases without a fused SDPA use too much VRAM
 except:
     pass
 
@@ -600,7 +638,9 @@ if DISABLE_SMART_MEMORY:
 
 def get_torch_device_name(device):
     if hasattr(device, 'type'):
-        if device.type == "cuda":
+        if device.type == "vulkan" and is_vulkan():
+            return f"Vulkan {device.index}: {torchvulkan.get_device_name(device)}"
+        elif device.type == "cuda":
             try:
                 allocator_backend = torch.cuda.get_allocator_backend()
             except:
@@ -1358,6 +1398,8 @@ def pick_weight_dtype(dtype, fallback_dtype, device=None):
     return dtype
 
 def device_supports_non_blocking(device):
+    if is_vulkan():
+        return False
     if args.force_non_blocking:
         return True
     if is_device_mps(device):
@@ -1862,6 +1904,8 @@ def xformers_enabled():
     global cpu_state
     if cpu_state != CPUState.GPU:
         return False
+    if is_vulkan():
+        return False
     if is_intel_xpu():
         return False
     if is_ascend_npu():
@@ -1907,6 +1951,8 @@ def pytorch_attention_flash_attention():
             return True #if you have pytorch attention enabled on AMD it probably supports at least mem efficient attention
         if is_ixuca():
             return True
+        if is_vulkan():
+            return bool(args.use_pytorch_cross_attention) # opted in, so assume a torchvulkan with fused SDPA
     return False
 
 def force_upcast_attention_dtype():
@@ -1935,7 +1981,18 @@ def get_free_memory(dev=None, torch_free_too=False):
         mem_free_total = comfy.system_memory.virtual_memory_available()
         mem_free_torch = mem_free_total
     else:
-        if is_intel_xpu():
+        if is_vulkan():
+            stats = torchvulkan.memory_stats(dev)
+            mem_active = stats['active_bytes.all.current']
+            mem_reserved = stats['reserved_bytes.all.current']
+            # torchvulkan's free memory is what is left of the driver's VRAM budget, which accounts
+            # for other programs (the desktop, browsers) and is where torchvulkan starts placing
+            # allocations in host memory. total_memory - reserved overestimated it by over a GB, so
+            # ComfyUI kept models loaded that did not fit and every step ran partly over PCIe.
+            mem_free_vk, _ = torchvulkan.mem_get_info(dev)
+            mem_free_torch = mem_reserved - mem_active
+            mem_free_total = mem_free_vk + mem_free_torch
+        elif is_intel_xpu():
             stats = torch.xpu.memory_stats(dev)
             mem_active = stats['active_bytes.all.current']
             mem_reserved = stats['reserved_bytes.all.current']
@@ -2022,6 +2079,9 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
     if cpu_mode():
         return False
 
+    if is_vulkan():
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_fp16  # the current device is per thread
+
     if is_intel_xpu():
         return torch.xpu.get_device_properties(device).has_fp16
 
@@ -2084,6 +2144,9 @@ def should_use_bf16(device=None, model_params=0, prioritize_performance=True, ma
 
     if cpu_mode():
         return False
+
+    if is_vulkan():
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_bf16  # the current device is per thread
 
     if is_intel_xpu():
         return torch.xpu.is_bf16_supported()
@@ -2179,6 +2242,9 @@ def supports_fp64(device=None):
     if (device is not None and is_device_mps(device)) or mps_mode():
         return False
 
+    if is_vulkan():
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_fp64
+
     if is_intel_xpu():
         return False
 
@@ -2202,6 +2268,9 @@ def supports_int8_compute(device=None):
     # https://github.com/pytorch/pytorch/issues/141287
     if (device is not None and is_device_mps(device)) or mps_mode():
         return False
+
+    if is_vulkan():
+        return torchvulkan.get_device_properties(device if device is not None else get_torch_device()).has_int8
 
     if is_intel_xpu():
         return False
@@ -2235,7 +2304,9 @@ def lora_compute_dtype(device):
 def synchronize():
     if cpu_mode():
         return
-    if is_intel_xpu():
+    if is_vulkan():
+        torchvulkan.synchronize(get_torch_device())  # the current device is per thread
+    elif is_intel_xpu():
         torch.xpu.synchronize()
     elif is_ascend_npu():
         torch.npu.synchronize()
@@ -2250,6 +2321,10 @@ def soft_empty_cache(force=False):
     global cpu_state
     if cpu_state == CPUState.MPS:
         torch.mps.empty_cache()
+    elif is_vulkan():
+        device = get_torch_device()
+        torchvulkan.synchronize(device)  # the current device is per thread
+        torchvulkan.empty_cache()
     elif is_intel_xpu():
         torch.xpu.synchronize()
         torch.xpu.empty_cache()
