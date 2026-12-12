@@ -1115,7 +1115,30 @@ def generic_step_sampler(model, x, sigmas, extra_args=None, callback=None, disab
 
 @torch.no_grad()
 def sample_ddpm(model, x, sigmas, extra_args=None, callback=None, disable=None, noise_sampler=None):
+    if isinstance(model.inner_model.inner_model.model_sampling, comfy.model_sampling.CONST):
+        return sample_ddpm_RF(model, x, sigmas, extra_args, callback, disable, noise_sampler)
     return generic_step_sampler(model, x, sigmas, extra_args, callback, disable, noise_sampler, DDPMSampler_step)
+
+def sample_ddpm_RF(model, x, sigmas, extra_args=None, callback=None, disable=None, noise_sampler=None):
+    """DDPM posterior steps q(x_s | x_t, x_0 = denoised) for x_t = (1 - t) * x_0 + t * noise."""
+    extra_args = {} if extra_args is None else extra_args
+    seed = extra_args.get("seed", None)
+    noise_sampler = default_noise_sampler(x, seed=seed) if noise_sampler is None else noise_sampler
+    s_noise = getattr(model.inner_model.model_patcher.get_model_object('model_sampling'), "noise_scale", 1.0)
+    s_in = x.new_ones([x.shape[0]])
+    for i in trange(len(sigmas) - 1, disable=disable):
+        denoised = model(x, sigmas[i] * s_in, **extra_args)
+        if callback is not None:
+            callback({'x': x, 'i': i, 'sigma': sigmas[i], 'sigma_hat': sigmas[i], 'denoised': denoised})
+        if sigmas[i + 1] == 0:
+            x = denoised
+        else:
+            # exp(lambda_i - lambda_{i+1}) with lambda = log((1 - sigma) / sigma)
+            snr_ratio = ((1 - sigmas[i]) * sigmas[i + 1]) / ((1 - sigmas[i + 1]) * sigmas[i])
+            x = snr_ratio * sigmas[i + 1] / sigmas[i] * x + (1 - sigmas[i + 1]) * (1 - snr_ratio ** 2) * denoised
+            x = x + noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * sigmas[i + 1] * (1 - snr_ratio ** 2).sqrt()
+        del denoised
+    return x
 
 @torch.no_grad()
 def sample_lcm(model, x, sigmas, extra_args=None, callback=None, disable=None, noise_sampler=None, s_noise=1.0, s_noise_end=None, noise_clip_std=0.0):
