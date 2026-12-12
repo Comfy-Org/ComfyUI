@@ -80,6 +80,17 @@ def test_small_float_bias_on_large_fp16_scores(kv_chunk_size, upcast):
     torch.testing.assert_close(out.item(), torch.tensor(-1.0).sigmoid().item(), rtol=0, atol=1e-3)
 
 
+@pytest.mark.parametrize("upcast", [False, True])
+def test_masked_maximum_rounding_does_not_overflow_fp16(upcast):
+    # 65504 - 20 rounds to 65472 in fp16: a maximum taken in fp16 would leave the second key at
+    # 65504 - 65472 - 20 = 12, and exp(12) overflows fp16 (nan); the values are all 1
+    query = torch.ones(1, 1, 1)
+    key = torch.full((1, 2, 1), 65504.0)
+    value = torch.ones(1, 2, 1)
+    bias = torch.tensor([0.0, -20.0], dtype=torch.float16).reshape(1, 1, 2)
+    assert _chunked(query, key, value, bias, torch.float16, upcast).item() == 1.0
+
+
 @pytest.mark.parametrize("dtype,upcast", [(torch.float32, False), (torch.float16, False), (torch.float16, True)])
 def test_fully_masked_key_chunks(dtype, upcast):
     g = torch.Generator().manual_seed(3)
