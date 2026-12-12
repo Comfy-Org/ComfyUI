@@ -55,6 +55,15 @@ class ComputeQueryChunkAttn(Protocol):
         value: Tensor,
     ) -> Tensor: ...
 
+def apply_mask_(scores: Tensor, mask: Tensor) -> Tensor:
+    """Apply an attention mask to `scores` in place. A boolean mask (True:
+    attend, as scaled_dot_product_attention takes it) sets the masked scores
+    to their dtype's lowest value, as attention_basic does, so no masked key
+    can outscore an allowed one; a float mask is added."""
+    if mask.dtype == torch.bool:
+        return scores.masked_fill_(~mask, -torch.finfo(scores.dtype).max)
+    return scores.add_(mask)
+
 def _summarize_chunk(
     query: Tensor,
     key_t: Tensor,
@@ -85,10 +94,10 @@ def _summarize_chunk(
     # mask first, so that a masked key cannot set the chunk's maximum (in fp16
     # the allowed keys of the other chunks would then underflow to zero)
     if mask is not None:
-        attn_weights += mask
+        apply_mask_(attn_weights, mask)
     max_score, _ = torch.max(attn_weights, -1, keepdim=True)
     max_score = max_score.detach()
-    # a row whose keys in this chunk are all masked can reach -inf in fp16:
+    # a row whose keys in this chunk are all masked with -inf (a float mask):
     # subtract 0 there, so its weights come out 0 (not -inf - -inf = nan); its
     # -inf maximum then gives the chunk no weight in _query_chunk_attention
     attn_weights -= torch.where(max_score == float("-inf"), torch.zeros_like(max_score), max_score)
@@ -170,7 +179,7 @@ def _get_attention_scores_no_kv_chunking(
         )
 
     if mask is not None:
-        attn_scores += mask
+        apply_mask_(attn_scores, mask)
     try:
         attn_probs = attn_scores.softmax(dim=-1)
         del attn_scores
