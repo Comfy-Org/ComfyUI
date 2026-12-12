@@ -57,6 +57,29 @@ def test_masked_key_gets_no_weight_in_fp16_chunks(scores, upcast):
     assert _chunked(query, key, value, mask, torch.float16, upcast).item() == 0.0
 
 
+@pytest.mark.parametrize("upcast", [False, True])
+def test_masked_key_overflowing_fp16_in_a_chunk_with_an_attended_key(upcast):
+    # chunks of 2 keys: 65504 - (-32) overflows fp16 in the first chunk, and must still get no weight
+    query = torch.ones(1, 1, 1)
+    key = torch.tensor([-32.0, 65504.0, -32.0]).reshape(1, 3, 1)
+    value = torch.tensor([0.0, 1.0, 1.0]).reshape(1, 3, 1)
+    mask = attention.bool_mask_to_bias(torch.tensor([[[True, False, False]]]), torch.float16)
+    assert _chunked(query, key, value, mask, torch.float16, upcast, kv_chunk_size=2).item() == 0.0
+
+
+@pytest.mark.parametrize("upcast", [False, True])
+@pytest.mark.parametrize("kv_chunk_size", [1, 2])
+def test_small_float_bias_on_large_fp16_scores(kv_chunk_size, upcast):
+    # scores of 4096, where fp16 steps by 4: 4096 - 1 rounds to 4096 if the bias is added to the
+    # score before the maximum is subtracted, and both keys would get the same weight (0.5)
+    query = torch.ones(1, 1, 1)
+    key = torch.full((1, 3, 1), 4096.0)
+    value = torch.tensor([0.0, 1.0, 1.0]).reshape(1, 3, 1)
+    bias = torch.tensor([0.0, -1.0, float("-inf")], dtype=torch.float16).reshape(1, 1, 3)
+    out = _chunked(query, key, value, bias, torch.float16, upcast, kv_chunk_size=kv_chunk_size)
+    torch.testing.assert_close(out.item(), torch.tensor(-1.0).sigmoid().item(), rtol=0, atol=1e-3)
+
+
 @pytest.mark.parametrize("dtype,upcast", [(torch.float32, False), (torch.float16, False), (torch.float16, True)])
 def test_fully_masked_key_chunks(dtype, upcast):
     g = torch.Generator().manual_seed(3)
