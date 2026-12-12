@@ -14,7 +14,7 @@ import functools
 import comfy_kitchen
 
 from .diffusionmodules.util import AlphaBlender, timestep_embedding
-from .sub_quadratic_attention import efficient_dot_product_attention
+from .sub_quadratic_attention import efficient_dot_product_attention, apply_mask_, zero_fully_masked
 
 from comfy import model_management
 from comfy.configurable import ConfigurableModule
@@ -137,6 +137,18 @@ def get_attn_precision(attn_precision, current_dtype):
 
 def exists(val):
     return val is not None
+
+
+def additive_mask(mask, dtype):
+    """A boolean attention mask (True: attend, as scaled_dot_product_attention
+    takes it) as the additive bias xformers takes (attn_bias): 0 where
+    attended, -inf elsewhere. Copied into a float bias as it is, a boolean
+    mask gives the attended keys +1 and leaves the masked ones in; a finite
+    bias such as the dtype's lowest value does not mask fp16 scores near the
+    dtype's highest."""
+    if mask is None or mask.dtype != torch.bool:
+        return mask
+    return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill_(~mask, float("-inf"))
 
 
 def default(val, d):
@@ -473,16 +485,18 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
                 else:
                     s1 = einsum('b i d, b j d -> b i j', q[:, i:end], k) * scale
 
+                mask_slice = None
                 if mask is not None:
                     if len(mask.shape) == 2:
-                        s1 += mask[i:end]
+                        mask_slice = mask[i:end]
                     else:
                         if mask.shape[1] == 1:
-                            s1 += mask
+                            mask_slice = mask
                         else:
-                            s1 += mask[:, i:end]
+                            mask_slice = mask[:, i:end]
+                    apply_mask_(s1, mask_slice)
 
-                s2 = s1.softmax(dim=-1).to(v.dtype)
+                s2 = zero_fully_masked(s1.softmax(dim=-1), mask_slice).to(v.dtype)
                 del s1
                 first_op_done = True
 
@@ -560,6 +574,7 @@ def attention_xformers(q, k, v, heads, mask=None, attn_precision=None, skip_resh
         q, k, v = _reshape_qkv_to_heads(q, k, v, b, heads, dim_head, kwargs.get("enable_gqa", False))
 
     if mask is not None:
+        mask = additive_mask(mask, q.dtype)
         # add a singleton batch dimension
         if mask.ndim == 2:
             mask = mask.unsqueeze(0)
