@@ -139,6 +139,16 @@ def exists(val):
     return val is not None
 
 
+def additive_mask(mask, dtype):
+    """A boolean attention mask (True: attend, as scaled_dot_product_attention
+    takes it) as the additive bias the split, sub-quadratic and xformers paths
+    add to the scores. Added as it is, a boolean mask gives the attended keys
+    +1 and leaves the masked ones in."""
+    if mask is None or mask.dtype != torch.bool:
+        return mask
+    return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill_(~mask, -torch.finfo(dtype).max)
+
+
 def default(val, d):
     if exists(val):
         return val
@@ -376,6 +386,7 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
         query_chunk_size = 512
 
     if mask is not None:
+        mask = additive_mask(mask, query.dtype)
         if len(mask.shape) == 2:
             bs = 1
         else:
@@ -453,6 +464,7 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
                             f'Need: {mem_required/64/gb:0.1f}GB free, Have:{mem_free_total/gb:0.1f}GB free')
 
     if mask is not None:
+        mask = additive_mask(mask, q.dtype)
         if len(mask.shape) == 2:
             bs = 1
         else:
@@ -560,6 +572,7 @@ def attention_xformers(q, k, v, heads, mask=None, attn_precision=None, skip_resh
         q, k, v = _reshape_qkv_to_heads(q, k, v, b, heads, dim_head, kwargs.get("enable_gqa", False))
 
     if mask is not None:
+        mask = additive_mask(mask, q.dtype)
         # add a singleton batch dimension
         if mask.ndim == 2:
             mask = mask.unsqueeze(0)
