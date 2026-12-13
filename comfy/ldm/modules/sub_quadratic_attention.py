@@ -82,15 +82,20 @@ def _summarize_chunk(
             alpha=scale,
             beta=0,
         )
-    # the maximum is taken with the mask, so that a masked key cannot set it, and in fp32, so that its
-    # rounding cannot leave a shifted score above 0 (exp could overflow fp16); the mask is added after the
-    # maximum is subtracted, so that a small bias is not rounded away on a large fp16 score
-    max_score, _ = torch.max(attn_weights if mask is None else attn_weights.float() + mask, -1, keepdim=True)
-    # a chunk whose keys are all masked (-inf) gets the lowest finite maximum, so it gets no weight instead of nan
-    max_score = max_score.detach().clamp_min(torch.finfo(attn_weights.dtype).min)
-    attn_weights -= max_score
-    if mask is not None:
-        # a masked score above the maximum can overflow to inf: keep it finite, so -inf + inf is not nan
+    if mask is None:
+        max_score, _ = torch.max(attn_weights, -1, keepdim=True)
+        max_score = max_score.detach()
+        attn_weights -= max_score
+    else:
+        # in fp32 up to the exp, so that no rounding leaves a shifted score above 0 (exp could overflow fp16).
+        # The maximum is taken with the mask, so that a masked key cannot set it, and the mask is added after
+        # the maximum is subtracted, so that a small bias is not rounded away on a large score.
+        attn_weights = attn_weights.float()
+        max_score, _ = torch.max(attn_weights + mask, -1, keepdim=True)
+        # a chunk whose keys are all masked (-inf) gets the lowest finite maximum, so it gets no weight instead of nan
+        max_score = max_score.detach().clamp_min(torch.finfo(attn_weights.dtype).min)
+        attn_weights -= max_score
+        # a masked score far above the maximum can overflow to inf: keep it finite, so -inf + inf is not nan
         attn_weights.clamp_max_(torch.finfo(attn_weights.dtype).max)
         attn_weights += mask
     torch.exp(attn_weights, out=attn_weights)
