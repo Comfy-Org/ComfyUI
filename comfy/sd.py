@@ -1360,21 +1360,28 @@ class VAE:
                 self.memory_used_decode(self._tile_bounded_shape(samples.shape, tx, ty, None), self.vae_dtype)
                 for ty, tx in layouts
             )
+            retry_primary = False
+            output = None
+            tiled = None
             try:
                 with self._multigpu_session(memory_used) as (active_vaes, pool):
                     functions = {
                         v.device: (lambda a, _v=v: _v.first_stage_model.decode(a.to(_v.vae_dtype).to(_v.device)).to(dtype=_v.vae_output_dtype()))
                         for v in active_vaes
                     }
-                    output = None
                     for layout in layouts:
                         tiled = comfy.multigpu.tiled_scale_multidim_multigpu(samples, functions, tile=layout, overlap=overlap, upscale_amount=self.upscale_ratio, out_channels=self.output_channels, output_device=self.output_device, pbar=pbar, pool=pool)
                         output = tiled if output is None else output.add_(tiled)
+                        tiled = None
                     output.div_(3.0)
                     return self.process_output(output)
             except Exception as e:
                 model_management.raise_non_oom(e)
                 logging.warning("Multi-GPU tiled VAE decode ran out of memory, retrying on primary device.")
+                retry_primary = True
+            if retry_primary:
+                output = None
+                tiled = None
                 comfy.model_management.soft_empty_cache()
                 model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
                 pbar = comfy.utils.ProgressBar(steps)
@@ -1401,6 +1408,7 @@ class VAE:
 
         if self._has_multigpu_clones():
             memory_used = self.memory_used_decode(self._tile_bounded_shape(memory_shape, tile_x, None, None), self.vae_dtype)
+            retry_primary = False
             try:
                 with self._multigpu_session(memory_used) as (active_vaes, pool):
                     functions = {v.device: clone_decode_fn_factory(v) for v in active_vaes}
@@ -1408,6 +1416,8 @@ class VAE:
             except Exception as e:
                 model_management.raise_non_oom(e)
                 logging.warning("Multi-GPU 1D tiled VAE decode ran out of memory, retrying on primary device.")
+                retry_primary = True
+            if retry_primary:
                 comfy.model_management.soft_empty_cache()
                 model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
 
@@ -1417,6 +1427,7 @@ class VAE:
         if self._has_multigpu_clones():
             tile = (tile_t, tile_x, tile_y)
             memory_used = self.memory_used_decode(self._tile_bounded_shape(samples.shape, tile[2], tile[1], tile[0]), self.vae_dtype)
+            retry_primary = False
             try:
                 with self._multigpu_session(memory_used) as (active_vaes, pool):
                     functions = {
@@ -1427,6 +1438,8 @@ class VAE:
             except Exception as e:
                 model_management.raise_non_oom(e)
                 logging.warning("Multi-GPU 3D tiled VAE decode ran out of memory, retrying on primary device.")
+                retry_primary = True
+            if retry_primary:
                 comfy.model_management.soft_empty_cache()
                 model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
 
@@ -1453,21 +1466,28 @@ class VAE:
                 self.memory_used_encode(self._tile_bounded_shape(pixel_samples.shape, tx, ty, None), self.vae_dtype)
                 for ty, tx in layouts
             )
+            retry_primary = False
+            samples = None
+            tiled = None
             try:
                 with self._multigpu_session(memory_used) as (active_vaes, pool):
                     functions = {
                         v.device: (lambda a, _v=v: _v.first_stage_model.encode((_v.process_input(a)).to(_v.vae_dtype).to(_v.device)).to(dtype=_v.vae_output_dtype()))
                         for v in active_vaes
                     }
-                    samples = None
                     for layout in layouts:
                         tiled = comfy.multigpu.tiled_scale_multidim_multigpu(pixel_samples, functions, tile=layout, overlap=overlap, upscale_amount=(1/self.downscale_ratio), out_channels=self.latent_channels, output_device=self.output_device, pbar=pbar, pool=pool)
                         samples = tiled if samples is None else samples.add_(tiled)
+                        tiled = None
                     samples.div_(3.0)
                     return samples
             except Exception as e:
                 model_management.raise_non_oom(e)
                 logging.warning("Multi-GPU tiled VAE encode ran out of memory, retrying on primary device.")
+                retry_primary = True
+            if retry_primary:
+                samples = None
+                tiled = None
                 comfy.model_management.soft_empty_cache()
                 model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
                 pbar = comfy.utils.ProgressBar(steps)
@@ -1497,6 +1517,7 @@ class VAE:
         out = None
         if self._has_multigpu_clones():
             memory_used = self.memory_used_encode(self._tile_bounded_shape(samples.shape, tile_x, None, None), self.vae_dtype)
+            retry_primary = False
             try:
                 with self._multigpu_session(memory_used) as (active_vaes, pool):
                     functions = {v.device: clone_encode_fn_factory(v) for v in active_vaes}
@@ -1504,6 +1525,9 @@ class VAE:
             except Exception as e:
                 model_management.raise_non_oom(e)
                 logging.warning("Multi-GPU 1D tiled VAE encode ran out of memory, retrying on primary device.")
+                retry_primary = True
+            if retry_primary:
+                out = None
                 comfy.model_management.soft_empty_cache()
                 model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
         if out is None:
@@ -1517,6 +1541,7 @@ class VAE:
         if self._has_multigpu_clones():
             tile = (tile_t, tile_x, tile_y)
             memory_used = self.memory_used_encode(self._tile_bounded_shape(samples.shape, tile[2], tile[1], tile[0]), self.vae_dtype)
+            retry_primary = False
             try:
                 with self._multigpu_session(memory_used) as (active_vaes, pool):
                     functions = {
@@ -1527,6 +1552,8 @@ class VAE:
             except Exception as e:
                 model_management.raise_non_oom(e)
                 logging.warning("Multi-GPU 3D tiled VAE encode ran out of memory, retrying on primary device.")
+                retry_primary = True
+            if retry_primary:
                 comfy.model_management.soft_empty_cache()
                 model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
 
