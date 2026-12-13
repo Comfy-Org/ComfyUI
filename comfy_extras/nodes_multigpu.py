@@ -353,8 +353,9 @@ class MultiGPUVAESplitNode(io.ComfyNode):
     """
     Prepares a VAE to run tiled encode/decode (and multi-item batches) across multiple GPUs.
 
-    Composes with Select VAE Device and VAE Compute Dtype. On single-GPU or CPU setups,
-    passes the VAE through unchanged.
+    VAEs with model-owned tiling (e.g. SeedVR2) run explicit tiled encode/decode on the
+    primary GPU. Composes with Select VAE Device and VAE Compute Dtype. On single-GPU or
+    CPU setups, passes the VAE through unchanged.
     """
 
     @classmethod
