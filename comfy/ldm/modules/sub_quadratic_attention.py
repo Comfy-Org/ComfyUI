@@ -87,17 +87,21 @@ def _summarize_chunk(
         max_score = max_score.detach()
         attn_weights -= max_score
     else:
-        # in fp32 up to the exp, so that no rounding leaves a shifted score above 0 (exp could overflow fp16).
-        # The maximum is taken with the mask, so that a masked key cannot set it, and the mask is added after
-        # the maximum is subtracted, so that a small bias is not rounded away on a large score.
-        attn_weights = attn_weights.float()
-        max_score, _ = torch.max(attn_weights + mask, -1, keepdim=True)
-        # a chunk whose keys are all masked (-inf) gets the lowest finite maximum, so it gets no weight instead of nan
-        max_score = max_score.detach().clamp_min(torch.finfo(attn_weights.dtype).min)
-        attn_weights -= max_score
-        # a masked score far above the maximum can overflow to inf: keep it finite, so -inf + inf is not nan
-        attn_weights.clamp_max_(torch.finfo(attn_weights.dtype).max)
+        # in the scores' and the mask's widest dtype, and at least fp32, up to the exp. The mask is added after
+        # the scores' maximum is subtracted, so that a small bias is not rounded away on a large score; the
+        # result is then shifted by its own maximum, so that a masked key cannot set it and the highest
+        # attended score is exactly 0 (no rounding can leave it above 0, where exp could overflow, or far below)
+        attn_weights = attn_weights.to(torch.promote_types(torch.promote_types(attn_weights.dtype, mask.dtype), torch.float32))
+        max_score, _ = torch.max(attn_weights, -1, keepdim=True)
+        attn_weights -= max_score.detach()
         attn_weights += mask
+        masked_max, _ = torch.max(attn_weights, -1, keepdim=True)
+        masked_max = masked_max.detach()
+        # a chunk whose keys are all masked (-inf) gets no weight, and the lowest finite maximum, so it cannot set
+        # the maximum of the chunks
+        fully_masked = masked_max == float("-inf")
+        attn_weights -= masked_max.masked_fill(fully_masked, 0)
+        max_score = (max_score.detach() + masked_max).masked_fill(fully_masked, torch.finfo(attn_weights.dtype).min)
     torch.exp(attn_weights, out=attn_weights)
     exp_weights = attn_weights.to(value.dtype)
     exp_values = torch.bmm(exp_weights, value)
