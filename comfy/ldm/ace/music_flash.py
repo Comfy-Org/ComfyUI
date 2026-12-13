@@ -6,7 +6,7 @@ import comfy.ops
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
 from comfy.ldm.modules.diffusionmodules.util import timestep_embedding
 from comfy.text_encoders.llama import RMSNorm, precompute_freqs_cis, rope_matrix
-from comfy.text_encoders.qwen35 import Qwen35Config, Qwen35TransformerBlock
+from comfy.text_encoders.qwen35 import Qwen35Config, Qwen35TransformerBlock, torch_chunk_gated_delta_rule
 
 
 def rotary_positions(length, device):
@@ -23,24 +23,24 @@ class RefinerBlock(Qwen35TransformerBlock):
 
     def forward(self, x, freqs, audio_start, reverse):
         h = self.input_layernorm(x)
+        q = None
         if self.layer_type == "linear_attention":
-            mixer = self.linear_attn
-            scan = h.flip([1]) if reverse else h
-            h, _ = mixer(scan)
-            proj = mixer.combined_qkvz.forward(scan)
-            proj = mixer.in_proj_qkv(scan) if proj is NotImplemented else proj[..., :2 * mixer.key_dim + mixer.value_dim]
-            proj = proj.transpose(1, 2)
-            q = torch.nn.functional.silu(mixer.conv1d(proj)[:, :mixer.key_dim, :scan.shape[1]])
-            q = q.transpose(1, 2).reshape(*scan.shape[:2], mixer.num_key_heads, mixer.key_head_dim)
+            def delta_rule(query, key, value, **kwargs):
+                nonlocal q
+                q = query
+                return torch_chunk_gated_delta_rule(query, key, value, **kwargs)
+
+            h, _ = self.linear_attn(h.flip([1]) if reverse else h, delta_rule=delta_rule)
             if reverse:
                 h, q = h.flip([1]), q.flip([1])
+            # Conv1d puts time in the innermost dimension. Pack only the audio queries for attention.
+            q = q[:, audio_start:].transpose(1, 2).contiguous()
         else:
             def attend(query, key, value, *args, **kwargs):
                 nonlocal q
-                q = query.peek().transpose(1, 2)
+                q = query.peek()[:, :, audio_start:]
                 return optimized_attention(query, key, value, *args, **kwargs)
             h, _ = self.self_attn(h, freqs_cis=freqs, optimized_attention=attend)
-        q = q[:, audio_start:].transpose(1, 2)
         batch, heads, _, width = q.shape
 
         def bank(weight):
