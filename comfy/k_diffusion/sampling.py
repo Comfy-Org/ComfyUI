@@ -1115,7 +1115,8 @@ def generic_step_sampler(model, x, sigmas, extra_args=None, callback=None, disab
 
 @torch.no_grad()
 def sample_ddpm(model, x, sigmas, extra_args=None, callback=None, disable=None, noise_sampler=None):
-    if isinstance(model.inner_model.inner_model.model_sampling, comfy.model_sampling.CONST):
+    model_sampling = model.inner_model.inner_model.model_sampling
+    if isinstance(model_sampling, comfy.model_sampling.CONST) and not isinstance(model_sampling, comfy.model_sampling.ModelSamplingDiscrete):
         return sample_ddpm_RF(model, x, sigmas, extra_args, callback, disable, noise_sampler)
     return generic_step_sampler(model, x, sigmas, extra_args, callback, disable, noise_sampler, DDPMSampler_step)
 
@@ -1132,7 +1133,7 @@ def sample_ddpm_RF(model, x, sigmas, extra_args=None, callback=None, disable=Non
             callback({'x': x, 'i': i, 'sigma': sigmas[i], 'sigma_hat': sigmas[i], 'denoised': denoised})
         if sigmas[i + 1] == 0:
             x = denoised
-        else:
+        elif sigmas[i + 1] != sigmas[i]:
             # exp(lambda_i - lambda_{i+1}) with lambda = log((1 - sigma) / sigma)
             snr_ratio = ((1 - sigmas[i]) * sigmas[i + 1]) / ((1 - sigmas[i + 1]) * sigmas[i])
             x = snr_ratio * sigmas[i + 1] / sigmas[i] * x + (1 - sigmas[i + 1]) * (1 - snr_ratio ** 2) * denoised
