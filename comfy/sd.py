@@ -1604,7 +1604,7 @@ class VAE:
                         out_shape = self.first_stage_model.decode_output_shape(samples_in[:1].shape)
                         m = self.first_stage_model
                         chunk_frames = (m.tokens_chunk_size + m.token_overlap) * m.vae_ratio_t
-                        chunk_bytes = out_shape[0] * out_shape[1] * chunk_frames * out_shape[3] * out_shape[4] * torch.empty((), dtype=self.vae_output_dtype()).element_size()
+                        chunk_bytes = out_shape[0] * out_shape[1] * chunk_frames * out_shape[3] * out_shape[4] * torch.empty((), dtype=self.vae_dtype).element_size()
                         memory_used += chunk_bytes * max_in_flight
                     with self._multigpu_session(memory_used) as (active_vaes, pool):
                         with comfy.model_prefetch.pause_malloc_graph():

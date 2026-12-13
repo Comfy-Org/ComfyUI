@@ -377,6 +377,6 @@ def test_minimax_chunked_gpu_output_bounds_in_flight_and_staging_memory(monkeypa
     gpu_primary.vae_output_dtype = lambda: torch.float16
     gpu_primary.decode(torch.zeros(1, 24, 12, 1, 1))
     m = gpu_primary.first_stage_model
-    expected_chunk_bytes = 1 * 3 * ((m.tokens_chunk_size + m.token_overlap) * m.vae_ratio_t) * 16 * 16 * 2
+    expected_chunk_bytes = 1 * 3 * ((m.tokens_chunk_size + m.token_overlap) * m.vae_ratio_t) * 16 * 16 * 4
     assert seen_in_flight[-1] == 2
     assert reserved_mem[-1] == 1024 + 2 * expected_chunk_bytes
