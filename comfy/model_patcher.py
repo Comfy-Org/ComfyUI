@@ -55,9 +55,6 @@ class PromptModelTracker:
     def __init__(self):
         self.models = {}
 
-    def start(self):
-        self.end()
-
     def add(self, outputs):
         if isinstance(outputs, collections.abc.Mapping):
             outputs = outputs.values()
@@ -86,12 +83,13 @@ class PromptModelTracker:
                 if not isinstance(model, ModelPatcher) or not model.is_dynamic():
                     continue
                 key = (id(model.model), model.load_device)
-                self.models[key] = model
-                model.set_in_use_by_current_prompt(True)
+                if key not in self.models:
+                    model.acquire_prompt_ref()
+                    self.models[key] = model
 
     def end(self):
         for model in self.models.values():
-            model.set_in_use_by_current_prompt(False)
+            model.release_prompt_ref()
         self.models.clear()
 
 def set_model_options_patch_replace(model_options, patch, name, block_name, number, transformer_index=None):
@@ -1822,7 +1820,7 @@ class ModelPatcherDynamic(ModelPatcher):
                 "hostbufs_initialized": False,
                 "failed": False,
                 "active": False,
-                "current_prompt": False,
+                "prompt_refs": 0,
             }
 
     def is_dynamic(self):
@@ -1848,8 +1846,13 @@ class ModelPatcherDynamic(ModelPatcher):
             for module, _ in pin_state[subset][1]:
                 comfy.pinned_memory.flush_pin(module, module._pins[subset])
 
-    def set_in_use_by_current_prompt(self, in_use):
-        self.model.dynamic_pins[self.load_device]["current_prompt"] = in_use
+    def acquire_prompt_ref(self):
+        self.model.dynamic_pins[self.load_device]["prompt_refs"] += 1
+
+    def release_prompt_ref(self):
+        pin_state = self.model.dynamic_pins[self.load_device]
+        assert pin_state["prompt_refs"] > 0
+        pin_state["prompt_refs"] -= 1
 
     def _vbar_get(self, create=False):
         if self.load_device == torch.device("cpu"):

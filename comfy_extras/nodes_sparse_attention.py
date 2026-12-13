@@ -1,10 +1,12 @@
 """Block-sparse attention on comfy_kitchen's sparse attention kernels (Sol-Attn adaptive
-threshold, SLA-style top-k, or FastVideo's VSA). Generic models go through the
-attention override, blocks that build their qkv projection in chunks through the
-chunked one; MiniMax-H3 gets the chunked qkv producer through block patches."""
+threshold, SLA-style top-k, Spark-Attn's top-k over key-grouped blocks, or FastVideo's VSA). Generic
+models go through the attention override, blocks that build their qkv projection in chunks through the
+chunked one; MiniMax-H3 gets the chunked qkv producer through block patches, PAN2
+its VSA2 through block patches."""
 from __future__ import annotations
 
 import logging
+import math
 import re
 import weakref
 
@@ -15,13 +17,16 @@ import comfy.model_management
 import comfy.model_prefetch
 import comfy.patcher_extension
 from comfy.ldm.minimax.model import MiniMaxH3Model
+from comfy.ldm.pan2.model import PAN2
 from comfy_api.latest import ComfyExtension, io
 
 HEAD_DIM = 128
 BLOCK_SIZE = 64
 PRODUCER_CHUNK = 4096
 VSA_CUBE = (4, 4, 4)
-VSA_PLAN_CACHE = 4
+PLAN_CACHE = 4
+EXACT_KINDS = ("text", "audio", "cond_audio", "ref_audio")   # the H3 rows sink_conditioning=text_and_audio keeps exact
+VSA2_TILE = (4, 4, 8)
 
 
 def parse_block_list(text):
@@ -40,12 +45,13 @@ class SparseAttnPatch:
     """Options plus runtime state for one patched model; an ON_CLEANUP callback
     resets the state when the sampling run ends."""
 
-    def __init__(self, tau, topk_ratio, vsa, sigma_start, sigma_end, min_tokens,
+    def __init__(self, tau, topk_ratio, vsa, spark_attn, sigma_start, sigma_end, min_tokens,
                  dense_blocks, sink_conditioning, extra_tokens, verbose):
         self.tau = tau
         self.topk_ratio = topk_ratio
         self.extra_tokens = extra_tokens
         self.vsa = vsa
+        self.spark_attn = spark_attn
         self.sigma_start = sigma_start
         self.sigma_end = sigma_end
         self.min_tokens = min_tokens
@@ -57,8 +63,8 @@ class SparseAttnPatch:
 
     def reset(self):
         self.pooled = {}          # (block, rows) -> (kmean, vscale) from the previous step
-        self.vsa_plans = {}       # small LRU of tiling plans
-        self.vsa_rope = None
+        self.plans = {}           # small LRU of row-order plans (VSA tiles, text_and_audio)
+        self.plan_rope = None
         self._logged = set()
 
     def log_once(self, key, message):
@@ -105,27 +111,62 @@ class SparseAttnPatch:
     def sinks(self, transformer_options, tokens):
         """MiniMax-H3 conditioning rows as (exact-KV blocks, dense-query blocks):
         the packed prefix stays exact for every query, and optionally the
-        target-audio query rows run dense."""
+        target-audio query rows (spark-attn: every conditioning row) run dense.
+        In the original row order text_and_audio keeps all of them exact."""
         layout = transformer_options.get("minimax_h3_layout")
         if self.sink_conditioning == "off" or layout is None or layout.seq_len != tokens:
             return (0, 0), (0, 0)
         video = next(((a, b) for a, b, kind in layout.segments if kind == "video"), None)
         if video is None or video[0] <= 0:
             return (0, 0), (0, 0)
-        blocks = (0, (video[0] + BLOCK_SIZE - 1) // BLOCK_SIZE)
-        if self.sink_conditioning != "exact_kv_and_rows":
+        audio = next((a for a, b, kind in layout.segments if kind == "audio"), None)
+        return self._sink_ranges(video[0], audio)
+
+    def _sink_ranges(self, prefix, audio_start):
+        blocks = (0, (prefix + BLOCK_SIZE - 1) // BLOCK_SIZE)
+        if self.sink_conditioning == "exact_kv":
             return blocks, (0, 0)
-        audio = next(((a, b) for a, b, kind in layout.segments if kind == "audio"), None)
-        if audio is None:
+        if audio_start is None or self.spark_attn:
             return blocks, blocks
-        return blocks, (audio[0] // BLOCK_SIZE, blocks[1])
+        return blocks, (audio_start // BLOCK_SIZE, blocks[1])
+
+    def sink_plan(self, layout, device):
+        """text_and_audio row order: text and audio rows first (the exact prefix),
+        then the visual conditioning and the target video, which keeps its rows.
+        None when no visual conditioning precedes the video."""
+        exact = [(a, b, kind) for a, b, kind in layout.segments if kind in EXACT_KINDS]
+        visual = [(a, b) for a, b, kind in layout.segments if kind not in EXACT_KINDS]
+        if len(visual) < 2:
+            return None
+        key = ("text_and_audio", tuple(layout.signature), tuple(layout.segments), str(device))
+        plan = self.plans.get(key)
+        if plan is not None:
+            return plan
+        src = torch.cat([torch.arange(a, b) for a, b, _ in exact] + [torch.arange(a, b) for a, b in visual])
+        inv = torch.empty_like(src)
+        inv[src] = torch.arange(src.numel())
+        n_exact, audio_start = 0, None
+        for a, b, kind in exact:
+            if kind == "audio":
+                audio_start = n_exact
+            n_exact += b - a
+        # producer chunks as slices of x where their rows are contiguous (no copy), gathers elsewhere
+        rows = [slice(int(c[0]), int(c[-1]) + 1) if bool((c.diff() == 1).all()) else c.to(device)
+                for c in src.split(PRODUCER_CHUNK)]
+        video = visual[-1][0]   # the target video keeps its rows: only the rows before it move
+        plan = {"n": layout.seq_len, "inv": inv.to(device), "head": inv[:video].to(device), "rows": rows,
+                "sinks": self._sink_ranges(n_exact, audio_start)}
+        while len(self.plans) >= PLAN_CACHE:
+            del self.plans[next(iter(self.plans))]
+        self.plans[key] = plan
+        return plan
 
     def vsa_plan(self, layout, device):
         """Padded tile order: prefix segments in their own zero-padded 64-row
         tiles, video in 4x4x4 cubes. `src` maps padded row -> source row (-1 =
         pad), `inv` the reverse."""
         key = (tuple(layout.signature), tuple(layout.segments), str(device))
-        plan = self.vsa_plans.get(key)
+        plan = self.plans.get(key)
         if plan is not None:
             return plan
         _text_len, latent_t, latent_h, latent_w, _audio_t = layout.signature
@@ -157,18 +198,18 @@ class SparseAttnPatch:
         inv[src[live]] = torch.nonzero(live).flatten()
         plan = {"n": int(src.numel()), "n_prefix": n_prefix, "src": src, "inv": inv,
                 "block_len": (tiles >= 0).sum(1).to(torch.int32)}
-        while len(self.vsa_plans) >= VSA_PLAN_CACHE:
-            del self.vsa_plans[next(iter(self.vsa_plans))]
-        self.vsa_plans[key] = plan
+        while len(self.plans) >= PLAN_CACHE:
+            del self.plans[next(iter(self.plans))]
+        self.plans[key] = plan
         return plan
 
-    def vsa_rope_freqs(self, rope_freqs, plan):
-        hit = self.vsa_rope
+    def plan_rope_freqs(self, rope_freqs, plan):
+        hit = self.plan_rope
         if hit is not None and hit[0]() is rope_freqs and hit[1] is plan:
             return hit[2]
         padded = rope_freqs.new_zeros((1, plan["n"]) + tuple(rope_freqs.shape[2:]))
         padded[0, plan["inv"]] = rope_freqs[0]
-        self.vsa_rope = (weakref.ref(rope_freqs), plan, padded)
+        self.plan_rope = (weakref.ref(rope_freqs), plan, padded)
         return padded
 
 
@@ -176,12 +217,10 @@ def _ineligible(q, k, v, dim_head):
     """Why these tensors can't go through the kernel, or None. q/k/v are BTHD."""
     if q.device.type != "cuda":
         return "not on CUDA"
-    if not ck.sol_attn_is_available(q.device):
-        return "no compiled sol_attn kernel for this GPU"
+    if not ck.sol_attn_is_available(q.device, dim_head):
+        return f"no compiled sol_attn kernel for head_dim {dim_head} on this GPU"
     if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         return f"dtype {q.dtype} (kernel takes bf16/fp16)"
-    if dim_head != HEAD_DIM:
-        return f"head_dim {dim_head} != {HEAD_DIM}"
     if q.shape != k.shape or q.shape != v.shape:
         return "cross-attention or GQA (kept dense)"
     if k.dtype != q.dtype or v.dtype != q.dtype:
@@ -191,8 +230,8 @@ def _ineligible(q, k, v, dim_head):
 
 def make_attention_override(patch: SparseAttnPatch, previous):
     """Attention override; declined calls run ``previous`` (the override that was
-    on the hook before this one) or ``func``. Dense-only in VSA mode: a
-    VSA-trained model must never see plain block-sparse attention."""
+    on the hook before this one) or ``func``. Dense-only in VSA mode (a
+    VSA-trained model must never see plain block-sparse attention)."""
     def override(func, q, k, v, heads, mask=None, attn_precision=None,
                  skip_reshape=False, skip_output_reshape=False, **kwargs):
         transformer_options = kwargs.get("transformer_options") or {}
@@ -222,12 +261,16 @@ def make_attention_override(patch: SparseAttnPatch, previous):
             patch.log_once(("ineligible", tuple(qs.shape), reason), f"dense {tuple(qs.shape)}: {reason}")
             return dense()
         sink, sink_q = patch.sinks(transformer_options, tokens)
+        if patch.sink_conditioning == "text_and_audio" and sink[1]:
+            patch.log_once("text_and_audio_generic", "text_and_audio needs the H3 producer path; all conditioning stays exact here")
+        extra = {"key_order_from": sink[1] * BLOCK_SIZE} if patch.spark_attn else {}   # as on the H3 path
         if q.dtype == torch.float32:   # the kernel quantizes to int8 anyway; bf16 keeps the fp32 range
             qs, ks, vs = (t.to(torch.bfloat16) for t in (qs, ks, vs))
         out = ck.sol_attn(qs, ks, vs, tau=patch.tau, scale=kwargs.get("scale"),
                           sink_blocks=list(sink), sink_q=list(sink_q), topk_ratio=patch.topk_ratio,
-                          token_aug=patch.extra_tokens).to(q.dtype)
-        patch.log_once(("sparse", tuple(qs.shape)), f"sparse {tuple(qs.shape)}, sinks {sink}/{sink_q}")
+                          token_aug=patch.extra_tokens, **extra).to(q.dtype)
+        mode = f", key-grouped from row {extra['key_order_from']}" if extra else ""
+        patch.log_once(("sparse", tuple(qs.shape)), f"sparse {tuple(qs.shape)}, sinks {sink}/{sink_q}{mode}")
         if skip_output_reshape:
             return out.transpose(1, 2)
         return out.reshape(b, -1, heads * dim_head)
@@ -275,11 +318,17 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
     kw = comfy.model_management.cast_to(attn.k_norm.weight, device=x.device)
     extra, plan, gate = {}, None, None
     n, freqs = n_tokens, rope_freqs
+    layout = transformer_options.get("minimax_h3_layout")
     if patch.vsa:
         with comfy.model_prefetch.pause_malloc_graph():
-            plan = patch.vsa_plan(transformer_options["minimax_h3_layout"], x.device)
+            plan = patch.vsa_plan(layout, x.device)
             n = plan["n"]
-            freqs = patch.vsa_rope_freqs(rope_freqs, plan)
+            freqs = patch.plan_rope_freqs(rope_freqs, plan)
+    elif patch.sink_conditioning == "text_and_audio" and layout is not None and layout.seq_len == n_tokens:
+        with comfy.model_prefetch.pause_malloc_graph():
+            plan = patch.sink_plan(layout, x.device)
+            if plan is not None:
+                freqs = patch.plan_rope_freqs(rope_freqs, plan)
     key = (block_index, n, tuple(transformer_options.get("uuids", ())))   # statistics per conditioning branch
 
     if patch.vsa:
@@ -289,12 +338,17 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
         if gate is not None:
             extra["coarse_gate"] = x.new_empty(n, heads * head_dim).view(1, n, heads, head_dim)
     else:
-        sink, sink_q = patch.sinks(transformer_options, n_tokens)
+        sink, sink_q = plan["sinks"] if plan is not None else patch.sinks(transformer_options, n_tokens)
+        if patch.spark_attn:   # rows from the end of the exact prefix on are regrouped by key similarity
+            extra = {"key_order_from": sink[1] * BLOCK_SIZE}
 
     def chunks():
         for i in range(0, n, PRODUCER_CHUNK):
             if plan is None:
                 yield attn.qkv_proj(x[i:i + PRODUCER_CHUNK])
+                continue
+            if not patch.vsa:
+                yield attn.qkv_proj(x[plan["rows"][i // PRODUCER_CHUNK]])
                 continue
             idx = plan["src"][i:i + PRODUCER_CHUNK]
             xc = x[idx.clamp_min(0)] * (idx >= 0).unsqueeze(1).to(x.dtype)   # pad rows zero
@@ -304,11 +358,17 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
 
     out = patch.sol_attn_chunked(key, chunks, n, heads, freqs, (qw, kw), sink_blocks=list(sink), sink_q=list(sink_q),
                                  rope_eps=attn.q_norm.eps, **extra)
-    mode = f"VSA tiles ({n} padded rows, {sink[1]} prefix tiles)" if plan is not None else f"sinks {sink}/{sink_q}"
+    mode = f"VSA tiles ({n} padded rows, {sink[1]} prefix tiles)" if patch.vsa else f"sinks {sink}/{sink_q}"
+    if plan is not None and not patch.vsa:
+        mode += ", visual conditioning sparse"
+    if patch.spark_attn:
+        mode += f", key-grouped from row {extra['key_order_from']}"
     patch.log_once(("producer", n), f"sparse producer path: {n_tokens} tokens, {mode}")
     out = out.view(n, heads * head_dim)
-    if plan is not None:
+    if patch.vsa:
         out = out[plan["inv"]]
+    elif plan is not None:   # out is the kernel's fresh buffer; the gather is materialized before the write
+        out[:plan["head"].numel()] = out.index_select(0, plan["head"])
     return attn.out_proj(out)
 
 
@@ -320,6 +380,43 @@ def make_h3_block_patch(block, block_index, patch: SparseAttnPatch):
     def block_patch(args, extra):
         if h3_eligible(block.attn, args["img"], args["rope_freqs"], args["transformer_options"], patch, block_index):
             args = {**args, "attention": attention}
+        return extra["original_block"](args)
+
+    return block_patch
+
+
+def make_pan2_block_patch(block, block_index, patch: SparseAttnPatch):
+    """Runs the block with its joint attention swapped for VSA2."""
+    attn = block.attn
+
+    def attention(img, txt, pe, transformer_options):
+        B, n, _ = img.shape
+        text_len = txt.shape[1]
+        t, h, w = transformer_options["grid_sizes"]
+        q, k, v = attn.qkv(img, txt, pe)
+        gate = None if attn.to_gate_compress is None else attn.to_gate_compress(img).view(B, n, attn.heads, HEAD_DIM)
+        del img, txt
+        # ck.vsa2_attn's tokens are the caption, then the video; FastVideo tiles the frames last to first
+        video = torch.arange(n, dtype=torch.int32, device=q.device).view(t, h, w).flip(0).flatten() + text_len
+        order = torch.cat([video, torch.arange(text_len, dtype=torch.int32, device=q.device)])
+        tiles = math.prod(-(-g // c) for g, c in zip((t, h, w), VSA2_TILE))
+        topk = max(1, min(math.ceil(patch.topk_ratio * tiles), tiles))
+        out = ck.vsa2_attn(q, k, v.view(B, -1, attn.heads, HEAD_DIM), gate, [t, h, w], text_len, topk, token_order=order)
+        patch.log_once(("vsa2", n), f"VSA2: {n} video tokens in {tiles} tiles, each query tile keeps {topk}")
+        return out.flatten(2)
+
+    def block_patch(args, extra):
+        img = args["img"]
+        n_tokens = img.shape[1] + args["txt"].shape[1]
+        reason = patch.dense_reason(args["transformer_options"], n_tokens, block_index)
+        if reason is None and img.dtype not in (torch.bfloat16, torch.float16):
+            reason = f"dtype {img.dtype} (kernel takes bf16/fp16)"
+        if reason is None and not ck.vsa2_attn_is_available(img.device):
+            reason = "no compiled vsa2_attn kernel for this GPU"
+        if reason is None:
+            args = {**args, "attention": attention}
+        else:
+            patch.log_once(("dense", n_tokens, reason), f"dense ({n_tokens} tokens): {reason}")
         return extra["original_block"](args)
 
     return block_patch
@@ -337,21 +434,25 @@ def make_chunked_override(patch: SparseAttnPatch):
                 or not ck.sol_attn_is_available(pe.device)):
             return None
         key = (transformer_options.get("block_type"), transformer_options.get("block_index"), n, tuple(transformer_options.get("uuids", ())))
-        out = patch.sol_attn_chunked(key, lambda: qkv_chunks(PRODUCER_CHUNK), n, heads, pe, (q_scale, k_scale), rope_eps=eps, rope_split_half=False)
-        patch.log_once(("producer", n), f"sparse producer path: {n} tokens")
+        extra = {"key_order_from": 0} if patch.spark_attn else {}   # no conditioning prefix to keep in place
+        out = patch.sol_attn_chunked(key, lambda: qkv_chunks(PRODUCER_CHUNK), n, heads, pe, (q_scale, k_scale), rope_eps=eps,
+                                     rope_split_half=False, **extra)
+        patch.log_once(("producer", n), f"sparse producer path: {n} tokens" + (", key-grouped" if extra else ""))
         return out.view(1, n, heads * HEAD_DIM)
 
     return override
 
 
-def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, start_percent, end_percent, min_tokens,
+def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, start_percent, end_percent, min_tokens,
                                  dense_blocks, sink_conditioning, extra_tokens, verbose):
     model_sampling = model.get_model_object("model_sampling")
     if vsa and extra_tokens:
         # VSA weights were trained against their sparse pattern, don't pull the attention toward dense
         logging.info("VSA: extra_tokens ignored (the trained sparse pattern is the target)")
         extra_tokens = 0
-    patch = SparseAttnPatch(tau=tau, topk_ratio=topk_ratio, vsa=vsa,
+    if spark_attn:   # the per-row summary of the unselected blocks takes their place
+        extra_tokens = 0
+    patch = SparseAttnPatch(tau=tau, topk_ratio=topk_ratio, vsa=vsa, spark_attn=spark_attn,
                             sigma_start=float(model_sampling.percent_to_sigma(start_percent)),
                             sigma_end=float(model_sampling.percent_to_sigma(end_percent)),
                             min_tokens=min_tokens, dense_blocks=dense_blocks,
@@ -369,8 +470,13 @@ def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, start_percent, 
             m.set_model_patch_replace(make_h3_block_patch(block, i, patch), "dit", "double_block", i)
         if vsa and diffusion_model.blocks[0].attn.to_gate_compress is None:
             logging.warning("VSA: the model has no to_gate_compress layers; running the fine stage without the coarse branch")
+    elif vsa and isinstance(diffusion_model, PAN2):
+        for i, block in enumerate(diffusion_model.transformer_blocks):
+            m.set_model_patch_replace(make_pan2_block_patch(block, i, patch), "dit", "double_block", i)
+        if diffusion_model.transformer_blocks[0].attn.to_gate_compress is None:
+            logging.warning("VSA: the model has no to_gate_compress layers; running the fine stage without the coarse branch")
     elif vsa:
-        raise ValueError("VSA selection needs a MiniMax-H3 model")
+        raise ValueError("VSA selection needs a MiniMax-H3 or PAN2 model")
     else:
         m.model_options["transformer_options"]["chunked_attention_override"] = make_chunked_override(patch)
     return m
@@ -392,6 +498,12 @@ class BlockSparseAttention(io.ComfyNode):
             inputs=[
                 io.Model.Input("model", tooltip="The model to patch."),
                 io.DynamicCombo.Input("selection", display_name="method", options=[
+                    io.DynamicCombo.Option("spark-attn", [
+                        io.Float.Input("keep_percent", default=20.0, min=0.5, max=95.0, step=0.5,
+                                       tooltip="Percent of key blocks each query block keeps exactly; every other "
+                                               "block reaches each query row as one weighted summary key. "
+                                               "Higher is closer to dense."),
+                    ]),
                     io.DynamicCombo.Option("sol-attn", [
                         io.Float.Input("tau", default=1.3, min=0.0, max=4.0, step=0.05,
                                        tooltip="Threshold in score-distribution sigmas. Higher is sparser: "
@@ -405,15 +517,16 @@ class BlockSparseAttention(io.ComfyNode):
                     ]),
                     io.DynamicCombo.Option("vsa", [
                         io.Float.Input("keep_percent", default=10.0, min=0.5, max=95.0, step=0.5,
-                                       tooltip="Percent of video cubes each query cube keeps; FastH3-VSA "
-                                               "checkpoints are trained at 10. Uses the model's to_gate_compress "
+                                       tooltip="Percent of video tiles each query tile keeps; VSA-trained checkpoints "
+                                               "such as FastH3-VSA use 10. Uses the model's to_gate_compress "
                                                "layers for the coarse branch when present."),
                     ]),
                 ], tooltip="Method used to choose key blocks for full token-level attention. "
+                           "spark-attn: Spark-Attn (arXiv:2611.24256) is training-free; it regroups each head's tokens so every block holds similar keys, keeps a fixed percentage of key blocks exactly and summarizes the rest per query row. "
                            "sol-attn: Sparsifying Online Attention uses a training-free adaptive threshold for each attention head and query block. "
                            "sla: Sparse-Linear Attention keeps a fixed percentage of the highest-scoring key blocks; use only with model weights trained for this pattern. "
-                           "vsa: Video Sparse Attention (FastVideo) uses 3D video-cube tiling and a learned coarse attention branch; requires FastH3 model weights."),
-                io.Float.Input("start_percent", default=0.2, min=0.0, max=1.0, step=0.01,
+                           "vsa: Video Sparse Attention (FastVideo) uses 3D video tiling and a learned coarse attention branch; requires model weights trained with VSA, such as FastH3."),
+                io.Float.Input("start_percent", default=0.0, min=0.0, max=1.0, step=0.01,
                                tooltip="Percentage point when sparse attention begins. Before this point, attention stays dense."),
                 io.Float.Input("end_percent", default=1.0, min=0.0, max=1.0, step=0.01,
                                tooltip="Percentage point when sparse attention ends. After this point, attention returns to dense."),
@@ -424,12 +537,16 @@ class BlockSparseAttention(io.ComfyNode):
                 io.Int.Input("extra_tokens", default=256, min=0, max=256, step=64, advanced=True,
                              tooltip="Extra top-scoring tokens each query block attends beyond its selected "
                                      "blocks. Closer to dense for more attention time; 256 recommended, 0 disables. "
-                                     "Ignored for VSA."),
-                io.Combo.Input("sink_conditioning", options=["exact_kv", "exact_kv_and_rows", "off"],
+                                     "Used by sol-attn and sla; ignored by spark-attn and vsa."),
+                io.Combo.Input("sink_conditioning", options=["exact_kv", "exact_kv_and_rows", "text_and_audio", "off"],
                                default="exact_kv_and_rows", advanced=True,
                                tooltip="MiniMax-H3 only. exact_kv: every query attends the packed text/audio/"
                                        "reference rows exactly (~3% cost). exact_kv_and_rows: additionally runs "
-                                       "the target-audio query rows dense (keeps generated audio intact)."),
+                                       "the target-audio query rows dense (keeps generated audio intact); with "
+                                       "spark-attn, every conditioning row. text_and_audio: as exact_kv_and_rows "
+                                       "for text and audio only; reference images/videos and guide frames go "
+                                       "sparse with the target video (faster with large references). "
+                                       "off: everything sparse."),
                 io.Boolean.Input("verbose", default=False, advanced=True,
                                  tooltip="Logs whether each attention shape used sparse attention or why it stayed dense."),
             ],
@@ -445,6 +562,7 @@ class BlockSparseAttention(io.ComfyNode):
             tau=selection.get("tau", 1.3),
             topk_ratio=0.0 if mode == "sol-attn" else selection["keep_percent"] / 100.0,
             vsa=mode == "vsa",
+            spark_attn=mode == "spark-attn",
             start_percent=start_percent,
             end_percent=end_percent,
             min_tokens=min_tokens,

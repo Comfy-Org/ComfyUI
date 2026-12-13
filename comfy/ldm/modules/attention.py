@@ -102,6 +102,12 @@ class ComfyAttention(ConfigurableModule):
                 elif method == "comfy_kitchen_sol":
                     if comfy_kitchen.sol_attn_is_available(model_management.get_torch_device()):
                         self.function = functools.partial(attention_comfy_kitchen_sol, tau=config.get("tau", 1.0))
+                elif method == "comfy_kitchen_spark":
+                    if comfy_kitchen.sol_attn_is_available(model_management.get_torch_device()):
+                        keep_percent = config.get("keep_percent", 20.0)
+                        if not 0 < keep_percent < 100:
+                            raise ValueError("comfy_kitchen_spark keep_percent must be greater than 0 and less than 100")
+                        self.function = functools.partial(attention_comfy_kitchen_sol, spark_topk_ratio=keep_percent / 100.0)
                 else:
                     logging.warning(f"Ignoring unknown attention method {method!r} for {prefix.rstrip('.')}")
                 if self.function is not None:
@@ -696,7 +702,7 @@ attention_comfy_kitchen_int8.container_function = _attention_comfy_kitchen_int8_
 
 
 @wrap_attn
-def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, *, tau=1.0, **kwargs):
+def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, *, tau=1.0, spark_topk_ratio=0.0, **kwargs):
     if mask is not None:
         return attention_pytorch(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
 
@@ -706,7 +712,8 @@ def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, 
         q, k, v = map(lambda t: t.transpose(1, 2), (q, k, v))
     else:
         q, k, v = _reshape_qkv_to_heads(q, k, v, b, heads, dim_head)
-    out = comfy_kitchen.sol_attn(q, k, v, tau=tau, scale=kwargs.get("scale"))
+    out = comfy_kitchen.sol_attn(q, k, v, tau=tau, scale=kwargs.get("scale"),
+                                 topk_ratio=spark_topk_ratio, key_order_from=0 if spark_topk_ratio else None)
     if skip_output_reshape:
         return out.transpose(1, 2)
     return out.reshape(b, -1, heads * dim_head)

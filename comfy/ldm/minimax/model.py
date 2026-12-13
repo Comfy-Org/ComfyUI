@@ -33,6 +33,8 @@ FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
 VISUAL_COND_TIMESTEP = 0.999
 AUDIO_COND_TIMESTEP = 1.0
+# token count above which the DiTBlock MLP runs in two halves
+MLP_CHUNK_TOKENS = 8192
 
 
 def time_shift_sigma(sigma, from_shift, to_shift):
@@ -318,7 +320,12 @@ class DiTBlock(nn.Module):
         h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
         x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
         h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        if h.shape[0] <= MLP_CHUNK_TOKENS:
+            return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        # halves the [tokens, 2 * ffn] fc1 buffer
+        for hs in h.tensor_split(2):
+            hs.copy_(self.mlp(hs))
+        return _mod_gate(x, gate_mlp, h, mod_segments)
 
 
 class FinalLayer(nn.Module):

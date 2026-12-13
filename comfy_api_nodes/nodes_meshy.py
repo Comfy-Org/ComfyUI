@@ -5,49 +5,55 @@ import torch
 from PIL import Image
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.meshy import (
     InputShouldRemesh,
     InputShouldTexture,
     MeshyAnimationRequest,
-    MeshyAnimationResult,
     MeshyImageToModelRequest,
-    MeshyModelResult,
-    MeshyMultiImageToModelRequest,
+    MeshyModelEditRequest,
     MeshyRefineTask,
     MeshyReliefRequest,
-    MeshyReliefResult,
-    MeshyRiggedResult,
+    MeshyRiggingCheckRequest,
+    MeshyRiggingCheckTask,
     MeshyRiggingRequest,
-    MeshySmartTopologyImageToModelRequest,
     MeshySmartTopologyTextToModelRequest,
-    MeshyTaskResponse,
     MeshyTextToModelRequest,
     MeshyTextureRequest,
+    MeshyV2Task,
+    MeshyVideoToMotionRequest,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     download_url_to_bytesio,
     download_url_to_file_3d,
     download_url_to_image_tensor,
     get_output_consumers,
-    poll_op,
-    sync_op,
+    router_op,
+    upload_3d_model_to_comfyapi,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
+    upload_video_to_comfyapi,
     validate_string,
+    validate_video_dimensions,
+    validate_video_duration,
 )
 
 RELIEF_FORMATS = ("glb", "stl", "obj", "fbx", "usdz", "3mf")
+MODEL_FORMATS = ["glb", "fbx"]
 
 
-def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str = "2k") -> None:
+def generation_model_id(model: str, operation: str = "") -> str:
+    name = {"meshy-7": "meshy-7.1", "latest": "meshy-latest"}.get(model, model)
+    return f"meshy/{name}{operation}"
+
+
+def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str) -> None:
     if not ultra_mode:
         return
-    if model not in ("meshy-7.1", "meshy-7", "latest"):
-        raise ValueError("ultra_mode requires the meshy-7.1, meshy-7 or latest model")
-    if ultra_resolution == "4k" and model not in ("meshy-7.1", "latest"):
-        raise ValueError("4k ultra_resolution requires the meshy-7.1 or latest model")
+    if model not in ("meshy-7.5", "meshy-7.1", "meshy-7", "latest"):
+        raise ValueError("ultra_mode requires the meshy-7.5, meshy-7.1, meshy-7 or latest model")
+    if ultra_resolution == "4k" and model not in ("meshy-7.5", "meshy-7.1", "latest"):
+        raise ValueError("4k ultra_resolution requires the meshy-7.5, meshy-7.1 or latest model")
 
 
 def depth_map_to_tensor(data: BytesIO) -> torch.Tensor:
@@ -83,7 +89,11 @@ class MeshyTextToModelNode(IO.ComfyNode):
             display_name="Meshy: Text to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input(
+                    "model",
+                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
+                    tooltip="meshy-7 runs on meshy-7.1.",
+                ),
                 IO.String.Input("prompt", multiline=True, default=""),
                 IO.Combo.Input("style", options=["realistic"]),
                 IO.DynamicCombo.Input(
@@ -132,7 +142,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                     "ultra_resolution",
                     options=["2k", "4k"],
                     tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
-                    "surface detail. 4k requires meshy-7.1 or latest. Used only when ultra_mode is enabled.",
+                    "surface detail. 4k requires meshy-7.5, meshy-7.1 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
@@ -154,7 +164,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                 expr="""
                 (
                   $credits := 20
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -176,37 +186,28 @@ class MeshyTextToModelNode(IO.ComfyNode):
     ) -> IO.NodeOutput:
         validate_string(prompt, field_name="prompt", min_length=1, max_length=600)
         validate_ultra_mode(model, ultra_mode, ultra_resolution)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/meshy/openapi/v2/text-to-3d", method="POST"),
-            response_model=MeshyTaskResponse,
+            generation_model_id(model),
+            response_model=MeshyV2Task,
             data=MeshyTextToModelRequest(
                 prompt=prompt,
                 art_style=style,
-                ai_model=model,
                 topology=should_remesh.get("topology", None),
                 target_polycount=should_remesh.get("target_polycount", None),
                 should_remesh=should_remesh["should_remesh"] == "true",
                 symmetry_mode=symmetry_mode,
                 pose_mode=pose_mode.lower(),
-                ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution=ultra_resolution if ultra_mode and model != "meshy-7" else None,
+                geometry_resolution=ultra_resolution if ultra_mode else None,
                 seed=seed,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v2/text-to-3d/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
         return IO.NodeOutput(
             f"{task_id}.glb",
             task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx", task_id=task_id),
         )
 
 
@@ -220,7 +221,11 @@ class MeshyRefineNode(IO.ComfyNode):
             category="partner/3d/Meshy",
             description="Refine a previously created draft model.",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input(
+                    "model",
+                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
+                    tooltip="meshy-7 runs on meshy-7.1.",
+                ),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_pbr",
@@ -287,32 +292,24 @@ class MeshyRefineNode(IO.ComfyNode):
             validate_string(texture_prompt, field_name="texture_prompt", max_length=600)
         if texture_image is not None:
             texture_image_url = (await upload_images_to_comfyapi(cls, texture_image, wait_label="Uploading texture"))[0]
-        response = await sync_op(
+        response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path="/proxy/meshy/openapi/v2/text-to-3d", method="POST"),
-            response_model=MeshyTaskResponse,
+            generation_model_id(model),
+            response_model=MeshyV2Task,
             data=MeshyRefineTask(
                 preview_task_id=meshy_task_id,
                 enable_pbr=enable_pbr,
                 texture_resolution=texture_resolution,
                 texture_prompt=texture_prompt if texture_prompt else None,
                 texture_image_url=texture_image_url,
-                ai_model=model,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v2/text-to-3d/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
         return IO.NodeOutput(
             f"{task_id}.glb",
             task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx", task_id=task_id),
         )
 
 
@@ -325,7 +322,11 @@ class MeshyImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input(
+                    "model",
+                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
+                    tooltip="meshy-7 runs on meshy-7.1.",
+                ),
                 IO.Image.Input("image"),
                 IO.DynamicCombo.Input(
                     "should_remesh",
@@ -347,7 +348,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                     ],
                     tooltip="When set to false, returns an unprocessed triangular mesh.",
                 ),
-                IO.Combo.Input("symmetry_mode", options=["auto", "on", "off"]),
+                IO.Combo.Input("symmetry_mode", options=["auto", "on", "off"], tooltip="Not sent to Meshy."),
                 IO.DynamicCombo.Input(
                     "should_texture",
                     options=[
@@ -411,7 +412,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                     "ultra_resolution",
                     options=["2k", "4k"],
                     tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
-                    "surface detail. 4k requires meshy-7.1 or latest. Used only when ultra_mode is enabled.",
+                    "surface detail. 4k requires meshy-7.5, meshy-7.1 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
@@ -438,7 +439,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -473,41 +474,32 @@ class MeshyImageToModelNode(IO.ComfyNode):
                         cls, should_texture["texture_image"], wait_label="Uploading texture"
                     )
                 )[0]
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/meshy/openapi/v1/image-to-3d", method="POST"),
-            response_model=MeshyTaskResponse,
+            generation_model_id(model, "-image-to-3d"),
+            response_model=MeshyV2Task,
             data=MeshyImageToModelRequest(
                 image_url=(await upload_images_to_comfyapi(cls, image, wait_label="Uploading base image"))[0],
-                ai_model=model,
                 topology=should_remesh.get("topology", None),
                 target_polycount=should_remesh.get("target_polycount", None),
-                symmetry_mode=symmetry_mode,
                 should_remesh=should_remesh["should_remesh"] == "true",
                 should_texture=texture,
+                texture_model="meshy-7" if texture else None,
                 enable_pbr=should_texture.get("enable_pbr", None),
                 texture_resolution=should_texture.get("texture_resolution", None),
-                pose_mode=pose_mode.lower(),
-                ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution=ultra_resolution if ultra_mode and model != "meshy-7" else None,
+                pose_mode=pose_mode.lower() or None,
+                geometry_resolution=ultra_resolution if ultra_mode else None,
                 texture_prompt=texture_prompt,
                 texture_image_url=texture_image_url,
-                seed=seed,
+                target_formats=MODEL_FORMATS,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/image-to-3d/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
         return IO.NodeOutput(
             f"{task_id}.glb",
             task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx", task_id=task_id),
         )
 
 
@@ -520,7 +512,11 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
             display_name="Meshy: Multi-Image to Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7.1", "meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input(
+                    "model",
+                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
+                    tooltip="meshy-7 runs on meshy-7.1.",
+                ),
                 IO.Autogrow.Input(
                     "images",
                     template=IO.Autogrow.TemplatePrefix(IO.Image.Input("image"), prefix="image", min=2, max=4),
@@ -545,7 +541,9 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                     ],
                     tooltip="When set to false, returns an unprocessed triangular mesh.",
                 ),
-                IO.Combo.Input("symmetry_mode", options=["auto", "on", "off"], advanced=True),
+                IO.Combo.Input(
+                    "symmetry_mode", options=["auto", "on", "off"], tooltip="Not sent to Meshy.", advanced=True
+                ),
                 IO.DynamicCombo.Input(
                     "should_texture",
                     options=[
@@ -603,8 +601,14 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                 IO.Boolean.Input(
                     "ultra_mode",
                     default=False,
-                    tooltip="Run an extra refinement pass at 2048³ for higher-fidelity geometry "
-                    "with finer surface detail.",
+                    tooltip="Run an extra refinement pass for higher-fidelity geometry with finer surface detail.",
+                    optional=True,
+                ),
+                IO.Combo.Input(
+                    "ultra_resolution",
+                    options=["2k", "4k"],
+                    tooltip="Resolution of the ultra pass: 2k runs it at 2048³, 4k at 4096³ for the finest "
+                    "surface detail. 4k requires meshy-7.5 or latest. Used only when ultra_mode is enabled.",
                     optional=True,
                 ),
             ],
@@ -631,7 +635,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -649,8 +653,11 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
         pose_mode: str,
         seed: int,
         ultra_mode: bool = False,
+        ultra_resolution: str = "2k",
     ) -> IO.NodeOutput:
-        validate_ultra_mode(model, ultra_mode)
+        if ultra_mode and ultra_resolution == "4k" and model not in ("meshy-7.5", "latest"):
+            raise ValueError("4k ultra_resolution with multiple images requires the meshy-7.5 or latest model")
+        validate_ultra_mode(model, ultra_mode, ultra_resolution)
         texture = should_texture["should_texture"] == "true"
         texture_image_url = texture_prompt = None
         if texture:
@@ -665,43 +672,34 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                         cls, should_texture["texture_image"], wait_label="Uploading texture"
                     )
                 )[0]
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/meshy/openapi/v1/multi-image-to-3d", method="POST"),
-            response_model=MeshyTaskResponse,
-            data=MeshyMultiImageToModelRequest(
+            generation_model_id(model, "-multi-image-to-3d"),
+            response_model=MeshyV2Task,
+            data=MeshyImageToModelRequest(
                 image_urls=await upload_images_to_comfyapi(
                     cls, list(images.values()), wait_label="Uploading base images"
                 ),
-                ai_model=model,
                 topology=should_remesh.get("topology", None),
                 target_polycount=should_remesh.get("target_polycount", None),
-                symmetry_mode=symmetry_mode,
                 should_remesh=should_remesh["should_remesh"] == "true",
                 should_texture=texture,
+                texture_model="meshy-7" if texture else None,
                 enable_pbr=should_texture.get("enable_pbr", None),
                 texture_resolution=should_texture.get("texture_resolution", None),
-                pose_mode=pose_mode.lower(),
-                ultra_mode=True if ultra_mode and model == "meshy-7" else None,
-                geometry_resolution="2k" if ultra_mode and model != "meshy-7" else None,
+                pose_mode=pose_mode.lower() or None,
+                geometry_resolution=ultra_resolution if ultra_mode else None,
                 texture_prompt=texture_prompt,
                 texture_image_url=texture_image_url,
-                seed=seed,
+                target_formats=MODEL_FORMATS,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/multi-image-to-3d/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
         return IO.NodeOutput(
             f"{task_id}.glb",
             task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx", task_id=task_id),
         )
 
 
@@ -762,30 +760,21 @@ class MeshyTextToModelSmartTopologyNode(IO.ComfyNode):
         seed: int,
     ) -> IO.NodeOutput:
         validate_string(prompt, field_name="prompt", min_length=1, max_length=800)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/meshy/openapi/v2/text-to-3d", method="POST"),
-            response_model=MeshyTaskResponse,
+            generation_model_id(model),
+            response_model=MeshyV2Task,
             data=MeshySmartTopologyTextToModelRequest(
                 prompt=prompt,
-                ai_model=model,
                 target_polycount=target_polycount,
-                pose_mode=pose_mode.lower(),
-                seed=seed,
+                pose_mode=pose_mode.lower() or None,
+                target_formats=MODEL_FORMATS,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v2/text-to-3d/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
         return IO.NodeOutput(
-            task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb"),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx"),
+            response.id,
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb"),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx"),
         )
 
 
@@ -899,35 +888,27 @@ class MeshyImageToModelSmartTopologyNode(IO.ComfyNode):
                 texture_image_url = await upload_image_to_comfyapi(
                     cls, should_texture["texture_image"], wait_label="Uploading texture"
                 )
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/meshy/openapi/v1/image-to-3d", method="POST"),
-            response_model=MeshyTaskResponse,
-            data=MeshySmartTopologyImageToModelRequest(
+            generation_model_id(model, "-image-to-3d"),
+            response_model=MeshyV2Task,
+            data=MeshyImageToModelRequest(
                 image_url=await upload_image_to_comfyapi(cls, image, wait_label="Uploading base image"),
-                ai_model=model,
                 target_polycount=target_polycount,
                 should_texture=texture,
+                texture_model="meshy-7" if texture else None,
                 enable_pbr=should_texture.get("enable_pbr", None),
                 texture_resolution=should_texture.get("texture_resolution", None),
                 texture_prompt=texture_prompt,
                 texture_image_url=texture_image_url,
-                pose_mode=pose_mode.lower(),
-                seed=seed,
+                pose_mode=pose_mode.lower() or None,
+                target_formats=MODEL_FORMATS,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/image-to-3d/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
         return IO.NodeOutput(
-            task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb"),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx"),
+            response.id,
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb"),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx"),
         )
 
 
@@ -954,8 +935,14 @@ class MeshyRigModelNode(IO.ComfyNode):
                 ),
                 IO.Image.Input(
                     "texture_image",
-                    tooltip="The model's UV-unwrapped base color texture image.",
+                    tooltip="Not sent to Meshy.",
                     optional=True,
+                ),
+                IO.Combo.Input(
+                    "animation_type",
+                    options=["biped", "quadruped"],
+                    optional=True,
+                    tooltip="biped for a humanoid, quadruped for a four-legged animal. Rigging Check tells which one fits.",
                 ),
             ],
             outputs=[
@@ -982,33 +969,25 @@ class MeshyRigModelNode(IO.ComfyNode):
         meshy_task_id: str,
         height_meters: float,
         texture_image: Input.Image | None = None,
+        animation_type: str = "biped",
     ) -> IO.NodeOutput:
-        texture_image_url = None
-        if texture_image is not None:
-            texture_image_url = (await upload_images_to_comfyapi(cls, texture_image, wait_label="Uploading texture"))[0]
-        response = await sync_op(
+        response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path="/proxy/meshy/openapi/v1/rigging", method="POST"),
-            response_model=MeshyTaskResponse,
+            "meshy/rigging",
+            response_model=MeshyV2Task,
             data=MeshyRiggingRequest(
                 input_task_id=meshy_task_id,
                 height_meters=height_meters,
-                texture_image_url=texture_image_url,
+                animation_type=animation_type if animation_type == "quadruped" else None,
+                skeleton_template="meshyrig" if animation_type == "biped" else None,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/rigging/{task_id}"),
-            response_model=MeshyRiggedResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
         return IO.NodeOutput(
             f"{task_id}.glb",
             task_id,
-            await download_url_to_file_3d(result.result.rigged_character_glb_url, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.result.rigged_character_fbx_url, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.rigged_character_glb_url, "glb", task_id=task_id),
+            await download_url_to_file_3d(response.output.rigged_character_fbx_url, "fbx", task_id=task_id),
         )
 
 
@@ -1020,15 +999,21 @@ class MeshyAnimateModelNode(IO.ComfyNode):
             node_id="MeshyAnimateModelNode",
             display_name="Meshy: Animate Model",
             category="partner/3d/Meshy",
-            description="Apply a specific animation action to a previously rigged character.",
+            description="Apply a library animation or a Video to Motion clip to a previously rigged character.",
             inputs=[
                 IO.Custom("MESHY_RIGGED_TASK_ID,STRING").Input("rig_task_id"),
                 IO.Int.Input(
                     "action_id",
                     default=0,
                     min=0,
-                    max=696,
+                    max=1264,
                     tooltip="Visit https://docs.meshy.ai/en/api/animation-library for a list of available values.",
+                    optional=True,
+                ),
+                IO.Custom("MESHY_MOTION_TASK_ID,STRING").Input(
+                    "motion_task_id",
+                    optional=True,
+                    tooltip="A Video to Motion clip to play instead of action_id. The rig must be biped.",
                 ),
             ],
             outputs=[
@@ -1052,29 +1037,70 @@ class MeshyAnimateModelNode(IO.ComfyNode):
     async def execute(
         cls,
         rig_task_id: str,
-        action_id: int,
+        action_id: int = 0,
+        motion_task_id: str = "",
     ) -> IO.NodeOutput:
-        response = await sync_op(
+        response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path="/proxy/meshy/openapi/v1/animations", method="POST"),
-            response_model=MeshyTaskResponse,
+            "meshy/animations",
+            response_model=MeshyV2Task,
             data=MeshyAnimationRequest(
                 rig_task_id=rig_task_id,
-                action_id=action_id,
+                action_id=None if motion_task_id else action_id,
+                motion_task_id=motion_task_id or None,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/animations/{task_id}"),
-            response_model=MeshyAnimationResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
+        fbx = response.output.animation_fbx_url
         return IO.NodeOutput(
             f"{task_id}.glb",
-            await download_url_to_file_3d(result.result.animation_glb_url, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.result.animation_fbx_url, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.animation_glb_url, "glb", task_id=task_id),
+            await download_url_to_file_3d(fbx, "fbx", task_id=task_id) if fbx else None,
+        )
+
+
+class MeshyVideoToMotionNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MeshyVideoToMotionNode",
+            display_name="Meshy: Video to Motion",
+            category="partner/3d/Meshy",
+            description="Turns a video of one person into a motion clip for Animate Model. "
+            "Film one person with the whole body in frame, 2 to 60 seconds.",
+            inputs=[
+                IO.Video.Input("video"),
+            ],
+            outputs=[
+                IO.Custom("MESHY_MOTION_TASK_ID,STRING").Output(display_name="motion_task_id"),
+                IO.File3DGLB.Output(display_name="GLB"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            is_output_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"usd","usd":0.286,"format":{"suffix":"/second"}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, video: Input.Video) -> IO.NodeOutput:
+        validate_video_duration(video, min_duration=2, max_duration=60)
+        validate_video_dimensions(video, min_width=300, max_width=4096, min_height=300, max_height=4096)
+        response = await router_op(
+            cls,
+            "meshy/video-to-motion",
+            response_model=MeshyV2Task,
+            data=MeshyVideoToMotionRequest(video_url=await upload_video_to_comfyapi(cls, video)),
+        )
+        return IO.NodeOutput(
+            response.id,
+            await download_url_to_file_3d(response.output.motion_url, "glb", task_id=response.id),
         )
 
 
@@ -1087,7 +1113,11 @@ class MeshyTextureNode(IO.ComfyNode):
             display_name="Meshy: Texture Model",
             category="partner/3d/Meshy",
             inputs=[
-                IO.Combo.Input("model", options=["meshy-7", "meshy-6", "latest"]),
+                IO.Combo.Input(
+                    "model",
+                    options=["meshy-7", "meshy-6", "latest"],
+                    tooltip="Every option textures with meshy-7.",
+                ),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
                 IO.Boolean.Input(
                     "enable_original_uv",
@@ -1159,33 +1189,26 @@ class MeshyTextureNode(IO.ComfyNode):
         image_style_url = None
         if image_style is not None:
             image_style_url = (await upload_images_to_comfyapi(cls, image_style, wait_label="Uploading style"))[0]
-        response = await sync_op(
+        response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path="/proxy/meshy/openapi/v1/retexture", method="POST"),
-            response_model=MeshyTaskResponse,
+            "meshy/meshy-7-retexture",
+            response_model=MeshyV2Task,
             data=MeshyTextureRequest(
                 input_task_id=meshy_task_id,
-                ai_model=model,
-                enable_original_uv=enable_original_uv,
+                uv_mode="preserve" if enable_original_uv else "regenerate",
                 enable_pbr=pbr,
                 texture_resolution=texture_resolution,
-                text_style_prompt=text_style_prompt if text_style_prompt else None,
-                image_style_url=image_style_url,
+                texture_prompt=text_style_prompt or None,
+                texture_image_url=image_style_url,
+                target_formats=MODEL_FORMATS,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/retexture/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
         return IO.NodeOutput(
             f"{task_id}.glb",
             task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx", task_id=task_id),
         )
 
 
@@ -1260,34 +1283,27 @@ class MeshyTextureMultiViewNode(IO.ComfyNode):
         view_count = sum(v.shape[0] if len(v.shape) > 3 else 1 for v in reference_views)
         if not 1 <= view_count <= 4:
             raise ValueError("multiview_images must contain 1 to 4 images")
-        response = await sync_op(
+        response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path="/proxy/meshy/openapi/v1/retexture", method="POST"),
-            response_model=MeshyTaskResponse,
+            "meshy/meshy-7-retexture",
+            response_model=MeshyV2Task,
             data=MeshyTextureRequest(
                 input_task_id=meshy_task_id,
-                ai_model=model,
-                enable_original_uv=enable_original_uv,
+                uv_mode="preserve" if enable_original_uv else "regenerate",
                 enable_pbr=pbr,
                 texture_resolution=texture_resolution,
                 multiview_image_urls=await upload_images_to_comfyapi(
                     cls, reference_views, max_images=4, wait_label="Uploading reference views"
                 ),
+                target_formats=MODEL_FORMATS,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/retexture/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        task_id = response.id
         return IO.NodeOutput(
             f"{task_id}.glb",
             task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb", task_id=task_id),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb", task_id=task_id),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx", task_id=task_id),
         )
 
 
@@ -1350,33 +1366,23 @@ class MeshyTextureN1Node(IO.ComfyNode):
         views = [front_view, *extra_views.values()]
         if sum(v.shape[0] for v in views) > 4:
             raise ValueError("front_view and extra_views must contain at most 4 images in total")
-        response = await sync_op(
+        response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path="/proxy/meshy/openapi/v1/retexture", method="POST"),
-            response_model=MeshyTaskResponse,
+            "meshy/meshy-n1",
+            response_model=MeshyV2Task,
             data=MeshyTextureRequest(
                 input_task_id=meshy_task_id,
-                ai_model=model,
-                enable_original_uv=enable_original_uv,
-                enable_pbr=False,
-                texture_resolution="2k",
+                uv_mode="preserve" if enable_original_uv else "regenerate",
                 multiview_image_urls=await upload_images_to_comfyapi(
                     cls, views, max_images=4, wait_label="Uploading reference views"
                 ),
+                target_formats=MODEL_FORMATS,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/retexture/{task_id}"),
-            response_model=MeshyModelResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
         return IO.NodeOutput(
-            task_id,
-            await download_url_to_file_3d(result.model_urls.glb, "glb"),
-            await download_url_to_file_3d(result.model_urls.fbx, "fbx"),
+            response.id,
+            await download_url_to_file_3d(response.output.model_urls.glb, "glb"),
+            await download_url_to_file_3d(response.output.model_urls.fbx, "fbx"),
         )
 
 
@@ -1525,10 +1531,10 @@ class MeshyImageToReliefNode(IO.ComfyNode):
         wired = [fmt for i, fmt in enumerate(RELIEF_FORMATS) if get_output_consumers(cls, i)]
         preview = bool(get_output_consumers(cls, 7))
         formats = wired or (["glb"] if preview else [])
-        response = await sync_op(
+        response = await router_op(
             cls,
-            endpoint=ApiEndpoint(path="/proxy/meshy/openapi/v1/relief", method="POST"),
-            response_model=MeshyTaskResponse,
+            "meshy/relief",
+            response_model=MeshyV2Task,
             data=MeshyReliefRequest(
                 image_url=await upload_image_to_comfyapi(cls, image, wait_label="Uploading image"),
                 variant=relief_type["relief_type"],
@@ -1547,14 +1553,7 @@ class MeshyImageToReliefNode(IO.ComfyNode):
                 color_mapping=color_mapping,
             ),
         )
-        task_id = response.result
-        result = await poll_op(
-            cls,
-            ApiEndpoint(path=f"/proxy/meshy/openapi/v1/relief/{task_id}"),
-            response_model=MeshyReliefResult,
-            status_extractor=lambda r: r.status,
-            progress_extractor=lambda r: r.progress,
-        )
+        result = response.output
         urls = result.model_urls.model_dump(by_alias=True)
         files = []
         for fmt in RELIEF_FORMATS:
@@ -1571,6 +1570,166 @@ class MeshyImageToReliefNode(IO.ComfyNode):
         )
 
 
+class MeshyEditModelNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MeshyEditModelNode",
+            display_name="Meshy: Edit Model",
+            category="partner/3d/Meshy",
+            description="Reshape an untextured Meshy model from a one-sentence prompt. "
+            "The result is a new untextured high-poly GLB.",
+            search_aliases=["meshy model edit", "meshy edit"],
+            inputs=[
+                IO.Custom("MESHY_TASK_ID,STRING").Input(
+                    "meshy_task_id",
+                    optional=True,
+                    tooltip="Task id of an untextured Meshy model: Text to Model, Image or Multi-Image to Model with "
+                    "texture off, or an earlier edit. Textured, Smart Topology and low-poly models are refused. "
+                    "Link either this or model_3d.",
+                ),
+                IO.MultiType.Input(
+                    IO.File3DGLB.Input(
+                        "model_3d",
+                        optional=True,
+                        tooltip="An untextured, watertight GLB file to edit instead of a task id; Meshy refuses textured "
+                        "files and files with holes. Link either this or meshy_task_id.",
+                    ),
+                    types=[IO.File3DAny],
+                ),
+                IO.Autogrow.Input(
+                    "reference_images",
+                    template=IO.Autogrow.TemplatePrefix(IO.Image.Input("image"), prefix="image", min=0, max=5),
+                    optional=True,
+                    tooltip="Up to 5 images showing what the change should look like.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    tooltip="One sentence describing a change of shape: add, remove, enlarge or reshape a part. "
+                    "The whole model may change. For colour or material use Texture Model.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Not sent to Meshy. Change it to run the edit again with the same inputs.",
+                ),
+            ],
+            outputs=[
+                IO.Custom("MESHY_TASK_ID,STRING").Output(display_name="meshy_task_id"),
+                IO.File3DGLB.Output(
+                    display_name="GLB",
+                    tooltip="Untextured high-poly GLB. Texture Model takes it as is; it is above the rigging limit, "
+                    "so Rig Model refuses it.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(expr='{"type":"usd","usd":1.144}'),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        reference_images: IO.Autogrow.Type,
+        prompt: str,
+        seed: int,
+        meshy_task_id: str | None = None,
+        model_3d: Types.File3D | None = None,
+    ) -> IO.NodeOutput:
+        if (not meshy_task_id) == (model_3d is None):
+            raise ValueError("Link exactly one of meshy_task_id and model_3d")
+        if model_3d is not None and model_3d.format not in ("", "glb"):
+            raise ValueError(f"model_3d must be a GLB file, got {model_3d.format}")
+        prompt = prompt.strip()
+        validate_string(prompt, field_name="prompt", min_length=1, max_length=600)
+        images = [i for i in reference_images.values() if i is not None]
+        if sum(i.shape[0] for i in images) > 5:
+            raise ValueError("reference_images must contain at most 5 images in total")
+        response = await router_op(
+            cls,
+            "meshy/model-edit",
+            response_model=MeshyV2Task,
+            data=MeshyModelEditRequest(
+                input_task_id=meshy_task_id or None,
+                model_url=await upload_3d_model_to_comfyapi(cls, model_3d, "glb") if model_3d else None,
+                prompt=prompt,
+                reference_image_urls=await upload_images_to_comfyapi(
+                    cls, images, max_images=5, wait_label="Uploading reference images"
+                )
+                or None,
+            ),
+        )
+        return IO.NodeOutput(response.id, await download_url_to_file_3d(response.output.model_urls.glb, "glb"))
+
+
+class MeshyRiggingCheckNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="MeshyRiggingCheckNode",
+            display_name="Meshy: Rigging Check",
+            category="partner/3d/Meshy",
+            description="Ask Meshy whether a finished model can be rigged and animated, and which animation type fits, "
+            "before running Rig Model.",
+            search_aliases=["meshy rig check", "meshy riggable"],
+            inputs=[
+                IO.Custom("MESHY_TASK_ID,STRING").Input(
+                    "meshy_task_id",
+                    tooltip="Task id of a finished Meshy model: Text, Image or Multi-Image to Model, Texture Model or "
+                    "Edit Model output.",
+                ),
+            ],
+            outputs=[
+                IO.Boolean.Output(display_name="riggable"),
+                IO.Boolean.Output(
+                    display_name="animatable", tooltip="Whether Animate Model can animate the model once it is rigged."
+                ),
+                IO.String.Output(
+                    display_name="animation_type",
+                    tooltip="biped, quadruped or other. Set animation_type on Rig Model to quadruped when it says so.",
+                ),
+                IO.String.Output(
+                    display_name="reasons",
+                    tooltip="Why the model cannot be rigged or animated, one reason per line. Empty when it can.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(expr='{"type":"usd","usd":0.0572}'),
+        )
+
+    @classmethod
+    async def execute(cls, meshy_task_id: str) -> IO.NodeOutput:
+        response = await router_op(
+            cls,
+            "meshy/rigging-check",
+            response_model=MeshyRiggingCheckTask,
+            data=MeshyRiggingCheckRequest(input_task_id=meshy_task_id),
+        )
+        out = response.output
+        return IO.NodeOutput(
+            out.riggable,
+            out.animatable,
+            out.animation_type,
+            "\n".join(r.message for r in out.reasons if r.message),
+        )
+
+
 class MeshyExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1583,10 +1742,13 @@ class MeshyExtension(ComfyExtension):
             MeshyImageToModelSmartTopologyNode,
             MeshyRigModelNode,
             MeshyAnimateModelNode,
+            MeshyVideoToMotionNode,
             MeshyTextureNode,
             MeshyTextureMultiViewNode,
             MeshyTextureN1Node,
             MeshyImageToReliefNode,
+            MeshyEditModelNode,
+            MeshyRiggingCheckNode,
         ]
 
 
