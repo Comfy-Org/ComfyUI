@@ -133,6 +133,17 @@ def test_masked_maximum_rounding_up_does_not_zero_a_chunk():
     assert _chunked(query, key, value, bias, torch.float32).item() == 1.0
 
 
+def test_small_float_bias_across_key_chunks_on_large_fp32_scores():
+    # in fp32 1e8 - 1 rounds to 1e8: the chunks' maxima and the bias are combined apart, so the key keeps
+    # its bias of -1 against the other chunk's key
+    query = torch.ones(1, 1, 1)
+    key = torch.full((1, 2, 1), 1e8)
+    value = torch.tensor([0.0, 1.0]).reshape(1, 2, 1)
+    bias = torch.tensor([0.0, -1.0]).reshape(1, 1, 2)
+    expected = torch.softmax(torch.tensor([0.0, -1.0]), 0)[1]
+    torch.testing.assert_close(_chunked(query, key, value, bias, torch.float32).reshape(()), expected)
+
+
 @pytest.mark.parametrize("dtype,upcast", [(torch.float32, False), (torch.float16, False), (torch.float16, True)])
 def test_fully_masked_key_chunks(dtype, upcast):
     g = torch.Generator().manual_seed(3)
