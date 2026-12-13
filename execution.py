@@ -428,6 +428,12 @@ def format_value(x):
         return None
     elif isinstance(x, (int, float, bool, str)):
         return x
+    elif torch.is_tensor(x):
+        # str() on a tensor materializes its full contents via
+        # torch._tensor_str; on multi-GB GPU tensors this can unwind the
+        # whole buffer and segfault the process (observed on ROCm with
+        # tiled VAE output). Return a summary instead of the contents.
+        return f"Tensor(shape={tuple(x.shape)}, dtype={x.dtype}, device={x.device})"
     else:
         return str(x)
 
