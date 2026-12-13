@@ -623,7 +623,7 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
             dit_config["z_image_modulation"] = True
             dit_config["time_scale"] = 1000.0
             try:
-                dit_config["allow_fp16"] = torch.std(state_dict['{}layers.{}.ffn_norm1.weight'.format(key_prefix, dit_config["n_layers"] - 2)], unbiased=False).item() < 0.42
+                dit_config["allow_fp16"] = torch.std(state_dict['{}layers.{}.ffn_norm1.weight'.format(key_prefix, dit_config["n_layers"] - 2)].float(), unbiased=False).item() < 0.42
             except Exception:
                 pass
             dec_cond_key = '{}dec_net.cond_embed.weight'.format(key_prefix)
