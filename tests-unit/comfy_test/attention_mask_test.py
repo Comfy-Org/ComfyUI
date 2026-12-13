@@ -91,6 +91,17 @@ def test_masked_maximum_rounding_does_not_overflow_fp16(upcast):
     assert _chunked(query, key, value, bias, torch.float16, upcast).item() == 1.0
 
 
+@pytest.mark.parametrize("upcast", [False, True])
+def test_fp32_bias_on_fp16_scores_does_not_round_through_fp16(upcast):
+    # 0 - (-65012) rounds to 65024 if the shifted score is stored in fp16: with the fp32 bias added
+    # that leaves 12, and exp(12) overflows fp16 (nan); the values are all 1
+    query = torch.ones(1, 1, 1)
+    key = torch.zeros(1, 2, 1)
+    value = torch.ones(1, 2, 1)
+    bias = torch.tensor([0.0, -65012.0]).reshape(1, 1, 2)
+    assert _chunked(query, key, value, bias, torch.float16, upcast).item() == 1.0
+
+
 @pytest.mark.parametrize("dtype,upcast", [(torch.float32, False), (torch.float16, False), (torch.float16, True)])
 def test_fully_masked_key_chunks(dtype, upcast):
     g = torch.Generator().manual_seed(3)
