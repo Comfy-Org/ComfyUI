@@ -225,13 +225,14 @@ class Direct3DV3(nn.Module):
         t_emb = self.t_embedder.mlp(self.t_embedder.time_embed(1000.0 - timestep).to(x.dtype)).unsqueeze(1)
 
         h = self.x_embedder(x)
-        num_skips = len(self.blocks) // 2
-        skips = h.new_empty((num_skips, *h.shape))  # outside the compiler graph, they span blocks
+        # the blocks after the middle one take the outputs of the ones before it in reverse (with an even depth block 0's is unused)
+        mid = len(self.blocks) // 2
+        skips = h.new_empty((len(self.blocks) - 1 - mid, *h.shape))  # outside the compiler graph, they span blocks
         decoder = self.decoder
         chunks = [slice(i, i + DECODER_CHUNK) for i in range(0, x.shape[1], DECODER_CHUNK)]
         comfy.model_prefetch.malloc_graph_begin(x.device)
         # one compiler scope per differently allocating part, so the head reuses the blocks' compiler memory
-        for first, modules, scope in ((0, list(self.blocks[:num_skips + 1]), "block"), (num_skips + 1, list(self.blocks[num_skips + 1:]), "skip_block"),
+        for first, modules, scope in ((0, list(self.blocks[:mid + 1]), "block"), (mid + 1, list(self.blocks[mid + 1:]), "skip_block"),
                                       (0, [decoder.input_proj], "head_in"), (0, list(decoder.res_blocks), "head_block"), (0, [decoder.final_layer], "head_out")):
             if scope == "head_in":
                 # the head's state spans its scopes: allocated outside the graph, in the skips' place
@@ -251,10 +252,10 @@ class Direct3DV3(nn.Module):
                     for part in chunks:
                         out[:, part] = module(voxels[:, part]).flatten(2)
                 else:
-                    h = module(h, t_emb, context, freqs_cis, partitions, skip=skips[len(self.blocks) - 1 - i] if i > num_skips else None,
+                    h = module(h, t_emb, context, freqs_cis, partitions, skip=skips[i - mid - 1] if i > mid else None,
                                transformer_options=transformer_options)
-                    if i < num_skips:
-                        skips[i].copy_(h)
+                    if mid - len(skips) <= i < mid:
+                        skips[mid - 1 - i].copy_(h)
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope=scope)
         comfy.model_prefetch.malloc_graph_end()
         del voxels
