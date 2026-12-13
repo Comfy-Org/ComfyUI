@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -641,3 +642,93 @@ def test_resolve_failure_does_not_record_the_new_signature():
     with pytest.raises(RuntimeError, match="LoRA patch failed"):
         comfy.ops.resolve_cast_module_with_vbar(s, torch.float32, torch.device("cpu"), torch.float32, None, False)
     assert s._v_signature is None
+
+
+def _quantized_linear(quant_format="int8_tensorwise", bias=True):
+    layer = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32).Linear(256, 32, bias=bias, device="cpu")
+    layer.quant_format = quant_format
+    layer.layout_type = comfy.ops.QUANT_ALGOS[quant_format]["comfy_tensor_layout"]
+    weight = torch.linspace(-1, 1, 32 * 256, dtype=torch.bfloat16).reshape(32, 256)
+    layer.weight = torch.nn.Parameter(comfy.ops.QuantizedTensor.from_float(weight, layer.layout_type), requires_grad=False)
+    if bias:
+        layer.bias = torch.nn.Parameter(torch.ones(32), requires_grad=False)
+    return layer
+
+
+def test_linear_input_act_preserves_requantizing_weight_hook():
+    layer = _quantized_linear()
+
+    def patch(weight):
+        assert weight.dtype == torch.float32
+        return comfy.ops.QuantizedTensor.from_float(torch.ones_like(weight), layer.layout_type)
+
+    layer.weight_function = [patch]
+    layer.register_forward_pre_hook(lambda *args: pytest.fail("requantized weight should use the fused op"))
+    out = comfy.ops.linear_input_act(layer, torch.ones(1, 256), None)
+    torch.testing.assert_close(out, torch.full((1, 32), 257.0))
+
+
+def test_linear_input_act_preserves_bias_hook_order():
+    layer = _quantized_linear()
+    calls = []
+
+    def patch(bias):
+        calls.append("bias")
+        return bias + 1
+
+    layer.bias_function = [patch]
+    layer.register_forward_pre_hook(lambda *args: calls.append("forward"))
+    out = comfy.ops.linear_input_act(layer, torch.zeros(1, 256), None)
+    assert calls == ["bias", "forward", "bias"]
+    torch.testing.assert_close(out, torch.full((1, 32), 2.0))
+
+
+def test_linear_input_act_patches_once_and_reuses_resident_weight(monkeypatch):
+    layer = _quantized_linear()
+    geometry = [layer.weight, layer.bias]
+    buffer = torch.empty(comfy.memory_management.vram_aligned_size(geometry), dtype=torch.uint8)
+    for dest, src in zip(comfy.memory_management.interpret_gathered_like(geometry, buffer), geometry):
+        dest.copy_(src)
+
+    # Offloaded meta parameters with CPU storage stand in for a GPU prefetch.
+    monkeypatch.setattr(comfy.model_management, "is_device_cpu", lambda device: False)
+    layer.weight = torch.nn.Parameter(layer.weight.to("meta"), requires_grad=False)
+    layer._v = object()
+    layer._prefetch = {"resident": False, "signature": "new", "xfer_dest": buffer, "cast_geometry": geometry, "needs_cast": False}
+    layer.seed_key = "layer"
+    calls = []
+
+    def lora(weight):
+        calls.append(weight.dtype)
+        return torch.ones_like(weight)
+
+    layer.weight_lowvram_function = lora
+    layer.register_forward_pre_hook(lambda *args: calls.append("forward"))
+    x = torch.ones(1, 256)
+    first = comfy.ops.linear_input_act(layer, x, None)
+    assert layer._prefetch["resident"] and layer._v_signature == "new"
+    assert calls == [torch.float32]
+    torch.testing.assert_close(first, torch.full((1, 32), 257.0))
+
+    monkeypatch.setattr(comfy.ops.QuantizedTensor, "dequantize", lambda *a: pytest.fail("unused resident weight conversion"))
+    second = comfy.ops.linear_input_act(layer, x, None)
+    assert calls == [torch.float32, "forward"]
+    torch.testing.assert_close(second, first)
+
+
+@pytest.mark.parametrize("input_act", [None, "rms_norm", "gelu_tanh", "swiglu", "situ"])
+@pytest.mark.parametrize("quant_format", ["int8_tensorwise", "asym_w4a8_int8"])
+def test_linear_input_act_mixed_dtype_uses_regular_quantized_forward(monkeypatch, input_act, quant_format):
+    layer = _quantized_linear(quant_format, bias=False)
+    width = 512 if input_act in ("swiglu", "situ") else 256
+    x = torch.linspace(-1, 1, 3 * width).reshape(3, width)
+    residual = torch.linspace(-1, 1, 96).reshape(3, 32)
+    scale = torch.linspace(0, 1, 32)
+    activated = comfy.ops._eager_input_act(x, input_act, act_eps=1e-6)
+    expected = torch.addcmul(residual, layer(activated), scale)
+
+    cast = Mock(wraps=comfy.ops.cast_bias_weight)
+    monkeypatch.setattr(comfy.ops, "cast_bias_weight", cast)
+    actual = comfy.ops.linear_input_act(layer, x, input_act, act_eps=1e-6, residual=residual, residual_scale=scale)
+    cast.assert_called_once()
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
