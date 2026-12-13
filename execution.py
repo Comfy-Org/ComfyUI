@@ -433,7 +433,12 @@ def format_value(x):
         # torch._tensor_str; on multi-GB GPU tensors this can unwind the
         # whole buffer and segfault the process (observed on ROCm with
         # tiled VAE output). Return a summary instead of the contents.
-        return f"Tensor(shape={tuple(x.shape)}, dtype={x.dtype}, device={x.device})"
+        try:
+            return f"Tensor(shape={tuple(x.shape)}, dtype={x.dtype}, device={x.device})"
+        except Exception:
+            # Nested tensors don't support sizes (RuntimeError on .shape);
+            # dtype/device are safe to read for all torch.is_tensor values.
+            return f"Tensor(dtype={x.dtype}, device={x.device})"
     else:
         return str(x)
 
