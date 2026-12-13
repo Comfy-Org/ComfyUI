@@ -612,11 +612,12 @@ def test_multigpu_session_pre_run_and_cleanup_error_handling(monkeypatch):
     mg_vae2.multigpu_clones[d1].patcher.cleanup_calls = 0
     monkeypatch.setattr(comfy.model_management, "raise_non_oom", lambda e: (_ for _ in ()).throw(e) if "fake oom" not in str(e) else None)
     mg_vae2.first_stage_model.decode = lambda z: (_ for _ in ()).throw(RuntimeError("fake oom"))
+    mg_vae2.multigpu_clones[d1].first_stage_model.decode = lambda z: (_ for _ in ()).throw(RuntimeError("fake oom"))
     tiled_called = []
-    mg_vae2.decode_tiled_ = lambda samples: tiled_called.append(samples.shape) or torch.zeros(1, 3, 16, 16)
+    mg_vae2.decode_tiled_ = lambda samples: tiled_called.append(samples.shape) or torch.zeros(samples.shape[0], 3, 16, 16)
     out = mg_vae2.decode(torch.randn(2, 4, 8, 8))
     assert tiled_called == [(2, 4, 8, 8)]
-    assert out.shape == (1, 16, 16, 3)
+    assert out.shape == (2, 16, 16, 3)
 
 
 def test_decode_and_encode_tiled_3d_memory_estimate_axis_order(monkeypatch):

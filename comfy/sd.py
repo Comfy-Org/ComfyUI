@@ -1459,8 +1459,8 @@ class VAE:
         if self._has_multigpu_clones():
             layouts = (
                 (tile_y, tile_x),
-                (tile_y * 2, tile_x // 2),
                 (tile_y // 2, tile_x * 2),
+                (tile_y * 2, tile_x // 2),
             )
             memory_used = max(
                 self.memory_used_encode(self._tile_bounded_shape(pixel_samples.shape, tx, ty, None), self.vae_dtype)
