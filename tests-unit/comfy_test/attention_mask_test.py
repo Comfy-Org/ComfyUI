@@ -102,6 +102,37 @@ def test_fp32_bias_on_fp16_scores_does_not_round_through_fp16(upcast):
     assert _chunked(query, key, value, bias, torch.float16, upcast).item() == 1.0
 
 
+def test_fp64_scores_keep_fp64_with_a_mask():
+    # as --fp64_unet runs them: 1e8 and 1e8 + 1 are the same in fp32, and the result would be 0.5
+    query = torch.ones(1, 1, 1, dtype=torch.float64)
+    key = torch.tensor([1e8, 1e8 + 1], dtype=torch.float64).reshape(1, 1, 2)
+    value = torch.tensor([0.0, 1.0], dtype=torch.float64).reshape(1, 2, 1)
+    args = dict(kv_chunk_size=1, use_checkpoint=False, upcast_attention=False)
+    masked = efficient_dot_product_attention(query, key, value, mask=torch.zeros(1, 1, 2, dtype=torch.float64), **args)
+    assert masked.item() == efficient_dot_product_attention(query, key, value, mask=None, **args).item()
+    assert masked.item() == pytest.approx(torch.tensor(1.0, dtype=torch.float64).sigmoid().item(), abs=1e-12)
+
+
+def test_fp64_bias_on_fp32_scores_does_not_round_through_fp32():
+    # 0 - (-1e10 - 518) rounds in fp32 (steps of 1024), and adding the fp64 bias then leaves a shifted
+    # score far above 0, whose exp overflows fp32 (nan); the values are all 1
+    query = torch.ones(1, 1, 1)
+    key = torch.zeros(1, 2, 1)
+    value = torch.ones(1, 2, 1)
+    bias = torch.tensor([0.0, -1e10 - 518], dtype=torch.float64).reshape(1, 1, 2)
+    assert _chunked(query, key, value, bias, torch.float32).item() == 1.0
+
+
+def test_masked_maximum_rounding_up_does_not_zero_a_chunk():
+    # fp32 steps by 4096 at 3.8e10: a maximum of score + bias rounds back to the score, and the key's
+    # exp(-1600) would underflow, leaving no weight in any chunk (0 / 0)
+    query = torch.ones(1, 1, 1)
+    key = torch.tensor([-14239315968.0, 38248660992.0]).reshape(1, 2, 1)
+    value = torch.tensor([0.0, 1.0]).reshape(1, 2, 1)
+    bias = torch.tensor([0.0, -1600.0]).reshape(1, 1, 2)
+    assert _chunked(query, key, value, bias, torch.float32).item() == 1.0
+
+
 @pytest.mark.parametrize("dtype,upcast", [(torch.float32, False), (torch.float16, False), (torch.float16, True)])
 def test_fully_masked_key_chunks(dtype, upcast):
     g = torch.Generator().manual_seed(3)
