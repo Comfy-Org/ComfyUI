@@ -572,7 +572,8 @@ def create_vae_multigpu_deepclones(vae: VAE, max_gpus: int, reuse_loaded: bool =
                     break
             if device_patcher is None:
                 device_patcher = cloned.patcher.deepclone_multigpu(new_load_device=device)
-            device_patcher.offload_device = comfy.model_management.vae_offload_device()
+            offload_device = comfy.model_management.vae_offload_device()
+            device_patcher.offload_device = offload_device if comfy.model_management.is_device_cpu(offload_device) else device
             device_patcher.is_multigpu_base_clone = True
 
             clone_vae = cloned.clone()

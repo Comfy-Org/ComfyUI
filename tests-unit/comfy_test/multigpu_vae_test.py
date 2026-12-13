@@ -1,3 +1,4 @@
+import sys
 import threading
 import time
 import uuid
@@ -273,6 +274,16 @@ def test_multigpu_vae_node_and_device_composition(monkeypatch):
 
     # Restore device list for subsequent checks
     monkeypatch.setattr(comfy.model_management, "get_all_torch_devices", lambda exclude_current=False: [d0, d1])
+
+    # --gpu-only keeps clone offload_device local to the clone's GPU instead of default GPU 0
+    assert out_vae.multigpu_clones[d1].patcher.offload_device == torch.device("cpu")
+    monkeypatch.setattr(comfy.model_management, "vae_offload_device", lambda: d0)
+    gpu_only_vae = nodes_multigpu.MultiGPUVAESplitNode.execute(vae, max_gpus=2).result[0]
+    assert gpu_only_vae.multigpu_clones[d1].patcher.offload_device == d1
+    monkeypatch.undo()
+    monkeypatch.setattr(comfy.model_management, "get_all_torch_devices", lambda exclude_current=False: [d0, d1])
+    monkeypatch.setattr(comfy.model_management, "loaded_models", lambda: [])
+    monkeypatch.setattr(comfy.model_management, "supports_dtype", lambda dev, dt: True)
 
     # SelectVAEDeviceNode prunes colliding clone when primary moves to d1
     monkeypatch.setattr(nodes_multigpu.comfy.model_management, "resolve_gpu_device_option", lambda _: d1)
@@ -698,7 +709,8 @@ def test_secondary_oom_falls_back_to_primary_only_preserving_clones(monkeypatch)
     monkeypatch.setattr(comfy.model_management, "get_all_torch_devices", lambda exclude_current=False: [d0, d1])
     monkeypatch.setattr(comfy.model_management, "loaded_models", lambda: [])
     monkeypatch.setattr(comfy.model_management, "supports_dtype", lambda dev, dt: True)
-    monkeypatch.setattr(comfy.model_management, "soft_empty_cache", lambda: None)
+    active_exc_at_retry = []
+    monkeypatch.setattr(comfy.model_management, "soft_empty_cache", lambda: active_exc_at_retry.append(sys.exc_info()[1]))
     monkeypatch.setattr(comfy.model_management, "raise_non_oom", lambda e: (_ for _ in ()).throw(e) if "secondary oom" not in str(e) else None)
 
     loaded_counts = []
@@ -707,6 +719,7 @@ def test_secondary_oom_falls_back_to_primary_only_preserving_clones(monkeypatch)
         loaded_counts.append(len(models))
         if len(models) > 1:
             raise RuntimeError("secondary oom")
+        active_exc_at_retry.append(sys.exc_info()[1])
 
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", fail_secondary_load)
 
@@ -716,7 +729,9 @@ def test_secondary_oom_falls_back_to_primary_only_preserving_clones(monkeypatch)
     out_batch = mg_vae.decode(torch.randn(2, 4, 8, 8))
     assert out_batch.shape == (2, 16, 16, 3)
 
+    active_exc_at_retry.clear()
     out_tiled = mg_vae.decode_tiled(torch.randn(1, 4, 16, 16), tile_x=8, tile_y=8, overlap=2)
     assert out_tiled.shape == (1, 32, 32, 3)
     assert 1 in loaded_counts
+    assert len(active_exc_at_retry) == 3 and all(e is None for e in active_exc_at_retry)
     assert d1 in mg_vae.multigpu_clones
