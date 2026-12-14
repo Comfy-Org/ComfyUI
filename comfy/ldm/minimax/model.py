@@ -262,6 +262,16 @@ def _tag_runs(a, b, row_base, tags):
     return runs
 
 
+def _text_segments(n, tags, row_base):
+    return _tag_runs(0, n, row_base, tags) if tags is not None else [(0, n, row_base + SEG_TAG["text"])]
+
+
+def _text_positions(n, origin):
+    positions = torch.zeros(n, 3, dtype=torch.float64)
+    positions[:, 0] = origin + torch.arange(n, dtype=torch.float64)
+    return positions
+
+
 def _mod_row(vecs, row, dtype):
     # row is a mod-row index, or a per-token LongTensor of mod-row indices
     return vecs[row].to(dtype)
@@ -550,9 +560,10 @@ def stream_chunks(latent_t, audio_t):
 
 
 class StreamPlan:
-    """Chunk positions and history policy of one streamed sample; segment_starts are the chunks each motion prompt starts at."""
+    """Chunk positions and history policy of one sampler call; segment_starts are where each motion prompt starts."""
 
     def __init__(self, latent_t, lat_h, lat_w, audio_t, segment_starts):
+        self.frame_size = (lat_h, lat_w)
         self.frame, self.w_grid = _frame_grid(lat_h, lat_w)
         self.chunks = stream_chunks(latent_t, audio_t)
         self.times = [STREAM_MEDIA_ORIGIN + t for t in _video_t_starts(latent_t)]
@@ -563,7 +574,7 @@ class StreamPlan:
 
     def sink(self, segment):
         # every segment anchors on one clean chunk: chunk 0, then the chunk before the prompt switch
-        return 0 if segment == 0 else self.segment_starts[segment] - 1
+        return max(self.segment_starts[segment] - 1, 0)
 
     def _time(self, c):
         return self.times[self.chunks[c][0]]
@@ -617,16 +628,15 @@ class StreamPlan:
         return i in self.full_history(c + 1) or (kind == "audio" and i in self.audio_history(c + 1))
 
     def chunk_slots(self):
-        """{kind: (slots, rows)} for the committed chunks: the most entries alive at once, a commit reusing the slots of the entries it drops."""
+        """{kind: (slots, rows)} of the committed chunks a history keeps at once."""
         committed = self.chunks[:-1]  # the last chunk is never committed
-        alive, peak = set(), {"video": 0, "audio": 0}
-        for c, (f0, f1, a0, a1) in enumerate(committed):
-            alive = {key for key in alive if self.keeps(c, key)} | {("video", c)} | ({("audio", c)} if a1 > a0 else set())
-            for kind in peak:
-                peak[kind] = max(peak[kind], sum(k == kind for k, _ in alive))
-        rows = {"video": max((f1 - f0) * self.frame.shape[0] for f0, f1, _, _ in committed),
-                "audio": max(2 * (a1 - a0) for _, _, a0, a1 in committed)} if committed else {}
-        return {kind: (peak[kind], rows[kind]) for kind in peak if peak[kind]}
+        if not committed:
+            return {}
+        audio = [2 * (a1 - a0) for _, _, a0, a1 in committed if a1 > a0]
+        slots = {"video": (min(STREAM_LATEST_CHUNKS, len(committed)), max((f1 - f0) * self.frame.shape[0] for f0, f1, _, _ in committed))}
+        if audio:
+            slots["audio"] = (min(STREAM_AUDIO_LATEST_CHUNKS, len(audio)), max(audio))
+        return slots
 
 
 def _quantize_kv(t):
@@ -634,28 +644,77 @@ def _quantize_kv(t):
     return comfy.quant_ops.QuantizedTensor(qdata, "TensorWiseINT8Layout", params)
 
 
-class StreamCache:
-    """Per-block int8 (K, V) of one CFG branch's committed entries: ("global" | "reference" | "prompt" | "video" | "audio", index).
-    Each entry takes a writable slot sized for its kind's longest entry, so dynamic VRAM pages the cache like weights."""
+@functools.lru_cache(maxsize=16)
+def _kv_template(rows, heads, head_dim, dtype):
+    # meta (K, V) layout of one entry, cached: quantizing on meta takes ~2 ms
+    return [_quantize_kv(torch.empty((rows * heads, head_dim), device="meta", dtype=dtype)) for _ in range(2)]
 
-    def __init__(self, plan, num_blocks, heads, head_dim, dtype, slots):
+
+def _cat_kv(entries):
+    # the entries' rows as one quantized tensor, for a single dequantize
+    inner, ctx = [t.__tensor_flatten__() for t in entries][0]
+    ctx["non_tensor_fields"]["orig_shape"] = (sum(t.shape[0] for t in entries), *entries[0].shape[1:])
+    return comfy.quant_ops.QuantizedTensor.__tensor_unflatten__({attr: torch.cat([getattr(t, attr) for t in entries]) for attr in inner}, ctx, 0, 0)
+
+
+def _kv_slot(rows, num_blocks, heads, head_dim, dtype):
+    size = comfy.memory_management.vram_aligned_size(_kv_template(rows, heads, head_dim, dtype))
+    return nn.ModuleList([comfy.ops.WritableWeight((size,), torch.uint8) for _ in range(num_blocks)])
+
+
+@contextlib.contextmanager
+def _writable_values(owner, layers, device, written):
+    """Device values of writable weights; the written ones write back on exit."""
+    with contextlib.ExitStack() as stack:
+        unprefetched = [layer for layer in layers if layer.comfy_cast_weights and not hasattr(layer, "_prefetch")]
+        if unprefetched:
+            stack.callback(comfy.model_prefetch.cleanup_prefetched_modules, owner, unprefetched)
+            comfy.model_prefetch.pin_modules(unprefetched, device)
+        yield [stack.enter_context(layer.access(device, write=layer in written))[0] for layer in layers]
+
+
+class StreamHistory(nn.Module):
+    """Writable stream state carried between calls: K/V slots per CFG branch and the decode context."""
+    comfy_writable = True
+
+    def __init__(self, branches, slots, num_blocks, heads, head_dim, dtype, context_shapes):
+        super().__init__()
+        self.branches = nn.ModuleList([nn.ModuleDict({kind: nn.ModuleList([_kv_slot(rows, num_blocks, heads, head_dim, dtype) for _ in range(count)])
+                                                      for kind, (count, rows) in slots.items()}) for _ in range(branches)])
+        self.context = nn.ModuleList([comfy.ops.WritableWeight(shape, torch.float32) for shape in context_shapes])
+
+    def get_dynamic_vram__units(self):
+        return [layer for branch in self.branches for slots in branch.values() for slot in slots for layer in slot] + list(self.context), []
+
+    @contextlib.contextmanager
+    def decode_context(self, device):
+        """(video latents, audio latents, decoder overlap frames), written back after use."""
+        with _writable_values(self, list(self.context), device, list(self.context)) as values:
+            yield values
+
+
+class StreamCache:
+    """Per-block int8 (K, V) entries of one CFG branch in writable slots; the video and audio slots carry over between calls."""
+
+    def __init__(self, plan, heads, head_dim, dtype, history, call, entries, prompt_keys):
         self.plan = plan
         # no `dtype` attribute: _apply_model casts every extra cond that has one
         self.heads, self.head_dim, self.kv_dtype = heads, head_dim, dtype
-        self.templates = {}
-        self.free = {kind: [nn.ModuleList([comfy.ops.WritableWeight((comfy.memory_management.vram_aligned_size(self.template(rows)),), torch.uint8)
-                                           for _ in range(num_blocks)]) for _ in range(count)]
-                     for kind, (count, rows) in slots.items()}
-        self.slots = [slot for kind_slots in self.free.values() for slot in kind_slots]
-        self.entries = {}  # key -> (slot, rows)
+        self.pools = {kind: list(slots) for kind, slots in [*history.items(), *call.items()]}
+        self.call_slots = [slot for slots in call.values() for slot in slots]
+        # entries: earlier calls' (kind, chunk, slot index, rows)
+        self.entries = {(kind, c): (self.pools[kind][index], rows) for kind, c, index, rows in entries}
+        taken = [slot for slot, _ in self.entries.values()]
+        self.free = {kind: [slot for slot in slots if slot not in taken] for kind, slots in self.pools.items()}
+        self.prompt_keys = prompt_keys
         self.fixed_positions = {}
         self.prompt = None
 
-    def template(self, rows):
-        # meta (K, V) of one entry; any entry reinterprets the front of its slot's buffer
-        if rows not in self.templates:
-            self.templates[rows] = [_quantize_kv(torch.empty((rows * self.heads, self.head_dim), device="meta", dtype=self.kv_dtype)) for _ in range(2)]
-        return self.templates[rows]
+    def record(self, last):
+        """What the next call continues from after chunk `last`."""
+        segment = self.plan.segment(last)
+        entries = [[kind, c, self.pools[kind].index(slot), rows] for (kind, c), (slot, rows) in self.entries.items() if kind in ("video", "audio")]
+        return {"entries": entries, "segment": self.plan.segment_starts[segment], "prompt": self.prompt_keys[segment]}
 
     def claim(self, key, rows):
         kind, c = key
@@ -673,15 +732,11 @@ class StreamCache:
     @contextlib.contextmanager
     def layer(self, i, device, read, write):
         """Block i's (K, V) views of the read entries and of the entries being written; a written entry can share a read entry's slot."""
-        with contextlib.ExitStack() as stack:
-            layers = list(dict.fromkeys(slot[i] for slot, _ in read + write))
-            written = [slot[i] for slot, _ in write]
-            unprefetched = [layer for layer in layers if layer.comfy_cast_weights and not hasattr(layer, "_prefetch")]
-            if unprefetched:
-                stack.callback(comfy.model_prefetch.cleanup_prefetched_modules, self, unprefetched)
-                comfy.model_prefetch.pin_modules(unprefetched, device)
-            values = {layer: stack.enter_context(layer.access(device, write=layer in written))[0] for layer in layers}
-            views = [comfy.memory_management.interpret_gathered_like(self.template(rows), values[slot[i]]) for slot, rows in read + write]
+        layers = list(dict.fromkeys(slot[i] for slot, _ in read + write))
+        with _writable_values(self, layers, device, [slot[i] for slot, _ in write]) as values:
+            values = dict(zip(layers, values))
+            views = [comfy.memory_management.interpret_gathered_like(_kv_template(rows, self.heads, self.head_dim, self.kv_dtype), values[slot[i]])
+                     for slot, rows in read + write]
             yield views[:len(read)], views[len(read):]
 
     def positions(self, key, current):
@@ -874,30 +929,42 @@ class MiniMaxH3Model(nn.Module):
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
         return h
 
-    def _stream_attention(self, attn, x, q_table, k_table, prefix, store, split, rope_freqs=None, transformer_options={}):
+    def _stream_attention(self, attn, x, q_table, k_table, prefix, store, split, causal=False, rope_freqs=None, transformer_options={}):
         s = x.shape[0]
         q, k, v = attn.qkv_proj(x).split(attn.heads * attn.head_dim, dim=-1)
         q = attn.q_norm(q.view(s, attn.heads, attn.head_dim))
         k = attn.k_norm(k.view(s, attn.heads, attn.head_dim))
         v = v.view(s, attn.heads, attn.head_dim)
-        if prefix:
-            k = torch.cat([e[0].dequantize().view(-1, attn.heads, attn.head_dim) for e in prefix] + [k])
-            v = torch.cat([e[1].dequantize().view(-1, attn.heads, attn.head_dim) for e in prefix] + [v])
+
+        def dequantize(entries):
+            # row-wise, so one dequantize over all entries is exact
+            return [_cat_kv(t).dequantize().view(-1, attn.heads, attn.head_dim) for t in zip(*entries)]
+
+        prefix = [dequantize(prefix)] if prefix else []
         if store:
             # after the prefix read: the stored entries may overwrite slots of entries this commit drops
-            for (dest_k, dest_v), a, b in zip(store, k[-s:].split(split), v[-s:].split(split)):
+            for (dest_k, dest_v), a, b in zip(store, k.split(split), v.split(split)):
                 dest_k.copy_(_quantize_kv(a))
                 dest_v.copy_(_quantize_kv(b))
+        runs = [(0, s, prefix)]
+        if causal:
+            # each run attends to the prefix, the runs stored before it and itself
+            runs = [(r1 - n, r1, prefix + ([dequantize(store[:j])] if j else [])) for j, (n, r1) in enumerate(zip(split, itertools.accumulate(split)))]
         rot = q_table.shape[-3] * 2
-        comfy.quant_ops.ck.apply_rope_split_half1_(q.unsqueeze(0)[..., :rot], q_table)
-        comfy.quant_ops.ck.apply_rope_split_half1_(k.unsqueeze(0)[..., :rot], k_table)
-        q = AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
-        k = AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
-        v = AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
-        out = optimized_attention(q, k, v, attn.heads, preferred_attention=attn.comfy_attention, mask=None, skip_reshape=True, transformer_options=transformer_options)
-        return attn.out_proj(out.squeeze(0))
+        out = []
+        for r0, r1, keys in runs:
+            qr, kr, vr = q[r0:r1], k[r0:r1], v[r0:r1]
+            if keys:
+                kr = torch.cat([key for key, _ in keys] + [kr])
+                vr = torch.cat([value for _, value in keys] + [vr])
+            comfy.quant_ops.ck.apply_rope_split_half1_(qr.unsqueeze(0)[..., :rot], q_table[:, r0:r1])
+            comfy.quant_ops.ck.apply_rope_split_half1_(kr.unsqueeze(0)[..., :rot], k_table[:, :k_table.shape[1] - s + r1])
+            qr, kr, vr = (AttentionTensorContainer(t.transpose(0, 1).unsqueeze(0)) for t in (qr, kr, vr))
+            out.append(optimized_attention(qr, kr, vr, attn.heads, preferred_attention=attn.comfy_attention, mask=None, skip_reshape=True,
+                                           transformer_options=transformer_options).squeeze(0))
+        return attn.out_proj(out[0] if len(out) == 1 else torch.cat(out))
 
-    def _stream_pass(self, h, t_emb, mod_segments, positions, cache, keys, current, commit, transformer_options):
+    def _stream_pass(self, h, t_emb, mod_segments, positions, cache, keys, current, commit, transformer_options, causal=False):
         """Run the blocks over rows h attending to the cached entries `keys` and to themselves; commit caches the K/V of h's (key, rows) runs."""
         device = h.device
         key_positions = torch.cat([cache.positions(key, current) for key in keys] + [positions])
@@ -917,7 +984,8 @@ class MiniMaxH3Model(nn.Module):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
             with cache.layer(i, device, read, write) as (prefix, store):
-                attention = functools.partial(self._stream_attention, block.attn, q_table=q_table, k_table=k_table, prefix=prefix, store=store, split=split)
+                attention = functools.partial(self._stream_attention, block.attn, q_table=q_table, k_table=k_table, prefix=prefix, store=store, split=split,
+                                              causal=causal)
                 h = block(h, t_emb, mod_segments, None, transformer_options=transformer_options, attention=attention)
             # drop the slot views before leaving the block's allocation scope
             del attention, prefix, store
@@ -926,48 +994,71 @@ class MiniMaxH3Model(nn.Module):
 
     def _stream_text(self, text, tags, positions, cache, keys, store_key, transformer_options):
         # prompts are cached clean, t = 1, with the presentation's modality tags
-        n = text.shape[0]
         t_emb = self._time_embedding([1.0], text.device, text.dtype)
-        mod_segments = _tag_runs(0, n, 0, tags) if tags is not None else [(0, n, SEG_TAG["text"])]
-        self._stream_pass(text.clone(), t_emb, mod_segments, positions, cache, keys, 0, [(store_key, n)], transformer_options)
+        self._stream_pass(text.clone(), t_emb, _text_segments(text.shape[0], tags, 0), positions, cache, keys, 0, [(store_key, text.shape[0])], transformer_options)
         cache.fixed_positions[store_key] = positions
 
-    def _stream_conditions(self, video_x, audio_x, context, payload, cache, vis_aug, aud_aug, transformer_options):
+    def _stream_conditions(self, video_x, audio_x, context, payload, cache, vis_aug, aud_aug, segment, transformer_options):
+        """Cache the prompt, references and motion prompt of `segment` in one causal pass."""
         n = context.shape[1]
-        positions = torch.zeros(n, 3, dtype=torch.float64)
-        positions[:, 0] = torch.arange(n, dtype=torch.float64)
-        self._stream_text(context[0], payload.get("text_token_tags"), positions, cache, [], ("global", 0), transformer_options)
         refs = payload.get("refs")
-        if not refs:
-            return
-        # the reference rows follow the prompt as in ref2va and attend to it: visual refs at the cond timestep, audio refs clean
-        layout = PackedLayout(n, 0, video_x.shape[3], video_x.shape[4], 0, refs=refs)
-        h = self._embed_and_pack(video_x[:, :, :0], audio_x[..., :0], context, layout, payload, transformer_options)[n:]
-        seg_t = {"ref_img": vis_aug, "ref_audio": aud_aug}
-        unique_t = sorted(set(seg_t.values()))
+        unique_t = sorted({1.0, vis_aug, aud_aug} if refs else {1.0})
         t_row = {t: i for i, t in enumerate(unique_t)}
-        mod_segments = [(a - n, b - n, t_row[seg_t[kind]] * 3 + SEG_TAG[kind]) for a, b, kind in layout.segments if kind in seg_t]
-        positions = layout.position_ids[n:]
-        t_emb = self._time_embedding(unique_t, video_x.device, context.dtype)
-        self._stream_pass(h, t_emb, mod_segments, positions, cache, [("global", 0)], 0, [(("reference", 0), h.shape[0])], transformer_options)
-        cache.fixed_positions[("reference", 0)] = positions
-
-    def stream_cache(self, latent_shapes, text_len, payload, dtype):
-        """The empty StreamCache of one CFG branch, with slots for everything its stream commits."""
-        if payload.get("keyframes"):
-            raise ValueError("Sampler MiniMax H3 Streaming doesn't support guide frames: remove first_frame/last_frame and MiniMax H3 Add Guide.")
-        video_shape, audio_t = latent_shapes[0], latent_shapes[1][-1]
-        _, ph, pw = self.patch_size
-        lat_h, lat_w = -(-video_shape[3] // ph) * ph, -(-video_shape[4] // pw) * pw
+        runs = [(("global", 0), context[0], _text_segments(n, payload.get("text_token_tags"), t_row[1.0] * 3), _text_positions(n, 0))]
+        if refs:
+            # the reference rows follow the prompt as in ref2va: visual refs at the cond timestep, audio refs clean
+            layout = PackedLayout(n, 0, video_x.shape[3], video_x.shape[4], 0, refs=refs)
+            h = self._embed_and_pack(video_x[:, :, :0], audio_x[..., :0], context, layout, payload, transformer_options)[n:]
+            seg_t = {"ref_img": vis_aug, "ref_audio": aud_aug}
+            runs.append((("reference", 0), h, [(a - n, b - n, t_row[seg_t[kind]] * 3 + SEG_TAG[kind]) for a, b, kind in layout.segments if kind in seg_t],
+                         layout.position_ids[n:]))
         motion = payload.get("motion_prompts", [])
-        plan = StreamPlan(video_shape[2], lat_h, lat_w, audio_t, [start for _, _, start in motion] or [0])
-        slots = {"global": (1, text_len)} | plan.chunk_slots()
-        if payload.get("refs"):
-            slots["reference"] = (1, PackedLayout(text_len, 0, lat_h, lat_w, 0, refs=payload["refs"]).position_ids.shape[0] - text_len)
         if motion:
-            slots["prompt"] = (1, max(embeds.shape[0] for embeds, _, _ in motion))
+            embeds, tags, _, _ = motion[segment]
+            runs.append((("prompt", segment), embeds, _text_segments(embeds.shape[0], tags, t_row[1.0] * 3), _text_positions(embeds.shape[0], STREAM_PROMPT_ORIGIN)))
+            cache.prompt = segment
+        offsets = [0, *itertools.accumulate(rows.shape[0] for _, rows, _, _ in runs)]
+        mod_segments = [(a + o, b + o, row) for o, (_, _, segments, _) in zip(offsets, runs) for a, b, row in segments]
+        self._stream_pass(torch.cat([rows for _, rows, _, _ in runs]), self._time_embedding(unique_t, video_x.device, context.dtype), mod_segments,
+                          torch.cat([positions for *_, positions in runs]), cache, [], 0, [(key, rows.shape[0]) for key, rows, _, _ in runs],
+                          transformer_options, causal=True)
+        for key, _, _, positions in runs:
+            cache.fixed_positions[key] = positions
+
+    def _stream_plan(self, latent_shapes, segment_starts):
+        video_shape = latent_shapes[0]
+        _, ph, pw = self.patch_size
+        return StreamPlan(video_shape[2], -(-video_shape[3] // ph) * ph, -(-video_shape[4] // pw) * pw, latent_shapes[1][-1], segment_starts)
+
+    def stream_history(self, latent_shapes, branches, dtype):
+        """The empty StreamHistory of a stream sampled with `branches` CFG branches."""
+        plan = self._stream_plan(latent_shapes, [0])
+        video_shape, audio_shape = latent_shapes[0], latent_shapes[1]
+        # last: the video decoder's overlap, 5 frames at 16 px per latent
+        context = [(1, video_shape[1], 2 * STREAM_CHUNK_LATENTS, *video_shape[3:]),
+                   (1, *audio_shape[1:-1], 2 * max(a1 - a0 for _, _, a0, a1 in plan.chunks)),
+                   (1, 3, 5, video_shape[3] * 16, video_shape[4] * 16)]
         attn = self.blocks[0].attn
-        return StreamCache(plan, len(self.blocks), attn.heads, attn.head_dim, dtype, slots)
+        return StreamHistory(branches, plan.chunk_slots(), len(self.blocks), attn.heads, attn.head_dim, dtype, context)
+
+    def stream_cache(self, latent_shapes, text_len, payload, dtype, history, record, first):
+        """One CFG branch's StreamCache from chunk `first` on, continuing `record` in its `history` slots."""
+        if payload.get("keyframes"):
+            raise ValueError("MiniMax H3 Stream Sampler doesn't support guide frames: remove first_frame/last_frame and MiniMax H3 Add Guide.")
+        motion = payload.get("motion_prompts", [])
+        keys = [key for _, _, _, key in motion] or [None]
+        # the same first prompt continues its segment; a new one starts at the call's first chunk
+        start = record.get("segment", 0) if keys[0] == record.get("prompt") else first
+        plan = self._stream_plan(latent_shapes, [start] + [first + s for _, _, s, _ in motion[1:]])
+        call = {"global": text_len}
+        if payload.get("refs"):
+            lat_h, lat_w = plan.frame_size
+            call["reference"] = PackedLayout(text_len, 0, lat_h, lat_w, 0, refs=payload["refs"]).position_ids.shape[0] - text_len
+        if motion:
+            call["prompt"] = max(embeds.shape[0] for embeds, _, _, _ in motion)
+        attn = self.blocks[0].attn
+        call = {kind: [_kv_slot(rows, len(self.blocks), attn.heads, attn.head_dim, dtype)] for kind, rows in call.items()}
+        return StreamCache(plan, attn.heads, attn.head_dim, dtype, history, call, record.get("entries", []), keys)
 
     def _forward_stream(self, video_x, audio_x, context, payload, stream, cache, sigma_v, t_v, t_a, shift_v, shift_a, vis_aug, aud_aug,
                         transformer_options, denoise_mask=None, audio_denoise_mask=None):
@@ -975,20 +1066,18 @@ class MiniMaxH3Model(nn.Module):
         device, dtype = video_x.device, context.dtype
         lat_h, lat_w = video_x.shape[3], video_x.shape[4]
         motion = payload.get("motion_prompts", [])
-        if ("global", 0) not in cache.entries:
-            self._stream_conditions(video_x, audio_x, context, payload, cache, vis_aug, aud_aug, transformer_options)
         plan = cache.plan
         c = stream.chunk
-        keys = [key for key in (("global", 0), ("reference", 0)) if key in cache.entries]
         segment = plan.segment(c)
+        if ("global", 0) not in cache.entries:
+            self._stream_conditions(video_x, audio_x, context, payload, cache, vis_aug, aud_aug, segment, transformer_options)
+        keys = [key for key in (("global", 0), ("reference", 0)) if key in cache.entries]
         if motion and not stream.commit:
             if cache.prompt != segment:
                 if cache.prompt is not None:
                     cache.release(("prompt", cache.prompt))
-                embeds, tags, _ = motion[segment]
-                positions = torch.zeros(embeds.shape[0], 3, dtype=torch.float64)
-                positions[:, 0] = STREAM_PROMPT_ORIGIN + torch.arange(embeds.shape[0], dtype=torch.float64)
-                self._stream_text(embeds, tags, positions, cache, keys, ("prompt", segment), transformer_options)
+                embeds, tags, _, _ = motion[segment]
+                self._stream_text(embeds, tags, _text_positions(embeds.shape[0], STREAM_PROMPT_ORIGIN), cache, keys, ("prompt", segment), transformer_options)
                 cache.prompt = segment
             keys = keys + [("prompt", segment)]
         keys = keys + plan.history(c)

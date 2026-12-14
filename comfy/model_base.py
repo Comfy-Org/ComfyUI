@@ -2313,9 +2313,9 @@ class MiniMaxH3(BaseModel):
         payload.update(self._cond_latents(keyframes, refs))
         motion = kwargs.get("minimax_motion_prompts", None)
         if motion is not None:
-            # streaming motion prompts (refined once, like the prompt) and the chunk each one starts at
+            # streaming motion prompts, refined once: (embeds, tags, start chunk, key)
             payload["motion_prompts"] = [(self.diffusion_model.preprocess_text_embeds(
-                p["cross_attn"].to(device=kwargs["device"], dtype=self.get_dtype_inference()))[0], p["tags"], p["start"])
+                p["cross_attn"].to(device=kwargs["device"], dtype=self.get_dtype_inference()))[0], p["tags"], p["start"], p["key"])
                 for p in motion]
         if kwargs.get("minimax_visual_cond_noise_aug", None) is not None:
             payload["visual_cond_noise_aug"] = kwargs["minimax_visual_cond_noise_aug"]
@@ -2339,16 +2339,20 @@ class MiniMaxH3(BaseModel):
         out['minimax_payload'] = MiniMaxH3Payload(payload)
         return out
 
-    def stream_writable_model(self, conds):
-        """K/V cache model of a streaming run: every cond streams with its own StreamCache, handed to the forward in its model conds."""
+    def stream_history(self, conds):
+        """Empty writable stream state for these conds."""
+        return self.diffusion_model.stream_history(self.latent_shapes, sum(len(c) for c in conds.values()), self.get_dtype_inference())
+
+    def stream_caches(self, conds, history, records, first):
+        """StreamCaches from chunk `first` on, continuing the history, and the model of the call's own K/V slots."""
         caches = []
-        for conditions in conds.values():
-            for cond in conditions:
-                cond["model_conds"] = c = cond["model_conds"].copy()
-                cache = self.diffusion_model.stream_cache(self.latent_shapes, c["c_crossattn"].cond.shape[1], c["minimax_payload"].cond, self.get_dtype_inference())
-                c["minimax_stream_cache"] = comfy.conds.CONDConstant(cache)
-                caches.append(cache)
-        return comfy.ldm.qwen_image21.model.KVCacheModel([slot for cache in caches for slot in cache.slots])
+        for cond, branch, record in zip([cond for conditions in conds.values() for cond in conditions], history.branches, records):
+            cond["model_conds"] = c = cond["model_conds"].copy()
+            cache = self.diffusion_model.stream_cache(self.latent_shapes, c["c_crossattn"].cond.shape[1], c["minimax_payload"].cond, self.get_dtype_inference(),
+                                                      branch, record, first)
+            c["minimax_stream_cache"] = comfy.conds.CONDConstant(cache)
+            caches.append(cache)
+        return caches, comfy.ldm.qwen_image21.model.KVCacheModel([slot for cache in caches for slot in cache.call_slots])
 
     @staticmethod
     def _cond_latents(keyframes, refs):

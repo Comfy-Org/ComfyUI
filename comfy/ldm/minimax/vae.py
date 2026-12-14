@@ -659,7 +659,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         part = part * self.pixel_std.to(device=part.device, dtype=torch.float32)
         return part.add_(self.pixel_mean.to(device=part.device, dtype=torch.float32)).clamp_(0.0, 1.0)
 
-    def decode_output_shape(self, input_shape):
+    def decode_output_shape(self, input_shape, overlap=None):
         b, c, t, h, w = input_shape
         if self.noncausal:
             # four frames per latent, the first latent of every 5-latent block keeps one
@@ -899,7 +899,8 @@ class MiniMaxH3VideoVAE(nn.Module):
                 output_buffer[i:i + 1, :, f0:f0 + part.shape[2]].copy_(self._finalize_pixels(part))
         return output_buffer
 
-    def decode_temporal(self, z, output_buffer=None):
+    def decode_temporal(self, z, output_buffer=None, overlap=None):
+        # overlap: {"frames": the previous clip's raw overlap or None}, updated to z's last
         chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
         split_count = int(self.token_drop > 0) + 1
 
@@ -914,7 +915,7 @@ class MiniMaxH3VideoVAE(nn.Module):
             z = torch.cat([z, pad_z], dim=2)
 
         dec = output_buffer
-        dec_overlap = None
+        dec_overlap = None if overlap is None else overlap["frames"]
         write_pos = 0
 
         def write_part(part):
@@ -954,6 +955,8 @@ class MiniMaxH3VideoVAE(nn.Module):
                     dec_overlap = clip_dec_chunk.contiguous()
 
             if i == num_chunks - 1 and dec_overlap is not None:
+                if overlap is not None:
+                    overlap["frames"] = dec_overlap
                 write_part(dec_overlap)
                 dec_overlap = None
 
@@ -989,7 +992,7 @@ class MiniMaxH3VideoVAE(nn.Module):
         # tiling is always on internally (the Sol decoder cannot tile at all); ignore tiling fallbacks
         return self.decode(z)
 
-    def decode(self, z, output_buffer=None):
+    def decode(self, z, output_buffer=None, overlap=None):
         # z: [B, 24, T_lat, H_lat, W_lat] normalized latents -> float32 pixels [B, 3, T, H, W] in [0, 1]
         latents_mean = self.latents_mean.view(1, -1, 1, 1, 1).to(z)
         latents_std = self.latents_std.view(1, -1, 1, 1, 1).to(z)
@@ -1010,7 +1013,7 @@ class MiniMaxH3VideoVAE(nn.Module):
                 return dec
             output_buffer.copy_(dec)
             return output_buffer
-        return self.decode_temporal(z, output_buffer)
+        return self.decode_temporal(z, output_buffer, overlap)
 
 
 class H3ImageVAE(MiniMaxH3VideoVAE):
