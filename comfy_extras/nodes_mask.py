@@ -379,7 +379,7 @@ class GrowMask(IO.ComfyNode):
                 op(grown[:, 1:], source[:, :-1], out=grown[:, 1:])
                 op(grown[:, :-1], source[:, 1:], out=grown[:, :-1])
                 output = grown
-            out.append(output.to(comfy.model_management.intermediate_device()))
+            out.append(output)
         return IO.NodeOutput(torch.stack(out, dim=0))
 
     expand_mask = execute  # TODO: remove
