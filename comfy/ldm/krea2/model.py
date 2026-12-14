@@ -373,7 +373,8 @@ class SingleStreamDiT(nn.Module):
 
         tiling = transformer_options.get("seamless_tiling")
         if tiling:
-            transformer_options["torus"] = [torus_layout(combined.shape[1], [(txtlen + g, 1) for g in grids], [(0, txtlen)], (1, h_, w_), tiling, freqs[0, 0, txtlen:txtlen + h_ * w_])]
+            # one key per position: a KV cache drops the reference tokens but keeps their keys
+            transformer_options["torus"] = [torus_layout(freqs.shape[2], [(txtlen + g, 1) for g in grids], [(0, txtlen)], (1, h_, w_), tiling, freqs[0, 0, txtlen:txtlen + h_ * w_])]
 
         transformer_options["total_blocks"] = len(self.blocks)
         transformer_options["block_type"] = "single"

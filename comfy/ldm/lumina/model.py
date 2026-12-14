@@ -824,7 +824,6 @@ class NextDiT(nn.Module):
             transformer_options["torus"] = [torus_layout(img_len, [(0, 1)], pads, (1, hp, wp), tiling, image_pe),
                                             torus_layout(c + img_len, [(c, 1)], [(0, c)] + [(c + a, c + b) for a, b in pads], (1, hp, wp), tiling, image_pe)]
         for i, layer in enumerate(self.noise_refiner):
-            transformer_options["block_index"] = i
             x = layer(x, padded_img_mask, fc_x, t, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options)
             if "noise_refiner" in patches:
                 for p in patches["noise_refiner"]:

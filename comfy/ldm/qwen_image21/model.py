@@ -454,7 +454,8 @@ class QwenImage21Transformer2DModel(nn.Module):
             image_starts = [start for start, _, mask in segments if mask is None]
             grids = [(prefix_len, 1)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (H, W)]
             texts = [(start, end) for start, end, mask in segments if mask is not None]
-            transformer_options["torus"] = [torus_layout(hidden_states.shape[1], grids, texts, (1, H, W), tiling, pe[0, -H * W:, 0], q_start=prefix_len)]
+            # a copy: layout tensors left in the caller's dict would outlive the memory compiler region
+            transformer_options = {**transformer_options, "torus": [torus_layout(hidden_states.shape[1], grids, texts, (1, H, W), tiling, pe[0, -H * W:, 0], q_start=prefix_len)]}
 
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         cache, cached = None, False

@@ -71,15 +71,19 @@ def _torus_moved(old, new):
     return [(max(a0, b0), min(a1, b1), m) for a0, a1, o in old for b0, b1, m in new if o != m and max(a0, b0) < min(a1, b1)]
 
 
-def torus_attention(q, k, v, layout, attend, layer, **kwargs):
+def torus_attention(q, k, v, layout, attend, layer, mask=None):
     # each query block sees the grids wrapped around it and the text shifted with it; moved keys are re-roped by rotation
     grids, texts, (_, h, w), (wrap_y, wrap_x), (ty, tx) = layout.grids, layout.texts, layout.grid, layout.wrap, layout.rope
-    rope1 = comfy.quant_ops.ck.apply_rope_split_half1 if layout.split_half else comfy.quant_ops.ck.apply_rope1
+    # in place: outputs sized by the moved regions would give every layer its own allocation pattern
+    rope1_ = comfy.quant_ops.ck.apply_rope_split_half1_ if layout.split_half else comfy.quant_ops.ck.apply_rope1_
     B, H, _, D = q.shape
     t = q.shape[2] // (h * w)
     r = 2 * ty.shape[-3]  # partial rope rotates the first r channels
     phase_y, blocks_y = _torus_blocks(h, wrap_y, layer)
     phase_x, blocks_x = _torus_blocks(w, wrap_x, layer)
+    mask_rows = mask is not None and mask.shape[-2] != 1
+    if mask_rows:
+        mask = mask.unflatten(-2, (t, h, w)).roll((-phase_y, -phase_x), dims=(-3, -2))
     # rotations for period multiples -1..1 and for each block's shift
     wrap_pe = (ty[::h, None] @ tx[None, ::w])[:, :, None, None, None]
     shift_pe = (torch.stack([ty[s + h] for _, _, s in blocks_y])[:, None] @ torch.stack([tx[s + w] for _, _, s in blocks_x])[None])[:, :, None, None, None]
@@ -87,9 +91,9 @@ def torus_attention(q, k, v, layout, attend, layer, **kwargs):
     # roll so no block crosses the edge; rolled-over queries move one period
     qg = q.unflatten(2, (t, h, w)).roll((-phase_y, -phase_x), dims=(3, 4)).flatten(0, 2)
     if phase_y:
-        qg[:, h - phase_y:, :, :r] = rope1(qg[:, h - phase_y:, :, :r], wrap_pe[2, 1])
+        rope1_(qg[:, h - phase_y:, :, :r], wrap_pe[2, 1])
     if phase_x:
-        qg[:, :, w - phase_x:, :r] = rope1(qg[:, :, w - phase_x:, :r], wrap_pe[1, 2])
+        rope1_(qg[:, :, w - phase_x:, :r], wrap_pe[1, 2])
 
     pk = k.flatten(0, 1)
     kw = pk.clone()
@@ -105,13 +109,14 @@ def torus_attention(q, k, v, layout, attend, layer, **kwargs):
             for (r0, r1, my), (c0, c1, mx) in [(a, b) for a in _torus_moved(rows, new_rows) for b in new_cols] + [(a, b) for a in new_rows for b in _torus_moved(cols, new_cols)]:
                 for dst, src in grid_keys:
                     for f in range(dst.shape[1]):
-                        dst[:, f, r0:r1, c0:c1, :r] = rope1(src[:, f, r0:r1, c0:c1, :r], wrap_pe[my + 1, mx + 1])
+                        rope1_(dst[:, f, r0:r1, c0:c1, :r].copy_(src[:, f, r0:r1, c0:c1, :r]), wrap_pe[my + 1, mx + 1])
             rows, cols = new_rows, new_cols
             for a, b in texts:
-                kw[:, a:b, :r] = rope1(pk[:, None, a:b, :r], shift_pe[jy, jx])[:, 0]
+                rope1_(kw[:, None, a:b, :r].copy_(pk[:, None, a:b, :r]), shift_pe[jy, jx])
             qb = qg[:, y0:y1, x0:x1].reshape(B, H, -1, D)
+            mb = mask[..., y0:y1, x0:x1, :].flatten(-4, -2) if mask_rows else mask
             # full precision: a quantizing backend would requantize all of K and V per block
-            out[:, :, y0:y1, x0:x1] = attend(qb, kw.view(B, H, -1, D), v, H, skip_reshape=True, low_precision_attention=False, **kwargs).unflatten(1, (t, y1 - y0, x1 - x0))
+            out[:, :, y0:y1, x0:x1] = attend(qb, kw.view(B, H, -1, D), v, H, mask=mb, skip_reshape=True, low_precision_attention=False).unflatten(1, (t, y1 - y0, x1 - x0))
     return out.roll((phase_y, phase_x), dims=(2, 3)).flatten(1, 3)
 
 
@@ -122,11 +127,13 @@ def torus_joint_attention(attend, plain, layout, q, k, v, heads, mask=None, skip
         q, k, v = (t.unflatten(2, (heads, -1)).transpose(1, 2) for t in (q, k, v))
     n = q.shape[2]
     spans = sorted((a - q_start, a - q_start + f * h * w) for a, f in layout.grids if a >= q_start and a + f * h * w <= q_start + n)
-    out = torus_attention(torch.cat([q[:, :, a:b] for a, b in spans], dim=2), k, v, layout, attend, kwargs["transformer_options"].get("block_index", 0), mask=mask)
+    # a mask with a row per query is split like the queries
+    rows = lambda parts: torch.cat([mask[..., a:b, :] for a, b in parts], dim=-2) if mask is not None and mask.shape[-2] != 1 else mask
+    out = torus_attention(torch.cat([q[:, :, a:b] for a, b in spans], dim=2), k, v, layout, attend, kwargs["transformer_options"].get("block_index", 0), mask=rows(spans))
     gaps = [(a, b) for a, b in zip([0] + [b for _, b in spans], [a for a, _ in spans] + [n]) if a < b]
     if gaps:
         options = {key: value for key, value in kwargs["transformer_options"].items() if key != "torus"}
-        rest = plain(torch.cat([q[:, :, a:b] for a, b in gaps], dim=2), k, v, heads, mask=mask, skip_reshape=True, **{**kwargs, "transformer_options": options})
+        rest = plain(torch.cat([q[:, :, a:b] for a, b in gaps], dim=2), k, v, heads, mask=rows(gaps), skip_reshape=True, **{**kwargs, "transformer_options": options})
         pieces = dict(zip([a for a, _ in spans], out.split([b - a for a, b in spans], dim=1)))
         pieces.update(zip([a for a, _ in gaps], rest.split([b - a for a, b in gaps], dim=1)))
         out = torch.cat([pieces[a] for a in sorted(pieces)], dim=1)

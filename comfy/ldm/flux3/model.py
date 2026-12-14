@@ -203,9 +203,8 @@ class Flux3(nn.Module):
         queue = list(self.content_mode_blocks["image"]) + list(self.single_blocks)
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(queue, device, transformer_options)
         comfy.model_prefetch.malloc_graph_begin(device)
-        for i, block in enumerate(self.content_mode_blocks["image"]):
+        for block in self.content_mode_blocks["image"]:
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
-            transformer_options["block_index"] = i
             img = block(img, [(0, H * W, early)], pe[:, :H * W], transformer_options)
 
         torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1, out=x)

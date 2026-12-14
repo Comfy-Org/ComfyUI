@@ -241,7 +241,7 @@ def wrap_attn(func):
                     if layout is not None:
                         if containers is not None:
                             args = tuple(container.take() for container in containers) + args[3:]
-                        return torus_joint_attention(func, wrapper, layout, *args, preferred_attention=preferred_attention, **kwargs)
+                        return torus_joint_attention(func, wrapper, layout, *args, **kwargs)
                 remove_attn_wrapper_key = True
                 kwargs["_inside_attn_wrapper"] = True
                 if transformer_options is not None:

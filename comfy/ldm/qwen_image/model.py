@@ -528,10 +528,10 @@ class QwenImageTransformer2DModel(nn.Module):
 
         tiling = transformer_options.get("seamless_tiling")
         if tiling:
-            # the blocks attend over [text, image]
+            # the keys are [text, image], one per position: a KV cache drops the reference tokens but keeps their keys
             seq_txt = encoder_hidden_states.shape[1]
             h_len, w_len = orig_shape[-2] // 2, orig_shape[-1] // 2
-            transformer_options = {**transformer_options, "torus": [torus_layout(seq_txt + hidden_states.shape[1], [(seq_txt + s, f) for s, f in grids], [(0, seq_txt)], (orig_shape[-3], h_len, w_len), tiling, self.pe_embedder(img_ids[:1, :h_len * w_len])[0, 0])]}
+            transformer_options = {**transformer_options, "torus": [torus_layout(seq_txt + img_ids.shape[1], [(seq_txt + s, f) for s, f in grids], [(0, seq_txt)], (orig_shape[-3], h_len, w_len), tiling, self.pe_embedder(img_ids[:1, :h_len * w_len])[0, 0])]}
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         image_rotary_emb = self.pe_embedder(ids).to(x.dtype).contiguous()
