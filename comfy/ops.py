@@ -21,6 +21,7 @@ import logging
 import contextlib
 import dataclasses
 import inspect
+import os
 import comfy.model_management
 from comfy.cli_args import args, PerformanceFeature
 import comfy.float
@@ -1035,6 +1036,39 @@ from .quant_ops import (
     TensorCoreFP8Layout,
     get_layout_class,
 )
+from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
+
+
+def mps_int8_rotate_act_enabled(device):
+    if device.type != "mps":
+        return False
+    return not args.disable_mps_int8_rotate_act and os.environ.get("COMFY_MPS_INT8_ROTATE_ACT", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def _mps_int8_rotate_act_linear(module, input):
+    # MPS has no int8 matmul, so the dequantize path un-rotates the whole ConvRot weight, W = (scale * Wq) @ H,
+    # on every forward. H is orthogonal and symmetric, so x @ W.T == (x @ H) @ (scale * Wq).T: rotate the
+    # smaller activation and leave the weight rotated. Returns None when the layer has to take the stock path.
+    if not mps_int8_rotate_act_enabled(input.device) or isinstance(input, QuantizedTensor):
+        return None
+    if (module.quant_format != "int8_tensorwise" or len(module.weight_function) > 0 or len(module.bias_function) > 0
+            or getattr(module, 'comfy_force_cast_weights', False)):
+        return None
+    weight = module.weight
+    if not isinstance(weight, QuantizedTensor) or weight._layout_cls != "TensorWiseINT8Layout" or weight.device != input.device:
+        return None
+    params = weight._params
+    group_size = params.convrot_groupsize
+    if not params.convrot or params.transposed or params.tiled or input.shape[-1] % group_size != 0:
+        return None
+    x = _rotate_activation(input, _build_hadamard(group_size, device=input.device, dtype=input.dtype), group_size)
+    # Scale in fp32: rounding the per-channel scale to the compute dtype first is a systematic error on every output channel.
+    weight = (weight._qdata.float() * params.scale.float().reshape(-1, 1)).to(input.dtype)
+    bias = module.bias
+    if bias is not None:
+        bias = comfy.model_management.cast_to(bias, input.dtype, input.device)
+    return torch.nn.functional.linear(x, weight, bias)
+
 
 def _swiglu_eager(x):
     gate, up = x.chunk(2, dim=-1)
@@ -1625,6 +1659,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 pre_quant_scale = getattr(self, 'pre_quant_scale', None)
                 if pre_quant_scale is not None:
                     input = input * comfy.model_management.cast_to_device(pre_quant_scale, input.device, input.dtype)
+
+                output = _mps_int8_rotate_act_linear(self, input)
+                if output is not None:
+                    return output
 
                 input_shape = input.shape
                 reshaped_nd = False

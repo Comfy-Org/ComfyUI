@@ -189,6 +189,7 @@ parser.add_argument("--disable-comfy-compiler", action="store_true", help="Disab
 parser.add_argument("--assert-graph-breaks", action="store_true", help="Fail on Comfy model compiler graph breaks.")
 
 parser.add_argument("--force-non-blocking", action="store_true", help="Force ComfyUI to use non-blocking operations for all applicable tensors. This may improve performance on some non-Nvidia systems but can cause issues with some workflows.")
+parser.add_argument("--disable-mps-int8-rotate-act", action="store_true", help="On MPS, dequantize and un-rotate ConvRot INT8 linear weights on every forward instead of rotating the activation. Same as setting the env var COMFY_MPS_INT8_ROTATE_ACT=0.")
 
 parser.add_argument("--default-hashing-function", type=str, choices=['md5', 'sha1', 'sha256', 'sha512'], default='sha256', help="Allows you to choose the hash function to use for duplicate filename / contents comparison. Default is sha256.")
 
