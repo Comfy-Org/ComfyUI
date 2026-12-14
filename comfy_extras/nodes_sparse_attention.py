@@ -402,6 +402,7 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
                     y = attn.qkv_proj._forward(xc, held_weight, held_bias)
 
                 yield y
+                del y   # released before the next projection allocates its output
         finally:
             if held_ctx is not None:
                 held_ctx.__exit__(None, None, None)
