@@ -1,4 +1,5 @@
 import math
+import os
 import sys
 import inspect
 import json
@@ -599,6 +600,14 @@ _MPS_SDPA_SCORE_MEM_FRACTION = 4
 _MPS_SDPA_MEM_CHECK_THRESHOLD_BYTES = 64 * 1024 * 1024
 
 
+# MPS SDPA is fused (no score matrix) up to head_dim 256 without a mask. Above that
+# (the VAE mid block: one head, head_dim 512) it takes the math path, measured at
+# 10-12 bytes per score element on PyTorch 2.15.
+_MPS_SDPA_FUSED_MAX_HEAD_DIM = 256
+_MPS_SDPA_MATH_BYTES_PER_SCORE = 12
+_MPS_SDPA_MIN_SWITCH_BUDGET_BYTES = 64 * 1024 * 1024
+
+
 def _mps_sdpa_max_q(b, h, seq_q, seq_k, elem_size, device):
     elems_per_q = max(1, b * h * seq_k)
     max_q = max(1, _MPS_SDPA_MAX_SCORE_ELEMENTS // elems_per_q)
@@ -610,9 +619,54 @@ def _mps_sdpa_max_q(b, h, seq_q, seq_k, elem_size, device):
     return max_q
 
 
+def _mps_sdpa_use_sub_quad(q, k, mask):
+    if mask is not None or q.shape[-1] <= _MPS_SDPA_FUSED_MAX_HEAD_DIM:
+        return False
+    if os.environ.get("COMFY_MPS_SDPA_MEM", "switch").strip().lower() in ("off", "0", "false", "no"):
+        return False
+    budget = int(float(os.environ.get("COMFY_MPS_SDPA_BUDGET_MB", "1024")) * 1024 * 1024)
+    budget = min(budget, model_management.get_free_memory(q.device) // _MPS_SDPA_SCORE_MEM_FRACTION)
+    budget = max(budget, _MPS_SDPA_MIN_SWITCH_BUDGET_BYTES)
+    b, h, seq_q, _ = q.shape
+    return b * h * seq_q * k.shape[2] * _MPS_SDPA_MATH_BYTES_PER_SCORE > budget
+
+
+def _mps_sub_quad_attention(q, k, v, sdpa_extra):
+    b, h, seq_q, dim_head = q.shape
+    if sdpa_extra.get("enable_gqa", False):
+        k, v = comfy.ops.repeat_kv_for_gqa(k, v, h, -3)
+    if "scale" in sdpa_extra:
+        q = q * (sdpa_extra["scale"] * dim_head ** 0.5)
+    seq_k = k.shape[2]
+
+    mem_free_total = model_management.get_free_memory(q.device)
+    kv_chunk_size = None
+    query_chunk_size = 512
+    for x in [4096, 2048, 1024, 512, 256]:
+        if mem_free_total / (b * h * q.element_size() * x * 4.0) >= seq_k:
+            kv_chunk_size = seq_k
+            query_chunk_size = x
+            break
+
+    out = efficient_dot_product_attention(
+        q.reshape(b * h, seq_q, dim_head),
+        k.reshape(b * h, seq_k, dim_head).movedim(1, 2),
+        v.reshape(b * h, seq_k, -1),
+        query_chunk_size=query_chunk_size,
+        kv_chunk_size=kv_chunk_size,
+        kv_chunk_size_min=None,
+        use_checkpoint=False,
+        upcast_attention=False,
+        mask=None,
+    )
+    return out.unflatten(0, (b, h))
+
+
 def mps_scaled_dot_product_attention(q, k, v, mask=None, sdpa_extra=None):
     sdpa_extra = sdpa_extra or {}
     b, h, seq_q, _ = q.shape
+    if _mps_sdpa_use_sub_quad(q, k, mask):
+        return _mps_sub_quad_attention(q, k, v, sdpa_extra)
     seq_k = k.shape[2]
     cur_q = min(seq_q, _mps_sdpa_max_q(b, h, seq_q, seq_k, q.element_size(), q.device))
     out = None
