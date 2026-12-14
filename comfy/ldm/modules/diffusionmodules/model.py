@@ -110,7 +110,7 @@ def padded_conv(padded, weight, bias):
 
 
 def conv_weight(weight, x):
-    if comfy.ops._fp16_linear_wanted(x):
+    if comfy.ops._fp16_conv_wanted(x):
         return weight.unsqueeze(2).contiguous(memory_format=torch.channels_last_3d)
     return weight
 

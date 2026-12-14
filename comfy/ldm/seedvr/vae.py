@@ -61,10 +61,10 @@ def _ck_eligible(x):
 
 
 def _fp16_accumulate_wanted(x):
-    """Same eligibility as the fp16 GEMMs. On CUDA the kitchen conv accumulates in fp16 (1.4-1.9x
-    over cuDNN on this decoder, 73.9 -> 58 dB against fp32), so it needs the fp16 accumulation
-    opt-in; on ROCm it accumulates in fp32 and is taken for any fp16 input."""
-    return comfy.ops._fp16_linear_wanted(x)
+    """On CUDA the kitchen conv accumulates in fp16 (1.4-1.9x over cuDNN on this decoder,
+    73.9 -> 58 dB against fp32), so it needs the fp16 accumulation opt-in; on ROCm it
+    accumulates in fp32 and is taken for any fp16 input."""
+    return comfy.ops._fp16_conv_wanted(x)
 
 
 def _ndhwc_like(t):

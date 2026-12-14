@@ -65,9 +65,9 @@ def _fused_norm_pad(x, norm, spatial_pad, front):
 
 
 def _fp16_accum_conv(conv, x, weight, bias, residual):
-    # kitchen conv, same eligibility as the fp16 GEMMs
+    # kitchen conv, needs the fp16 accumulation opt-in on CUDA only
     ck = comfy.quant_ops.ck
-    if not hasattr(ck, "fp16_conv3d") or not comfy.ops._fp16_linear_wanted(x):
+    if not hasattr(ck, "fp16_conv3d") or not comfy.ops._fp16_conv_wanted(x):
         return None
     return ck.fp16_conv3d(x, weight, bias, residual, conv.stride)
 
