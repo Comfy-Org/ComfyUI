@@ -94,6 +94,8 @@ class SparseAttnPatch:
 
     def dense_reason(self, transformer_options, tokens, block_index):
         """Why this call stays dense regardless of its tensors, or None."""
+        if transformer_options.get("seamless_tiling"):
+            return "seamless tiling is on"
         sigmas = transformer_options.get("sigmas")
         if sigmas is not None:
             sigma = float(sigmas[0])
@@ -493,7 +495,7 @@ class BlockSparseAttention(io.ComfyNode):
             search_aliases=["Block Sparse Attention"],
             description="Applies block-sparse attention to eligible model attention layers, reducing compute for long sequences. "
                         "The speed gain grows with sequence length since short sequences are usually faster dense. "
-                        "Outside the start/end_percent, dense_blocks and under min_tokens, the model uses the dense model attention backend. "
+                        "Outside the start/end_percent, dense_blocks, under min_tokens and with Seamless Tiling, the model uses the dense model attention backend. "
                         "Use the node Model Attention Backend to select that fallback.",
             inputs=[
                 io.Model.Input("model", tooltip="The model to patch."),
