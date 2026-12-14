@@ -11,7 +11,6 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 import comfy.rmsnorm
-from comfy.cli_args import args, PerformanceFeature
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.lightricks.model import TimestepEmbedding
@@ -323,7 +322,7 @@ class QwenImage21Transformer2DModel(nn.Module):
     ):
         super().__init__()
         self.dtype = dtype
-        self.diffusion_graphs = PerformanceFeature.DiffusionGraphs in args.fast
+        self.diffusion_graphs = comfy.model_prefetch.diffusion_graphs_enabled()
         self.out_channels = out_channels
         self.inner_dim = num_attention_heads * attention_head_dim
 
