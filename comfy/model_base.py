@@ -2965,7 +2965,6 @@ class MOSSImage(BaseModel):
                 # references that attend only to each other at t = 0: their keys and values are computed once, not every step; equal ones batch without copies
                 device, dtype = kwargs["device"], self.get_dtype_inference()
                 out['ref_kv'] = comfy.conds.CONDConstant(self.diffusion_model.preprocess_refs([lat.to(device=device, dtype=dtype) for lat in ref_latents]))
-                out['ref_shapes'] = comfy.conds.CONDConstant([tuple(lat.shape[-2:]) for lat in ref_latents])
             else:
                 out['ref_latents'] = comfy.conds.CONDList(ref_latents)
         return out

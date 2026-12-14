@@ -9,6 +9,7 @@ from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.meshy import (
     InputShouldRemesh,
     InputShouldTexture,
+    InputSmartTopologyModel,
     MeshyAnimationRequest,
     MeshyImageToModelRequest,
     MeshyModelEditRequest,
@@ -45,6 +46,16 @@ MODEL_FORMATS = ["glb", "fbx"]
 def generation_model_id(model: str, operation: str = "") -> str:
     name = {"meshy-7": "meshy-7.1", "latest": "meshy-latest"}.get(model, model)
     return f"meshy/{name}{operation}"
+
+
+def smart_topology_model_input() -> IO.DynamicCombo.Input:
+    return IO.DynamicCombo.Input(
+        "model",
+        options=[
+            IO.DynamicCombo.Option("meshy-t2.5", []),
+            IO.DynamicCombo.Option("meshy-t3-preview", [IO.Combo.Input("topology", options=["quad", "triangle"])]),
+        ],
+    )
 
 
 def validate_ultra_mode(model: str, ultra_mode: bool, ultra_resolution: str) -> None:
@@ -711,10 +722,11 @@ class MeshyTextToModelSmartTopologyNode(IO.ComfyNode):
             node_id="MeshyTextToModelSmartTopologyNode",
             display_name="Meshy: Text to Model (Smart Topology)",
             category="partner/3d/Meshy",
-            description="Generate a game-ready triangle mesh directly at a target face count.",
-            search_aliases=["meshy t2.5", "low poly"],
+            description="Generate a game-ready mesh directly at a target face count: triangles with meshy-t2.5, "
+            "quads or triangles with meshy-t3-preview. Quads are kept in the FBX output; the GLB is triangulated.",
+            search_aliases=["meshy t2.5", "meshy t3", "low poly", "quad"],
             inputs=[
-                IO.Combo.Input("model", options=["meshy-t2.5"]),
+                smart_topology_model_input(),
                 IO.String.Input("prompt", multiline=True, default=""),
                 IO.Int.Input(
                     "target_polycount",
@@ -722,7 +734,7 @@ class MeshyTextToModelSmartTopologyNode(IO.ComfyNode):
                     min=100,
                     max=30000,
                     display_mode=IO.NumberDisplay.number,
-                    tooltip="Approximate number of triangles in the generated mesh.",
+                    tooltip="Approximate number of faces in the generated mesh. meshy-t3-preview quads: 100 to 15,000.",
                 ),
                 IO.Combo.Input("pose_mode", options=["", "A-pose", "T-pose"], advanced=True),
                 IO.Int.Input(
@@ -747,13 +759,21 @@ class MeshyTextToModelSmartTopologyNode(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
-            price_badge=IO.PriceBadge(expr='{"type":"usd","usd":0.286}'),
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["model"]),
+                expr="""
+                (
+                  $credits := widgets.model = "meshy-t3-preview" ? 10 : 5;
+                  {"type":"usd","usd": $credits * 0.0572}
+                )
+                """,
+            ),
         )
 
     @classmethod
     async def execute(
         cls,
-        model: str,
+        model: InputSmartTopologyModel,
         prompt: str,
         target_polycount: int,
         pose_mode: str,
@@ -762,10 +782,11 @@ class MeshyTextToModelSmartTopologyNode(IO.ComfyNode):
         validate_string(prompt, field_name="prompt", min_length=1, max_length=800)
         response = await router_op(
             cls,
-            generation_model_id(model),
+            generation_model_id(model["model"]),
             response_model=MeshyV2Task,
             data=MeshySmartTopologyTextToModelRequest(
                 prompt=prompt,
+                topology=model.get("topology"),
                 target_polycount=target_polycount,
                 pose_mode=pose_mode.lower() or None,
                 target_formats=MODEL_FORMATS,
@@ -786,10 +807,11 @@ class MeshyImageToModelSmartTopologyNode(IO.ComfyNode):
             node_id="MeshyImageToModelSmartTopologyNode",
             display_name="Meshy: Image to Model (Smart Topology)",
             category="partner/3d/Meshy",
-            description="Generate a game-ready triangle mesh directly at a target face count.",
-            search_aliases=["meshy t2.5", "low poly"],
+            description="Generate a game-ready mesh directly at a target face count: triangles with meshy-t2.5, "
+            "quads or triangles with meshy-t3-preview. Quads are kept in the FBX output; the GLB is triangulated.",
+            search_aliases=["meshy t2.5", "meshy t3", "low poly", "quad"],
             inputs=[
-                IO.Combo.Input("model", options=["meshy-t2.5"]),
+                smart_topology_model_input(),
                 IO.Image.Input("image"),
                 IO.Int.Input(
                     "target_polycount",
@@ -797,7 +819,7 @@ class MeshyImageToModelSmartTopologyNode(IO.ComfyNode):
                     min=100,
                     max=30000,
                     display_mode=IO.NumberDisplay.number,
-                    tooltip="Approximate number of triangles in the generated mesh.",
+                    tooltip="Approximate number of faces in the generated mesh. meshy-t3-preview quads: 100 to 15,000.",
                 ),
                 IO.DynamicCombo.Input(
                     "should_texture",
@@ -854,12 +876,13 @@ class MeshyImageToModelSmartTopologyNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["should_texture", "should_texture.texture_resolution"]),
+                depends_on=IO.PriceBadgeDepends(widgets=["model", "should_texture", "should_texture.texture_resolution"]),
                 expr="""
                 (
-                  $credits := widgets.should_texture = "true"
-                    ? ($lookup(widgets, "should_texture.texture_resolution") = "8k" ? 20 : 15)
-                    : 5;
+                  $credits := (widgets.model = "meshy-t3-preview" ? 10 : 5)
+                    + (widgets.should_texture = "true"
+                      ? ($lookup(widgets, "should_texture.texture_resolution") = "8k" ? 15 : 10)
+                      : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -869,7 +892,7 @@ class MeshyImageToModelSmartTopologyNode(IO.ComfyNode):
     @classmethod
     async def execute(
         cls,
-        model: str,
+        model: InputSmartTopologyModel,
         image: Input.Image,
         target_polycount: int,
         should_texture: InputShouldTexture,
@@ -890,10 +913,11 @@ class MeshyImageToModelSmartTopologyNode(IO.ComfyNode):
                 )
         response = await router_op(
             cls,
-            generation_model_id(model, "-image-to-3d"),
+            generation_model_id(model["model"], "-image-to-3d"),
             response_model=MeshyV2Task,
             data=MeshyImageToModelRequest(
                 image_url=await upload_image_to_comfyapi(cls, image, wait_label="Uploading base image"),
+                topology=model.get("topology"),
                 target_polycount=target_polycount,
                 should_texture=texture,
                 texture_model="meshy-7" if texture else None,

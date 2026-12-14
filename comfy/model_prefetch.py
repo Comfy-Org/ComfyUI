@@ -9,7 +9,7 @@ import torch
 import comfy_aimdo.malloc_graph
 import comfy_aimdo.model_vbar
 import comfy_aimdo.torch
-from comfy.cli_args import args
+from comfy.cli_args import args, PerformanceFeature
 import comfy.memory_management
 import comfy.model_management
 import comfy.ops
@@ -22,6 +22,7 @@ MALLOC_GRAPHS = {}
 MALLOC_GRAPH_BREAKS = 0
 MALLOC_GRAPH_ROGUES = 0
 MALLOC_GRAPH_USED = False
+DIFFUSION_GRAPHS_WARNED = False
 
 def _malloc_graph_break():
     global MALLOC_GRAPH_BREAKS
@@ -30,6 +31,23 @@ def _malloc_graph_break():
 
 def malloc_graph_enabled(device):
     return not args.disable_comfy_compiler and comfy.memory_management.aimdo_enabled and comfy.model_management.is_device_cuda(device)
+
+def diffusion_graphs_enabled():
+    global DIFFUSION_GRAPHS_WARNED
+    if PerformanceFeature.DiffusionGraphs not in args.fast:
+        return False
+    # Block graphs replay into inputs that are reallocated every step. Only cudaMallocAsync routes
+    # those allocations through the allocation graph that keeps their addresses stable.
+    try:
+        backend = torch.cuda.get_allocator_backend()
+    except Exception:
+        backend = None
+    if backend == "cudaMallocAsync":
+        return True
+    if not DIFFUSION_GRAPHS_WARNED:
+        DIFFUSION_GRAPHS_WARNED = True
+        logging.warning("--fast diffusion_graphs requires the cudaMallocAsync allocator (--cuda-malloc), disabling it.")
+    return False
 
 class _PauseMallocGraph:
     def __init__(self, sync=False):

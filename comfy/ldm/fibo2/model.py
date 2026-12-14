@@ -5,7 +5,6 @@ import torch.nn.functional as F
 from torch import nn
 
 import comfy.ldm.flux.math
-import comfy.ldm.modules.torus
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -46,8 +45,7 @@ class Attention(nn.Module):
         k, v = self.to_kv(context).unflatten(-1, (2, self.n_heads, -1)).unbind(2)
         k = self.norm_k(k)
         q, k, v = (AttentionTensorContainer(t.movedim(1, 2)) for t in (q, k, v))
-        # text cross-attention never tiles
-        return self.to_out(optimized_attention(q, k, v, self.n_heads, skip_reshape=True, transformer_options={**transformer_options, "torus": None}, preferred_attention=self.comfy_attention))
+        return self.to_out(optimized_attention(q, k, v, self.n_heads, skip_reshape=True, transformer_options=transformer_options, preferred_attention=self.comfy_attention))
 
 
 class FeedForward(nn.Module):
@@ -188,19 +186,10 @@ class Fibo2(nn.Module):
         del tokens
 
         n_img = H * W
-        tiling = transformer_options.get("seamless_tiling")
-        if tiling:
-            # gist tokens sit at the origin like text
-            grids = [(0, 1)] + comfy.ldm.modules.torus.torus_refs(n_img, [r.shape[-2:] for r in ref_latents], (H, W))
-            image_pe = freqs_cis[0, num_gist:num_gist + n_img, 0]
-            n = img.shape[1]
-            transformer_options["torus"] = [comfy.ldm.modules.torus.torus_layout(n, grids, [], (1, H, W), tiling, image_pe),
-                                            comfy.ldm.modules.torus.torus_layout(num_gist + n, [(num_gist + s, f) for s, f in grids], [(0, num_gist)], (1, H, W), tiling, image_pe)]
         refiner_adaln, refiner_index = (adaln_mixed, [(0, n_img)]) if len(ref_latents) > 0 else (adaln_noisy, None)
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.noise_refiner), device, transformer_options)
-        for i, block in enumerate(self.noise_refiner):
+        for block in self.noise_refiner:
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype)
-            transformer_options["block_index"] = i
             img = block(img, freqs_cis[:, num_gist:], refiner_adaln, refiner_index, transformer_options=transformer_options)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
 

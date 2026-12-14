@@ -29,7 +29,7 @@ class SeamlessTiling(io.ComfyNode):
             node_id="SeamlessTiling",
             display_name="Seamless Tiling",
             category="model/patch",
-            description="Makes the model generate images that tile seamlessly by wrapping attention around the image edges. Supports Flux.1, Flux.3, Krea 2, Qwen Image and Qwen Image Edit, Qwen Image 2.1, Z-Image, FIBO 2, MOSS-Image, MiniMax H3 (each video frame wraps) and MiniMax H3 Image. Decode with VAE Decode (Seamless), and encode tiling inputs with VAE Encode (Seamless).",
+            description="Makes the model generate images that tile seamlessly by wrapping attention around the image edges. Supports Flux.1, Flux.3, Krea 2, Qwen Image and Qwen Image Edit, Qwen Image 2.1, Z-Image, Ideogram 4 and 4.6, MOSS-Image, MiniMax H3 (each video frame wraps) and MiniMax H3 Image. Decode with VAE Decode (Seamless), and encode tiling inputs with VAE Encode (Seamless).",
             inputs=[
                 io.Model.Input("model"),
                 io.Boolean.Input("tile_x", default=True),

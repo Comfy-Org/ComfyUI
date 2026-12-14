@@ -19,6 +19,11 @@ class InputShouldTexture(TypedDict):
     texture_image: Input.Image | None
 
 
+class InputSmartTopologyModel(TypedDict):
+    model: str
+    topology: str
+
+
 class MeshyTextToModelRequest(BaseModel):
     mode: str = Field("preview")
     prompt: str = Field(..., max_length=600)
@@ -49,6 +54,7 @@ class MeshyRefineTask(BaseModel):
 class MeshySmartTopologyTextToModelRequest(BaseModel):
     prompt: str = Field(...)
     should_texture: bool = Field(False)
+    topology: str | None = Field(None)
     target_polycount: int = Field(...)
     pose_mode: str | None = Field(None)
     target_formats: list[str] = Field(...)

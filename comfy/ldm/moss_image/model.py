@@ -218,14 +218,14 @@ class MOSSImage(nn.Module):
             comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
         ).execute(x, timestep, context, transformer_options, **kwargs)
 
-    def _forward(self, x, timestep, context, transformer_options={}, ref_latents=[], ref_latents_method=None, ref_kv=None, ref_shapes=[], context_attention_bias=None, **kwargs):
+    def _forward(self, x, timestep, context, transformer_options={}, ref_latents=[], ref_latents_method=None, ref_kv=None, context_attention_bias=None, **kwargs):
         B, _, H, W = x.shape
         dtype, device = x.dtype, x.device
         transformer_options = transformer_options.copy()
         text_len = context.shape[1]
         if len(ref_latents) > 0 and ref_latents_method not in ("index", "index_timestep_zero"):
             # every step when extra_conds could not precompute them (training, hooks)
-            ref_kv, ref_shapes, ref_latents = self.preprocess_refs(ref_latents, transformer_options), [ref.shape[-2:] for ref in ref_latents], []
+            ref_kv, ref_latents = self.preprocess_refs(ref_latents, transformer_options), []
         if ref_kv is not None:
             # one set of references serves the whole batch
             ref_kv = ref_kv.expand(B, -1, -1, -1, -1) if ref_kv.shape[0] == 1 else comfy.utils.repeat_to_batch_size(ref_kv, B)
@@ -253,11 +253,10 @@ class MOSSImage(nn.Module):
         tiling = transformer_options.get("seamless_tiling")
         if tiling:
             # references keep the trained rope, so they only wrap without Scale ROPE
-            n = H * W + text_len + sum(r.shape[-2] * r.shape[-1] for r in refs)
             grids = [(0, 1)]
             if all(transformer_options.get("rope_options", {}).get(axis, 1.0) == 1.0 for axis in ("scale_y", "scale_x")):
-                grids += comfy.ldm.modules.torus.torus_refs(H * W + text_len, [r.shape[-2:] for r in refs], (H, W)) + comfy.ldm.modules.torus.torus_refs(n, ref_shapes, (H, W))
-            n += 0 if ref_kv is None else ref_kv.shape[3]
+                grids += comfy.ldm.modules.torus.torus_refs(H * W + text_len, [r.shape[-2:] for r in refs], (H, W))
+            n = H * W + text_len + sum(r.shape[-2] * r.shape[-1] for r in refs) + (0 if ref_kv is None else ref_kv.shape[3])
             transformer_options["torus"] = [comfy.ldm.modules.torus.torus_layout(n, grids, [(H * W, H * W + text_len)], (1, H, W), tiling, pe[0, :H * W, 0], split_half=True)]
         # allocated outside the memory compiler region, the blocks update it in place
         x = torch.cat([self.video_embedder(x.flatten(2).transpose(1, 2)), txt] + [self.video_embedder(r.flatten(2).transpose(1, 2)) for r in refs], dim=1)
