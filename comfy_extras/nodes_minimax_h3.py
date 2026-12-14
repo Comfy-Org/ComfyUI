@@ -9,24 +9,31 @@ sampling runs on the flat pack with any stock sampler (the model handles the
 audio stream's shifted schedule internally).
 """
 
+import hashlib
 import math
 import re
+from types import SimpleNamespace
 
 import torch
 import torch.nn.functional as F
+from tqdm.auto import trange
 import comfy.audio
 
 import nodes
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.model_sampling
+import comfy.model_state
 import comfy.nested_tensor
 import comfy.patcher_extension
+import comfy.samplers
 import comfy.utils
+import latent_preview
 import node_helpers
-from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
+from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE, stream_chunks
 from comfy.ldm.minimax.vae import IMAGENET_MEAN
 from comfy_api.latest import ComfyExtension, io
+from comfy_api.latest._io import _DynamicGroup
 from comfy_extras.nodes_model_merging import ModelMergeBlocks
 
 CANVAS_MULTIPLE = 32
@@ -35,6 +42,9 @@ MAX_PIXELS = 768 * 1344
 REF_IMAGE_SHORT_EDGE = 2048
 FPS = 24
 AUDIO_LATENT_FPS = 40
+# latents a streamed decode reads past its frames to match the full decode
+VIDEO_DECODE_LOOKAHEAD = 2
+AUDIO_DECODE_CONTEXT = 24
 
 IMAGE_SIZE = 2048
 # MiniMax-H3-Image edit references: Qwen sees them at a 1024 short edge, the VAE within a 1024-2048 short edge
@@ -525,6 +535,8 @@ class MiniMaxH3FunControlPatch:
         self.control_latent_shape = target_shape
 
     def diffusion_model_wrapper(self, executor, x, timestep, context, transformer_options={}, **kwargs):
+        if "minimax_h3_stream" in transformer_options:
+            raise ValueError("MiniMax H3 Fun ControlNet doesn't work with Sampler MiniMax H3 Streaming.")
         sigmas = transformer_options.get("sigmas")
         sigma = float(sigmas[0]) if sigmas is not None else float(timestep.flatten()[0]) / 1000.0
         self.active = self.sigma_end <= sigma <= self.sigma_start
@@ -817,6 +829,186 @@ class PH3ImageConditioning(io.ComfyNode):
         return io.NodeOutput(cond, _av_latent(latent_width, latent_height, 1, 2))
 
 
+class MiniMaxH3MotionPrompts(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3MotionPrompts",
+            display_name="MiniMax H3 Motion Prompts",
+            category="model/conditioning/minimax",
+            description="Motion prompts for streaming H3 models (SenseNova-Realita). The rows play in order under the global prompt, "
+                        "each for its frames from the start of the sampler call, and the last one runs to the end. A call whose first prompt is "
+                        "the one playing continues it. Sample with MiniMax H3 Stream Sampler.",
+            inputs=[
+                io.Conditioning.Input("positive", tooltip="Global prompt with the reference image: character, scene and voice."),
+                io.Clip.Input("clip"),
+                _DynamicGroup.Input("motion_prompts", template=[
+                    io.String.Input("prompt", multiline=True, dynamic_prompts=True),
+                    io.Int.Input("frames", default=85, min=17, max=3600, step=17,
+                                 tooltip="Frames this prompt plays. Switches land on 17-frame chunks (85 = ~3.5 s at 24 fps). Ignored on the last row, which runs to the end."),
+                ], min=1, max=20, group_name="Motion prompt"),
+            ],
+            outputs=[io.Conditioning.Output(display_name="positive")],
+        )
+
+    @classmethod
+    def execute(cls, positive, clip, motion_prompts: list[dict]) -> io.NodeOutput:
+        prompts, start = [], 0
+        for row in motion_prompts:
+            if row["prompt"] is None:
+                continue
+            cond = clip.encode_from_tokens_scheduled(clip.tokenize(row["prompt"]))
+            prompts.append({"cross_attn": cond[0][0], "tags": cond[0][1].get("minimax_token_tags"), "start": start,
+                            "key": hashlib.sha256(row["prompt"].encode()).hexdigest()})
+            start += row["frames"] // 17
+        return io.NodeOutput(node_helpers.conditioning_set_values(positive, {"minimax_motion_prompts": prompts}))
+
+
+def sample_minimax_h3_streaming(model, x, sigmas, extra_args, callback, disable, state, first, stop, sampler):
+    """Sample chunks [first, stop), committing each to the stream's K/V history."""
+    guider = model.inner_model
+    base = guider.inner_model
+    video_shape, audio_shape = base.latent_shapes
+    chunks = stream_chunks(video_shape[2], audio_shape[-1])
+    # the history is a writable model that dynamic VRAM pages like weights
+    history = base.stream_history(guider.conds)
+    stored = state.patcher.model.state_dict() if state.tensors is None else state.tensors
+    if stored and {k: v.shape for k, v in stored.items()} != {k: v.shape for k, v in history.state_dict().items()}:
+        raise ValueError("This model state holds a stream of another resolution or guider.")
+    history = state.load(history, x.device)
+    caches, call_model = base.stream_caches(guider.conds, history, state.metadata.get("branches", [{}] * len(history.branches)), first)
+    # the call's prompt and reference K/V, released when the node ends
+    call_state = comfy.model_state.ModelState()
+    call_state.load(call_model, x.device)
+    comfy.model_management.register_ephemeral_model(call_state)
+    transformer_options = extra_args["model_options"].setdefault("transformer_options", {})
+    # not a dict: calc_cond_batch rebuilds nested dicts of transformer_options on every call
+    stream = SimpleNamespace(chunk=0, commit=False)
+    transformer_options["minimax_h3_stream"] = stream
+    seed = extra_args["seed"]
+    s_in = x.new_ones([x.shape[0]])
+    steps = len(sigmas) - 1
+    try:
+        for c in trange(first, stop, disable=disable):
+            f0, f1, a0, a1 = chunks[c]
+            video_mask = torch.zeros(video_shape, dtype=torch.bool, device=x.device)
+            video_mask[:, :, f0:f1] = True
+            audio_mask = torch.zeros(audio_shape, dtype=torch.bool, device=x.device)
+            audio_mask[..., a0:a1] = True
+            chunk_mask = comfy.utils.pack_latents([video_mask, audio_mask])[0]
+            stream.chunk = c
+            stream.commit = False
+
+            def chunk_callback(i, denoised, chunk_x, total_steps):
+                if callback is not None:
+                    callback({"x": torch.where(chunk_mask, chunk_x, x), "i": ((c - first) * steps + i) // (stop - first), "denoised": torch.where(chunk_mask, denoised, x)})
+
+            # a seed per chunk, so a stream sampled over several calls matches one call
+            samples = sampler.sample(guider, sigmas, dict(extra_args, seed=seed + c), chunk_callback, model.noise, model.latent_image, extra_args.get("denoise_mask"), disable_pbar=True)
+            x = torch.where(chunk_mask, samples, x)
+            if c + 1 < len(chunks):
+                stream.commit = True
+                model(x, 0 * s_in, **extra_args)
+    finally:
+        transformer_options.pop("minimax_h3_stream", None)
+    state.metadata["branches"] = [cache.record(stop - 1) for cache in caches]
+    return x
+
+
+class MiniMaxH3StreamSampler(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3StreamSampler",
+            display_name="MiniMax H3 Stream Sampler",
+            category="model/sampling/custom",
+            description="Block-causal chunk sampler for streaming H3 models (SenseNova-Realita): the sampler runs every 17-frame chunk through all sigmas, "
+                        "then a clean pass caches it for the chunks after it. A model state continues the stream, in a loop or from a saved state, and every "
+                        "call's frames and audio continue the previous call's exactly. Realita: lcm, simple 4 steps, ModelSamplingMiniMaxH3 5 / 3, cfg 1.",
+            inputs=[
+                io.Noise.Input("noise"),
+                io.Guider.Input("guider"),
+                io.Sigmas.Input("sigmas"),
+                io.Latent.Input("latent_image", tooltip="The whole stream: its length is where the stream ends."),
+                io.Int.Input("frames", default=0, min=0, max=3600, step=17,
+                             tooltip="Frames this call adds, 17 per chunk; 0 runs to the end of the latent. A chunk's last frames decode from the next chunk's first latents, so a call samples one chunk past its frames."),
+                io.ModelState.Input("model_state", optional=True, tooltip="Continues the stream this state holds in place, so it can't be continued twice; continue from a saved state to rerun from the same point."),
+                io.Vae.Input("vae", optional=True, tooltip="Decodes this call's frames."),
+                io.Vae.Input("audio_vae", optional=True, tooltip="Decodes this call's audio."),
+                io.Sampler.Input("sampler", optional=True, tooltip="Runs every chunk through the sigmas, with the noise seed plus the chunk index as its seed. "
+                                                                   "Defaults to lcm, what Realita uses."),
+            ],
+            outputs=[
+                io.Latent.Output(display_name="latent", tooltip="The latent of this call's frames."),
+                io.Image.Output(display_name="images"),
+                io.Audio.Output(display_name="audio"),
+                io.ModelState.Output(display_name="model_state", tooltip="The stream so far, for the next call; save it to continue later."),
+            ],
+            hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
+        )
+
+    @classmethod
+    def execute(cls, noise, guider, sigmas, latent_image, frames, model_state=None, vae=None, audio_vae=None, sampler=None) -> io.NodeOutput:
+        video_shape, audio_shape = [t.shape for t in latent_image["samples"].unbind()]
+        chunks = stream_chunks(video_shape[2], audio_shape[-1])
+        frame_starts = [f0 for f0, _, _, _ in chunks] + [video_shape[2]]
+        audio_starts = [a0 for _, _, a0, _ in chunks] + [audio_shape[-1]]
+        # the stream state is too large to copy per call
+        state = comfy.model_state.ModelState() if model_state is None else model_state.take()
+        dynprompt = cls.hidden.dynprompt
+        if not any(value == [cls.hidden.unique_id, 3] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
+            comfy.model_management.register_ephemeral_model(state)
+        first, emitted = state.metadata.get("chunk", 0), state.metadata.get("emitted", 0)
+        if emitted >= len(chunks):
+            raise ValueError(f"The stream already ended: this model state holds all {len(chunks)} chunks of the latent.")
+        # a call samples one chunk past the frames it emits, or to the end
+        stop = len(chunks) if frames == 0 else min(emitted + -(-frames // 17) + 1, len(chunks))
+        end = len(chunks) if stop == len(chunks) else stop - 1
+        if sampler is None:
+            sampler = comfy.samplers.sampler_object("lcm")
+        stream_sampler = comfy.samplers.KSAMPLER(sample_minimax_h3_streaming, {"state": state, "first": first, "stop": stop, "sampler": sampler})
+        callback = latent_preview.prepare_callback(guider.model_patcher, sigmas.shape[-1] - 1, {})
+        samples = guider.sample(noise.generate_noise(latent_image), latent_image["samples"], stream_sampler, sigmas, denoise_mask=latent_image.get("noise_mask"),
+                                callback=callback, disable_pbar=not comfy.utils.PROGRESS_BAR_ENABLED, seed=noise.seed)
+        state.metadata["chunk"], state.metadata["emitted"] = stop, end
+
+        # this call's chunks; the two before them come from the state as decode context
+        video, audio = samples.to(comfy.model_management.intermediate_device()).unbind()
+        video, audio = video[:, :, frame_starts[first]:frame_starts[stop]], audio[..., audio_starts[first]:audio_starts[stop]]
+        left = max(emitted - 1, 0)
+        f = [s - frame_starts[left] for s in frame_starts]
+        a = [s - audio_starts[left] for s in audio_starts]
+        # the previous call's decoder overlap saves decoding its last clip again
+        carried = vae is not None and state.metadata.get("decode_overlap") == emitted
+        state.metadata.pop("decode_overlap", None)
+        with state.patcher.model.decode_context(state.patcher.load_device) as (video_context, audio_context, overlap_context):
+            if first > left:
+                video = torch.cat([video_context.to(video), video], dim=2)
+                audio = torch.cat([audio_context[..., :a[first]].to(audio), audio], dim=-1)
+            if stop < len(chunks):
+                video_context.copy_(video[:, :, f[end - 1]:f[stop]])
+                audio_context[..., :a[stop] - a[end - 1]].copy_(audio[..., a[end - 1]:a[stop]])
+            overlap = {"frames": overlap_context.to(device=vae.device, dtype=vae.vae_dtype) if carried else None}
+
+        images = decoded_audio = None
+        if vae is not None:
+            d0 = emitted if carried else left
+            images = vae.decode(video[:, :, f[d0]:None if stop == len(chunks) else f[end] + VIDEO_DECODE_LOOKAHEAD], vae_options={"overlap": overlap})
+            images = images.reshape(-1, *images.shape[-3:])[17 * (emitted - d0):None if stop == len(chunks) else 17 * (end - d0)]
+            if stop < len(chunks) and overlap["frames"] is not None:
+                with state.patcher.model.decode_context(state.patcher.load_device) as (_, _, overlap_context):
+                    overlap_context.copy_(overlap["frames"])
+                state.metadata["decode_overlap"] = end
+        if audio_vae is not None:
+            l0, l1 = max(a[emitted] - AUDIO_DECODE_CONTEXT, 0), min(a[end] + AUDIO_DECODE_CONTEXT, a[stop])
+            waveform = audio_vae.decode(audio[..., l0:l1]).movedim(-1, 1).to(audio.device)
+            per_latent = waveform.shape[-1] // (l1 - l0)
+            decoded_audio = {"waveform": waveform[..., (a[emitted] - l0) * per_latent:(a[end] - l0) * per_latent],
+                             "sample_rate": int(audio_vae.first_stage_model.output_sample_rate)}
+        latent = {"samples": comfy.nested_tensor.NestedTensor((video[:, :, f[emitted]:f[end]].clone(), audio[..., a[emitted]:a[end]].clone()))}
+        return io.NodeOutput(latent, images, decoded_audio, state)
+
+
 class MiniMaxH3Extension(ComfyExtension):
     async def get_node_list(self):
         return [
@@ -824,6 +1016,8 @@ class MiniMaxH3Extension(ComfyExtension):
             MiniMaxH3ImageToVideo,
             MiniMaxH3AddGuide,
             MiniMaxH3ReferenceToVideo,
+            MiniMaxH3MotionPrompts,
+            MiniMaxH3StreamSampler,
             ModelMergeMiniMaxH3,
             MiniMaxH3SigmaShift,
             MiniMaxH3FunControlNetApply,

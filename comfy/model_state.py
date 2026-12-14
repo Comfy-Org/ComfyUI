@@ -217,6 +217,20 @@ class ModelState:
         state._values.patcher = self._values.patcher
         return state
 
+    def take(self):
+        """Continue a resident snapshot without reading it back; this one is released."""
+        self._values.check_valid(self.patcher)
+        if self.tensors is not None:
+            return self.copy()
+        self._values.write_pending(self.patcher)
+        values = _StateValues(None, copy.deepcopy(self.metadata))
+        values.version, values.patcher = self._values.version, self._values.patcher
+        self.patcher.attachments["model_state"] = values
+        state = ModelState(_values=values)
+        state.owner = self.owner
+        self.release()
+        return state
+
     def load(self, model, device):
         """Select this snapshot in the owner's managed model and return it ready to run."""
         self._values.check_valid(self.patcher)
