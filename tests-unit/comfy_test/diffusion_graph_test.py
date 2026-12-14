@@ -17,6 +17,17 @@ def test_diffusion_graphs_cli():
     assert parser.parse_args(["--fast", "diffusion_graphs"]).fast == [PerformanceFeature.DiffusionGraphs]
 
 
+@pytest.mark.parametrize("fast,backend,expected", [
+    ([PerformanceFeature.DiffusionGraphs], "cudaMallocAsync", True),
+    ([PerformanceFeature.DiffusionGraphs], "native", False),
+    ([], "cudaMallocAsync", False),
+])
+def test_diffusion_graphs_require_cuda_malloc(monkeypatch, fast, backend, expected):
+    monkeypatch.setattr(comfy.model_prefetch.args, "fast", fast)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: backend)
+    assert comfy.model_prefetch.diffusion_graphs_enabled() is expected
+
+
 @pytest.mark.parametrize("kind", ["qwen21", "krea2"])
 def test_graph_path_preserves_tiny_cpu_forward(monkeypatch, kind):
     monkeypatch.setattr(comfy.model_management, "in_training", True)
