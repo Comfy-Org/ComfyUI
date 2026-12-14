@@ -886,6 +886,7 @@ class disable_weight_init:
                 and getattr(self, "_v_weight", None) is None
                 and self.weight.device.type == "cpu"
                 and not self.weight.is_meta
+                and self.weight.dtype not in comfy.model_management.FLOAT8_TYPES
                 and self.weight.untyped_storage().nbytes() > 0
                 and input.numel() * 16 < self.weight.shape[0]
             ):
@@ -898,6 +899,9 @@ class disable_weight_init:
         def _host_rows(self, input, out_dtype=None):
             # table not resident: gather the rows from the host copy instead of streaming the table
             x = self.weight[input.reshape(-1).cpu()].to(input.device)
+            model_dtype = getattr(self.weight, "_model_dtype", None)
+            if model_dtype is not None and x.dtype != model_dtype:
+                x = x.to(dtype=model_dtype)
             x = x.view(*input.shape, x.shape[-1])
             return x if out_dtype is None else x.to(dtype=out_dtype)
 
