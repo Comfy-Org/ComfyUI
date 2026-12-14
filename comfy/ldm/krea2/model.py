@@ -17,7 +17,6 @@ import comfy.model_prefetch
 import comfy.patcher_extension
 import comfy.ldm.common_dit
 import comfy.utils
-from comfy.cli_args import args, PerformanceFeature
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
@@ -240,7 +239,7 @@ class SingleStreamDiT(nn.Module):
                  device=None, dtype=None, operations=None, **kwargs):
         super().__init__()
         self.dtype = dtype
-        self.diffusion_graphs = PerformanceFeature.DiffusionGraphs in args.fast
+        self.diffusion_graphs = comfy.model_prefetch.diffusion_graphs_enabled()
         self.patch = patch
         self.channels = channels
         self.tdim = tdim
