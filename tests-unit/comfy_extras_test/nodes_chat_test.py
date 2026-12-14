@@ -1,7 +1,6 @@
 import asyncio
 import copy
 import json
-import threading
 from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -191,8 +190,7 @@ async def run_turn(server, client, graph, prompt_id, text, executor=None):
     valid, error, outputs, _ = await execution.validate_prompt(prompt_id, graph, None)
     assert valid, error
     executor = executor or execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
-    thread = threading.Thread(target=executor.execute, args=(copy.deepcopy(graph), prompt_id, {"client_id": "rattus"}, outputs))
-    thread.start()
+    task = asyncio.create_task(asyncio.to_thread(executor.execute, copy.deepcopy(graph), prompt_id, {"client_id": "rattus"}, outputs))
     waiter = await wait_for(lambda: next((data for event, data, _ in server.events
                                          if event == "chat.waiting" and data["prompt_id"] == prompt_id), None))
     body = {key: waiter[key] for key in ("prompt_id", "request_id")}
@@ -201,8 +199,8 @@ async def run_turn(server, client, graph, prompt_id, text, executor=None):
     assert (await client.post("/chat/input", json={**body, "client_id": "other"})).status == 403
     assert (await client.post("/chat/input", json={**body, "prompt_id": "other"})).status == 409
     assert (await client.post("/chat/input", json=body)).status == 200
-    await asyncio.to_thread(thread.join, 20)
-    assert not thread.is_alive() and executor.success, executor.status_messages
+    run = await asyncio.wait_for(task, 20)
+    assert run.success, run.status_messages
     assert (await client.post("/chat/input", json=body)).status == 404
     return executor
 
@@ -443,11 +441,10 @@ def test_interrupt_waiting_turn_cleans_up(server):
         graph = prompt()
         _, _, outputs, _ = await execution.validate_prompt("stop", graph, None)
         executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
-        thread = threading.Thread(target=executor.execute, args=(graph, "stop", {"client_id": "rattus"}, outputs))
-        thread.start()
+        task = asyncio.create_task(asyncio.to_thread(executor.execute, graph, "stop", {"client_id": "rattus"}, outputs))
         await wait_for(lambda: bool(chat.waiters))
         comfy.model_management.interrupt_current_processing(True)
-        await asyncio.to_thread(thread.join, 20)
-        assert not thread.is_alive() and not executor.success
+        run = await asyncio.wait_for(task, 20)
+        assert not run.success
         assert not chat.waiters and not Loader.clip.turns
     asyncio.run(routes(test))
