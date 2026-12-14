@@ -12,11 +12,10 @@ if not torch.cuda.is_available():
 from comfy_api_nodes import nodes_meshy
 from comfy_api_nodes.apis.meshy import (
     MeshyImageToModelRequest,
-    MeshyModelResult,
     MeshyModelsUrls,
-    MeshyMultiImageToModelRequest,
-    MeshyTaskResponse,
     MeshyTextToModelRequest,
+    MeshyV2Task,
+    MeshyV2TaskOutput,
 )
 
 
@@ -48,42 +47,38 @@ def test_texture_and_refine_nodes_keep_meshy_7_texture_model():
 
 
 def test_validate_ultra_mode():
-    nodes_meshy.validate_ultra_mode("latest", True)
-    nodes_meshy.validate_ultra_mode("meshy-7.5", True)
-    nodes_meshy.validate_ultra_mode("meshy-7.1", True)
-    nodes_meshy.validate_ultra_mode("meshy-6", False)
-    with pytest.raises(ValueError, match="meshy-7.5, meshy-7.1 or latest"):
-        nodes_meshy.validate_ultra_mode("meshy-6", True)
-    with pytest.raises(ValueError, match="meshy-7.5, meshy-7.1 or latest"):
-        nodes_meshy.validate_ultra_mode("meshy-7", True)
+    nodes_meshy.validate_ultra_mode("latest", True, "4k")
+    nodes_meshy.validate_ultra_mode("meshy-7.5", True, "4k")
+    nodes_meshy.validate_ultra_mode("meshy-7.1", True, "4k")
+    nodes_meshy.validate_ultra_mode("meshy-6", False, "2k")
+    with pytest.raises(ValueError, match="ultra_mode requires"):
+        nodes_meshy.validate_ultra_mode("meshy-6", True, "2k")
+    with pytest.raises(ValueError, match="4k ultra_resolution requires"):
+        nodes_meshy.validate_ultra_mode("meshy-7", True, "4k")
 
 
 def _mock_meshy_pipeline(monkeypatch):
-    sync = AsyncMock(return_value=MeshyTaskResponse(result="task-123"))
-    poll = AsyncMock(
-        return_value=MeshyModelResult(
+    router = AsyncMock(
+        return_value=MeshyV2Task(
             id="task-123",
-            type="text-to-3d",
-            model_urls=MeshyModelsUrls(
-                glb="https://example.com/model.glb",
-                fbx="https://example.com/model.fbx",
+            output=MeshyV2TaskOutput(
+                model_urls=MeshyModelsUrls(
+                    glb="https://example.com/model.glb",
+                    fbx="https://example.com/model.fbx",
+                ),
             ),
-            thumbnail_url="https://example.com/thumb.png",
-            status="SUCCEEDED",
-            progress=100,
         )
     )
     upload = AsyncMock(return_value=["https://example.com/input.png"])
     download = AsyncMock(side_effect=lambda url, fmt, **kw: f"{fmt}-file")
-    monkeypatch.setattr(nodes_meshy, "sync_op", sync)
-    monkeypatch.setattr(nodes_meshy, "poll_op", poll)
+    monkeypatch.setattr(nodes_meshy, "router_op", router)
     monkeypatch.setattr(nodes_meshy, "upload_images_to_comfyapi", upload)
     monkeypatch.setattr(nodes_meshy, "download_url_to_file_3d", download)
-    return sync, poll
+    return router
 
 
 def test_text_to_model_sends_geometry_resolution_for_ultra(monkeypatch):
-    sync, poll = _mock_meshy_pipeline(monkeypatch)
+    router = _mock_meshy_pipeline(monkeypatch)
     output = asyncio.run(
         nodes_meshy.MeshyTextToModelNode.execute(
             model="latest",
@@ -98,17 +93,16 @@ def test_text_to_model_sends_geometry_resolution_for_ultra(monkeypatch):
         )
     )
 
-    request = sync.call_args.kwargs["data"]
+    request = router.call_args.kwargs["data"]
     assert isinstance(request, MeshyTextToModelRequest)
-    assert request.ai_model == "latest"
+    assert router.call_args.args[1] == "meshy/meshy-latest"
     assert request.geometry_resolution == "4k"
     assert "ultra_mode" not in request.model_dump()
-    assert poll.call_args.args[1].path == "/proxy/meshy/openapi/v2/text-to-3d/task-123"
     assert output[1] == "task-123"
 
 
 def test_image_to_model_sends_geometry_resolution_for_ultra(monkeypatch):
-    sync, _ = _mock_meshy_pipeline(monkeypatch)
+    router = _mock_meshy_pipeline(monkeypatch)
     asyncio.run(
         nodes_meshy.MeshyImageToModelNode.execute(
             model="latest",
@@ -123,15 +117,15 @@ def test_image_to_model_sends_geometry_resolution_for_ultra(monkeypatch):
         )
     )
 
-    request = sync.call_args.kwargs["data"]
+    request = router.call_args.kwargs["data"]
     assert isinstance(request, MeshyImageToModelRequest)
-    assert request.ai_model == "latest"
+    assert router.call_args.args[1] == "meshy/meshy-latest-image-to-3d"
     assert request.geometry_resolution == "2k"
     assert "ultra_mode" not in request.model_dump()
 
 
 def test_multi_image_to_model_sends_geometry_resolution_for_ultra(monkeypatch):
-    sync, _ = _mock_meshy_pipeline(monkeypatch)
+    router = _mock_meshy_pipeline(monkeypatch)
     img = torch.zeros((1, 8, 8, 3))
     asyncio.run(
         nodes_meshy.MeshyMultiImageToModelNode.execute(
@@ -147,8 +141,8 @@ def test_multi_image_to_model_sends_geometry_resolution_for_ultra(monkeypatch):
         )
     )
 
-    request = sync.call_args.kwargs["data"]
-    assert isinstance(request, MeshyMultiImageToModelRequest)
-    assert request.ai_model == "latest"
+    request = router.call_args.kwargs["data"]
+    assert isinstance(request, MeshyImageToModelRequest)
+    assert router.call_args.args[1] == "meshy/meshy-latest-multi-image-to-3d"
     assert request.geometry_resolution == "4k"
     assert "ultra_mode" not in request.model_dump()
