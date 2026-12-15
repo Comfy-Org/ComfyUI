@@ -1126,7 +1126,8 @@ class CombinedLinear:
         for s in self.linears:
             # FIXME: add bias support if ever needed
             if (not isinstance(s, MixedPrecisionOp) or not isinstance(s._v_weight, QuantizedTensor)
-                    or s._full_precision_mm or s.comfy_force_forward or s.bias is not None):
+                    or s._full_precision_mm or s.comfy_force_forward or s.bias is not None
+                    or getattr(s, "_dp4a_adapter", None) is not None):
                 return
             # Other formats may concatenate but cannot run the combined linear_input_act path.
             if s.quant_format not in ("int8_tensorwise", "asym_w4a8_int8", "w6a8_int8"):
@@ -1501,7 +1502,47 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
     bias = getattr(module, 'bias', None)
     if bias is not None:
         sd[f"{prefix}bias"] = bias
+    nvfp4_bank = getattr(module, "nvfp4_bank", None)
+    if nvfp4_bank is not None:
+        sd[f"{prefix}w4_qdata"] = nvfp4_bank.w4_qdata
+        sd[f"{prefix}w4_block_scale"] = nvfp4_bank.w4_block_scale
+        sd[f"{prefix}w4_global_scale"] = nvfp4_bank.w4_global_scale
+        quant_conf = {
+            "format": nvfp4_bank.format_version,
+            "num_experts": nvfp4_bank.num_experts,
+            "w4_layout_id": nvfp4_bank.w4_layout_id,
+        }
+        if extra_quant_conf:
+            quant_conf.update(extra_quant_conf)
+        sd[f"{prefix}comfy_quant"] = torch.tensor(list(json.dumps(quant_conf).encode("utf-8")), dtype=torch.uint8)
+        return sd
     if module.weight is None:
+        return sd
+    adapter = getattr(module, "_dp4a_adapter", None)
+    if adapter is not None and adapter.is_group32 and not isinstance(module.weight, QuantizedTensor):
+        sd[f"{prefix}weight"] = module.weight
+        w_amax = getattr(module, "_dp4a_w_amax", None)
+        if w_amax is None:
+            w_amax = adapter.w_amax_f16
+        if w_amax is not None:
+            sd[f"{prefix}weight_scale"] = w_amax
+        quant_conf = {
+            "format": "w8a8_g32",
+            "group_size": 32,
+            "scale_is_amax": True,
+        }
+        if adapter.convrot:
+            quant_conf["convrot"] = True
+            quant_conf["convrot_groupsize"] = int(adapter.convrot_groupsize)
+        if getattr(module, "_full_precision_mm_config", False):
+            quant_conf["full_precision_matrix_mult"] = True
+        if extra_quant_conf:
+            quant_conf.update(extra_quant_conf)
+        sd[f"{prefix}comfy_quant"] = torch.tensor(list(json.dumps(quant_conf).encode("utf-8")), dtype=torch.uint8)
+        for name in extra_quant_params:
+            value = getattr(module, name, None)
+            if value is not None:
+                sd[f"{prefix}{name}"] = value
         return sd
     if isinstance(module.weight, QuantizedTensor):
         sd.update(module.weight.state_dict(f"{prefix}weight"))
@@ -1572,12 +1613,103 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 self.tensor_class = None
                 self._full_precision_mm = MixedPrecisionOps._full_precision_mm
                 self._full_precision_mm_config = False
+                self._dp4a_adapter = None
 
             def reset_parameters(self):
                 return None
 
-            def _load_from_state_dict(self, *args):
-                _load_quantized_module(self, super()._load_from_state_dict, *args, load_extra_params=True)
+            def _clear_quant_state(self):
+                self._dp4a_adapter = None
+                self.quant_format = None
+                self.layout_type = None
+                self._full_precision_mm_config = False
+                self._buffers.pop("_dp4a_w_amax", None)
+                self._buffers.pop("_dp4a_scale_1d", None)
+
+            def _load_from_state_dict(self, state_dict, prefix, *args):
+                # Always clear any prior quantization / adapter state before loading replacement weights.
+                self._clear_quant_state()
+                # Detect Group-32 INT8 checkpoints (explicit metadata takes precedence over shape heuristics).
+                w_key = f"{prefix}weight"
+                sc_key = f"{prefix}weight_scale"
+                cq_key = f"{prefix}comfy_quant"
+                w_cand = state_dict.get(w_key, None)
+                sc_cand = state_dict.get(sc_key, None)
+                if (
+                    w_cand is not None
+                    and sc_cand is not None
+                    and w_cand.ndim == 2
+                    and w_cand.dtype == torch.int8
+                    and w_cand.shape[1] > 0
+                    and (w_cand.shape[1] % 32) == 0
+                    and sc_cand.ndim == 2
+                    and tuple(sc_cand.shape) == (int(w_cand.shape[0]), int(w_cand.shape[1]) // 32)
+                ):
+                    layer_conf = None
+                    if cq_key in state_dict:
+                        try:
+                            layer_conf = json.loads(state_dict[cq_key].numpy().tobytes())
+                        except Exception:
+                            layer_conf = None
+                    fmt = layer_conf.get("format") if isinstance(layer_conf, dict) else None
+                    is_explicit_g32 = fmt in ("w8a8_g32", "int8_g32") or (
+                        isinstance(layer_conf, dict) and int(layer_conf.get("group_size", 0)) == 32
+                    )
+                    has_other_explicit_fmt = fmt is not None and not is_explicit_g32
+                    if is_explicit_g32 or (not has_other_explicit_fmt and (int(w_cand.shape[1]) // 32) > 1):
+                        device = self.factory_kwargs["device"]
+                        qw = state_dict.pop(w_key).to(device=device)
+                        w_sc = state_dict.pop(sc_key).to(device=device)
+                        state_dict.pop(cq_key, None)
+                        params_conf = layer_conf.get("params", {}) if isinstance(layer_conf, dict) else {}
+                        if not isinstance(params_conf, dict):
+                            params_conf = {}
+                        convrot = bool(
+                            layer_conf.get("convrot", params_conf.get("convrot", False))
+                            if isinstance(layer_conf, dict)
+                            else False
+                        )
+                        convrot_gs = int(
+                            layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
+                            if isinstance(layer_conf, dict)
+                            else 256
+                        )
+                        scale_is_amax = bool(
+                            layer_conf.get("scale_is_amax", params_conf.get("scale_is_amax", True))
+                            if isinstance(layer_conf, dict)
+                            else True
+                        )
+                        self._full_precision_mm_config = bool(
+                            layer_conf.get("full_precision_matrix_mult", False)
+                            if isinstance(layer_conf, dict)
+                            else False
+                        )
+                        adapter = Dp4aInt8LinearAdapter(
+                            qw,
+                            w_sc,
+                            convrot=convrot,
+                            convrot_groupsize=convrot_gs,
+                            bias=None,
+                            group_size=32,
+                            g32_scale_is_amax=scale_is_amax,
+                        )
+                        # Register the adapter's normalized contiguous FP16 amax as the sole canonical scale buffer.
+                        self.weight = torch.nn.Parameter(adapter.qweight, requires_grad=False)
+                        self.register_buffer("_dp4a_w_amax", adapter.w_amax_f16, persistent=False)
+                        adapter.qweight = self.weight.data
+                        adapter.w_amax_f16 = self._dp4a_w_amax
+                        self.quant_format = "w8a8_g32"
+                        self.layout_type = None
+                        super()._load_from_state_dict(state_dict, prefix, *args)
+                        adapter.bias = self.bias
+                        if len(args) >= 3 and isinstance(args[2], list):
+                            for mk in (w_key, sc_key, cq_key):
+                                if mk in args[2]:
+                                    args[2].remove(mk)
+                        self._dp4a_adapter = adapter
+                        return
+
+                _load_quantized_module(self, super()._load_from_state_dict, state_dict, prefix, *args, load_extra_params=True)
 
             def state_dict(self, *args, destination=None, prefix="", **kwargs):
                 sd = destination if destination is not None else {}
@@ -1625,6 +1757,74 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 pre_quant_scale = getattr(self, 'pre_quant_scale', None)
                 if pre_quant_scale is not None:
                     input = input * comfy.model_management.cast_to_device(pre_quant_scale, input.device, input.dtype)
+
+                adapter = getattr(self, "_dp4a_adapter", None)
+                if adapter is not None and not isinstance(input, QuantizedTensor):
+                    w_amax = getattr(self, "_dp4a_w_amax", None) if adapter.is_group32 else None
+                    can_fast_adapter = (
+                        not input.requires_grad
+                        and len(self.weight_function) == 0
+                        and len(self.bias_function) == 0
+                    )
+                    if can_fast_adapter:
+                        if self.comfy_cast_weights and self.weight is not None:
+                            with CastBiasWeightContext(
+                                self,
+                                input=None,
+                                dtype=self.weight.dtype,
+                                device=input.device,
+                                bias_dtype=input.dtype,
+                                offloadable=True,
+                            ) as (qw, bias):
+                                if isinstance(qw, QuantizedTensor):
+                                    qw = qw._qdata
+                                return adapter.forward(input, qweight=qw, w_amax_f16=w_amax, bias=bias)
+                        qw = self.weight._qdata if isinstance(self.weight, QuantizedTensor) else self.weight
+                        return adapter.forward(input, qweight=qw, w_amax_f16=w_amax, bias=self.bias)
+                    # Differentiable / patched path: explicitly dequantize (un-rotating ConvRot if present)
+                    # before applying weight_function/bias_function or autograd linear.
+                    if adapter.is_group32 or not isinstance(self.weight, QuantizedTensor):
+                        if self.comfy_cast_weights and self.weight is not None:
+                            with CastBiasWeightContext(
+                                self,
+                                input=None,
+                                dtype=self.weight.dtype,
+                                device=input.device,
+                                bias_dtype=input.dtype,
+                                offloadable=True,
+                            ) as (qw, bias):
+                                if isinstance(qw, QuantizedTensor):
+                                    qw = qw._qdata
+                                w_deq = adapter.dequantize_weight(
+                                    dtype=input.dtype,
+                                    device=input.device,
+                                    qweight=qw,
+                                    w_amax_f16=w_amax,
+                                )
+                                for wf in self.weight_function:
+                                    w_deq = wf(w_deq)
+                                if bias is not None:
+                                    for bf in self.bias_function:
+                                        bias = bf(bias)
+                                return self._forward(input, w_deq, bias)
+                        qw = self.weight._qdata if isinstance(self.weight, QuantizedTensor) else self.weight
+                        w_deq = adapter.dequantize_weight(
+                            dtype=input.dtype,
+                            device=input.device,
+                            qweight=qw,
+                            w_amax_f16=w_amax,
+                        )
+                        for wf in self.weight_function:
+                            w_deq = wf(w_deq)
+                        bias = (
+                            comfy.model_management.cast_to_device(self.bias, input.device, input.dtype)
+                            if self.bias is not None
+                            else None
+                        )
+                        if bias is not None:
+                            for bf in self.bias_function:
+                                bias = bf(bias)
+                        return self._forward(input, w_deq, bias)
 
                 input_shape = input.shape
                 reshaped_nd = False
@@ -1688,8 +1888,16 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
             def convert_weight(self, weight, inplace=False, **kwargs):
                 if isinstance(weight, QuantizedTensor):
                     return weight.dequantize()
-                else:
-                    return weight
+                adapter = getattr(self, "_dp4a_adapter", None)
+                if adapter is not None:
+                    w_amax = getattr(self, "_dp4a_w_amax", None) if adapter.is_group32 else None
+                    return adapter.dequantize_weight(
+                        dtype=self.factory_kwargs["dtype"],
+                        device=weight.device,
+                        qweight=weight,
+                        w_amax_f16=w_amax,
+                    )
+                return weight
 
             def set_weight(self, weight, inplace_update=False, seed=None, return_weight=False, **kwargs):
                 if getattr(self, 'layout_type', None) is not None:
@@ -1703,7 +1911,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 self.weight = torch.nn.Parameter(weight, requires_grad=False)
 
             def _apply(self, fn, recurse=True):  # This is to get torch.compile + moving weights to another device working
-                return _quantized_apply(self, fn, recurse)
+                res = _quantized_apply(self, fn, recurse)
+                adapter = getattr(self, "_dp4a_adapter", None)
+                if adapter is not None:
+                    adapter.sync_from_module(self, fn)
+                return res
 
         class MoEExperts(torch.nn.Module, MixedPrecisionOp):
             """Container for E quantized expert weights, indexed via expert_weight(i).
@@ -1744,14 +1956,42 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 self._full_precision_mm = MixedPrecisionOps._full_precision_mm
                 self._full_precision_mm_config = False
                 self._resident_bank = None
+                self.nvfp4_bank = None
+                self.nvfp4_layout_id = None
 
             def reset_parameters(self):
                 return None
 
             def _apply(self, fn, recurse=True):
-                return _quantized_apply(self, fn, recurse)
+                res = _quantized_apply(self, fn, recurse)
+                if self.nvfp4_bank is not None:
+                    self.nvfp4_bank.sync_from_module(self)
+                return res
+
+            def _register_nvfp4_bank_buffers(self, bank: "Nvfp4ExpertBank") -> None:
+                self.register_buffer("_nvfp4_block_scale", bank.w4_block_scale, persistent=False)
+                self.register_buffer("_nvfp4_global_scale", bank.w4_global_scale, persistent=False)
+
+            def _clear_nvfp4_state(self) -> None:
+                self.nvfp4_bank = None
+                self.nvfp4_layout_id = None
+                self.quant_format = None
+                self.layout_type = None
+                self._full_precision_mm_config = False
+                for buf_name in ("_nvfp4_block_scale", "_nvfp4_global_scale"):
+                    self._buffers.pop(buf_name, None)
 
             def _load_from_state_dict(self, state_dict, prefix, *args):
+                self._clear_nvfp4_state()
+                # Single-tier low-first linear NVFP4 bank detection (nvfp4_linear_v1).
+                has_linear_nvfp4 = any(
+                    f"{prefix}{suf}" in state_dict
+                    for suf in ("w4_qdata", "w4_block_scale", "w4_global_scale")
+                )
+                if has_linear_nvfp4:
+                    self._load_nvfp4_linear_from_state_dict(state_dict, prefix, *args)
+                    return
+
                 layer_conf = state_dict.get(f"{prefix}comfy_quant", None)
                 quant_format = json.loads(layer_conf.numpy().tobytes()).get("format") if layer_conf is not None else None
                 scale = state_dict.get(f"{prefix}weight_scale", None)
@@ -1763,14 +2003,73 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             state_dict[f"{prefix}{name}"] = t.reshape(self.num_experts * t.shape[1], *t.shape[2:])
                     self._orig_shape = (self.num_experts * self.out_features, self.in_features)
                 _load_quantized_module(self, super()._load_from_state_dict, state_dict, prefix, *args, load_extra_params=False)
+                if self.quant_format == "nvfp4" and self.weight is not None:
+                    self.nvfp4_layout_id = NVFP4_LAYOUT_COMFY_HIFIRST_BLOCKED
+
+            def _load_nvfp4_linear_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+                device = self.factory_kwargs["device"]
+                layer_name = prefix.rstrip(".")
+                w4_qdata = state_dict.pop(f"{prefix}w4_qdata", None)
+                w4_bscale = state_dict.pop(f"{prefix}w4_block_scale", None)
+                w4_gscale = state_dict.pop(f"{prefix}w4_global_scale", None)
+                state_dict.pop(f"{prefix}comfy_quant", None)
+
+                bank = Nvfp4ExpertBank.from_tensors(
+                    num_experts=self.num_experts,
+                    out_features=self.out_features,
+                    in_features=self.in_features,
+                    w4_qdata=w4_qdata,
+                    w4_block_scale=w4_bscale,
+                    w4_global_scale=w4_gscale,
+                    device=device,
+                    layer_name=layer_name,
+                )
+                self.nvfp4_bank = bank
+                self.quant_format = NVFP4_LINEAR_FORMAT_V1
+                self.layout_type = "Nvfp4LinearLayout"
+                self.nvfp4_layout_id = NVFP4_LAYOUT_LOWFIRST_LINEAR
+                self.weight = torch.nn.Parameter(bank.w4_qdata, requires_grad=False)
+                self._register_nvfp4_bank_buffers(bank)
+                bank.sync_from_module(self)
+
+            def convert_to_nvfp4_linear_bank(self, device=None) -> "Nvfp4ExpertBank":
+                """Convert loaded ComfyUI NVFP4 (high-first / blocked) bank once into kernel-ready low-first / linear layout."""
+                if self.nvfp4_bank is not None:
+                    return self.nvfp4_bank if device is None else self.nvfp4_bank.to(device)
+                if not isinstance(self.weight, QuantizedTensor) or self.quant_format != "nvfp4":
+                    raise ValueError(
+                        f"convert_to_nvfp4_linear_bank requires a loaded nvfp4 MoEExperts bank, got format={self.quant_format!r}"
+                    )
+                qdata = self.weight._qdata
+                params = self.weight._params
+                bank = convert_comfy_nvfp4_to_linear_layout(
+                    qdata,
+                    params.block_scale,
+                    params.scale,
+                    out_features=self.out_features,
+                    in_features=self.in_features,
+                    device=device,
+                )
+                self.weight = torch.nn.Parameter(bank.w4_qdata, requires_grad=False)
+                self.nvfp4_bank = bank
+                self.quant_format = NVFP4_LINEAR_FORMAT_V1
+                self.layout_type = "Nvfp4LinearLayout"
+                self.nvfp4_layout_id = NVFP4_LAYOUT_LOWFIRST_LINEAR
+                self._register_nvfp4_bank_buffers(bank)
+                bank.sync_from_module(self)
+                return bank
 
             def expert_weight(self, i: int):
                 """Expert i's weight (Tensor or per-expert QuantizedTensor view)."""
+                if self.nvfp4_bank is not None:
+                    return self.nvfp4_bank.dequantize_expert(i, dtype=self.factory_kwargs["dtype"])
                 if isinstance(self.weight, QuantizedTensor):
                     return self._expert_qt_from(self.weight, i)
                 return self.weight[i]
 
             def _cast_bank(self, input):
+                if self.nvfp4_bank is not None:
+                    return contextlib.nullcontext((self.nvfp4_bank, self.bias))
                 # A quantized bank stays quantized: the layouts dequantize one [out, in] matrix at a time, per expert.
                 if isinstance(self.weight, QuantizedTensor):
                     return CastBiasWeightContext(self, input=None, dtype=self.weight.dtype, device=input.device, bias_dtype=input.dtype, offloadable=True)
@@ -1817,6 +2116,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     return self._expert_linear_impl(input, weight, bias, i)
 
             def _expert_linear_impl(self, input, weight, bias, i):
+                if isinstance(weight, Nvfp4ExpertBank):
+                    w_deq = weight.dequantize_expert(i, dtype=input.dtype, device=input.device)
+                    b = cast_to_input(bias[i], input, copy=False) if bias is not None else None
+                    return torch.nn.functional.linear(input, w_deq, b)
                 if isinstance(weight, QuantizedTensor):
                     qw = self._expert_qt_from(weight, i)
                 else:
@@ -1892,6 +2195,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         # rotated embedding table: record it so the forward un-rotates after lookup
                         extra["convrot"] = True
                         extra["convrot_groupsize"] = int(layer_conf.get("convrot_groupsize", 256))
+                    target_w = weight.to(dtype=qconfig["storage_t"])
+                    if getattr(self, "_comfy_host_only", False):
+                        target_w = target_w.to(device="cpu")
+                        if scale is not None:
+                            scale = scale.to(device="cpu")
                     params = layout_cls.Params(
                         scale=scale if scale is not None else torch.ones((), dtype=torch.float32),
                         orig_dtype=MixedPrecisionOps._compute_dtype,
@@ -1899,7 +2207,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         **extra,
                     )
                     self.weight = torch.nn.Parameter(
-                        QuantizedTensor(weight.to(dtype=qconfig["storage_t"]), qconfig["comfy_tensor_layout"], params),
+                        QuantizedTensor(target_w, qconfig["comfy_tensor_layout"], params),
                         requires_grad=False)
                 elif layer_conf is not None:
                     # Unsupported format — restore the marker so it round-trips; fall through to default load.
@@ -1919,8 +2227,26 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 weight = self.weight
                 if not isinstance(weight, QuantizedTensor):
                     return super().host_rows(input, out_dtype=out_dtype)
+                if self.quant_format in ("float8_e4m3fn", "float8_e5m2"):
+                    # Gather ONLY selected FP8 rows + applicable scales on host before transferring & dequantizing.
+                    idx_cpu = input.reshape(-1).to(device="cpu", dtype=torch.long)
+                    qdata = weight._qdata
+                    idx_q = idx_cpu if qdata.device.type == "cpu" else idx_cpu.to(qdata.device)
+                    rows_q = qdata.index_select(0, idx_q)
+                    target_dtype = out_dtype if out_dtype is not None else weight._params.orig_dtype
+                    scale = getattr(weight._params, "scale", None)
+                    if scale is not None:
+                        if scale.ndim >= 1 and scale.shape[0] == qdata.shape[0]:
+                            idx_s = idx_cpu if scale.device.type == "cpu" else idx_cpu.to(scale.device)
+                            scale = scale.index_select(0, idx_s)
+                            while scale.ndim < rows_q.ndim:
+                                scale = scale.unsqueeze(-1)
+                        scale = scale.to(device=input.device, dtype=target_dtype)
+                    x = rows_q.to(device=input.device, dtype=target_dtype)
+                    if scale is not None:
+                        x = x * scale
+                    return x.view(*input.shape, x.shape[-1])
                 if self.quant_format != "int8_tensorwise":
-                    # TODO: fp8 tables still stream through the cast buffer
                     return self.forward_comfy_cast_weights(input, out_dtype=out_dtype)
                 idx = input.reshape(-1).cpu()
                 params = weight._params
@@ -2021,3 +2347,974 @@ def pick_operations(weight_dtype, compute_dtype, load_device=None, disable_fast_
         return disable_weight_init
 
     return manual_cast
+
+
+# ==============================================================================
+# Single-Tier NVFP4 Expert Bank, NVRTC Op Resolver & W8A8-G32 / DP4A Adapter
+# ==============================================================================
+
+NVFP4_LINEAR_FORMAT_V1 = "nvfp4_linear_v1"
+NVFP4_LAYOUT_COMFY_HIFIRST_BLOCKED = "nvfp4_comfy_hifirst_blocked"
+NVFP4_LAYOUT_LOWFIRST_LINEAR = "nvfp4_e2m1_g16_lowfirst_linear"
+
+_NVFP4_E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_CONVROT_HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+
+
+def _unswizzle_nvfp4_block_scales_batched(
+    blocked_scales: torch.Tensor,
+    num_rows: int,
+    num_cols: int,
+) -> torch.Tensor:
+    """Unswizzle cuBLAS blocked NVFP4 E4M3 scales ``[E, pad_R, pad_C]`` or ``[pad_R, pad_C]`` -> ``[..., num_rows, num_cols]``."""
+    was_2d = blocked_scales.ndim == 2
+    bs = blocked_scales.unsqueeze(0) if was_2d else blocked_scales
+    if bs.ndim != 3:
+        raise ValueError(f"Expected 2D or 3D blocked NVFP4 scales, got shape {tuple(blocked_scales.shape)}")
+    e_cnt = bs.shape[0]
+    n_row_blocks = (num_rows + 127) // 128
+    n_col_blocks = (num_cols + 3) // 4
+    padded_rows = n_row_blocks * 128
+    padded_cols = n_col_blocks * 4
+    if bs.shape[1] * bs.shape[2] < padded_rows * padded_cols:
+        raise ValueError(
+            f"Blocked NVFP4 scale shape {tuple(blocked_scales.shape)} too small for "
+            f"padded ({padded_rows}, {padded_cols}) covering ({num_rows}, {num_cols})"
+        )
+    step1 = bs.contiguous().reshape(e_cnt, -1, 32, 16)
+    step2 = step1.reshape(e_cnt, -1, 32, 4, 4).transpose(2, 3)
+    step3 = step2.reshape(e_cnt, n_row_blocks, n_col_blocks, 4, 32, 4)
+    step4 = step3.reshape(e_cnt, n_row_blocks, n_col_blocks, 128, 4)
+    step5 = step4.permute(0, 1, 3, 2, 4)
+    unblocked = step5.reshape(e_cnt, padded_rows, padded_cols)[:, :num_rows, :num_cols].contiguous()
+    return unblocked[0] if was_2d else unblocked
+
+
+def convert_comfy_nvfp4_to_linear_layout(
+    qdata: torch.Tensor,
+    block_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    *,
+    out_features: int,
+    in_features: int,
+    device: torch.device | str | None = None,
+) -> "Nvfp4ExpertBank":
+    """Convert ComfyUI NVFP4 (high-first nibbles, cuBLAS-swizzled E4M3 scales) to kernel-ready low-first / linear layout.
+
+    - Swaps nibbles so even-indexed element ``2j`` occupies the low nibble and ``2j+1`` the high nibble.
+    - Unswizzles ``block_scale`` into row-major ``[E, N, K//16]`` ``float8_e4m3fn``.
+    - Normalizes ``global_scale`` to ``float32 [E]``.
+    """
+    was_2d = qdata.ndim == 2
+    qd = qdata.unsqueeze(0) if was_2d else qdata
+    bs = block_scale.unsqueeze(0) if block_scale.ndim == 2 else block_scale
+    if qd.ndim != 3 or qd.dtype != torch.uint8:
+        raise ValueError(f"Expected uint8 [E, N, K//2] Comfy NVFP4 qdata, got {qd.dtype} {tuple(qd.shape)}")
+    e_cnt = int(qd.shape[0])
+    n = int(out_features)
+    k = int(in_features)
+    if k % 16 != 0:
+        raise ValueError(f"NVFP4 in_features must be divisible by 16, got {k}")
+    if qd.shape[1] < n or qd.shape[2] < k // 2:
+        raise ValueError(f"NVFP4 qdata shape {tuple(qd.shape)} smaller than ({e_cnt}, {n}, {k // 2})")
+
+    target_dev = qd.device if device is None else torch.device(device)
+    qd_slice = qd[:, :n, : k // 2].to(device=target_dev)
+    w4_qdata = (((qd_slice & 0x0F) << 4) | ((qd_slice >> 4) & 0x0F)).contiguous()
+
+    bs_dev = bs.to(device=target_dev)
+    if bs_dev.dtype == torch.uint8:
+        bs_dev = bs_dev.view(torch.float8_e4m3fn)
+    elif bs_dev.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"Expected uint8 or float8_e4m3fn NVFP4 block_scale, got {bs_dev.dtype}")
+    w4_bscale = _unswizzle_nvfp4_block_scales_batched(bs_dev, n, k // 16)
+
+    gs = global_scale.to(device=target_dev, dtype=torch.float32)
+    if gs.ndim == 0:
+        w4_gscale = gs.reshape(1).expand(e_cnt).contiguous()
+    elif gs.numel() == e_cnt:
+        w4_gscale = gs.reshape(e_cnt).contiguous()
+    else:
+        raise ValueError(f"NVFP4 global_scale numel {gs.numel()} incompatible with num_experts={e_cnt}")
+
+    return Nvfp4ExpertBank(
+        num_experts=e_cnt,
+        out_features=n,
+        in_features=k,
+        w4_qdata=w4_qdata,
+        w4_block_scale=w4_bscale,
+        w4_global_scale=w4_gscale,
+        format_version=NVFP4_LINEAR_FORMAT_V1,
+        w4_layout_id=NVFP4_LAYOUT_LOWFIRST_LINEAR,
+    )
+
+
+class Nvfp4ExpertBank:
+    """Validated single-tier NVFP4 MoE expert bank (low-first E2M1 nibbles + linear E4M3 block scales)."""
+
+    def __init__(
+        self,
+        *,
+        num_experts: int,
+        out_features: int,
+        in_features: int,
+        w4_qdata: torch.Tensor,
+        w4_block_scale: torch.Tensor,
+        w4_global_scale: torch.Tensor,
+        format_version: str = NVFP4_LINEAR_FORMAT_V1,
+        w4_layout_id: str = NVFP4_LAYOUT_LOWFIRST_LINEAR,
+    ) -> None:
+        self.num_experts = int(num_experts)
+        self.out_features = int(out_features)
+        self.in_features = int(in_features)
+        self.w4_qdata = w4_qdata
+        self.w4_block_scale = w4_block_scale
+        self.w4_global_scale = w4_global_scale
+        self.format_version = str(format_version)
+        self.w4_layout_id = str(w4_layout_id)
+        self.validate()
+
+    def validate(self, layer_name: str = "") -> None:
+        tag = f" ({layer_name})" if layer_name else ""
+        if self.format_version != NVFP4_LINEAR_FORMAT_V1:
+            raise ValueError(f"Unsupported NVFP4 linear bank format{tag}: {self.format_version!r}")
+        e_cnt, n, k = self.num_experts, self.out_features, self.in_features
+        if k % 16 != 0:
+            raise ValueError(f"NVFP4 in_features must be divisible by 16{tag}, got {k}")
+        if self.w4_qdata is None or self.w4_block_scale is None or self.w4_global_scale is None:
+            raise ValueError(f"Missing NVFP4 bank tensors{tag}")
+        if self.w4_qdata.dtype != torch.uint8 or tuple(self.w4_qdata.shape) != (e_cnt, n, k // 2):
+            raise ValueError(
+                f"Invalid w4_qdata{tag}: expected uint8 {(e_cnt, n, k // 2)}, "
+                f"got {self.w4_qdata.dtype} {tuple(self.w4_qdata.shape)}"
+            )
+        if self.w4_block_scale.dtype == torch.uint8:
+            self.w4_block_scale = self.w4_block_scale.view(torch.float8_e4m3fn)
+        if self.w4_block_scale.dtype != torch.float8_e4m3fn or tuple(self.w4_block_scale.shape) != (e_cnt, n, k // 16):
+            raise ValueError(
+                f"Invalid w4_block_scale{tag}: expected float8_e4m3fn {(e_cnt, n, k // 16)}, "
+                f"got {self.w4_block_scale.dtype} {tuple(self.w4_block_scale.shape)}"
+            )
+        if self.w4_global_scale.numel() != e_cnt:
+            raise ValueError(
+                f"Invalid w4_global_scale{tag}: expected {e_cnt} elements, got {self.w4_global_scale.numel()}"
+            )
+        self.w4_global_scale = self.w4_global_scale.to(torch.float32).reshape(e_cnt)
+
+    @classmethod
+    def from_tensors(
+        cls,
+        *,
+        num_experts: int,
+        out_features: int,
+        in_features: int,
+        w4_qdata: torch.Tensor | None,
+        w4_block_scale: torch.Tensor | None,
+        w4_global_scale: torch.Tensor | None,
+        device: torch.device | str | None = None,
+        layer_name: str = "",
+    ) -> "Nvfp4ExpertBank":
+        def _mv(t: torch.Tensor | None) -> torch.Tensor | None:
+            if t is None or device is None:
+                return t
+            return t.to(device=device)
+
+        bank = cls(
+            num_experts=num_experts,
+            out_features=out_features,
+            in_features=in_features,
+            w4_qdata=_mv(w4_qdata),  # type: ignore[arg-type]
+            w4_block_scale=_mv(w4_block_scale),  # type: ignore[arg-type]
+            w4_global_scale=_mv(w4_global_scale),  # type: ignore[arg-type]
+        )
+        bank.validate(layer_name=layer_name)
+        return bank
+
+    def sync_from_module(self, module: torch.nn.Module) -> None:
+        """Keep bank tensor references synchronized with module parameters/buffers after ``_apply``."""
+        w = getattr(module, "weight", None)
+        if w is not None and not isinstance(w, QuantizedTensor):
+            self.w4_qdata = w.data if isinstance(w, torch.nn.Parameter) else w
+        bs = getattr(module, "_nvfp4_block_scale", None)
+        if bs is not None:
+            self.w4_block_scale = bs
+        gs = getattr(module, "_nvfp4_global_scale", None)
+        if gs is not None:
+            self.w4_global_scale = gs
+
+    def to(self, device: torch.device | str) -> "Nvfp4ExpertBank":
+        dev = torch.device(device)
+        return Nvfp4ExpertBank(
+            num_experts=self.num_experts,
+            out_features=self.out_features,
+            in_features=self.in_features,
+            w4_qdata=self.w4_qdata.to(dev),
+            w4_block_scale=self.w4_block_scale.to(dev),
+            w4_global_scale=self.w4_global_scale.to(dev),
+            format_version=self.format_version,
+            w4_layout_id=self.w4_layout_id,
+        )
+
+    def dequantize_expert(
+        self,
+        expert_id: int,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Dequantize one expert ``[N, K]`` from low-first linear NVFP4 storage."""
+        eid = int(expert_id)
+        if eid < 0 or eid >= self.num_experts:
+            raise IndexError(f"Expert id {eid} out of range [0, {self.num_experts})")
+        dev = self.w4_qdata.device if device is None else torch.device(device)
+        qd = self.w4_qdata[eid].to(dev)
+        bs = self.w4_block_scale[eid].to(dev).float()
+        gs = self.w4_global_scale[eid].to(dev).float()
+        lut = torch.tensor(_NVFP4_E2M1_LUT, dtype=torch.float32, device=dev)
+        lo = qd & 0x0F
+        hi = (qd >> 4) & 0x0F
+        nibs = torch.stack([lo, hi], dim=-1).reshape(self.out_features, self.in_features)
+        mag = lut[(nibs & 0x07).long()]
+        sgn = torch.where((nibs & 0x08) != 0, -1.0, 1.0)
+        vals = (mag * sgn).reshape(self.out_features, self.in_features // 16, 16)
+        out = (vals * bs.unsqueeze(-1) * gs).reshape(self.out_features, self.in_features)
+        return out.to(dtype=dtype)
+
+
+def build_convrot_hadamard(
+    group_size: int = 256,
+    *,
+    device: torch.device | str = "cpu",
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    """Build normalized Regular Hadamard matrix matching comfy_kitchen ConvRot basis."""
+    dev = torch.device(device)
+    key = (int(group_size), str(dev), dtype)
+    cached = _CONVROT_HADAMARD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    gs = int(group_size)
+    if gs < 4 or (gs & (gs - 1)) != 0 or (gs.bit_length() - 1) % 2 != 0:
+        raise ValueError(f"ConvRot Regular Hadamard group_size must be a power of 4, got {gs}")
+    h4 = torch.tensor(
+        [[1, 1, 1, -1], [1, 1, -1, 1], [1, -1, 1, 1], [-1, 1, 1, 1]],
+        dtype=dtype,
+        device=dev,
+    )
+    h = h4
+    cur = 4
+    while cur < gs:
+        h = torch.kron(h, h4)
+        cur *= 4
+    h_norm = (h / (gs ** 0.5)).contiguous()
+    _CONVROT_HADAMARD_CACHE[key] = h_norm
+    return h_norm
+
+
+def apply_convrot_activation(x: torch.Tensor, group_size: int = 256) -> torch.Tensor:
+    """Rotate activations ``x`` into the ConvRot basis along the last dimension."""
+    orig_shape = x.shape
+    k = orig_shape[-1]
+    if k % group_size != 0:
+        raise ValueError(f"Activation width {k} not divisible by convrot_groupsize={group_size}")
+    h = build_convrot_hadamard(group_size, device=x.device, dtype=torch.float32)
+    x_g = x.float().reshape(-1, k // group_size, group_size)
+    return torch.matmul(x_g, h).reshape(orig_shape).to(dtype=x.dtype)
+
+
+def resolve_comfy_kitchen_nvrtc_op(op_name: str, device: torch.device | str | None = None):
+    """Resolve an optional ``comfy_kitchen`` op (top-level or NVRTC backend) without raising on older wheels."""
+    ck_mod = getattr(quant_ops, "ck", None)
+    if ck_mod is None:
+        try:
+            import comfy_kitchen as ck_mod  # type: ignore
+        except Exception:
+            return None
+    fn = getattr(ck_mod, op_name, None)
+    if callable(fn):
+        return fn
+    reg = getattr(ck_mod, "registry", None)
+    if reg is None:
+        return None
+    is_cuda = device is not None and torch.device(device).type == "cuda"
+    backend = "nvrtc_cuda" if is_cuda else "nvrtc_cpu"
+    try:
+        if reg.is_available(backend):
+            return reg.get_implementation(op_name, backend=backend)
+    except Exception:
+        return None
+    return None
+
+
+_resolve_ck_nvrtc_op = resolve_comfy_kitchen_nvrtc_op
+
+
+def _quant_tok_to_i8_dense(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-token symmetric INT8 activation quantization returning ``(x_i8x4 [M, K//4] int32, x_sc [M] fp32)``."""
+    if x_2d.is_cuda:
+        try:
+            from comfy_kitchen.backends.nvrtc.splitk_dense_and_glue_kernels import (  # type: ignore
+                quant_tok_to_i8_cuda,
+            )
+
+            return quant_tok_to_i8_cuda(x_2d)
+        except Exception:
+            pass
+    m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+    if m == 0 or k == 0:
+        return (
+            torch.empty((m, k // 4), dtype=torch.int32, device=x_2d.device),
+            torch.empty((m,), dtype=torch.float32, device=x_2d.device),
+        )
+    xf = x_2d.float()
+    am = xf.abs().amax(dim=-1)
+    sc = torch.where(am > 0.0, am / 127.0, torch.zeros_like(am))
+    inv = torch.where(am > 0.0, 127.0 / am.clamp_min(1e-38), torch.zeros_like(am))
+    q = torch.round(torch.clamp(xf * inv.unsqueeze(-1), -127.0, 127.0)).to(torch.int8).contiguous()
+    return q.view(torch.int32).reshape(m, k // 4), sc.contiguous()
+
+
+def normalize_dp4a_int8_weight(
+    qweight: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    convrot: bool = False,
+    convrot_groupsize: int = 256,
+    group_size: int | None = None,
+    g32_scale_is_amax: bool = True,
+) -> dict:
+    """Normalize per-channel or Group-32 INT8 dense/lm_head weights & scales while preserving ConvRot metadata."""
+    if qweight.ndim != 2 or qweight.dtype != torch.int8:
+        raise ValueError(f"Expected 2D int8 qweight, got {qweight.dtype} {tuple(qweight.shape)}")
+    n, k = int(qweight.shape[0]), int(qweight.shape[1])
+
+    is_g32 = (
+        k > 0
+        and (k % 32) == 0
+        and scale.ndim == 2
+        and tuple(scale.shape) == (n, k // 32)
+        and (group_size == 32 or (group_size is None and (k // 32) > 1))
+    )
+    if group_size == 32 and not is_g32:
+        raise ValueError(
+            f"Group-32 INT8 requires K % 32 == 0 and scale shape ({n}, {k // 32}), "
+            f"got K={k}, scale={tuple(scale.shape)}"
+        )
+
+    if is_g32:
+        if g32_scale_is_amax:
+            w_amax_f16 = scale.to(dtype=torch.float16).contiguous()
+        else:
+            w_amax_f16 = (scale.to(dtype=torch.float32) * 127.0).clamp(max=65504.0).to(dtype=torch.float16).contiguous()
+        return {
+            "qweight": qweight.contiguous(),
+            "scale_1d": None,
+            "w_amax_f16": w_amax_f16,
+            "is_group32": True,
+            "group_size": 32,
+            "convrot": bool(convrot),
+            "convrot_groupsize": int(convrot_groupsize),
+            "out_features": n,
+            "in_features": k,
+        }
+
+    sc = scale.to(dtype=torch.float32)
+    if sc.ndim == 2 and sc.shape == (n, 1):
+        sc_1d = sc.squeeze(1).contiguous()
+    elif sc.ndim == 1 and sc.shape[0] == n:
+        sc_1d = sc.contiguous()
+    elif sc.ndim == 0 or sc.numel() == 1:
+        sc_1d = sc.reshape(1).expand(n).contiguous()
+    else:
+        raise ValueError(f"Incompatible INT8 scale shape {tuple(scale.shape)} for N={n}")
+    return {
+        "qweight": qweight.contiguous(),
+        "scale_1d": sc_1d,
+        "w_amax_f16": None,
+        "is_group32": False,
+        "group_size": None,
+        "convrot": bool(convrot),
+        "convrot_groupsize": int(convrot_groupsize),
+        "out_features": n,
+        "in_features": k,
+    }
+
+
+class Dp4aInt8LinearAdapter:
+    """DP4A / IMMA INT8 dense & lm_head adapter supporting per-channel and Group-32 INT8 weights."""
+
+    def __init__(
+        self,
+        qweight: torch.Tensor,
+        scale: torch.Tensor,
+        *,
+        convrot: bool = False,
+        convrot_groupsize: int = 256,
+        bias: torch.Tensor | None = None,
+        group_size: int | None = None,
+        g32_scale_is_amax: bool = True,
+        exec_counters: object | None = None,
+    ) -> None:
+        info = normalize_dp4a_int8_weight(
+            qweight,
+            scale,
+            convrot=convrot,
+            convrot_groupsize=convrot_groupsize,
+            group_size=group_size,
+            g32_scale_is_amax=g32_scale_is_amax,
+        )
+        self.qweight: torch.Tensor = info["qweight"]
+        self.scale_1d: torch.Tensor | None = info["scale_1d"]
+        self.w_amax_f16: torch.Tensor | None = info["w_amax_f16"]
+        self.is_group32: bool = bool(info["is_group32"])
+        self.group_size: int | None = info["group_size"]
+        self.convrot: bool = info["convrot"]
+        self.convrot_groupsize: int = info["convrot_groupsize"]
+        self.bias: torch.Tensor | None = bias
+        self._exec_counters: object | None = exec_counters
+        self.w8a8_g32_calls: int = 0
+        self.w8a8_g32_cuda_calls: int = 0
+        self.w8a8_g32_cpu_calls: int = 0
+        self.w8a8_imma_prefill_calls: int = 0
+        self.w8a8_dp4a_fallback_calls: int = 0
+        self.pytorch_fallback_calls: int = 0
+
+    def apply_tensor_fn(self, fn) -> None:
+        """Apply a torch module ``_apply`` transform (e.g. ``.to(device)``) to adapter tensors."""
+        self.qweight = fn(self.qweight)
+        if self.scale_1d is not None:
+            self.scale_1d = fn(self.scale_1d)
+        if self.w_amax_f16 is not None:
+            self.w_amax_f16 = fn(self.w_amax_f16)
+        if self.bias is not None:
+            self.bias = fn(self.bias)
+
+    def sync_from_module(self, module: torch.nn.Module, fn=None) -> None:
+        """Rebind adapter references to already-transformed module tensors; apply ``fn`` only to private storage."""
+        w = getattr(module, "weight", None)
+        if w is not None:
+            if isinstance(w, QuantizedTensor):
+                self.qweight = w._qdata
+            else:
+                self.qweight = w.data if isinstance(w, torch.nn.Parameter) else w
+        elif fn is not None:
+            self.qweight = fn(self.qweight)
+
+        buf_amax = getattr(module, "_dp4a_w_amax", None)
+        if buf_amax is not None:
+            self.w_amax_f16 = buf_amax
+        elif self.w_amax_f16 is not None and fn is not None:
+            self.w_amax_f16 = fn(self.w_amax_f16)
+
+        buf_sc = getattr(module, "_dp4a_scale_1d", None)
+        if buf_sc is not None:
+            self.scale_1d = buf_sc
+        elif self.scale_1d is not None and fn is not None:
+            self.scale_1d = fn(self.scale_1d)
+
+        mod_bias = getattr(module, "bias", None)
+        if mod_bias is not None:
+            self.bias = mod_bias
+        elif self.bias is not None and fn is not None:
+            self.bias = fn(self.bias)
+
+    def dequantize_weight(
+        self,
+        *,
+        dtype: torch.dtype = torch.float32,
+        device: torch.device | str | None = None,
+        qweight: torch.Tensor | None = None,
+        w_amax_f16: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Dequantize adapter weight to dense float (un-rotating ConvRot basis when present)."""
+        src_qw = self.qweight if qweight is None else qweight
+        if isinstance(src_qw, QuantizedTensor):
+            src_qw = src_qw._qdata
+        dev = src_qw.device if device is None else torch.device(device)
+        qw = src_qw if src_qw.device == dev else src_qw.to(device=dev)
+        n, k = int(qw.shape[0]), int(qw.shape[1])
+        if self.is_group32:
+            src_amax = self.w_amax_f16 if w_amax_f16 is None else w_amax_f16
+            assert src_amax is not None
+            wa = src_amax if src_amax.device == dev else src_amax.to(device=dev)
+            w_f = (
+                qw.float().reshape(n, k // 32, 32)
+                * (wa.float() * (1.0 / 127.0)).unsqueeze(-1)
+            ).reshape(n, k)
+        else:
+            assert self.scale_1d is not None
+            sc = self.scale_1d if self.scale_1d.device == dev else self.scale_1d.to(device=dev)
+            w_f = qw.float() * sc.float().unsqueeze(1)
+        if self.convrot:
+            gs = self.convrot_groupsize
+            if k % gs != 0:
+                raise ValueError(f"Weight width {k} not divisible by convrot_groupsize={gs}")
+            h = build_convrot_hadamard(gs, device=dev, dtype=torch.float32)
+            w_f = torch.matmul(w_f.reshape(n, k // gs, gs), h.transpose(-1, -2)).reshape(n, k)
+        return w_f.to(dtype=dtype)
+
+    @classmethod
+    def from_quantized_linear(cls, module: torch.nn.Module) -> "Dp4aInt8LinearAdapter":
+        existing = getattr(module, "_dp4a_adapter", None)
+        if isinstance(existing, Dp4aInt8LinearAdapter):
+            return existing
+        w = module.weight
+        if not isinstance(w, QuantizedTensor):
+            raise ValueError("Dp4aInt8LinearAdapter requires a QuantizedTensor INT8 weight")
+        params = w._params
+        return cls(
+            w._qdata,
+            params.scale,
+            convrot=bool(getattr(params, "convrot", False)),
+            convrot_groupsize=int(getattr(params, "convrot_groupsize", 256)),
+            bias=getattr(module, "bias", None),
+            group_size=getattr(params, "quant_group_size", getattr(params, "group_size", None)),
+        )
+
+    @classmethod
+    def from_float_weight(
+        cls,
+        weight: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+        group_size: int | None = 32,
+        exec_counters: object | None = None,
+    ) -> "Dp4aInt8LinearAdapter":
+        """Quantize a 2D float weight into a Group-32 (default) or per-channel INT8 adapter."""
+        if weight.ndim != 2:
+            raise ValueError(f"Expected 2D weight [N, K], got {tuple(weight.shape)}")
+        n, k = int(weight.shape[0]), int(weight.shape[1])
+        if group_size == 32:
+            if k <= 0 or (k % 32) != 0:
+                raise ValueError(f"Group-32 INT8 requires K % 32 == 0, got K={k}")
+            try:
+                try:
+                    from comfy_kitchen.backends.nvrtc.w8a8_g32_dense_kernels import (  # type: ignore
+                        quantize_weights_g32_i8,
+                    )
+                except ImportError:
+                    from comfy_kitchen.backends.nvrtc.w8a8_g32_and_sink_kernels import (  # type: ignore
+                        quantize_weights_g32_i8,
+                    )
+
+                w_i8, w_amax_f16, _ = quantize_weights_g32_i8(weight)
+            except Exception:
+                sub_f = weight.float().reshape(n, k // 32, 32)
+                amax_h = sub_f.abs().amax(dim=-1).clamp(max=65504.0).to(torch.float16)
+                amax_eff = amax_h.float()
+                inv = torch.where(amax_eff > 0.0, 127.0 / amax_eff.clamp_min(1e-38), torch.zeros_like(amax_eff))
+                w_i8 = torch.round(sub_f * inv.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).reshape(n, k).contiguous()
+                w_amax_f16 = amax_h.contiguous()
+            return cls(
+                w_i8,
+                w_amax_f16,
+                bias=bias,
+                group_size=32,
+                g32_scale_is_amax=True,
+                exec_counters=exec_counters,
+            )
+        wf = weight.float()
+        amax = wf.abs().amax(dim=-1)
+        sc = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax))
+        inv = torch.where(amax > 0.0, 127.0 / amax.clamp_min(1e-38), torch.zeros_like(amax))
+        w_i8 = torch.round(wf * inv.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).contiguous()
+        return cls(w_i8, sc, bias=bias, group_size=None, exec_counters=exec_counters)
+
+    def __call__(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+        return self.forward(x, **kwargs)
+
+    @staticmethod
+    def _g32_tiled_fallback_linear(
+        x_2d: torch.Tensor,
+        qw: torch.Tensor,
+        w_amax: torch.Tensor,
+        bias_f32: torch.Tensor | None,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Bounded-memory tiled FP32 Group-32 linear fallback (avoids giant [M,N,K/32] or [N,K] temporaries)."""
+        m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+        n = int(qw.shape[0])
+        if m == 0 or n == 0:
+            return torch.empty((m, n), dtype=out_dtype, device=x_2d.device)
+        n_tile = max(32, min(n, (8 * 1024 * 1024) // max(k, 1)))
+        m_tile = max(1, min(m, 512))
+        x_f = x_2d.float()
+        if n_tile >= n and m_tile >= m:
+            w_deq = (
+                qw.float().reshape(n, k // 32, 32)
+                * (w_amax.float() * (1.0 / 127.0)).unsqueeze(-1)
+            ).reshape(n, k)
+            return torch.nn.functional.linear(x_f, w_deq, bias_f32).to(dtype=out_dtype)
+
+        out = torch.empty((m, n), dtype=out_dtype, device=x_2d.device)
+        for n0 in range(0, n, n_tile):
+            n1 = min(n, n0 + n_tile)
+            nt = n1 - n0
+            w_sub = (
+                qw[n0:n1].float().reshape(nt, k // 32, 32)
+                * (w_amax[n0:n1].float() * (1.0 / 127.0)).unsqueeze(-1)
+            ).reshape(nt, k)
+            b_sub = bias_f32[n0:n1] if bias_f32 is not None else None
+            for m0 in range(0, m, m_tile):
+                m1 = min(m, m0 + m_tile)
+                out[m0:m1, n0:n1] = torch.nn.functional.linear(x_f[m0:m1], w_sub, b_sub).to(dtype=out_dtype)
+        return out
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        use_dp4a_kernel: bool = True,
+        allow_imma_prefill: bool = True,
+        counters: object | None = None,
+        qweight: torch.Tensor | None = None,
+        w_amax_f16: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        x_i8x4: torch.Tensor | None = None,
+        x_sc: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        x_in = apply_convrot_activation(x, self.convrot_groupsize) if (self.convrot and (x_i8x4 is None or x_sc is None)) else x
+        orig_shape = x_in.shape
+        x_2d = x_in.reshape(-1, orig_shape[-1]).contiguous()
+        m, k = int(x_2d.shape[0]), int(x_2d.shape[1])
+        src_qw = self.qweight if qweight is None else qweight
+        if isinstance(src_qw, QuantizedTensor):
+            src_qw = src_qw._qdata
+        n = int(src_qw.shape[0])
+        qw = src_qw if src_qw.device == x_2d.device else src_qw.to(device=x_2d.device)
+        src_bias = self.bias if bias is None else bias
+        bias_f32 = (
+            src_bias.to(device=x_2d.device, dtype=torch.float32).contiguous()
+            if src_bias is not None
+            else None
+        )
+        eff_counters = counters if counters is not None else self._exec_counters
+
+        if self.is_group32:
+            src_amax = self.w_amax_f16 if w_amax_f16 is None else w_amax_f16
+            assert src_amax is not None
+            w_amax = src_amax if src_amax.device == x_2d.device else src_amax.to(device=x_2d.device)
+            if w_amax.dtype != torch.float16 or not w_amax.is_contiguous():
+                w_amax = w_amax.to(dtype=torch.float16).contiguous()
+            if use_dp4a_kernel and x_2d.is_cuda and x_2d.dtype in (torch.float16, torch.bfloat16, torch.float32):
+                prequant_op = (
+                    resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x_2d.device)
+                    if (x_i8x4 is not None and x_sc is not None)
+                    else None
+                )
+                g32_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense", x_2d.device) if prequant_op is None else None
+                if prequant_op is not None:
+                    out = prequant_op(
+                        x_i8x4,
+                        x_sc,
+                        qw,
+                        w_amax,
+                        bias_f32,
+                        out_dtype=x_2d.dtype,
+                    )
+                    self.w8a8_g32_calls += 1
+                    self.w8a8_g32_cuda_calls += 1
+                    if eff_counters is not None:
+                        if hasattr(eff_counters, "w8a8_g32_calls"):
+                            eff_counters.w8a8_g32_calls += 1
+                        if hasattr(eff_counters, "w8a8_g32_cuda_calls"):
+                            eff_counters.w8a8_g32_cuda_calls += 1
+                    return out.reshape(*orig_shape[:-1], n).to(dtype=x.dtype)
+                if g32_op is not None:
+                    if x_i8x4 is not None and x_sc is not None:
+                        out = g32_op(
+                            x_2d,
+                            qw,
+                            w_amax,
+                            bias_f32,
+                            x_i8x4=x_i8x4,
+                            x_sc=x_sc,
+                            out_dtype=x_2d.dtype,
+                        )
+                    else:
+                        qact_op = resolve_comfy_kitchen_nvrtc_op("quant_act_g32_i8", x_2d.device)
+                        if qact_op is not None:
+                            q_x, q_sc = qact_op(x_2d)
+                            out = g32_op(
+                                x_2d,
+                                qw,
+                                w_amax,
+                                bias_f32,
+                                x_i8x4=q_x,
+                                x_sc=q_sc,
+                                out_dtype=x_2d.dtype,
+                            )
+                        else:
+                            out = g32_op(x_2d, qw, w_amax, bias_f32, out_dtype=x_2d.dtype)
+                    self.w8a8_g32_calls += 1
+                    self.w8a8_g32_cuda_calls += 1
+                    if eff_counters is not None:
+                        if hasattr(eff_counters, "w8a8_g32_calls"):
+                            eff_counters.w8a8_g32_calls += 1
+                        if hasattr(eff_counters, "w8a8_g32_cuda_calls"):
+                            eff_counters.w8a8_g32_cuda_calls += 1
+                    return out.reshape(*orig_shape[:-1], n).to(dtype=x.dtype)
+
+            out = self._g32_tiled_fallback_linear(x_2d, qw, w_amax, bias_f32, x.dtype)
+            self.pytorch_fallback_calls += 1
+            if eff_counters is not None and hasattr(eff_counters, "w8a8_g32_pytorch_fallback_calls"):
+                eff_counters.w8a8_g32_pytorch_fallback_calls += 1
+            return out.reshape(*orig_shape[:-1], n)
+
+        assert self.scale_1d is not None
+        sc = self.scale_1d if self.scale_1d.device == x_2d.device else self.scale_1d.to(device=x_2d.device)
+
+        if (
+            use_dp4a_kernel
+            and x_2d.is_cuda
+            and x_2d.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and k > 0
+            and (k % 4) == 0
+        ):
+            imma_op = resolve_comfy_kitchen_nvrtc_op("w8a8_imma_dense", x_2d.device)
+            if imma_op is not None:
+                cc_major = int(torch.cuda.get_device_properties(x_2d.device).major)
+                use_imma = (
+                    bool(allow_imma_prefill)
+                    and cc_major >= 8
+                    and m >= 32
+                    and (k % 32) == 0
+                    and k <= 131_072
+                )
+                x_i8x4_pc, x_sc_pc = _quant_tok_to_i8_dense(x_2d)
+                out = imma_op(
+                    x_i8x4_pc,
+                    x_sc_pc,
+                    qw,
+                    sc,
+                    bias=bias_f32,
+                    out_dtype=x_2d.dtype,
+                    variant="auto" if use_imma else "dp4a",
+                )
+                if use_imma:
+                    self.w8a8_imma_prefill_calls += 1
+                    if eff_counters is not None and hasattr(eff_counters, "w8a8_imma_prefill_calls"):
+                        eff_counters.w8a8_imma_prefill_calls += 1
+                else:
+                    self.w8a8_dp4a_fallback_calls += 1
+                return out.reshape(*orig_shape[:-1], n).to(dtype=x.dtype)
+
+        ck_mod = getattr(quant_ops, "ck", None)
+        if use_dp4a_kernel and x_2d.is_cuda and ck_mod is not None and hasattr(ck_mod, "dp4a_dense_gemm"):
+            out = ck_mod.dp4a_dense_gemm(x_2d, qw, sc)
+            if src_bias is not None:
+                out = out + src_bias.to(device=out.device, dtype=out.dtype)
+            self.w8a8_dp4a_fallback_calls += 1
+            return out.reshape(*orig_shape[:-1], n).to(dtype=x.dtype)
+
+        out = torch.nn.functional.linear(x_2d.float(), qw.float() * sc.unsqueeze(1), bias_f32).to(dtype=x.dtype)
+        self.pytorch_fallback_calls += 1
+        return out.reshape(*orig_shape[:-1], n)
+
+
+def g32_linear_group_forward(
+    x: torch.Tensor,
+    modules: tuple[torch.nn.Module, ...],
+    *,
+    counters: object | None = None,
+) -> tuple[torch.Tensor, ...] | None:
+    """Shared-activation Group-32 projection for sibling Linear layers reading the same input ``x``."""
+    if (
+        len(modules) < 2
+        or not x.is_cuda
+        or x.requires_grad
+        or isinstance(x, QuantizedTensor)
+        or x.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return None
+    adapters: list[Dp4aInt8LinearAdapter] = []
+    convrot_sig = None
+    for mod in modules:
+        adp = getattr(mod, "_dp4a_adapter", None)
+        if (
+            adp is None
+            or not adp.is_group32
+            or getattr(mod, "pre_quant_scale", None) is not None
+            or len(getattr(mod, "weight_function", ())) > 0
+            or len(getattr(mod, "bias_function", ())) > 0
+        ):
+            return None
+        sig = (bool(adp.convrot), int(adp.convrot_groupsize))
+        if convrot_sig is None:
+            convrot_sig = sig
+        elif sig != convrot_sig:
+            return None
+        adapters.append(adp)
+
+    qact_op = resolve_comfy_kitchen_nvrtc_op("quant_act_g32_i8", x.device)
+    if qact_op is None:
+        return None
+    prequant_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x.device)
+    g32_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense", x.device) if prequant_op is None else None
+    if prequant_op is None and g32_op is None:
+        return None
+
+    x_rot = apply_convrot_activation(x, convrot_sig[1]) if (convrot_sig and convrot_sig[0]) else x
+    x_2d = x_rot.reshape(-1, x_rot.shape[-1]).contiguous()
+    x_i8x4, x_sc = qact_op(x_2d)
+
+    eff_counters = counters if counters is not None else adapters[0]._exec_counters
+    if eff_counters is not None and hasattr(eff_counters, "g32_shared_act_quant_saves"):
+        eff_counters.g32_shared_act_quant_saves += len(modules) - 1
+
+    outputs: list[torch.Tensor] = []
+    for mod, adp in zip(modules, adapters):
+        run_every_op()
+        w_amax = getattr(mod, "_dp4a_w_amax", None)
+        if getattr(mod, "comfy_cast_weights", False) and mod.weight is not None:
+            with CastBiasWeightContext(
+                mod,
+                input=None,
+                dtype=mod.weight.dtype,
+                device=x.device,
+                bias_dtype=x.dtype,
+                offloadable=True,
+            ) as (qw, bias):
+                if isinstance(qw, QuantizedTensor):
+                    qw = qw._qdata
+                outputs.append(
+                    adp.forward(
+                        x_rot,
+                        counters=counters,
+                        qweight=qw,
+                        w_amax_f16=w_amax,
+                        bias=bias,
+                        x_i8x4=x_i8x4,
+                        x_sc=x_sc,
+                    )
+                )
+        else:
+            qw = mod.weight._qdata if isinstance(mod.weight, QuantizedTensor) else mod.weight
+            outputs.append(
+                adp.forward(
+                    x_rot,
+                    counters=counters,
+                    qweight=qw,
+                    w_amax_f16=w_amax,
+                    bias=mod.bias,
+                    x_i8x4=x_i8x4,
+                    x_sc=x_sc,
+                )
+            )
+    return tuple(outputs)
+
+
+def is_g32_prequant_eligible(mod: torch.nn.Module, device: torch.device) -> bool:
+    """Return True if ``mod`` can consume pre-quantized G32 INT8 activations via ``w8a8_g32_dp4a_dense_prequant``."""
+    adp = getattr(mod, "_dp4a_adapter", None)
+    if (
+        adp is None
+        or not adp.is_group32
+        or adp.convrot
+        or getattr(mod, "pre_quant_scale", None) is not None
+        or len(getattr(mod, "weight_function", ())) > 0
+        or len(getattr(mod, "bias_function", ())) > 0
+    ):
+        return False
+    return resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", device) is not None
+
+
+def g32_linear_prequant_forward(
+    mod: torch.nn.Module,
+    x_i8x4: torch.Tensor,
+    x_sc: torch.Tensor,
+    lead_shape: tuple[int, ...],
+    out_dtype: torch.dtype,
+    *,
+    counters: object | None = None,
+) -> torch.Tensor | None:
+    """Execute a Group-32 INT8 linear layer directly on pre-quantized ``(x_i8x4, x_sc)`` activations."""
+    if not x_i8x4.is_cuda or out_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    adp = getattr(mod, "_dp4a_adapter", None)
+    if (
+        adp is None
+        or not adp.is_group32
+        or adp.convrot
+        or getattr(mod, "pre_quant_scale", None) is not None
+        or len(getattr(mod, "weight_function", ())) > 0
+        or len(getattr(mod, "bias_function", ())) > 0
+    ):
+        return None
+    prequant_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x_i8x4.device)
+    if prequant_op is None:
+        return None
+
+    run_every_op()
+    dev = x_i8x4.device
+    w_amax = getattr(mod, "_dp4a_w_amax", None)
+    if w_amax is None:
+        w_amax = adp.w_amax_f16
+    if w_amax is None:
+        return None
+    w_amax_dev = w_amax if w_amax.device == dev else w_amax.to(device=dev)
+    if w_amax_dev.dtype != torch.float16 or not w_amax_dev.is_contiguous():
+        w_amax_dev = w_amax_dev.to(dtype=torch.float16).contiguous()
+
+    def _run(qw_raw: torch.Tensor, bias_raw: torch.Tensor | None) -> torch.Tensor:
+        if isinstance(qw_raw, QuantizedTensor):
+            qw_raw = qw_raw._qdata
+        qw_dev = qw_raw if qw_raw.device == dev else qw_raw.to(device=dev)
+        bias_f32 = (
+            bias_raw.to(device=dev, dtype=torch.float32).contiguous()
+            if bias_raw is not None
+            else None
+        )
+        out = prequant_op(x_i8x4, x_sc, qw_dev, w_amax_dev, bias_f32, out_dtype=out_dtype)
+        adp.w8a8_g32_calls += 1
+        adp.w8a8_g32_cuda_calls += 1
+        eff_counters = counters if counters is not None else adp._exec_counters
+        if eff_counters is not None:
+            if hasattr(eff_counters, "w8a8_g32_calls"):
+                eff_counters.w8a8_g32_calls += 1
+            if hasattr(eff_counters, "w8a8_g32_cuda_calls"):
+                eff_counters.w8a8_g32_cuda_calls += 1
+        return out.reshape(*lead_shape, int(qw_dev.shape[0])).to(dtype=out_dtype)
+
+    if getattr(mod, "comfy_cast_weights", False) and mod.weight is not None:
+        with CastBiasWeightContext(
+            mod,
+            input=None,
+            dtype=mod.weight.dtype,
+            device=dev,
+            bias_dtype=out_dtype,
+            offloadable=True,
+        ) as (qw, bias):
+            return _run(qw, bias)
+    return _run(mod.weight, getattr(mod, "bias", None))
+
+
+class W8A8G32LinearAdapter(Dp4aInt8LinearAdapter):
+    """Explicit Group-32 INT8 (W8A8-G32) linear adapter."""
+
+    def __init__(
+        self,
+        qweight: torch.Tensor,
+        w_amax_f16: torch.Tensor,
+        *,
+        convrot: bool = False,
+        convrot_groupsize: int = 256,
+        bias: torch.Tensor | None = None,
+        scale_is_amax: bool = True,
+        group_size: int | None = 32,
+        g32_scale_is_amax: bool | None = None,
+        exec_counters: object | None = None,
+    ) -> None:
+        if group_size not in (None, 32):
+            raise ValueError(f"W8A8G32LinearAdapter requires group_size=32, got {group_size}")
+        eff_scale_is_amax = scale_is_amax if g32_scale_is_amax is None else bool(g32_scale_is_amax)
+        super().__init__(
+            qweight,
+            w_amax_f16,
+            convrot=convrot,
+            convrot_groupsize=convrot_groupsize,
+            bias=bias,
+            group_size=32,
+            g32_scale_is_amax=eff_scale_is_amax,
+            exec_counters=exec_counters,
+        )

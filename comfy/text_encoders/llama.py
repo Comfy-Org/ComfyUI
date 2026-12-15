@@ -874,6 +874,11 @@ class MLP(nn.Module):
             self.merged_input_act = None
 
     def forward(self, x, norm=None):
+        if not self.merged_mlp and norm is None:
+            shared_gu = comfy.ops.g32_linear_group_forward(x, (self.gate_proj, self.up_proj))
+            if shared_gu is not None:
+                gate_out, up_out = shared_gu
+                return self.down_proj(self.activation(gate_out) * up_out)
         # norm: the block's pre-norm, folded into the merged projection's input quantizer where supported
         gate_up = self.gate_up_proj if self.merged_mlp else self.combined_gate_up
         if norm is not None:
@@ -1254,7 +1259,16 @@ def penalty_active(repetition_penalty, presence_penalty):
     return repetition_penalty != 1.0 or (presence_penalty is not None and presence_penalty != 0.0)
 
 
+def validate_repetition_penalty(repetition_penalty):
+    if isinstance(repetition_penalty, bool) or not math.isfinite(float(repetition_penalty)) or float(repetition_penalty) <= 0.0:
+        raise ValueError(
+            f"repetition_penalty must be a finite number > 0 (use 1.0 to disable), got {repetition_penalty!r}"
+        )
+    return float(repetition_penalty)
+
+
 def apply_penalty(logits, repetition_penalty, presence_penalty):
+    repetition_penalty = validate_repetition_penalty(repetition_penalty)
     if repetition_penalty != 1.0:
         logits = torch.where(logits < 0, logits * repetition_penalty, logits / repetition_penalty)
     if presence_penalty is not None and presence_penalty != 0.0:
@@ -1316,10 +1330,19 @@ class BaseGenerate:
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
+        repetition_penalty = validate_repetition_penalty(repetition_penalty)
         state = {} if model_state is None else model_state.metadata
+        validate_state_fn = getattr(self, "validate_model_state_compatibility", None)
+        if callable(validate_state_fn) and state:
+            validate_state_fn(state, execution_dtype=execution_dtype)
         max_cache_len = self.cache_capacity(state.get("length", 0) + embeds.shape[1] + max_length, state)
         initial_tokens = state.get("penalty_tokens", initial_tokens)
-        generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
+        if do_sample:
+            generator = torch.Generator(device=device)
+            if seed is not None:
+                generator.manual_seed(int(seed))
+        else:
+            generator = None
         cache = past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
         if isinstance(cache, KVCacheModel):
             cache = cache.load(model_state, device)
@@ -1347,6 +1370,8 @@ class BaseGenerate:
         penalty_mask = None
 
         current_input_ids = initial_input_ids
+        last_host_token_id = None
+        accepts_host_token_id = bool(getattr(self.model, "_accepts_host_token_id", False))
         try:
             for step in tqdm(range(max_length), desc="Generating tokens"):
                 if step > 0:
@@ -1362,6 +1387,8 @@ class BaseGenerate:
 
                 # DeepStack visual features are injected on the prefill only; gemma4's forward lacks these kwargs.
                 extra = {}
+                if step > 0 and accepts_host_token_id and last_host_token_id is not None:
+                    extra["host_token_ids"] = [last_host_token_id]
                 if decode_buffers is not None:
                     extra["decode_buffers"] = decode_buffers
                     if rope is not None and step > 0:
@@ -1390,6 +1417,7 @@ class BaseGenerate:
                     comfy.model_prefetch.malloc_graph_end()
 
                 token_id = decode_tokens[0].item()
+                last_host_token_id = token_id
                 generated_token_ids.append(token_id)
                 report_generated_tokens(generated_token_ids)
 
