@@ -58,7 +58,7 @@ class TextGenerateV2(io.ComfyNode):
                     io.Int.Input("top_k", default=64, min=0, max=1000),
                     io.Float.Input("top_p", default=0.95, min=0.0, max=1.0, step=0.01),
                     io.Float.Input("min_p", default=0.05, min=0.0, max=1.0, step=0.01),
-                    io.Float.Input("repetition_penalty", default=1.05, min=0.0, max=5.0, step=0.01),
+                    io.Float.Input("repetition_penalty", default=1.05, min=0.01, max=5.0, step=0.01),
                     io.Float.Input("presence_penalty", default=0.0, min=0.0, max=5.0, step=0.01),
                     io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff),
                 ]
@@ -106,13 +106,28 @@ class TextGenerateV2(io.ComfyNode):
         audios = [a for a in (audios or {}).values() if a is not None]
 
         # the system prompt opens a conversation; later turns continue it
-        if not use_default_template or (model_state is not None and model_state.metadata):
+        is_continuation = model_state is not None and bool(model_state.metadata)
+        if not use_default_template or is_continuation:
             system_prompt = ""
         state = comfy.model_state.ModelState() if model_state is None else model_state.copy()
         dynprompt = cls.hidden.dynprompt if cls.hidden is not None else None
         if dynprompt is None or not any(value == [cls.hidden.unique_id, 2] for node_id in dynprompt.all_node_ids() for value in dynprompt.get_node(node_id)["inputs"].values()):
             comfy.model_management.register_ephemeral_model(state)
-        tokens = clip.tokenize(prompt, image=image, images=images, skip_template=not use_default_template, min_length=1, thinking=thinking, video=video, videos=videos, audio=audio, audios=audios, system_prompt=system_prompt)
+        tokens = clip.tokenize(
+            prompt,
+            image=image,
+            images=images,
+            skip_template=not use_default_template,
+            min_length=1,
+            thinking=thinking,
+            video=video,
+            videos=videos,
+            audio=audio,
+            audios=audios,
+            system_prompt=system_prompt,
+            is_continuation=is_continuation,
+            continuation_pending=state.metadata.get("pending") if is_continuation else None,
+        )
 
         # Get sampling parameters from dynamic combo
         do_sample = sampling_mode.get("sampling_mode") == "on"

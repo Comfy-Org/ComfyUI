@@ -337,7 +337,7 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
         comfy_modules = []
         for root in prefetch_modules:
             for s in root.modules():
-                if hasattr(s, "_v"):
+                if hasattr(s, "_v") and not getattr(s, "_comfy_host_only", False):
                     comfy_modules.append(s)
 
         # Keep partially pinned groups reachable if pinning raises.

@@ -1,0 +1,455 @@
+"""Focused unit tests for minimal W4/W8 Qwen4 support directly off master.
+
+Covers:
+1. Qwen4 CLIPLoader type, TEModel detection, TextGenerateV2 continuation wiring,
+   and BaseGenerate.logits() override.
+2. Host-only PLE (_comfy_host_only) CPU residency and ModelPatcher.model_size() exclusion.
+3. W8A8-G32 (Dp4aInt8LinearAdapter): scale_is_amax=True/False, _apply rebind,
+   state_dict roundtrip, weight_function/autograd safety, and shared G32 quant.
+4. Single-tier NVFP4 MoEExperts (Nvfp4ExpertBank): layout conversion, state_dict
+   roundtrip, PyTorch reference, and optional nvfp4_moe_grouped_dp4a_ws dispatch.
+5. torch.inference_mode() safety and auto resident block CUDA Graphs parity & invalidation.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from comfy.cli_args import args as cli_args
+from comfy.model_management import CPUState
+
+cli_args.cpu = False
+import comfy.model_management as mm
+import comfy.model_patcher as mp
+import comfy.model_state as model_state_mod
+import comfy.ops as comfy_ops
+import comfy.sd as comfy_sd
+import nodes
+from comfy.text_encoders import llama as llama_mod
+from comfy.text_encoders import qwen4 as qwen4_mod
+from comfy_extras.nodes_textgen import TextGenerateV2
+
+
+def _make_tiny_qwen4_config(**overrides) -> dict:
+    cfg = {
+        "vocab_size": 256,
+        "hidden_size": 128,
+        "hc_count": 4,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10000.0,
+        "mrope_section": [2, 1, 1],
+        "indexer_n_heads": 0,
+        "indexer_head_dim": 0,
+        "indexer_compress_ratio": 0,
+        "indexer_budget": 0,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 32,
+        "conv_kernel_size": 4,
+        "num_experts": 0,
+        "intermediate_size": 256,
+        "ple_layer_idx": -1,
+        "lm_head": True,
+        "mtp": False,
+        "has_vision": False,
+        "stop_tokens": [0, 1],
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def _pack_comfy_nvfp4_weights(
+    w_float: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack float [E, N, K] weights into ComfyUI high-first blocked NVFP4 layout."""
+    from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout
+
+    e_cnt, n, k = w_float.shape
+    qdatas = []
+    bscales = []
+    gscales = []
+    for ei in range(e_cnt):
+        qt = comfy_ops.QuantizedTensor.from_float(w_float[ei], TensorCoreNVFP4Layout)
+        qdatas.append(qt._qdata)
+        bscales.append(qt._params.block_scale)
+        gscales.append(qt._params.scale.reshape(()))
+    return (
+        torch.stack(qdatas, dim=0),
+        torch.stack(bscales, dim=0),
+        torch.stack(gscales, dim=0),
+    )
+
+
+def _init_missing_linear_weights(module: torch.nn.Module, *, device: str | torch.device, dtype: torch.dtype) -> None:
+    """Populate random dense weights on uninitialized MixedPrecisionOps.Linear layers for unit tests."""
+    for mod in module.modules():
+        if hasattr(mod, "in_features") and hasattr(mod, "out_features") and not hasattr(mod, "weight"):
+            w = torch.randn(mod.out_features, mod.in_features, device=device, dtype=dtype) * 0.02
+            mod.weight = torch.nn.Parameter(w, requires_grad=False)
+
+
+def test_cliploader_qwen4_detection_textgen_and_logits() -> None:
+    clip_types = nodes.CLIPLoader.INPUT_TYPES()["required"]["type"][0]
+    assert "qwen4" in clip_types
+    assert comfy_sd.CLIPType.QWEN4.name == "QWEN4"
+
+    fake_sd = {
+        "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": torch.zeros(4, 128),
+        "model.language_model.layers.0.linear_attn.A_log": torch.zeros(4),
+    }
+    assert comfy_sd.detect_te_model(fake_sd) == comfy_sd.TEModel.QWEN4
+
+    # Verify BaseGenerate.logits() override uses lm_head and increments counter.
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    model = qwen4_mod.Qwen4(_make_tiny_qwen4_config(), dtype=torch.float32, device="cpu", ops=ops)
+    _init_missing_linear_weights(model, device="cpu", dtype=torch.float32)
+    counters = qwen4_mod.attach_qwen4_execution_counters(model)
+    hidden = torch.randn(1, 3, 128, dtype=torch.float32)
+    lg = model.logits(hidden)
+    assert lg.shape == (1, 1, 256)
+    assert counters.dense_lm_head_calls == 1
+
+    # Verify TextGenerateV2 passes continuation state and enforces positive repetition_penalty.
+    with pytest.raises(ValueError, match="repetition_penalty"):
+        llama_mod.validate_repetition_penalty(0.0)
+    assert llama_mod.validate_repetition_penalty(1.05) == pytest.approx(1.05)
+
+    captured = {}
+
+    class _FakeClip:
+        def tokenize(self, prompt, **kwargs):
+            captured["prompt"] = prompt
+            captured.update(kwargs)
+            return {"qwen4": [[(10, 1.0)]]}
+
+        def generate(self, tokens, **kwargs):
+            return [11, 12]
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "ok"
+
+    state = model_state_mod.ModelState()
+    state.metadata["pending"] = [42]
+    TextGenerateV2.hidden = SimpleNamespace(dynprompt=None, unique_id="1")
+    out = TextGenerateV2.execute(
+        clip=_FakeClip(),
+        prompt="next turn",
+        sampling_mode={"sampling_mode": "off"},
+        max_length=4,
+        thinking=False,
+        use_default_template=True,
+        system_prompt="sys",
+        model_state=state,
+    )
+    assert out[0] == "ok"
+    assert captured["is_continuation"] is True
+    assert captured["continuation_pending"] == [42]
+    assert captured["system_prompt"] == ""
+
+
+def test_host_only_ple_residency_and_model_size_exclusion() -> None:
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    cfg = _make_tiny_qwen4_config(
+        ple_layer_idx=0,
+        ngram_size=2,
+        ple_n_heads=2,
+        ple_head_dim=16,
+        ple_conv_kernel_size=2,
+        ple_shard_sizes=[64, 64],
+        ple_fp8=False,
+    )
+    model = qwen4_mod.Qwen4(cfg, dtype=torch.float32, device="cpu", ops=ops)
+    _init_missing_linear_weights(model, device="cpu", dtype=torch.float32)
+    ple_emb = model.model.layers[0].ple.ple_embedding
+    host_table = ple_emb.ngram_embedding
+    assert getattr(host_table.shard_0, "_comfy_host_only", False) is True
+    assert getattr(host_table.shard_1, "_comfy_host_only", False) is True
+
+    total_all = mm.module_size(model, exclude_host_only=False)
+    total_dev = mm.module_size(model, exclude_host_only=True)
+    ple_bytes = mm.module_size(host_table, exclude_host_only=False)
+    assert ple_bytes > 0
+    assert total_all - total_dev == ple_bytes
+
+    patcher = mp.ModelPatcher(model, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+    assert patcher.model_size() == total_dev
+
+    # Preflight dynamic VRAM accounting separates host-only bytes cleanly.
+    est = mm.estimate_dynamic_vram_resident_bytes(model)
+    assert est["host_only_bytes"] == ple_bytes
+    assert est["total_device_eligible_bytes"] == total_dev
+    assert est["total_physical_model_bytes"] == total_all
+
+    # FP8 Embedding.host_rows gathers selected rows on host without staging full table.
+    emb = ops.Embedding(32, 16, device="cpu", dtype=torch.float32)
+    emb._comfy_host_only = True
+    raw_w = torch.randn(32, 16, dtype=torch.float32).to(torch.float8_e4m3fn)
+    scale = torch.linspace(0.5, 2.0, 32, dtype=torch.float32).unsqueeze(-1)
+    qconf = torch.tensor(list(json.dumps({"format": "float8_e4m3fn"}).encode("utf-8")), dtype=torch.uint8)
+    emb.load_state_dict({"weight": raw_w, "weight_scale": scale, "comfy_quant": qconf}, strict=True)
+    idx = torch.tensor([[1, 5, 17]], dtype=torch.long)
+    rows = emb.host_rows(idx, out_dtype=torch.float32)
+    expected = raw_w[idx].float() * scale[idx]
+    assert torch.allclose(rows, expected, atol=1e-5)
+
+    # Full-load move to CUDA (if available) must leave host-only PLE strictly on CPU.
+    if torch.cuda.is_available() and mm.cpu_state != CPUState.CPU:
+        gpu_patcher = mp.ModelPatcher(model, load_device=torch.device("cuda:0"), offload_device=torch.device("cpu"))
+        gpu_patcher.load(device_to=torch.device("cuda:0"), full_load=True)
+        for p in host_table.parameters():
+            assert p.device.type == "cpu"
+        assert model.model.embed_tokens.weight.device.type == "cuda"
+        gpu_patcher.detach()
+
+
+def test_w8a8_g32_adapter_roundtrip_apply_weight_fn_and_shared_quant() -> None:
+    torch.manual_seed(7)
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    n, k = 64, 128
+    w_ref = torch.randn(n, k, dtype=torch.float32) * 0.25
+    b_ref = torch.randn(n, dtype=torch.float32) * 0.1
+
+    # 1. Build G32 adapter from float weight & test scale_is_amax=True vs False parity.
+    adp_amax = comfy_ops.Dp4aInt8LinearAdapter.from_float_weight(w_ref, bias=b_ref, group_size=32)
+    assert adp_amax.is_group32
+    assert adp_amax.w_amax_f16 is not None
+    w_scale_div127 = adp_amax.w_amax_f16.float() / 127.0
+    adp_step = comfy_ops.W8A8G32LinearAdapter(
+        adp_amax.qweight.clone(),
+        w_scale_div127,
+        bias=b_ref.clone(),
+        scale_is_amax=False,
+    )
+    x = torch.randn(2, 4, k, dtype=torch.float32)
+    y1 = adp_amax(x, use_dp4a_kernel=False)
+    y2 = adp_step(x, use_dp4a_kernel=False)
+    assert torch.allclose(y1, y2, atol=1e-3, rtol=1e-3)
+
+    # 2. Load into MixedPrecisionOps.Linear, verify state_dict roundtrip and weight_function safety.
+    lin = ops.Linear(k, n, bias=True, device="cpu", dtype=torch.float32)
+    qconf = torch.tensor(
+        list(json.dumps({"format": "w8a8_g32", "group_size": 32, "scale_is_amax": True}).encode("utf-8")),
+        dtype=torch.uint8,
+    )
+    lin.load_state_dict(
+        {
+            "weight": adp_amax.qweight.clone(),
+            "weight_scale": adp_amax.w_amax_f16.clone(),
+            "bias": b_ref.clone(),
+            "comfy_quant": qconf,
+        },
+        strict=True,
+    )
+    assert lin._dp4a_adapter is not None
+    assert lin._dp4a_adapter.is_group32
+    assert lin._dp4a_adapter.w_amax_f16.data_ptr() == lin._dp4a_w_amax.data_ptr()
+
+    sd_out = lin.state_dict()
+    assert "weight" in sd_out and "weight_scale" in sd_out and "comfy_quant" in sd_out
+    rt_conf = json.loads(sd_out["comfy_quant"].numpy().tobytes())
+    assert rt_conf["format"] == "w8a8_g32" and rt_conf["scale_is_amax"] is True
+
+    lin2 = ops.Linear(k, n, bias=True, device="cpu", dtype=torch.float32)
+    lin2.load_state_dict(sd_out, strict=True)
+    assert torch.allclose(lin(x), lin2(x), atol=1e-5)
+
+    # weight_function patching must take the dequantized path cleanly.
+    lin.weight_function = [lambda w: w * 2.0]
+    y_patched = lin(x)
+    y_base = lin2(x)
+    assert torch.allclose(y_patched - b_ref, (y_base - b_ref) * 2.0, atol=1e-4)
+    lin.weight_function = []
+
+    # Autograd path must flow gradients cleanly through input.
+    x_req = x.clone().requires_grad_(True)
+    lin(x_req).sum().backward()
+    assert x_req.grad is not None and torch.isfinite(x_req.grad).all()
+
+    # Reloading dense float weight must clear stale _dp4a_adapter.
+    lin.load_state_dict({"weight": w_ref.clone(), "bias": b_ref.clone()}, strict=True)
+    assert lin._dp4a_adapter is None
+    assert getattr(lin, "_dp4a_w_amax", None) is None
+
+    # 3. _apply rebind & shared G32 forward on CUDA if available.
+    if torch.cuda.is_available():
+        lin2.to("cuda:0")
+        assert lin2._dp4a_adapter.qweight.device.type == "cuda"
+        assert lin2._dp4a_adapter.w_amax_f16.device.type == "cuda"
+        assert lin2._dp4a_adapter.qweight.data_ptr() == lin2.weight.data_ptr()
+        assert lin2._dp4a_adapter.w_amax_f16.data_ptr() == lin2._dp4a_w_amax.data_ptr()
+
+        lin3 = ops.Linear(k, n, bias=True, device="cpu", dtype=torch.float32)
+        lin3.load_state_dict(sd_out, strict=True)
+        lin3.to("cuda:0")
+        x_cuda = x.to("cuda:0", dtype=torch.bfloat16)
+        shared_out = comfy_ops.g32_linear_group_forward(x_cuda, (lin2, lin3))
+        if shared_out is not None:
+            o_a, o_b = shared_out
+            assert torch.allclose(o_a.float(), lin2(x_cuda).float(), atol=5e-2, rtol=5e-2)
+            assert torch.allclose(o_b.float(), lin3(x_cuda).float(), atol=5e-2, rtol=5e-2)
+
+
+def test_single_tier_nvfp4_moe_experts_roundtrip_and_dispatch(monkeypatch) -> None:
+    torch.manual_seed(11)
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    num_experts, n_out, k_in = 4, 64, 128
+    w_float = torch.randn(num_experts, n_out, k_in, dtype=torch.float32) * 0.2
+
+    # 1. Direct Nvfp4ExpertBank state_dict load + roundtrip + PyTorch dequant reference.
+    try:
+        qdata, bscale, gscale = _pack_comfy_nvfp4_weights(w_float)
+        has_ck_nvfp4 = True
+    except Exception:
+        has_ck_nvfp4 = False
+
+    if has_ck_nvfp4:
+        qconf = torch.tensor(list(json.dumps({"format": "nvfp4"}).encode("utf-8")), dtype=torch.uint8)
+        moe_comfy = ops.MoEExperts(num_experts, k_in, n_out, bias=False, device="cpu", dtype=torch.float32)
+        moe_comfy.load_state_dict(
+            {
+                "weight": qdata,
+                "weight_block_scale": bscale,
+                "weight_scale": gscale,
+                "comfy_quant": qconf,
+            },
+            strict=True,
+        )
+        assert moe_comfy.nvfp4_layout_id == comfy_ops.NVFP4_LAYOUT_COMFY_HIFIRST_BLOCKED
+        ref_w0 = moe_comfy.expert_weight(0).dequantize().float()
+
+        bank = moe_comfy.convert_to_nvfp4_linear_bank(device="cpu")
+        assert isinstance(bank, comfy_ops.Nvfp4ExpertBank)
+        assert moe_comfy.nvfp4_layout_id == comfy_ops.NVFP4_LAYOUT_LOWFIRST_LINEAR
+        assert torch.allclose(bank.dequantize_expert(0, dtype=torch.float32), ref_w0, atol=1e-5)
+
+        sd = moe_comfy.state_dict()
+        assert "w4_qdata" in sd and "w4_block_scale" in sd and "w4_global_scale" in sd
+        assert "st16_tiles" not in sd
+        moe_rt = ops.MoEExperts(num_experts, k_in, n_out, bias=False, device="cpu", dtype=torch.float32)
+        moe_rt.load_state_dict(sd, strict=True)
+        assert moe_rt.nvfp4_bank is not None
+        x_in = torch.randn(3, k_in, dtype=torch.float32)
+        assert torch.allclose(moe_comfy.expert_linear(x_in, 2), moe_rt.expert_linear(x_in, 2), atol=1e-5)
+    else:
+        # Synthetic valid low-first linear bank fallback when comfy_kitchen NVFP4 packer is absent.
+        w4_q = torch.randint(0, 256, (num_experts, n_out, k_in // 2), dtype=torch.uint8)
+        w4_bs = torch.ones((num_experts, n_out, k_in // 16), dtype=torch.float8_e4m3fn)
+        w4_gs = torch.ones((num_experts,), dtype=torch.float32)
+        moe_rt = ops.MoEExperts(num_experts, k_in, n_out, bias=False, device="cpu", dtype=torch.float32)
+        moe_rt.load_state_dict(
+            {"w4_qdata": w4_q, "w4_block_scale": w4_bs, "w4_global_scale": w4_gs},
+            strict=True,
+        )
+        assert moe_rt.nvfp4_bank is not None
+        sd = moe_rt.state_dict()
+        assert "w4_qdata" in sd and "st16_tiles" not in sd
+        x_in = torch.randn(2, k_in, dtype=torch.float32)
+        out = moe_rt.expert_linear(x_in, 0)
+        assert out.shape == (2, n_out) and torch.isfinite(out).all()
+
+    # 2. Verify optional nvfp4_moe_grouped_dp4a_ws dispatch hook in Qwen4SparseMoe.
+    if torch.cuda.is_available():
+        cfg = qwen4_mod.Qwen4Config(
+            hidden_size=128,
+            num_experts=256,
+            num_experts_per_tok=8,
+            moe_intermediate_size=128,
+            shared_expert_intermediate_size=128,
+        )
+        moe = qwen4_mod.Qwen4SparseMoe(cfg, device="cuda:0", dtype=torch.bfloat16, ops=ops)
+        _init_missing_linear_weights(moe, device="cuda:0", dtype=torch.bfloat16)
+        for proj, n_o, k_i in (
+            (moe.experts.gate_up_proj, 256, 128),
+            (moe.experts.down_proj, 128, 128),
+        ):
+            proj.load_state_dict(
+                {
+                    "w4_qdata": torch.zeros((256, n_o, k_i // 2), dtype=torch.uint8, device="cuda:0"),
+                    "w4_block_scale": torch.ones((256, n_o, k_i // 16), dtype=torch.float8_e4m3fn, device="cuda:0"),
+                    "w4_global_scale": torch.ones((256,), dtype=torch.float32, device="cuda:0"),
+                },
+                strict=True,
+            )
+        calls = []
+
+        def _fake_route(topk_vals, topk_idx, tier_slot, n_w4, cap_w4, cap_st):
+            m = topk_vals.shape[0]
+            w = torch.softmax(topk_vals, dim=-1)
+            offsets = torch.arange(0, m * 8 + 1, dtype=torch.int32, device=topk_vals.device)
+            eids = topk_idx.reshape(-1).to(torch.int32)
+            gather_idx = torch.arange(m, dtype=torch.int32, device=topk_vals.device).repeat_interleave(8)
+            row_idx = torch.arange(m * 8, dtype=torch.int32, device=topk_vals.device).view(m, 8)
+            return w, offsets, eids, gather_idx, row_idx
+
+        def _fake_grouped(x_i8x4, x_scale, w4_q, w4_bs, w4_gs, expert_ids, out=None, *, expert_offsets=None, out_dtype=None):
+            calls.append((tuple(x_i8x4.shape), tuple(w4_q.shape), out_dtype))
+            return torch.zeros((x_i8x4.shape[0], w4_q.shape[1]), dtype=out_dtype or torch.float32, device=x_i8x4.device)
+
+        def _fake_resolve(op_name, device=None):
+            if op_name == "device_route_compact_256":
+                return _fake_route
+            if op_name == "nvfp4_moe_grouped_dp4a_ws":
+                return _fake_grouped
+            return None
+
+        monkeypatch.setattr(comfy_ops, "resolve_comfy_kitchen_nvrtc_op", _fake_resolve)
+        counters = qwen4_mod.Qwen4ExecutionCounters()
+        moe._exec_counters = counters
+        y = moe(torch.randn(1, 1, 128, device="cuda:0", dtype=torch.bfloat16))
+        assert y.shape == (1, 1, 128) and torch.isfinite(y).all()
+        assert len(calls) == 2
+        assert counters.nvfp4_moe_grouped_cuda_calls == 1
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for resident block CUDA Graphs test")
+def test_inference_mode_and_resident_block_cuda_graphs_parity_and_invalidation() -> None:
+    torch.manual_seed(23)
+    device = torch.device("cuda:0")
+    ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    cfg = _make_tiny_qwen4_config()
+
+    model_eager = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
+    _init_missing_linear_weights(model_eager, device=device, dtype=torch.bfloat16)
+    model_eager.model.enable_block_cuda_graphs = False
+    model_graph = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
+    model_graph.load_state_dict(model_eager.state_dict(), strict=True)
+    model_graph.model.enable_block_cuda_graphs = True
+    counters = qwen4_mod.attach_qwen4_execution_counters(model_graph)
+
+    # Verify _tensor_version_safe never raises inside torch.inference_mode().
+    with torch.inference_mode():
+        t_inf = torch.ones((4, 4), device=device, dtype=torch.bfloat16)
+        assert qwen4_mod._tensor_version_safe(t_inf) == -1
+
+        cache_e = model_eager.create_cache(batch_size=1, max_seq_len=32, device=device, dtype=torch.bfloat16)
+        cache_g = model_graph.create_cache(batch_size=1, max_seq_len=32, device=device, dtype=torch.bfloat16)
+
+        prompt = torch.tensor([[3, 7, 11, 15]], dtype=torch.long, device=device)
+        lg_e, cache_e = model_eager.forward_logits(prompt, past_key_values=cache_e, last_only=True)
+        lg_g, cache_g = model_graph.forward_logits(prompt, past_key_values=cache_g, last_only=True)
+        assert torch.allclose(lg_e.float(), lg_g.float(), atol=5e-2, rtol=5e-2)
+
+        # Decode 4 tokens: step 0 warms, step 1 captures, steps 2-3 replay.
+        for tok_val in (21, 22, 23, 24):
+            tok = torch.tensor([[tok_val]], dtype=torch.long, device=device)
+            lg_e, cache_e = model_eager.forward_logits(tok, past_key_values=cache_e, last_only=True)
+            lg_g, cache_g = model_graph.forward_logits(tok, past_key_values=cache_g, last_only=True)
+            assert torch.allclose(lg_e.float(), lg_g.float(), atol=5e-2, rtol=5e-2)
+
+    assert counters.graph_block_captures == 2
+    assert counters.graph_block_replays == 4
+
+    # Invalidation clears cached graphs cleanly.
+    dropped = model_graph.model.invalidate_cuda_graphs()
+    assert dropped == 2
+    assert len(model_graph.model._block_graphs) == 0
