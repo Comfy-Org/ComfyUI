@@ -97,6 +97,18 @@ def isolated_pack_policy(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("name", [".ipynb_checkpoints", "__pycache__"])
+async def test_discovery_skips_metadata_directories(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, name: str) -> None:
+    custom_nodes_path = tmp_path / "custom_nodes"
+    _, prestartup, imported = _make_directory_pack(custom_nodes_path, name)
+    _, valid_prestartup, valid_import = _make_directory_pack(custom_nodes_path)
+
+    assert await _run_both_gates(monkeypatch, custom_nodes_path, prestartup, imported) == (False, False)
+    assert valid_prestartup.exists()
+    assert valid_import.exists()
+
+
+@pytest.mark.asyncio
 async def test_missing_custom_nodes_folder_before_valid_pack(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     custom_nodes_path = tmp_path / "custom_nodes"
     _, prestartup_sentinel, import_sentinel = _make_directory_pack(custom_nodes_path)
