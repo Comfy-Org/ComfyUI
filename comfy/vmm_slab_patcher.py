@@ -17,6 +17,7 @@ import math
 import mmap
 import os
 import platform
+import copy
 import threading
 import time
 import warnings
@@ -29,7 +30,16 @@ from typing import Any, Callable, Iterator, Optional, Sequence
 import torch
 
 import comfy.model_management
-from comfy.model_patcher import ModelPatcher, ModelPatcherDynamic
+from comfy.model_patcher import CallbacksMP, ModelPatcher, ModelPatcherDynamic
+
+_SUPPORTED_VMM_CALLBACK_KINDS = frozenset(
+    {
+        CallbacksMP.ON_LOAD,
+        CallbacksMP.ON_CLONE,
+        CallbacksMP.ON_DETACH,
+        CallbacksMP.ON_UNLOAD_RAM,
+    }
+)
 
 logger = logging.getLogger("comfy.vmm_slab_patcher")
 
@@ -1180,6 +1190,7 @@ class VmmPool:
         self.last_lend_ms: float = 0.0
         self.last_reclaim_ms: float = 0.0
         self.lend_excluded_comp_generic: int = 0
+        self._pageout_listeners: list[Callable[[int, int], Any]] = []
 
     @contextlib.contextmanager
     def _cuda_device_context(self) -> Iterator[None]:
@@ -1263,6 +1274,112 @@ class VmmPool:
             )
         for c in self._overlapping_chunks(offset_bytes, length):
             c.dirty = True
+
+    def add_pageout_listener(self, listener: Callable[[int, int], Any]) -> None:
+        with self._lock:
+            if listener not in self._pageout_listeners:
+                self._pageout_listeners.append(listener)
+
+    def remove_pageout_listener(self, listener: Callable[[int, int], Any]) -> None:
+        with self._lock:
+            self._pageout_listeners = [fn for fn in self._pageout_listeners if fn is not listener]
+
+    def _queue_pageout_notification(self, offset_bytes: int, size_bytes: int) -> None:
+        """Queue a pageout range while holding ``self._lock`` for delivery AFTER lock release."""
+        pending = getattr(self, "_pending_pageouts", None)
+        if pending is None:
+            pending = []
+            self._pending_pageouts = pending
+        pending.append((int(offset_bytes), int(size_bytes)))
+
+    def _flush_pageout_listeners(self) -> None:
+        """Deliver queued pageout notifications OUTSIDE ``self._lock`` to prevent lock-order inversions."""
+        with self._lock:
+            pending = getattr(self, "_pending_pageouts", None)
+            if not pending:
+                return
+            events = list(pending)
+            pending.clear()
+            listeners = list(self._pageout_listeners)
+        for offset_bytes, size_bytes in events:
+            for fn in listeners:
+                try:
+                    fn(offset_bytes, size_bytes)
+                except Exception:
+                    logger.debug("VmmPool pageout listener raised", exc_info=True)
+
+    def _notify_pageout_listeners(self, offset_bytes: int, size_bytes: int) -> None:
+        listeners = list(self._pageout_listeners)
+        for fn in listeners:
+            try:
+                fn(int(offset_bytes), int(size_bytes))
+            except Exception:
+                logger.debug("VmmPool pageout listener raised", exc_info=True)
+
+    def range_residency_signature(self, offset_bytes: int, length: int) -> Optional[tuple[int, ...]]:
+        """Return per-chunk serial generation tuple if every overlapping chunk is resident and valid."""
+        with self._lock:
+            if self._freed:
+                return None
+            if offset_bytes < 0 or length < 0 or offset_bytes + length > self.total_bytes:
+                return None
+            if length == 0:
+                return ()
+            sig: list[int] = []
+            for c in self._overlapping_chunks(offset_bytes, length):
+                if not c.mapped or not c.content_valid or c.serial <= 0:
+                    return None
+                sig.append(int(c.serial))
+            return tuple(sig)
+
+    def pin_range(
+        self,
+        offset_bytes: int,
+        length: int,
+        *,
+        fault_if_unmapped: bool = True,
+    ) -> Optional[tuple[int, ...]]:
+        """Physically pin chunks overlapping ``[offset_bytes, offset_bytes + length)``.
+
+        When ``fault_if_unmapped=True``, maps any unmapped chunks before incrementing
+        ``pin_count``. Returns the resulting page-generation signature tuple, or ``None``
+        if ``fault_if_unmapped=False`` and any overlapping chunk is unmapped/invalid.
+        """
+        with self._lock:
+            if self._freed:
+                raise RuntimeError("VmmPool has been destroyed")
+            if offset_bytes < 0 or length < 0 or offset_bytes + length > self.total_bytes:
+                raise ValueError(
+                    f"pin_range [{offset_bytes}, {offset_bytes + length}) out of bounds ({self.total_bytes})"
+                )
+            if length == 0:
+                return ()
+            chunks = self._overlapping_chunks(offset_bytes, length)
+            remapped = False
+            if fault_if_unmapped:
+                for c in chunks:
+                    if not c.mapped or not c.content_valid:
+                        self._map_single_chunk(c)
+                        remapped = True
+                if remapped:
+                    self.remap_count += 1
+                    self._notify_mapped_change()
+            else:
+                for c in chunks:
+                    if not c.mapped or not c.content_valid or c.serial <= 0:
+                        return None
+            for c in chunks:
+                c.pin_count += 1
+            return tuple(int(c.serial) for c in chunks)
+
+    def unpin_range(self, offset_bytes: int, length: int) -> None:
+        """Release one physical pin reference from each chunk overlapping the range."""
+        with self._lock:
+            if offset_bytes < 0 or length <= 0 or offset_bytes + length > self.total_bytes:
+                return
+            for c in self._overlapping_chunks(offset_bytes, length):
+                if c.pin_count > 0:
+                    c.pin_count -= 1
 
     def _spill_chunk_to_backing(self, c: VmmChunkRecord) -> None:
         assert self.backing_file_path is not None
@@ -1781,7 +1898,8 @@ class VmmPool:
                 if freed > 0:
                     self.unmap_count += 1
                     self._notify_mapped_change()
-            return freed
+        self._flush_pageout_listeners()
+        return freed
 
     def _preflight_reload_contract(self, planned: list[VmmChunkRecord]) -> None:
         for c in planned:
@@ -1846,6 +1964,7 @@ class VmmPool:
             c.handle = 0
             c.mapped = False
             c.content_valid = True
+        self._queue_pageout_notification(c.offset_bytes, c.size_bytes)
 
     # ---- Slab-arena cooperative VRAM lend / reclaim ----
 
@@ -1932,7 +2051,8 @@ class VmmPool:
                 if lent > 0:
                     self.unmap_count += 1
                     self._notify_mapped_change()
-            return lent
+        self._flush_pageout_listeners()
+        return lent
 
     def reclaim_lent(self, *, max_bytes: Optional[int] = None) -> int:
         """Remap lent chunks onto their original VA and restore contents losslessly."""
@@ -2680,75 +2800,81 @@ class SlabModelVBAR:
 
     def fault(self, alloc: int, size: int) -> Optional[Any]:
         """Map missing pages in ``[alloc, alloc + size)``, pin them, and return uint32 serial signature."""
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("Fault failed: VBAR is closed")
-            if self._native_vbar is not None:
-                return self._native_vbar.fault(int(alloc), int(size))
-            assert self.vmm_pool is not None
-            offset = int(alloc) - self.base_addr
-            nbytes = int(size)
-            if offset < 0 or nbytes < 0 or offset + nbytes > self.max_size:
-                raise RuntimeError(f"Fault failed: {VBAR_FAULT_ERROR}")
+        pool_to_flush: Optional[VmmPool] = None
+        try:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("Fault failed: VBAR is closed")
+                if self._native_vbar is not None:
+                    return self._native_vbar.fault(int(alloc), int(size))
+                assert self.vmm_pool is not None
+                pool_to_flush = self.vmm_pool
+                offset = int(alloc) - self.base_addr
+                nbytes = int(size)
+                if offset < 0 or nbytes < 0 or offset + nbytes > self.max_size:
+                    raise RuntimeError(f"Fault failed: {VBAR_FAULT_ERROR}")
 
-            # Hold vmm_pool._lock continuously across needed check, eviction/map_range, and pin
-            # increment so partially_unload / vbars_free cannot evict between map and pin.
-            with self.vmm_pool._lock:
-                chunks = self._chunks_for_range(offset, nbytes)
-                protected = {c.chunk_idx for c in chunks}
-                needed = sum(c.size_bytes for c in chunks if not c.mapped)
-                has_invalid = any(not c.content_valid for c in chunks)
-                if needed > 0 and (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
-                    excess = (self.vmm_pool.mapped_bytes + needed) - self._watermark_limit_bytes
-                    self._evict_unpinned_excluding_locked(protected, excess)
-                    if (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
-                        return None
-
-                if needed > 0 or has_invalid:
-                    pre_mapped = {c.chunk_idx for c in chunks if c.mapped and c.content_valid}
-
-                    def _rollback_partial() -> None:
-                        rolled = 0
-                        for c in chunks:
-                            if c.mapped and c.chunk_idx not in pre_mapped and c.pin_count == 0:
-                                try:
-                                    # save_shadow=True so any chunk whose shadow_cpu was cleared
-                                    # after restoring is re-saved before unmapping on second-chunk OOM!
-                                    self.vmm_pool._evict_chunk(c, save_shadow=True)
-                                    rolled += c.size_bytes
-                                except Exception:
-                                    logger.warning("Fault OOM rollback failed for chunk %d", c.chunk_idx, exc_info=True)
-                        if rolled > 0:
-                            self.vmm_pool._notify_mapped_change()
-
-                    try:
-                        self.vmm_pool.map_range(offset, nbytes)
-                    except (_OOM_EXCEPTION, MemoryError):
-                        _rollback_partial()
-                        # Cooperative self-eviction of unpinned chunks outside target range, then retry once.
-                        evicted = self._evict_unpinned_excluding_locked(protected, needed)
-                        if evicted <= 0:
+                # Hold vmm_pool._lock continuously across needed check, eviction/map_range, and pin
+                # increment so partially_unload / vbars_free cannot evict between map and pin.
+                with self.vmm_pool._lock:
+                    chunks = self._chunks_for_range(offset, nbytes)
+                    protected = {c.chunk_idx for c in chunks}
+                    needed = sum(c.size_bytes for c in chunks if not c.mapped)
+                    has_invalid = any(not c.content_valid for c in chunks)
+                    if needed > 0 and (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
+                        excess = (self.vmm_pool.mapped_bytes + needed) - self._watermark_limit_bytes
+                        self._evict_unpinned_excluding_locked(protected, excess)
+                        if (self.vmm_pool.mapped_bytes + needed) > self._watermark_limit_bytes:
                             return None
+
+                    if needed > 0 or has_invalid:
+                        pre_mapped = {c.chunk_idx for c in chunks if c.mapped and c.content_valid}
+
+                        def _rollback_partial() -> None:
+                            rolled = 0
+                            for c in chunks:
+                                if c.mapped and c.chunk_idx not in pre_mapped and c.pin_count == 0:
+                                    try:
+                                        # save_shadow=True so any chunk whose shadow_cpu was cleared
+                                        # after restoring is re-saved before unmapping on second-chunk OOM!
+                                        self.vmm_pool._evict_chunk(c, save_shadow=True)
+                                        rolled += c.size_bytes
+                                    except Exception:
+                                        logger.warning("Fault OOM rollback failed for chunk %d", c.chunk_idx, exc_info=True)
+                            if rolled > 0:
+                                self.vmm_pool._notify_mapped_change()
+
                         try:
                             self.vmm_pool.map_range(offset, nbytes)
                         except (_OOM_EXCEPTION, MemoryError):
                             _rollback_partial()
-                            return None
+                            # Cooperative self-eviction of unpinned chunks outside target range, then retry once.
+                            evicted = self._evict_unpinned_excluding_locked(protected, needed)
+                            if evicted <= 0:
+                                return None
+                            try:
+                                self.vmm_pool.map_range(offset, nbytes)
+                            except (_OOM_EXCEPTION, MemoryError):
+                                _rollback_partial()
+                                return None
 
-                for c in chunks:
-                    if not c.mapped or not c.content_valid:
-                        raise RuntimeError(
-                            f"Fault failed: chunk {c.chunk_idx} is not validly mapped"
-                        )
-                for c in chunks:
-                    c.pin_count += 1
+                    for c in chunks:
+                        if not c.mapped or not c.content_valid:
+                            raise RuntimeError(
+                                f"Fault failed: chunk {c.chunk_idx} is not validly mapped"
+                            )
+                    for c in chunks:
+                        c.pin_count += 1
 
-                self._watermark_bytes = max(self._watermark_bytes, self.vmm_pool.mapped_bytes)
-                sig_len = max(len(chunks), nbytes // max(1, self.page_size) + 2)
-                signature = (ctypes.c_uint32 * sig_len)()
-                for i, c in enumerate(chunks):
-                    signature[i] = ctypes.c_uint32(c.serial & 0xFFFFFFFF)
-                return signature
+                    self._watermark_bytes = max(self._watermark_bytes, self.vmm_pool.mapped_bytes)
+                    sig_len = max(len(chunks), nbytes // max(1, self.page_size) + 2)
+                    signature = (ctypes.c_uint32 * sig_len)()
+                    for i, c in enumerate(chunks):
+                        signature[i] = ctypes.c_uint32(c.serial & 0xFFFFFFFF)
+                    return signature
+        finally:
+            if pool_to_flush is not None:
+                pool_to_flush._flush_pageout_listeners()
 
     def unpin(self, alloc: int, size: int) -> None:
         with self._lock:
@@ -3032,6 +3158,21 @@ def vbars_free(size_bytes: int, device: Any = None) -> int:
     return freed_total
 
 
+def vbars_releasable_bytes(device: Any = None) -> int:
+    """Return unpinned resident bytes across registered VBARs on ``device`` (or all devices)."""
+    target_dev = _normalize_device_index(device)
+    with _VBAR_REGISTRY_LOCK:
+        live = _prune_registry_locked(_VBAR_REGISTRY)
+        candidates = [v for v in live if target_dev is None or v.device == target_dev]
+    releasable = 0
+    for vbar in candidates:
+        if vbar.vmm_pool is not None:
+            releasable += max(0, int(vbar.vmm_pool.mapped_bytes) - int(vbar.vmm_pool.pinned_bytes))
+        else:
+            releasable += int(vbar.loaded_size())
+    return releasable
+
+
 # ---------------------------------------------------------------------------
 # VmmModelPatcherDynamic (subclasses real comfy.model_patcher.ModelPatcherDynamic)
 # ---------------------------------------------------------------------------
@@ -3134,6 +3275,7 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
             self.model.dynamic_vbars = {}
         if not hasattr(self.model, "dynamic_pins"):
             self.model.dynamic_pins = {}
+        self.register_load_device(self.load_device)
         if not hasattr(self.model, "dynamic_patchers"):
             self.model.dynamic_patchers = set()
         self.model.dynamic_patchers.add(id(self))
@@ -3245,6 +3387,39 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
         )
         self.model.dynamic_vbars[self.load_device] = self.vbar
 
+    def register_load_device(self, device: Any) -> None:
+        """Ensure ``self.model.dynamic_pins`` has a valid entry for ``device``.
+
+        Delegates to :meth:`ModelPatcherDynamic.register_load_device` when
+        ``comfy_aimdo`` is initialized, and falls back to an equivalent CPU-safe
+        pin-state structure when running without native ``comfy_aimdo`` so
+        ``acquire_prompt_ref()``, ``release_prompt_ref()``, and
+        ``free_memory(..., for_dynamic=True)`` never raise ``KeyError``.
+        """
+        if not hasattr(self.model, "dynamic_pins"):
+            self.model.dynamic_pins = {}
+        if device in self.model.dynamic_pins:
+            return
+        try:
+            ModelPatcherDynamic.register_load_device(self, device)
+            return
+        except Exception:
+            pass
+        self.model.dynamic_pins[device] = {
+            "weights": (None, [], [-1], [0], [0], {}),
+            "patches": (None, [], [-1], [0], [0], {}),
+            "weights-loaded": (None, [], [-1], [0], [0], {}),
+            "patches-loaded": (None, [], [-1], [0], [0], {}),
+            "weights-fast": (None, [], [-1], [0], [0], {}),
+            "patches-fast": (None, [], [-1], [0], [0], {}),
+            "fast_disk": self.fast_disk,
+            "writable": getattr(self.model, "comfy_writable", False),
+            "hostbufs_initialized": False,
+            "failed": False,
+            "active": False,
+            "prompt_refs": 0,
+        }
+
     @staticmethod
     def _has_nested_entries(mapping: Any) -> bool:
         if not mapping:
@@ -3255,6 +3430,68 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
                 for inner in mapping.values()
             )
         return bool(mapping)
+
+    def _unsupported_callback_kinds(self) -> list[Any]:
+        if not self.callbacks or not isinstance(self.callbacks, dict):
+            return []
+        unsupported: list[Any] = []
+        for cb_kind, inner in self.callbacks.items():
+            if cb_kind in _SUPPORTED_VMM_CALLBACK_KINDS:
+                continue
+            if isinstance(inner, dict):
+                if any(bool(v) for v in inner.values()):
+                    unsupported.append(cb_kind)
+            elif bool(inner):
+                unsupported.append(cb_kind)
+        return unsupported
+
+    def has_unsupported_patcher_features(self) -> bool:
+        """Return True if this patcher carries patches/LoRAs/hooks requiring native ModelPatcher."""
+        return bool(
+            self.patches
+            or self.object_patches
+            or self._has_nested_entries(self.wrappers)
+            or self._unsupported_callback_kinds()
+            or self._has_nested_entries(getattr(self, "hook_patches", None))
+            or self._has_nested_entries(getattr(self, "injections", None))
+        )
+
+    def route_to_native_if_unsupported(self) -> Any:
+        """Route patched/LoRA models to native ``ModelPatcher`` before VMM allocation, preserving all state."""
+        if not self.has_unsupported_patcher_features():
+            return self
+        if self.cached_patcher_init is not None:
+            return self.clone(disable_dynamic=True)
+        native = ModelPatcher(
+            self.model,
+            load_device=self.load_device,
+            offload_device=self.offload_device,
+            size=self.model_size(),
+            weight_inplace_update=self.weight_inplace_update,
+        )
+        native.patches = {k: v[:] for k, v in self.patches.items()}
+        native.patches_uuid = self.patches_uuid
+        native.object_patches = self.object_patches.copy()
+        native.weight_wrapper_patches = self.weight_wrapper_patches.copy()
+        native.model_options = copy.deepcopy(getattr(self, "model_options", {}))
+        native.force_cast_weights = bool(getattr(self, "force_cast_weights", False))
+        native.attachments = dict(self.attachments)
+        for k, c in self.callbacks.items():
+            native.callbacks[k] = {k1: c1.copy() for k1, c1 in c.items()}
+        for k, c in self.wrappers.items():
+            native.wrappers[k] = {k1: c1.copy() for k1, c1 in c.items()}
+        if getattr(self, "hooks", None) is not None:
+            native.hooks = self.hooks.clone() if hasattr(self.hooks, "clone") else copy.copy(self.hooks)
+        if getattr(self, "forced_hooks", None) is not None:
+            native.forced_hooks = self.forced_hooks.clone() if hasattr(self.forced_hooks, "clone") else copy.copy(self.forced_hooks)
+        if getattr(self, "hook_patches", None) is not None:
+            native.hook_patches = dict(self.hook_patches)
+        if getattr(self, "hook_patches_backup", None) is not None:
+            native.hook_patches_backup = dict(self.hook_patches_backup)
+        if getattr(self, "injections", None) is not None:
+            native.injections = dict(self.injections)
+        native.parent = getattr(self, "parent", None)
+        return native
 
     def _check_unsupported_patcher_features(self) -> None:
         if self.patches:
@@ -3272,9 +3509,10 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
                 "VmmModelPatcherDynamic does not support wrappers yet; "
                 "use ModelPatcher or clone(disable_dynamic=True)."
             )
-        if self._has_nested_entries(self.callbacks):
+        unsupported_cbs = self._unsupported_callback_kinds()
+        if unsupported_cbs:
             raise NotImplementedError(
-                "VmmModelPatcherDynamic does not support callbacks yet; "
+                f"VmmModelPatcherDynamic does not support callbacks {unsupported_cbs!r} yet; "
                 "use ModelPatcher or clone(disable_dynamic=True)."
             )
         if self._has_nested_entries(getattr(self, "hook_patches", None)):
@@ -3352,6 +3590,8 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
         n.cached_patcher_init = self.cached_patcher_init
         n.is_multigpu_base_clone = self.is_multigpu_base_clone
         n.clone_base_uuid = self.clone_base_uuid
+        for callback in self.get_all_callbacks(CallbacksMP.ON_CLONE):
+            callback(self, n)
         return n
 
     # ---- ComfyUI ModelPatcher / ModelPatcherDynamic / LoadedModel / ModelVBAR contract ----
@@ -3663,7 +3903,6 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
         non_slab, _ = self._collect_non_slab_tensors()
         if not non_slab:
             return 0
-        total_bytes = self._non_slab_tensor_bytes(non_slab)
         actual_resident = self._actual_non_slab_resident_bytes()
         unmoved = [t for t in non_slab if t.device != target_dev]
         unmoved_bytes = self._non_slab_tensor_bytes(unmoved)
@@ -3776,6 +4015,8 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
 
         mapped = self._mapped_bytes_safe()
         self.model.model_loaded_weight_memory = mapped + self._non_slab_loaded_bytes
+        for callback in self.get_all_callbacks(CallbacksMP.ON_LOAD):
+            callback(self, device_to, extra_memory, force_patch_weights, unbounded)
         return newly_mapped + non_slab_loaded
 
     def partially_unload(
@@ -3811,6 +4052,8 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
     def detach(self, unpatch_all: bool = True) -> Any:
         if unpatch_all:
             self.unpatch_model(self.offload_device, unpatch_weights=True)
+        for callback in self.get_all_callbacks(CallbacksMP.ON_DETACH):
+            callback(self, unpatch_all)
         return self.model
 
     # ---- Host RAM pressure hooks ----
@@ -3826,12 +4069,17 @@ class VmmModelPatcherDynamic(ModelPatcherDynamic):
         return 0
 
     def partially_unload_ram(self, ram_to_unload: int | float, subsets: Optional[list[str]] = None) -> int:
+        if ram_to_unload > 0:
+            for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
+                callback(self)
         if self._ram_cache is not None:
             target = self._ram_cache.allocated_bytes if ram_to_unload >= 1e18 else int(ram_to_unload)
             return int(self._ram_cache.release_ram(target, free_active=True))
         return 0
 
     def unpin_all_weights(self) -> None:
+        for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
+            callback(self)
         if self._ram_cache is not None:
             self._ram_cache.release_ram(self._ram_cache.allocated_bytes, free_active=True)
 
@@ -4011,6 +4259,7 @@ class ShadowArcExpertSlabCache:
         ghost_capacity: Optional[int] = None,
         two_hit_admission: bool = True,
         vmm_pool: Optional[VmmPool] = None,
+        load_fn: Optional[Callable[[Any, ExpertSlabSlot], Any]] = None,
     ) -> None:
         if isinstance(num_slots, bool) or int(num_slots) <= 0:
             raise ValueError(f"num_slots must be a positive int, got {num_slots!r}")
@@ -4019,6 +4268,7 @@ class ShadowArcExpertSlabCache:
         self.num_slots: int = int(num_slots)
         self.slot_bytes: int = int(slot_bytes)
         self.vmm_pool: Optional[VmmPool] = vmm_pool
+        self._load_fn: Optional[Callable[[Any, ExpertSlabSlot], Any]] = load_fn
         if vmm_pool is not None:
             needed = self.num_slots * self.slot_bytes
             if vmm_pool.total_bytes < needed:
@@ -4052,6 +4302,8 @@ class ShadowArcExpertSlabCache:
         self._b1: OrderedDict[Any, None] = OrderedDict()
         self._b2: OrderedDict[Any, None] = OrderedDict()
         self._pin_counts: dict[Any, int] = {}
+        self._phys_pin_counts: dict[Any, int] = {}
+        self._slot_generations: dict[int, tuple[int, ...]] = {}
         self._p: int = 0
 
         self._hits: int = 0
@@ -4061,6 +4313,19 @@ class ShadowArcExpertSlabCache:
         self._evictions: int = 0
         self._b1_hits: int = 0
         self._b2_hits: int = 0
+        self._stale_invalidations: int = 0
+
+        self._pageout_listener: Optional[Callable[[int, int], Any]] = None
+        if self.vmm_pool is not None:
+            cache_ref = weakref.ref(self)
+
+            def _on_pageout(offset_bytes: int, size_bytes: int) -> None:
+                c = cache_ref()
+                if c is not None:
+                    c._on_vmm_pageout(offset_bytes, size_bytes)
+
+            self._pageout_listener = _on_pageout
+            self.vmm_pool.add_pageout_listener(_on_pageout)
 
     @property
     def total_slab_bytes(self) -> int:
@@ -4069,19 +4334,97 @@ class ShadowArcExpertSlabCache:
     def slot_descriptor(self, slot_idx: int) -> ExpertSlabSlot:
         return self._slots[int(slot_idx)]
 
+    def slot_generation(self, slot_idx: int) -> Optional[tuple[int, ...]]:
+        with self._lock:
+            return self._slot_generations.get(int(slot_idx))
+
+    def _is_slot_physically_valid_locked(self, slot_idx: int) -> bool:
+        if self.vmm_pool is None:
+            return True
+        expected = self._slot_generations.get(slot_idx)
+        if expected is None:
+            return False
+        slot = self._slots[slot_idx]
+        cur = self.vmm_pool.range_residency_signature(slot.offset_bytes, slot.size_bytes)
+        return cur is not None and cur == expected
+
+    def _release_phys_pins_locked(self, expert_key: Any, slot_idx: int) -> None:
+        phys_n = self._phys_pin_counts.pop(expert_key, 0)
+        if phys_n > 0 and self.vmm_pool is not None:
+            slot = self._slots[slot_idx]
+            for _ in range(phys_n):
+                self.vmm_pool.unpin_range(slot.offset_bytes, slot.size_bytes)
+
+    def _invalidate_key_locked(self, expert_key: Any, *, to_ghost: bool = True) -> bool:
+        slot_idx = self._t1.pop(expert_key, None)
+        from_t2 = False
+        if slot_idx is None:
+            slot_idx = self._t2.pop(expert_key, None)
+            from_t2 = slot_idx is not None
+        if slot_idx is None:
+            return False
+        self._pin_counts.pop(expert_key, None)
+        self._release_phys_pins_locked(expert_key, slot_idx)
+        self._slot_generations.pop(slot_idx, None)
+        if slot_idx not in self._free_slots:
+            self._free_slots.append(slot_idx)
+        if to_ghost:
+            ghost = self._b2 if from_t2 else self._b1
+            ghost[expert_key] = None
+            ghost.move_to_end(expert_key)
+            self._trim_ghosts_locked()
+        self._stale_invalidations += 1
+        return True
+
+    def _on_vmm_pageout(self, offset_bytes: int, size_bytes: int) -> None:
+        """Invalidate any resident logical slot whose VA range overlaps an evicted VMM chunk."""
+        end = int(offset_bytes) + int(size_bytes)
+        with self._lock:
+            to_invalidate: list[Any] = []
+            for queue in (self._t1, self._t2):
+                for key, slot_idx in list(queue.items()):
+                    slot = self._slots[slot_idx]
+                    s_end = slot.offset_bytes + slot.size_bytes
+                    if s_end > offset_bytes and slot.offset_bytes < end:
+                        to_invalidate.append(key)
+            for key in to_invalidate:
+                self._invalidate_key_locked(key, to_ghost=True)
+
     def lookup(self, expert_key: Any) -> Optional[ExpertSlabSlot]:
-        """Non-mutating lookup returning the fixed-VA slot if resident, else ``None``."""
+        """Non-mutating lookup returning the fixed-VA slot if physically resident, else ``None``."""
         with self._lock:
             idx = self._t2.get(expert_key)
             if idx is None:
                 idx = self._t1.get(expert_key)
-            return None if idx is None else self._slots[idx]
+            if idx is None:
+                return None
+            if not self._is_slot_physically_valid_locked(idx):
+                self._invalidate_key_locked(expert_key, to_ghost=True)
+                return None
+            return self._slots[idx]
 
     def pin(self, expert_key: Any) -> bool:
-        """Pin a resident expert so it cannot be evicted until unpinned."""
+        """Pin a resident expert both logically and physically in ``vmm_pool``."""
         with self._lock:
-            if expert_key not in self._t1 and expert_key not in self._t2:
+            slot_idx = self._t2.get(expert_key)
+            if slot_idx is None:
+                slot_idx = self._t1.get(expert_key)
+            if slot_idx is None:
                 return False
+            if self.vmm_pool is not None:
+                slot = self._slots[slot_idx]
+                expected = self._slot_generations.get(slot_idx)
+                sig = self.vmm_pool.pin_range(
+                    slot.offset_bytes,
+                    slot.size_bytes,
+                    fault_if_unmapped=False,
+                )
+                if sig is None or expected is None or sig != expected:
+                    if sig is not None:
+                        self.vmm_pool.unpin_range(slot.offset_bytes, slot.size_bytes)
+                    self._invalidate_key_locked(expert_key, to_ghost=True)
+                    return False
+                self._phys_pin_counts[expert_key] = self._phys_pin_counts.get(expert_key, 0) + 1
             self._pin_counts[expert_key] = self._pin_counts.get(expert_key, 0) + 1
             return True
 
@@ -4092,6 +4435,19 @@ class ShadowArcExpertSlabCache:
                 self._pin_counts.pop(expert_key, None)
             else:
                 self._pin_counts[expert_key] = cur - 1
+            if self.vmm_pool is not None:
+                phys_cur = self._phys_pin_counts.get(expert_key, 0)
+                if phys_cur > 0:
+                    slot_idx = self._t2.get(expert_key)
+                    if slot_idx is None:
+                        slot_idx = self._t1.get(expert_key)
+                    if phys_cur <= 1:
+                        self._phys_pin_counts.pop(expert_key, None)
+                    else:
+                        self._phys_pin_counts[expert_key] = phys_cur - 1
+                    if slot_idx is not None:
+                        slot = self._slots[slot_idx]
+                        self.vmm_pool.unpin_range(slot.offset_bytes, slot.size_bytes)
 
     @contextlib.contextmanager
     def pin_scope(self, expert_keys: Sequence[Any]):
@@ -4115,6 +4471,7 @@ class ShadowArcExpertSlabCache:
         for k in list(queue.keys()):
             if self._pin_counts.get(k, 0) == 0:
                 slot_idx = queue.pop(k)
+                self._slot_generations.pop(slot_idx, None)
                 return k, slot_idx
         return None
 
@@ -4167,6 +4524,8 @@ class ShadowArcExpertSlabCache:
         target_queue: OrderedDict[Any, int],
         in_b2: bool,
         ghost_origin: Optional[str],
+        load_fn: Optional[Callable[[Any, ExpertSlabSlot], Any]] = None,
+        pin: bool = False,
     ) -> ExpertAccessResult:
         evicted_key: Optional[Any] = None
         if self._free_slots:
@@ -4186,46 +4545,98 @@ class ShadowArcExpertSlabCache:
                 )
             evicted_key, slot_idx = replaced
 
+        slot = self._slots[slot_idx]
+        eff_load_fn = load_fn if load_fn is not None else self._load_fn
+        phys_pinned = False
+        gen: Optional[tuple[int, ...]] = None
+        try:
+            if self.vmm_pool is not None:
+                gen = self.vmm_pool.pin_range(
+                    slot.offset_bytes,
+                    slot.size_bytes,
+                    fault_if_unmapped=True,
+                )
+                if gen is None:
+                    raise RuntimeError(f"Failed to fault/pin VMM pages for expert slot {slot_idx}")
+                phys_pinned = True
+            if eff_load_fn is not None:
+                eff_load_fn(expert_key, slot)
+            if self.vmm_pool is not None:
+                gen = self.vmm_pool.range_residency_signature(slot.offset_bytes, slot.size_bytes)
+                if gen is None:
+                    raise RuntimeError(f"VMM slot {slot_idx} lost physical residency during transfer")
+                self._slot_generations[slot_idx] = gen
+        except BaseException:
+            if phys_pinned and self.vmm_pool is not None:
+                self.vmm_pool.unpin_range(slot.offset_bytes, slot.size_bytes)
+            self._slot_generations.pop(slot_idx, None)
+            if slot_idx not in self._free_slots:
+                self._free_slots.append(slot_idx)
+            raise
+
+        # Publish logical residency ONLY after physical pages are resident and transfer completed.
         target_queue[expert_key] = slot_idx
         target_queue.move_to_end(expert_key)
         self._admissions += 1
+        if pin:
+            self._pin_counts[expert_key] = self._pin_counts.get(expert_key, 0) + 1
+            if phys_pinned:
+                self._phys_pin_counts[expert_key] = self._phys_pin_counts.get(expert_key, 0) + 1
+        elif phys_pinned and self.vmm_pool is not None:
+            self.vmm_pool.unpin_range(slot.offset_bytes, slot.size_bytes)
+
         return ExpertAccessResult(
             expert_key=expert_key,
             hit=False,
             admitted=True,
             bypassed=False,
-            slot=self._slots[slot_idx],
+            slot=slot,
             evicted_key=evicted_key,
             ghost_origin=ghost_origin,
         )
 
-    def access(self, expert_key: Any) -> ExpertAccessResult:
+    def access(
+        self,
+        expert_key: Any,
+        *,
+        load_fn: Optional[Callable[[Any, ExpertSlabSlot], Any]] = None,
+        pin: bool = False,
+    ) -> ExpertAccessResult:
         """Record an expert access, returning its fixed-VA slot or bypass decision."""
         with self._lock:
             if expert_key in self._t1:
-                slot_idx = self._t1.pop(expert_key)
-                self._t2[expert_key] = slot_idx
-                self._t2.move_to_end(expert_key)
-                self._hits += 1
-                return ExpertAccessResult(
-                    expert_key=expert_key,
-                    hit=True,
-                    admitted=False,
-                    bypassed=False,
-                    slot=self._slots[slot_idx],
-                )
+                slot_idx = self._t1[expert_key]
+                if self._is_slot_physically_valid_locked(slot_idx):
+                    self._t1.pop(expert_key)
+                    self._t2[expert_key] = slot_idx
+                    self._t2.move_to_end(expert_key)
+                    if not pin or self.pin(expert_key):
+                        self._hits += 1
+                        return ExpertAccessResult(
+                            expert_key=expert_key,
+                            hit=True,
+                            admitted=False,
+                            bypassed=False,
+                            slot=self._slots[slot_idx],
+                        )
+                else:
+                    self._invalidate_key_locked(expert_key, to_ghost=True)
 
             if expert_key in self._t2:
                 slot_idx = self._t2[expert_key]
-                self._t2.move_to_end(expert_key)
-                self._hits += 1
-                return ExpertAccessResult(
-                    expert_key=expert_key,
-                    hit=True,
-                    admitted=False,
-                    bypassed=False,
-                    slot=self._slots[slot_idx],
-                )
+                if self._is_slot_physically_valid_locked(slot_idx):
+                    self._t2.move_to_end(expert_key)
+                    if not pin or self.pin(expert_key):
+                        self._hits += 1
+                        return ExpertAccessResult(
+                            expert_key=expert_key,
+                            hit=True,
+                            admitted=False,
+                            bypassed=False,
+                            slot=self._slots[slot_idx],
+                        )
+                else:
+                    self._invalidate_key_locked(expert_key, to_ghost=True)
 
             self._misses += 1
 
@@ -4235,7 +4646,12 @@ class ShadowArcExpertSlabCache:
                 self._p = min(self.num_slots, self._p + delta)
                 self._b1.pop(expert_key, None)
                 return self._admit_into_slot_locked(
-                    expert_key, target_queue=self._t2, in_b2=False, ghost_origin="B1"
+                    expert_key,
+                    target_queue=self._t2,
+                    in_b2=False,
+                    ghost_origin="B1",
+                    load_fn=load_fn,
+                    pin=pin,
                 )
 
             if expert_key in self._b2:
@@ -4244,7 +4660,12 @@ class ShadowArcExpertSlabCache:
                 self._p = max(0, self._p - delta)
                 self._b2.pop(expert_key, None)
                 return self._admit_into_slot_locked(
-                    expert_key, target_queue=self._t2, in_b2=True, ghost_origin="B2"
+                    expert_key,
+                    target_queue=self._t2,
+                    in_b2=True,
+                    ghost_origin="B2",
+                    load_fn=load_fn,
+                    pin=pin,
                 )
 
             if self.two_hit_admission:
@@ -4263,11 +4684,21 @@ class ShadowArcExpertSlabCache:
                 )
 
             return self._admit_into_slot_locked(
-                expert_key, target_queue=self._t1, in_b2=False, ghost_origin=None
+                expert_key,
+                target_queue=self._t1,
+                in_b2=False,
+                ghost_origin=None,
+                load_fn=load_fn,
+                pin=pin,
             )
 
-    def evict_unpinned(self, max_slots: Optional[int] = None) -> int:
-        """Cooperatively evict up to ``max_slots`` unpinned resident slots (returns freed bytes)."""
+    def evict_unpinned_detailed(
+        self,
+        max_slots: Optional[int] = None,
+        *,
+        unmap_vmm: bool = False,
+    ) -> dict[str, int]:
+        """Cooperatively evict unpinned logical slots and report logical vs physical freed bytes separately."""
         with self._lock:
             limit = self.num_slots if max_slots is None else max(0, int(max_slots))
             evicted = 0
@@ -4292,17 +4723,39 @@ class ShadowArcExpertSlabCache:
                     continue
                 break
             self._trim_ghosts_locked()
-            return evicted * self.slot_bytes
+            logical_bytes = evicted * self.slot_bytes
+            pool = self.vmm_pool
+
+        if pool is None:
+            physical_freed = logical_bytes
+        elif unmap_vmm and logical_bytes > 0:
+            physical_freed = int(pool.unmap_bytes(logical_bytes, save_shadow=False, respect_pins=True))
+        else:
+            physical_freed = 0
+        return {
+            "logical_slots_evicted": evicted,
+            "logical_bytes_evicted": logical_bytes,
+            "physical_bytes_freed": physical_freed,
+        }
+
+    def evict_unpinned(self, max_slots: Optional[int] = None, *, unmap_vmm: bool = False) -> int:
+        """Cooperatively evict up to ``max_slots`` unpinned slots, returning physically reclaimed bytes."""
+        return self.evict_unpinned_detailed(max_slots=max_slots, unmap_vmm=unmap_vmm)["physical_bytes_freed"]
 
     def clear(self) -> int:
-        """Clear all resident and shadow entries (resets slots to free)."""
+        """Clear all resident and shadow entries (releases physical pins and resets slots to free)."""
         with self._lock:
             freed = (len(self._t1) + len(self._t2)) * self.slot_bytes
+            if self.vmm_pool is not None:
+                for key, slot_idx in list(self._t1.items()) + list(self._t2.items()):
+                    self._release_phys_pins_locked(key, slot_idx)
             self._t1.clear()
             self._t2.clear()
             self._b1.clear()
             self._b2.clear()
             self._pin_counts.clear()
+            self._phys_pin_counts.clear()
+            self._slot_generations.clear()
             self._free_slots = list(range(self.num_slots - 1, -1, -1))
             self._p = 0
             return freed

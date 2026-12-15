@@ -17,6 +17,7 @@ import os
 import tempfile
 import threading
 from pathlib import Path
+from typing import Any, Optional
 
 import pytest
 import torch
@@ -268,7 +269,7 @@ def test_model_vbar_registration_analyze_and_mid_forward_vbars_free_reload():
         assert patcher_a._vbar_get() is model_a.dynamic_vbars[dev]
         assert dev in model_b.dynamic_vbars
         vbar_a = patcher_a.vbar
-        vbar_b = patcher_b.vbar
+        assert patcher_b.vbar is model_b.dynamic_vbars[dev]
 
         # 512 B tensor alignment + CAI v3 view contract
         alloc0 = vbar_a.alloc(100)
