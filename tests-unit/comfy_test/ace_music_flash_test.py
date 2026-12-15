@@ -5,7 +5,38 @@ if not torch.cuda.is_available():
     pytest.skip("ACE Music Flash tests require CUDA", allow_module_level=True)
 
 from comfy import samplers
-from comfy.text_encoders.qwen35 import torch_chunk_gated_delta_rule
+from comfy.ldm.ace.music_flash import RefinerBlock
+from comfy.ldm.modules.attention import attention_pytorch
+from comfy.text_encoders.qwen35 import Qwen35Config, torch_chunk_gated_delta_rule
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_refiner_reuses_linear_query_with_contiguous_head_dim(reverse):
+    config = Qwen35Config(hidden_size=128, intermediate_size=256, linear_num_key_heads=2, linear_num_value_heads=2,
+                          linear_key_head_dim=64, linear_value_head_dim=64)
+    block = RefinerBlock(config, 18, "cuda", torch.float32, torch.nn)
+    for param in block.parameters():
+        param.data.normal_(std=0.02)
+    x = torch.randn(2, 13, 128, device="cuda")
+    audio_start = 3
+    conv_outputs = []
+    block.linear_attn.conv1d.register_forward_hook(lambda module, args, output: conv_outputs.append(output))
+    queries = []
+
+    def attend(q, k, v, heads, **kwargs):
+        queries.append(q.peek())
+        return attention_pytorch(q, k, v, heads, **kwargs)
+
+    block.comfy_attention.function = attend
+    block(x, None, audio_start, reverse)
+
+    assert len(conv_outputs) == 1
+    expected = torch.nn.functional.silu(conv_outputs[0][:, :128, :x.shape[1]])
+    if reverse:
+        expected = expected.flip([2])
+    expected = expected.unflatten(1, (2, 64)).transpose(2, 3)
+    assert queries[0].stride(-1) == 1
+    torch.testing.assert_close(queries[0], expected[:, :, audio_start:], rtol=0, atol=0)
 
 
 def test_ab3_midpoint_start_and_nonuniform_steps():
