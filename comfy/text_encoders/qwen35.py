@@ -376,7 +376,7 @@ class GatedDeltaNet(nn.Module):
 
         self.norm = RMSNormGated(self.value_head_dim, eps=config.rms_norm_eps, device=device, dtype=dtype)
 
-    def forward(self, x, past_key_value=None, **kwargs):
+    def forward(self, x, past_key_value=None, delta_rule=torch_chunk_gated_delta_rule, **kwargs):
         batch_size, seq_len, _ = x.shape
 
         # Projections (shared)
@@ -436,7 +436,8 @@ class GatedDeltaNet(nn.Module):
 
         # Delta rule
         if (
-            hasattr(comfy_kitchen, "gated_delta_rule_is_available")
+            delta_rule is torch_chunk_gated_delta_rule
+            and hasattr(comfy_kitchen, "gated_delta_rule_is_available")
             and comfy_kitchen.gated_delta_rule_is_available(x.device, self.key_head_dim, self.value_head_dim)
         ):
             core_attn_out, last_recurrent_state = comfy_kitchen.gated_delta_rule(
@@ -449,7 +450,7 @@ class GatedDeltaNet(nn.Module):
                 rep = self.num_value_heads // self.num_key_heads
                 query = query.repeat_interleave(rep, dim=2)
                 key = key.repeat_interleave(rep, dim=2)
-            core_attn_out, last_recurrent_state = torch_chunk_gated_delta_rule(
+            core_attn_out, last_recurrent_state = delta_rule(
                 query, key, value, g=g, beta=beta,
                 initial_state=None,
                 output_final_state=past_key_value is not None,

@@ -22,12 +22,12 @@ def box_cxcywh_to_xyxy(x):
 
 
 def gen_sineembed_for_position(pos_tensor, num_feats=256):
-    """Per-coordinate sinusoidal embedding: (..., N) -> (..., N * num_feats)."""
+    """Per-coordinate sinusoidal embedding: (..., 4) -> (..., 4 * num_feats)."""
     assert num_feats % 2 == 0
     hdim = num_feats // 2
     freqs = 10000.0 ** (2 * (torch.arange(hdim, dtype=torch.float32, device=pos_tensor.device) // 2) / hdim)
     embeds = []
-    for c in range(pos_tensor.shape[-1]):
+    for c in (1, 0, 2, 3):  # (y, x, w, h)
         raw = (pos_tensor[..., c].float() * 2 * math.pi).unsqueeze(-1) / freqs
         embeds.append(torch.stack([raw[..., 0::2].sin(), raw[..., 1::2].cos()], dim=-1).flatten(-2))
     return torch.cat(embeds, dim=-1).to(pos_tensor.dtype)
