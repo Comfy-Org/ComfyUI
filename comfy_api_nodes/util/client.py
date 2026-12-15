@@ -1019,6 +1019,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
         attempt_ts = time.monotonic()
         stop_event = asyncio.Event()
         monitor_task: asyncio.Task | None = None
+        req_task: asyncio.Task | None = None
         sess: aiohttp.ClientSession | None = None
 
         operation_id = _generate_operation_id(method, cfg.endpoint.path, attempt)
@@ -1353,6 +1354,10 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 monitor_task.cancel()
                 with contextlib.suppress(Exception):
                     await monitor_task
+            if req_task and not req_task.done():
+                req_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await req_task
             if sess:
                 with contextlib.suppress(Exception):
                     await sess.close()
