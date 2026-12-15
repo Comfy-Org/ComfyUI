@@ -935,6 +935,15 @@ _AIMDO_SET_COLD_POLICY_CFUNC = ctypes.CFUNCTYPE(
     ctypes.c_uint64,
 )
 
+_AIMDO_RECLAIM_CFUNC = ctypes.CFUNCTYPE(
+    ctypes.c_bool,
+    ctypes.c_int,
+)
+
+_AIMDO_CLEANUP_CFUNC = ctypes.CFUNCTYPE(
+    None,
+)
+
 
 def _bind_private_cfunc(lib: ctypes.CDLL, sym_name: str, cfunc_type: Any) -> Optional[Any]:
     """Bind a CDLL symbol to a private ``CFUNCTYPE`` without mutating ``lib.<sym>.argtypes``."""
@@ -1070,12 +1079,20 @@ class AimdoBatchFileReader:
         *,
         auto_load: bool = True,
     ) -> None:
+        self._explicit_lib = lib is not None
+        self._auto_load = bool(auto_load)
         self._lib = lib if lib is not None else (_load_default_aimdo_lib() if auto_load else None)
         self._read_batch_fn: Any = None
         self._read_single_fn: Any = None
+        self._reclaim_fn: Any = None
+        self._cleanup_fn: Any = None
         self._bind_symbols()
 
     def _bind_symbols(self) -> None:
+        self._read_batch_fn = None
+        self._read_single_fn = None
+        self._reclaim_fn = None
+        self._cleanup_fn = None
         if self._lib is None:
             return
         is_cdll = isinstance(self._lib, ctypes.CDLL)
@@ -1088,21 +1105,57 @@ class AimdoBatchFileReader:
             self._read_single_fn = _bind_private_cfunc(
                 self._lib, "hostbuf_file_reader_read", _AIMDO_READ_SINGLE_CFUNC
             )
+            self._reclaim_fn = _bind_private_cfunc(
+                self._lib, "hostbuf_file_reader_reclaim", _AIMDO_RECLAIM_CFUNC
+            )
+            self._cleanup_fn = _bind_private_cfunc(
+                self._lib, "hostbuf_file_reader_cleanup", _AIMDO_CLEANUP_CFUNC
+            )
         else:
             self._read_batch_fn = getattr(self._lib, "hostbuf_file_reader_read_batch", None)
             self._read_single_fn = getattr(self._lib, "hostbuf_file_reader_read", None)
+            self._reclaim_fn = getattr(self._lib, "hostbuf_file_reader_reclaim", None)
+            self._cleanup_fn = getattr(self._lib, "hostbuf_file_reader_cleanup", None)
+
+    def refresh(self) -> bool:
+        """Refresh bindings if ``comfy_aimdo.control.lib`` initialized after construction."""
+        if self._explicit_lib or not self._auto_load:
+            return self._read_batch_fn is not None or self._read_single_fn is not None
+        cur_lib = _load_default_aimdo_lib()
+        if cur_lib is not self._lib:
+            self._lib = cur_lib
+            self._bind_symbols()
+        return self._read_batch_fn is not None or self._read_single_fn is not None
 
     @property
     def has_read_batch(self) -> bool:
+        self.refresh()
         return self._read_batch_fn is not None
 
     @property
     def has_read_single(self) -> bool:
+        self.refresh()
         return self._read_single_fn is not None
 
     @property
+    def has_reclaim(self) -> bool:
+        self.refresh()
+        return self._reclaim_fn is not None or self._cleanup_fn is not None
+
+    @property
     def available(self) -> bool:
-        return self.has_read_batch or self.has_read_single
+        self.refresh()
+        return self._read_batch_fn is not None or self._read_single_fn is not None
+
+    def reclaim_staging(self, device: int = -1) -> bool:
+        """Reclaim idle pinned staging buffers (up to 192 MiB/device) when idle."""
+        self.refresh()
+        if self._reclaim_fn is not None:
+            return bool(self._reclaim_fn(int(device)))
+        if self._cleanup_fn is not None:
+            self._cleanup_fn()
+            return True
+        return False
 
     def read_batch(
         self,
@@ -1134,14 +1187,29 @@ class AimdoBatchFileReader:
         sizes: list[int] = []
         dptrs: list[int] = []
         total_bytes = 0
+        u64_max = (1 << 64) - 1
         for idx, (off, sz, dptr) in enumerate(items):
+            if isinstance(off, bool) or isinstance(sz, bool) or isinstance(dptr, bool):
+                raise ValueError(f"Boolean not allowed in transfer item at index {idx}: ({off!r}, {sz!r}, {dptr!r})")
             off_i = int(off)
             sz_i = int(sz)
             dptr_i = int(dptr)
-            if off_i < 0 or sz_i < 0:
-                raise ValueError(f"Negative offset/size at index {idx}: ({off_i}, {sz_i})")
-            if sz_i > 0 and dptr_i <= 0:
+            if off_i < 0 or sz_i < 0 or dptr_i < 0:
+                raise ValueError(f"Negative offset/size/device_ptr at index {idx}: ({off_i}, {sz_i}, {dptr_i})")
+            if off_i > u64_max or sz_i > u64_max or dptr_i > u64_max:
+                raise ValueError(
+                    f"uint64 overflow in transfer item at index {idx}: offset={off_i}, size={sz_i}, device_ptr={dptr_i}"
+                )
+            if (off_i + sz_i) > u64_max:
+                raise ValueError(
+                    f"offset + size overflows uint64 at index {idx}: {off_i} + {sz_i}"
+                )
+            if sz_i > 0 and dptr_i == 0:
                 raise ValueError(f"Null/invalid device_ptr at index {idx} for non-zero size {sz_i}")
+            if sz_i > 0 and (dptr_i + sz_i) > u64_max:
+                raise ValueError(
+                    f"device_ptr + size overflows uint64 at index {idx}: {dptr_i} + {sz_i}"
+                )
             if sz_i == 0:
                 continue
             offsets.append(off_i)
