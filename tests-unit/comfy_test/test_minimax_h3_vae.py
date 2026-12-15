@@ -201,6 +201,7 @@ def test_vae_wrapper_dispatches_minimax_chunked_multigpu(monkeypatch):
         v.pad_channel_value = None
         v.format_encoded = None
         v.latent_dim = 3
+        v.downscale_ratio = (lambda a: max(1, (a - 1) // 17 * 5 + 1), 16, 16)
         v.upscale_ratio = (lambda a: max(1, (a - 2) // 5 * 17 + 5), 16, 16)
         v.process_input = lambda x: x
         v.process_output = lambda x: x
@@ -346,6 +347,7 @@ def test_minimax_chunked_gpu_output_bounds_in_flight_and_staging_memory(monkeypa
         v.pad_channel_value = None
         v.format_encoded = None
         v.latent_dim = 3
+        v.downscale_ratio = (lambda a: max(1, (a - 1) // 17 * 5 + 1), 16, 16)
         v.upscale_ratio = (lambda a: max(1, (a - 2) // 5 * 17 + 5), 16, 16)
         v.process_input = lambda x: x
         v.process_output = lambda x: x
