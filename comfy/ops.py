@@ -1502,6 +1502,28 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
     bias = getattr(module, 'bias', None)
     if bias is not None:
         sd[f"{prefix}bias"] = bias
+    dyn_bank = getattr(module, "dyn_bank", None)
+    if dyn_bank is not None:
+        sd[f"{prefix}tier_mask"] = dyn_bank.tier_mask
+        sd[f"{prefix}w4_expert_ids"] = dyn_bank.w4_expert_ids
+        sd[f"{prefix}st16_expert_ids"] = dyn_bank.st16_expert_ids
+        if dyn_bank.w4_qdata is not None:
+            sd[f"{prefix}w4_qdata"] = dyn_bank.w4_qdata
+        if dyn_bank.w4_block_scale is not None:
+            sd[f"{prefix}w4_block_scale"] = dyn_bank.w4_block_scale
+        if dyn_bank.w4_global_scale is not None:
+            sd[f"{prefix}w4_global_scale"] = dyn_bank.w4_global_scale
+        if dyn_bank.st16_tiles is not None:
+            sd[f"{prefix}st16_tiles"] = dyn_bank.st16_tiles
+        quant_conf = {
+            "format": dyn_bank.format_version,
+            "num_experts": dyn_bank.num_experts,
+            "w4_layout_id": dyn_bank.w4_layout_id,
+        }
+        if extra_quant_conf:
+            quant_conf.update(extra_quant_conf)
+        sd[f"{prefix}comfy_quant"] = torch.tensor(list(json.dumps(quant_conf).encode("utf-8")), dtype=torch.uint8)
+        return sd
     nvfp4_bank = getattr(module, "nvfp4_bank", None)
     if nvfp4_bank is not None:
         sd[f"{prefix}w4_qdata"] = nvfp4_bank.w4_qdata
@@ -1957,6 +1979,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 self._full_precision_mm_config = False
                 self._resident_bank = None
                 self.nvfp4_bank = None
+                self.dyn_bank = None
                 self.nvfp4_layout_id = None
 
             def reset_parameters(self):
@@ -1966,30 +1989,70 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 res = _quantized_apply(self, fn, recurse)
                 if self.nvfp4_bank is not None:
                     self.nvfp4_bank.sync_from_module(self)
+                if self.dyn_bank is not None:
+                    self.dyn_bank.sync_from_module(self)
                 return res
 
             def _register_nvfp4_bank_buffers(self, bank: "Nvfp4ExpertBank") -> None:
                 self.register_buffer("_nvfp4_block_scale", bank.w4_block_scale, persistent=False)
                 self.register_buffer("_nvfp4_global_scale", bank.w4_global_scale, persistent=False)
 
+            def _register_dyn_bank_buffers(self, bank: "Dyn2TierExpertBank") -> None:
+                self.register_buffer("_dyn_tier_mask", bank.tier_mask, persistent=False)
+                self.register_buffer("_dyn_w4_expert_ids", bank.w4_expert_ids, persistent=False)
+                self.register_buffer("_dyn_st16_expert_ids", bank.st16_expert_ids, persistent=False)
+                self.register_buffer("_dyn_w4_block_scale", bank.w4_block_scale, persistent=False)
+                self.register_buffer("_dyn_w4_global_scale", bank.w4_global_scale, persistent=False)
+                # Avoid duplicating the primary Parameter (self.weight) as a buffer when w4_qdata is None.
+                st16_buf = bank.st16_tiles if bank.w4_qdata is not None else None
+                self.register_buffer("_dyn_st16_tiles", st16_buf, persistent=False)
+
             def _clear_nvfp4_state(self) -> None:
                 self.nvfp4_bank = None
+                self.dyn_bank = None
                 self.nvfp4_layout_id = None
                 self.quant_format = None
                 self.layout_type = None
                 self._full_precision_mm_config = False
-                for buf_name in ("_nvfp4_block_scale", "_nvfp4_global_scale"):
+                for buf_name in (
+                    "_nvfp4_block_scale",
+                    "_nvfp4_global_scale",
+                    "_dyn_tier_mask",
+                    "_dyn_w4_expert_ids",
+                    "_dyn_st16_expert_ids",
+                    "_dyn_w4_block_scale",
+                    "_dyn_w4_global_scale",
+                    "_dyn_st16_tiles",
+                ):
                     self._buffers.pop(buf_name, None)
 
             def _load_from_state_dict(self, state_dict, prefix, *args):
                 self._clear_nvfp4_state()
-                # Single-tier low-first linear NVFP4 bank detection (nvfp4_linear_v1).
-                has_linear_nvfp4 = any(
+                layer_name = prefix.rstrip(".")
+                experts_prefix = prefix.rsplit(".", 2)[0] + "." if "." in layer_name else ""
+                has_tier_or_st16 = (
+                    f"{prefix}st16_tiles" in state_dict
+                    or f"{prefix}tier_mask" in state_dict
+                    or (experts_prefix and f"{experts_prefix}tier_mask" in state_dict)
+                )
+                w4_q_cand = state_dict.get(f"{prefix}w4_qdata", None)
+                has_complete_single_tier_nvfp4 = (
+                    not has_tier_or_st16
+                    and w4_q_cand is not None
+                    and f"{prefix}w4_block_scale" in state_dict
+                    and f"{prefix}w4_global_scale" in state_dict
+                    and w4_q_cand.ndim == 3
+                    and int(w4_q_cand.shape[0]) == self.num_experts
+                )
+                if has_complete_single_tier_nvfp4:
+                    self._load_nvfp4_linear_from_state_dict(state_dict, prefix, *args)
+                    return
+                has_dyn_keys = has_tier_or_st16 or any(
                     f"{prefix}{suf}" in state_dict
                     for suf in ("w4_qdata", "w4_block_scale", "w4_global_scale")
                 )
-                if has_linear_nvfp4:
-                    self._load_nvfp4_linear_from_state_dict(state_dict, prefix, *args)
+                if has_dyn_keys:
+                    self._load_dyn_2tier_from_state_dict(state_dict, prefix, *args)
                     return
 
                 layer_conf = state_dict.get(f"{prefix}comfy_quant", None)
@@ -2005,6 +2068,86 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 _load_quantized_module(self, super()._load_from_state_dict, state_dict, prefix, *args, load_extra_params=False)
                 if self.quant_format == "nvfp4" and self.weight is not None:
                     self.nvfp4_layout_id = NVFP4_LAYOUT_COMFY_HIFIRST_BLOCKED
+
+            def _load_dyn_2tier_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+                device = self.factory_kwargs["device"]
+                layer_name = prefix.rstrip(".")
+                experts_prefix = prefix.rsplit(".", 2)[0] + "." if "." in layer_name else ""
+
+                w4_qdata = state_dict.pop(f"{prefix}w4_qdata", None)
+                w4_bscale = state_dict.pop(f"{prefix}w4_block_scale", None)
+                w4_gscale = state_dict.pop(f"{prefix}w4_global_scale", None)
+                st16_tiles = state_dict.pop(f"{prefix}st16_tiles", None)
+                state_dict.pop(f"{prefix}comfy_quant", None)
+
+                tier_mask = state_dict.get(f"{experts_prefix}tier_mask", None)
+                w4_eids = state_dict.get(f"{experts_prefix}w4_expert_ids", None)
+                st16_eids = state_dict.get(f"{experts_prefix}st16_expert_ids", None)
+                if tier_mask is None:
+                    tier_mask = state_dict.pop(f"{prefix}tier_mask", None)
+                if w4_eids is None:
+                    w4_eids = state_dict.pop(f"{prefix}w4_expert_ids", None)
+                if st16_eids is None:
+                    st16_eids = state_dict.pop(f"{prefix}st16_expert_ids", None)
+
+                bank = Dyn2TierExpertBank.from_tensors(
+                    num_experts=self.num_experts,
+                    out_features=self.out_features,
+                    in_features=self.in_features,
+                    tier_mask=tier_mask,
+                    w4_expert_ids=w4_eids,
+                    st16_expert_ids=st16_eids,
+                    w4_qdata=w4_qdata,
+                    w4_block_scale=w4_bscale,
+                    w4_global_scale=w4_gscale,
+                    st16_tiles=st16_tiles,
+                    device=device,
+                    layer_name=layer_name,
+                )
+                self.dyn_bank = bank
+                self.quant_format = DYN_2TIER_FORMAT_V1
+                self.layout_type = "Dyn2TierLayout"
+                self.nvfp4_layout_id = NVFP4_LAYOUT_DYN_LOWFIRST_LINEAR if bank.w4_qdata is not None else None
+                primary = bank.w4_qdata if bank.w4_qdata is not None else bank.st16_tiles
+                self.weight = torch.nn.Parameter(primary, requires_grad=False)
+                self._register_dyn_bank_buffers(bank)
+                peer_name = "down_proj." if prefix.endswith("gate_up_proj.") else "gate_up_proj."
+                peer_has_dyn = any(
+                    f"{experts_prefix}{peer_name}{suf}" in state_dict
+                    for suf in ("w4_qdata", "st16_tiles")
+                )
+                if not peer_has_dyn and experts_prefix:
+                    state_dict.pop(f"{experts_prefix}tier_mask", None)
+                    state_dict.pop(f"{experts_prefix}w4_expert_ids", None)
+                    state_dict.pop(f"{experts_prefix}st16_expert_ids", None)
+
+            def convert_to_dyn_nvfp4_bank(self, device=None) -> "Dyn2TierExpertBank":
+                """Convert loaded ComfyUI NVFP4 (high-first / blocked) bank once into kernel-ready low-first / linear layout."""
+                if self.dyn_bank is not None:
+                    return self.dyn_bank if device is None else self.dyn_bank.to(device)
+                if not isinstance(self.weight, QuantizedTensor) or self.quant_format != "nvfp4":
+                    raise ValueError(
+                        f"convert_to_dyn_nvfp4_bank requires a loaded nvfp4 MoEExperts bank, got format={self.quant_format!r}"
+                    )
+                qdata = self.weight._qdata
+                params = self.weight._params
+                bank = convert_comfy_nvfp4_to_dyn_layout(
+                    qdata,
+                    params.block_scale,
+                    params.scale,
+                    out_features=self.out_features,
+                    in_features=self.in_features,
+                    device=device,
+                )
+                primary = bank.w4_qdata if bank.w4_qdata is not None else bank.st16_tiles
+                self.weight = torch.nn.Parameter(primary, requires_grad=False)
+                self.dyn_bank = bank
+                self.quant_format = DYN_2TIER_FORMAT_V1
+                self.layout_type = "Dyn2TierLayout"
+                self.nvfp4_layout_id = NVFP4_LAYOUT_DYN_LOWFIRST_LINEAR
+                self._register_dyn_bank_buffers(bank)
+                bank.sync_from_module(self)
+                return bank
 
             def _load_nvfp4_linear_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
                 device = self.factory_kwargs["device"]
@@ -2061,6 +2204,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def expert_weight(self, i: int):
                 """Expert i's weight (Tensor or per-expert QuantizedTensor view)."""
+                if self.dyn_bank is not None:
+                    return self.dyn_bank.dequantize_expert(i, dtype=self.factory_kwargs["dtype"])
                 if self.nvfp4_bank is not None:
                     return self.nvfp4_bank.dequantize_expert(i, dtype=self.factory_kwargs["dtype"])
                 if isinstance(self.weight, QuantizedTensor):
@@ -2068,6 +2213,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return self.weight[i]
 
             def _cast_bank(self, input):
+                if self.dyn_bank is not None:
+                    return contextlib.nullcontext((self.dyn_bank, self.bias))
                 if self.nvfp4_bank is not None:
                     return contextlib.nullcontext((self.nvfp4_bank, self.bias))
                 # A quantized bank stays quantized: the layouts dequantize one [out, in] matrix at a time, per expert.
@@ -2116,7 +2263,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     return self._expert_linear_impl(input, weight, bias, i)
 
             def _expert_linear_impl(self, input, weight, bias, i):
-                if isinstance(weight, Nvfp4ExpertBank):
+                if isinstance(weight, (Dyn2TierExpertBank, Nvfp4ExpertBank)):
                     w_deq = weight.dequantize_expert(i, dtype=input.dtype, device=input.device)
                     b = cast_to_input(bias[i], input, copy=False) if bias is not None else None
                     return torch.nn.functional.linear(input, w_deq, b)
@@ -2354,8 +2501,10 @@ def pick_operations(weight_dtype, compute_dtype, load_device=None, disable_fast_
 # ==============================================================================
 
 NVFP4_LINEAR_FORMAT_V1 = "nvfp4_linear_v1"
+DYN_2TIER_FORMAT_V1 = "dyn_2tier_w4_st16_v1"
 NVFP4_LAYOUT_COMFY_HIFIRST_BLOCKED = "nvfp4_comfy_hifirst_blocked"
 NVFP4_LAYOUT_LOWFIRST_LINEAR = "nvfp4_e2m1_g16_lowfirst_linear"
+NVFP4_LAYOUT_DYN_LOWFIRST_LINEAR = NVFP4_LAYOUT_LOWFIRST_LINEAR
 
 _NVFP4_E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _CONVROT_HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
@@ -2581,6 +2730,351 @@ class Nvfp4ExpertBank:
         return out.to(dtype=dtype)
 
 
+def convert_comfy_nvfp4_to_dyn_layout(
+    qdata: torch.Tensor,
+    block_scale: torch.Tensor,
+    global_scale: torch.Tensor,
+    *,
+    out_features: int,
+    in_features: int,
+    device: torch.device | str | None = None,
+) -> "Dyn2TierExpertBank":
+    """Convert ComfyUI NVFP4 (high-first nibbles, cuBLAS-swizzled E4M3 scales) to Dyn 2-tier layout."""
+    lin_bank = convert_comfy_nvfp4_to_linear_layout(
+        qdata,
+        block_scale,
+        global_scale,
+        out_features=out_features,
+        in_features=in_features,
+        device=device,
+    )
+    e_cnt = lin_bank.num_experts
+    target_dev = lin_bank.w4_qdata.device
+    tier_mask = torch.ones((e_cnt,), dtype=torch.uint8, device=target_dev)
+    w4_ids = torch.arange(e_cnt, dtype=torch.int16, device=target_dev)
+    st16_ids = torch.empty((0,), dtype=torch.int16, device=target_dev)
+    return Dyn2TierExpertBank(
+        num_experts=e_cnt,
+        out_features=lin_bank.out_features,
+        in_features=lin_bank.in_features,
+        tier_mask=tier_mask,
+        w4_expert_ids=w4_ids,
+        st16_expert_ids=st16_ids,
+        w4_qdata=lin_bank.w4_qdata,
+        w4_block_scale=lin_bank.w4_block_scale,
+        w4_global_scale=lin_bank.w4_global_scale,
+        st16_tiles=None,
+        format_version=DYN_2TIER_FORMAT_V1,
+        w4_layout_id=NVFP4_LAYOUT_DYN_LOWFIRST_LINEAR,
+    )
+
+
+class Dyn2TierExpertBank:
+    """Validated versioned Dyn 2-tier MoE expert bank (NVFP4 low-first linear + optional st16 tiles)."""
+
+    def __init__(
+        self,
+        *,
+        num_experts: int,
+        out_features: int,
+        in_features: int,
+        tier_mask: torch.Tensor,
+        w4_expert_ids: torch.Tensor,
+        st16_expert_ids: torch.Tensor,
+        w4_qdata: torch.Tensor | None,
+        w4_block_scale: torch.Tensor | None,
+        w4_global_scale: torch.Tensor | None,
+        st16_tiles: torch.Tensor | None,
+        format_version: str = DYN_2TIER_FORMAT_V1,
+        w4_layout_id: str = NVFP4_LAYOUT_DYN_LOWFIRST_LINEAR,
+    ) -> None:
+        self.num_experts = int(num_experts)
+        self.out_features = int(out_features)
+        self.in_features = int(in_features)
+        self.tier_mask = tier_mask
+        self.w4_expert_ids = w4_expert_ids
+        self.st16_expert_ids = st16_expert_ids
+        self.w4_qdata = w4_qdata
+        self.w4_block_scale = w4_block_scale
+        self.w4_global_scale = w4_global_scale
+        self.st16_tiles = st16_tiles
+        self.format_version = str(format_version)
+        self.w4_layout_id = str(w4_layout_id)
+        self._w4_id_to_local: dict[int, int] = {}
+        self._st16_id_to_local: dict[int, int] = {}
+        self.validate()
+
+    def validate(self, layer_name: str = "") -> None:
+        tag = f" ({layer_name})" if layer_name else ""
+        if self.format_version != DYN_2TIER_FORMAT_V1:
+            raise ValueError(f"Unsupported Dyn 2-tier format{tag}: {self.format_version!r}")
+        if self.tier_mask is None or self.tier_mask.ndim != 1 or self.tier_mask.shape[0] != self.num_experts:
+            raise ValueError(
+                f"Invalid Dyn tier_mask{tag}: expected 1D length {self.num_experts}, "
+                f"got {None if self.tier_mask is None else tuple(self.tier_mask.shape)}"
+            )
+        w4_ids = [int(x) for x in self.w4_expert_ids.tolist()] if self.w4_expert_ids is not None else []
+        st_ids = [int(x) for x in self.st16_expert_ids.tolist()] if self.st16_expert_ids is not None else []
+        if len(w4_ids) + len(st_ids) != self.num_experts:
+            raise ValueError(
+                f"Dyn expert ID partition mismatch{tag}: len(w4)={len(w4_ids)} + len(st16)={len(st_ids)} != {self.num_experts}"
+            )
+        combined = set(w4_ids) | set(st_ids)
+        if len(combined) != self.num_experts or combined != set(range(self.num_experts)):
+            raise ValueError(f"Dyn expert IDs{tag} must form an exact disjoint partition of 0..{self.num_experts - 1}")
+        mask_list = [int(x) for x in self.tier_mask.tolist()]
+        for eid in w4_ids:
+            if mask_list[eid] != 1:
+                raise ValueError(f"Dyn tier_mask[{eid}] != 1 for W4 expert{tag}")
+        for eid in st_ids:
+            if mask_list[eid] != 0:
+                raise ValueError(f"Dyn tier_mask[{eid}] != 0 for st16 expert{tag}")
+
+        n, k = self.out_features, self.in_features
+        if w4_ids:
+            if self.w4_qdata is None or self.w4_block_scale is None or self.w4_global_scale is None:
+                raise ValueError(f"Missing W4 NVFP4 tensors{tag} for {len(w4_ids)} W4 experts")
+            if self.w4_qdata.dtype != torch.uint8 or tuple(self.w4_qdata.shape) != (len(w4_ids), n, k // 2):
+                raise ValueError(
+                    f"Invalid w4_qdata{tag}: expected uint8 {(len(w4_ids), n, k // 2)}, "
+                    f"got {self.w4_qdata.dtype} {tuple(self.w4_qdata.shape)}"
+                )
+            if self.w4_block_scale.dtype == torch.uint8:
+                self.w4_block_scale = self.w4_block_scale.view(torch.float8_e4m3fn)
+            if self.w4_block_scale.dtype != torch.float8_e4m3fn or tuple(self.w4_block_scale.shape) != (len(w4_ids), n, k // 16):
+                raise ValueError(
+                    f"Invalid w4_block_scale{tag}: expected float8_e4m3fn {(len(w4_ids), n, k // 16)}, "
+                    f"got {self.w4_block_scale.dtype} {tuple(self.w4_block_scale.shape)}"
+                )
+            if self.w4_global_scale.numel() != len(w4_ids):
+                raise ValueError(
+                    f"Invalid w4_global_scale{tag}: expected {len(w4_ids)} elements, got {self.w4_global_scale.numel()}"
+                )
+            self.w4_global_scale = self.w4_global_scale.to(torch.float32).reshape(len(w4_ids))
+
+        if st_ids:
+            if self.st16_tiles is None:
+                raise ValueError(f"Missing st16_tiles{tag} for {len(st_ids)} st16 experts")
+            if n % 16 != 0 or k % 256 != 0:
+                raise ValueError(f"st16 requires N%16==0 and K%256==0{tag}, got N={n}, K={k}")
+            exp_st_shape = (len(st_ids), n // 16, k // 256, 328)
+            if self.st16_tiles.dtype != torch.int32 or tuple(self.st16_tiles.shape) != exp_st_shape:
+                raise ValueError(
+                    f"Invalid st16_tiles{tag}: expected int32 {exp_st_shape}, "
+                    f"got {self.st16_tiles.dtype} {tuple(self.st16_tiles.shape)}"
+                )
+
+        self._w4_id_to_local = {eid: idx for idx, eid in enumerate(w4_ids)}
+        self._st16_id_to_local = {eid: idx for idx, eid in enumerate(st_ids)}
+
+    @classmethod
+    def from_tensors(
+        cls,
+        *,
+        num_experts: int,
+        out_features: int,
+        in_features: int,
+        tier_mask: torch.Tensor | None,
+        w4_expert_ids: torch.Tensor | None,
+        st16_expert_ids: torch.Tensor | None,
+        w4_qdata: torch.Tensor | None,
+        w4_block_scale: torch.Tensor | None,
+        w4_global_scale: torch.Tensor | None,
+        st16_tiles: torch.Tensor | None,
+        device: torch.device | str | None = None,
+        layer_name: str = "",
+    ) -> "Dyn2TierExpertBank":
+        if tier_mask is None:
+            raise ValueError(f"Missing required Dyn tier_mask for {layer_name}")
+        if w4_expert_ids is None:
+            w4_expert_ids = torch.nonzero(tier_mask == 1, as_tuple=False).flatten().to(torch.int16)
+        if st16_expert_ids is None:
+            st16_expert_ids = torch.nonzero(tier_mask == 0, as_tuple=False).flatten().to(torch.int16)
+
+        def _mv(t: torch.Tensor | None) -> torch.Tensor | None:
+            if t is None or device is None:
+                return t
+            return t.to(device=device)
+
+        bank = cls(
+            num_experts=num_experts,
+            out_features=out_features,
+            in_features=in_features,
+            tier_mask=_mv(tier_mask),  # type: ignore[arg-type]
+            w4_expert_ids=_mv(w4_expert_ids),  # type: ignore[arg-type]
+            st16_expert_ids=_mv(st16_expert_ids),  # type: ignore[arg-type]
+            w4_qdata=_mv(w4_qdata),
+            w4_block_scale=_mv(w4_block_scale),
+            w4_global_scale=_mv(w4_global_scale),
+            st16_tiles=_mv(st16_tiles),
+        )
+        bank.validate(layer_name=layer_name)
+        return bank
+
+    @property
+    def num_w4_experts(self) -> int:
+        return len(self._w4_id_to_local)
+
+    @property
+    def num_st16_experts(self) -> int:
+        return len(self._st16_id_to_local)
+
+    def sync_from_module(self, module: torch.nn.Module) -> None:
+        """Keep bank tensor references synchronized with module parameters/buffers after ``_apply``."""
+        w = getattr(module, "weight", None)
+        if w is not None and not isinstance(w, QuantizedTensor):
+            raw = w.data if isinstance(w, torch.nn.Parameter) else w
+            if self.w4_qdata is not None:
+                self.w4_qdata = raw
+            elif self.st16_tiles is not None:
+                self.st16_tiles = raw
+        for attr, buf_name in (
+            ("tier_mask", "_dyn_tier_mask"),
+            ("w4_expert_ids", "_dyn_w4_expert_ids"),
+            ("st16_expert_ids", "_dyn_st16_expert_ids"),
+            ("w4_block_scale", "_dyn_w4_block_scale"),
+            ("w4_global_scale", "_dyn_w4_global_scale"),
+            ("st16_tiles", "_dyn_st16_tiles"),
+        ):
+            buf = getattr(module, buf_name, None)
+            if buf is not None:
+                setattr(self, attr, buf)
+
+    def validate_compatible_pair(self, other: "Dyn2TierExpertBank", layer_name: str = "") -> None:
+        """Verify two paired expert banks (e.g. gate_up_proj and down_proj) share identical ordered expert partitions."""
+        tag = f" ({layer_name})" if layer_name else ""
+        if self.num_experts != other.num_experts:
+            raise ValueError(
+                f"Dyn bank pair num_experts mismatch{tag}: {self.num_experts} != {other.num_experts}"
+            )
+        if not torch.equal(self.tier_mask.detach().cpu(), other.tier_mask.detach().cpu()):
+            raise ValueError(f"Dyn bank pair tier_mask mismatch{tag}")
+        if not torch.equal(self.w4_expert_ids.detach().cpu(), other.w4_expert_ids.detach().cpu()):
+            raise ValueError(
+                f"Dyn bank pair w4_expert_ids ordering mismatch{tag}: "
+                f"{self.w4_expert_ids.tolist()[:8]} != {other.w4_expert_ids.tolist()[:8]}"
+            )
+        if not torch.equal(self.st16_expert_ids.detach().cpu(), other.st16_expert_ids.detach().cpu()):
+            raise ValueError(
+                f"Dyn bank pair st16_expert_ids ordering mismatch{tag}: "
+                f"{self.st16_expert_ids.tolist()[:8]} != {other.st16_expert_ids.tolist()[:8]}"
+            )
+
+    def to(self, device: torch.device | str) -> "Dyn2TierExpertBank":
+        dev = torch.device(device)
+        return Dyn2TierExpertBank(
+            num_experts=self.num_experts,
+            out_features=self.out_features,
+            in_features=self.in_features,
+            tier_mask=self.tier_mask.to(dev),
+            w4_expert_ids=self.w4_expert_ids.to(dev),
+            st16_expert_ids=self.st16_expert_ids.to(dev),
+            w4_qdata=None if self.w4_qdata is None else self.w4_qdata.to(dev),
+            w4_block_scale=None if self.w4_block_scale is None else self.w4_block_scale.to(dev),
+            w4_global_scale=None if self.w4_global_scale is None else self.w4_global_scale.to(dev),
+            st16_tiles=None if self.st16_tiles is None else self.st16_tiles.to(dev),
+            format_version=self.format_version,
+            w4_layout_id=self.w4_layout_id,
+        )
+
+    def dequantize_expert(
+        self,
+        expert_id: int,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        device: torch.device | str | None = None,
+    ) -> torch.Tensor:
+        """Dequantize one expert ``[N, K]`` from either W4 NVFP4 (low-first linear) or st16 tiles."""
+        eid = int(expert_id)
+        if eid in self._w4_id_to_local:
+            assert self.w4_qdata is not None and self.w4_block_scale is not None and self.w4_global_scale is not None
+            loc = self._w4_id_to_local[eid]
+            dev = self.w4_qdata.device if device is None else torch.device(device)
+            qd = self.w4_qdata[loc].to(dev)
+            bs = self.w4_block_scale[loc].to(dev).float()
+            gs = self.w4_global_scale[loc].to(dev).float()
+            lut = torch.tensor(_NVFP4_E2M1_LUT, dtype=torch.float32, device=dev)
+            lo = qd & 0x0F
+            hi = (qd >> 4) & 0x0F
+            nibs = torch.stack([lo, hi], dim=-1).reshape(self.out_features, self.in_features)
+            mag = lut[(nibs & 0x07).long()]
+            sgn = torch.where((nibs & 0x08) != 0, -1.0, 1.0)
+            vals = (mag * sgn).reshape(self.out_features, self.in_features // 16, 16)
+            out = (vals * bs.unsqueeze(-1) * gs).reshape(self.out_features, self.in_features)
+            return out.to(dtype=dtype)
+
+        if eid in self._st16_id_to_local:
+            assert self.st16_tiles is not None
+            loc = self._st16_id_to_local[eid]
+            dev = self.st16_tiles.device if device is None else torch.device(device)
+            w = dequantize_st16_tiles(self.st16_tiles[loc : loc + 1], inverse_fwht=True)[0]
+            return w.to(device=dev, dtype=dtype)
+
+        raise IndexError(f"Expert id {eid} out of range [0, {self.num_experts})")
+
+
+def _fwht128_local(x: torch.Tensor) -> torch.Tensor:
+    """Exact orthogonal 128-point Fast Walsh-Hadamard Transform along the last dimension."""
+    orig = x.shape
+    v = x.float().reshape(-1, orig[-1] // 128, 128)
+    h = 1
+    while h < 128:
+        v = v.reshape(-1, 128 // (2 * h), 2, h)
+        a = v[..., 0, :]
+        b = v[..., 1, :]
+        v = torch.stack([a + b, a - b], dim=-2).reshape(-1, 128)
+        h *= 2
+    return (v * (1.0 / (128.0 ** 0.5))).reshape(orig)
+
+
+def dequantize_st16_tiles(st16_tiles: torch.Tensor, *, inverse_fwht: bool = True) -> torch.Tensor:
+    """Self-contained pure-PyTorch/NumPy Irwin-Hall decoder for st16x256 super-tiles ``[E, N/16, K/256, 328] -> [E, N, K]``."""
+    import numpy as np
+
+    with np.errstate(over="ignore"):
+        t = st16_tiles.detach().cpu().numpy().view(np.uint32)
+        e_num, n_rt, n_k256, _ = t.shape
+        n, k = n_rt * 16, n_k256 * 256
+        sc_u16 = t[..., 320:328].view(np.uint16)
+        scales = (sc_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+
+        ws = np.empty((e_num, n_rt, n_k256, 32, 10), dtype=np.uint32)
+        ws[..., 0:4] = t[..., 0:128].reshape(e_num, n_rt, n_k256, 32, 4)
+        ws[..., 4:8] = t[..., 128:256].reshape(e_num, n_rt, n_k256, 32, 4)
+        ws[..., 8:10] = t[..., 256:320].reshape(e_num, n_rt, n_k256, 32, 2)
+
+        state = np.zeros((e_num, n_rt, n_k256, 32), dtype=np.uint32)
+        decoded = np.empty((e_num, n_rt, n_k256, 32, 128), dtype=np.float32)
+        c_mul = np.uint32(0x9E3779B9)
+        for s in range(32):
+            bit = s * 10
+            wi = bit >> 5
+            sh = bit & 31
+            lo = ws[..., wi] >> np.uint32(sh)
+            if sh <= 22:
+                b10 = lo & np.uint32(0x3FF)
+            else:
+                b10 = (lo | (ws[..., wi + 1] << np.uint32(32 - sh))) & np.uint32(0x3FF)
+            idx0 = ((state << np.uint32(5)) | (b10 & np.uint32(0x1F))) & np.uint32(0x1FFF)
+            idx1 = (((idx0 & np.uint32(0xFF)) << np.uint32(5)) | (b10 >> np.uint32(5))) & np.uint32(0x1FFF)
+            state = idx1 & np.uint32(0xFF)
+
+            for sub_i, idx in ((0, idx0), (2, idx1)):
+                m = idx * c_mul
+                h = m ^ (m >> np.uint32(13))
+                s2 = (h & np.uint32(0x0F0F0F0F)) + ((h >> np.uint32(4)) & np.uint32(0x0F0F0F0F))
+                u6 = (s2 & np.uint32(0x00FF00FF)) + ((s2 >> np.uint32(8)) & np.uint32(0x00FF00FF))
+                v0 = (u6 & np.uint32(0xFFFF)).astype(np.int32) - 30
+                v1 = ((u6 >> np.uint32(16)) & np.uint32(0xFFFF)).astype(np.int32) - 30
+                decoded[..., s * 4 + sub_i + 0] = v0.astype(np.float32)
+                decoded[..., s * 4 + sub_i + 1] = v1.astype(np.float32)
+
+        decoded = decoded.reshape(e_num, n_rt, n_k256, 16, 2, 128) * scales[..., :, None, None]
+        out = np.transpose(decoded, (0, 1, 3, 2, 4, 5)).reshape(e_num, n, k)
+    res = torch.from_numpy(out).to(st16_tiles.device)
+    return _fwht128_local(res.cpu()).to(st16_tiles.device) if inverse_fwht else res
+
+
 def build_convrot_hadamard(
     group_size: int = 256,
     *,
@@ -2622,7 +3116,7 @@ def apply_convrot_activation(x: torch.Tensor, group_size: int = 256) -> torch.Te
     return torch.matmul(x_g, h).reshape(orig_shape).to(dtype=x.dtype)
 
 
-def resolve_comfy_kitchen_nvrtc_op(op_name: str, device: torch.device | str | None = None):
+def _resolve_ck_nvrtc_op(op_name: str, device: torch.device | str | None = None):
     """Resolve an optional ``comfy_kitchen`` op (top-level or NVRTC backend) without raising on older wheels."""
     ck_mod = getattr(quant_ops, "ck", None)
     if ck_mod is None:
@@ -2646,7 +3140,9 @@ def resolve_comfy_kitchen_nvrtc_op(op_name: str, device: torch.device | str | No
     return None
 
 
-_resolve_ck_nvrtc_op = resolve_comfy_kitchen_nvrtc_op
+def resolve_comfy_kitchen_nvrtc_op(op_name: str, device: torch.device | str | None = None):
+    """Public wrapper around :func:`_resolve_ck_nvrtc_op`."""
+    return _resolve_ck_nvrtc_op(op_name, device)
 
 
 def _quant_tok_to_i8_dense(x_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2998,11 +3494,11 @@ class Dp4aInt8LinearAdapter:
                 w_amax = w_amax.to(dtype=torch.float16).contiguous()
             if use_dp4a_kernel and x_2d.is_cuda and x_2d.dtype in (torch.float16, torch.bfloat16, torch.float32):
                 prequant_op = (
-                    resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x_2d.device)
+                    _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x_2d.device)
                     if (x_i8x4 is not None and x_sc is not None)
                     else None
                 )
-                g32_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense", x_2d.device) if prequant_op is None else None
+                g32_op = _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense", x_2d.device) if prequant_op is None else None
                 if prequant_op is not None:
                     out = prequant_op(
                         x_i8x4,
@@ -3032,7 +3528,7 @@ class Dp4aInt8LinearAdapter:
                             out_dtype=x_2d.dtype,
                         )
                     else:
-                        qact_op = resolve_comfy_kitchen_nvrtc_op("quant_act_g32_i8", x_2d.device)
+                        qact_op = _resolve_ck_nvrtc_op("quant_act_g32_i8", x_2d.device)
                         if qact_op is not None:
                             q_x, q_sc = qact_op(x_2d)
                             out = g32_op(
@@ -3071,7 +3567,7 @@ class Dp4aInt8LinearAdapter:
             and k > 0
             and (k % 4) == 0
         ):
-            imma_op = resolve_comfy_kitchen_nvrtc_op("w8a8_imma_dense", x_2d.device)
+            imma_op = _resolve_ck_nvrtc_op("w8a8_imma_dense", x_2d.device)
             if imma_op is not None:
                 cc_major = int(torch.cuda.get_device_properties(x_2d.device).major)
                 use_imma = (
@@ -3146,11 +3642,11 @@ def g32_linear_group_forward(
             return None
         adapters.append(adp)
 
-    qact_op = resolve_comfy_kitchen_nvrtc_op("quant_act_g32_i8", x.device)
+    qact_op = _resolve_ck_nvrtc_op("quant_act_g32_i8", x.device)
     if qact_op is None:
         return None
-    prequant_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x.device)
-    g32_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense", x.device) if prequant_op is None else None
+    prequant_op = _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x.device)
+    g32_op = _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense", x.device) if prequant_op is None else None
     if prequant_op is None and g32_op is None:
         return None
 
