@@ -1034,6 +1034,58 @@ def extra_reserved_memory():
 def minimum_inference_memory():
     return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
 
+_MEMORY_PRESSURE_CALLBACKS = []
+
+def register_memory_pressure_callback(reclaim_fn, releasable_bytes_fn=None):
+    """Register a device-scoped memory pressure callback (idempotent)."""
+    for existing_reclaim, _ in _MEMORY_PRESSURE_CALLBACKS:
+        if existing_reclaim is reclaim_fn:
+            return
+    _MEMORY_PRESSURE_CALLBACKS.append((reclaim_fn, releasable_bytes_fn))
+
+def unregister_memory_pressure_callback(reclaim_fn):
+    """Unregister a previously registered memory pressure callback."""
+    _MEMORY_PRESSURE_CALLBACKS[:] = [
+        pair for pair in _MEMORY_PRESSURE_CALLBACKS if pair[0] is not reclaim_fn
+    ]
+
+def releasable_pressure_memory(device=None):
+    """Return total physically releasable bytes exposed by registered pressure callbacks."""
+    total = 0
+    for _, releasable_fn in list(_MEMORY_PRESSURE_CALLBACKS):
+        if releasable_fn is None:
+            continue
+        try:
+            total += max(0, int(releasable_fn(device=device)))
+        except TypeError:
+            try:
+                total += max(0, int(releasable_fn()))
+            except Exception:
+                pass
+        except Exception:
+            pass
+    return total
+
+def trigger_memory_pressure_callbacks(target_bytes=None, device=None):
+    """Invoke registered device-scoped pressure callbacks to reclaim caches/slabs."""
+    freed_total = 0
+    for reclaim_fn, _ in list(_MEMORY_PRESSURE_CALLBACKS):
+        remaining = None if target_bytes is None else max(0, int(target_bytes) - freed_total)
+        if remaining is not None and remaining <= 0:
+            break
+        try:
+            freed = reclaim_fn(remaining, device=device)
+        except TypeError:
+            try:
+                freed = reclaim_fn(remaining)
+            except Exception:
+                freed = 0
+        except Exception:
+            freed = 0
+        if freed:
+            freed_total += max(0, int(freed))
+    return freed_total
+
 def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins_required=0, ram_required=0):
     cleanup_models_gc()
     if not for_dynamic:
@@ -1081,6 +1133,12 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
     if not for_dynamic and pins_required > 0:
         ensure_pin_budget(pins_required)
         ensure_pin_registerable(pins_required)
+
+    if device is not None and memory_required > get_free_memory(device):
+        trigger_memory_pressure_callbacks(
+            target_bytes=max(0, int(memory_required - get_free_memory(device))),
+            device=device,
+        )
 
     if len(unloaded_model) > 0:
         soft_empty_cache()
@@ -2419,6 +2477,7 @@ def synchronize():
         torch.cuda.synchronize()
 
 def soft_empty_cache(force=False):
+    trigger_memory_pressure_callbacks(target_bytes=None, device=None)
     if cpu_mode():
         return
     global cpu_state
