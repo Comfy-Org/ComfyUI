@@ -128,6 +128,18 @@ def test_model_state_persists_values_and_metadata(tmp_path):
     assert safetensors.torch.load_file(path)["k"][0, 0] == 9.0
 
 
+def test_model_state_grows_a_copy_of_a_recorded_save(tmp_path):
+    path = str(tmp_path / "state.safetensors")
+    state = comfy.model_state.ModelState({"a": torch.ones(1, 2)}, {"capacity": 2})
+    state.save(path)
+    state.grow({"a": torch.Size([1, 4])})
+    assert state.tensors["a"].tolist() == [[1, 1, 0, 0]]
+    assert comfy.model_state.ModelState.open(path).tensors["a"].shape == (1, 2)
+    # a state with other tensors (another cache layout) is an error, not a zero-padded load
+    with pytest.raises(ValueError):
+        state.grow({"b": torch.Size([1, 4])})
+
+
 def test_model_state_rejects_plain_safetensors(tmp_path):
     path = str(tmp_path / "plain.safetensors")
     safetensors.torch.save_file({"k": torch.zeros(4, 8)}, path)
