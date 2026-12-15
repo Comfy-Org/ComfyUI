@@ -898,11 +898,10 @@ class disable_weight_init:
 
         def _host_rows(self, input, out_dtype=None):
             # table not resident: gather the rows from the host copy instead of streaming the table
-            x = self.weight[input.reshape(-1).cpu()].to(input.device)
+            x = torch.nn.functional.embedding(input.cpu(), self.weight).to(input.device)
             model_dtype = getattr(self.weight, "_model_dtype", None)
             if model_dtype is not None and x.dtype != model_dtype:
                 x = x.to(dtype=model_dtype)
-            x = x.view(*input.shape, x.shape[-1])
             return x if out_dtype is None else x.to(dtype=out_dtype)
 
         def host_rows(self, input, out_dtype=None):
@@ -1944,10 +1943,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     # TODO: fp8 tables still stream through the cast buffer
                     return self.forward_comfy_cast_weights(input, out_dtype=out_dtype)
                 idx = input.reshape(-1).cpu()
+                rows = torch.index_select(weight._qdata, 0, idx).to(input.device)
                 params = weight._params
-                scale = params.scale[idx] if params.scale.dim() >= 2 else params.scale  # per-row scale is [vocab, 1], as dequantize_embedding expects
+                scale = torch.index_select(params.scale, 0, idx) if params.scale.dim() >= 2 else params.scale  # per-row scale is [vocab, 1], as dequantize_embedding expects
                 params = dataclasses.replace(params, scale=scale.to(input.device))
-                rows = weight._qdata[idx].to(input.device)
                 x = get_layout_class(self.layout_type).dequantize_embedding(rows, params, torch.arange(idx.numel(), device=input.device))
                 x = x.view(*input.shape, x.shape[-1])
                 return x if out_dtype is None else x.to(dtype=out_dtype)
