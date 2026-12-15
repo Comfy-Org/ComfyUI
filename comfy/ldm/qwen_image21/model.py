@@ -11,11 +11,11 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 import comfy.rmsnorm
-from comfy.cli_args import args, PerformanceFeature
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.lightricks.model import TimestepEmbedding
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+from comfy.ldm.modules.torus import torus_layout
 from comfy.ldm.wan.model_animate2 import PoseBranchCache, quantize_cache
 
 
@@ -323,7 +323,7 @@ class QwenImage21Transformer2DModel(nn.Module):
     ):
         super().__init__()
         self.dtype = dtype
-        self.diffusion_graphs = PerformanceFeature.DiffusionGraphs in args.fast
+        self.diffusion_graphs = comfy.model_prefetch.diffusion_graphs_enabled()
         self.out_channels = out_channels
         self.inner_dim = num_attention_heads * attention_head_dim
 
@@ -447,6 +447,15 @@ class QwenImage21Transformer2DModel(nn.Module):
         temb = self.time_text_embed(torch.cat([t, t.new_zeros(1)]), dtype)
         scale1, gate1, scale2, gate2 = self.modulation(temb).chunk(4, dim=-1)
         mod = (_split_rows(scale1), _split_rows(gate1.tanh()), _split_rows(scale2), _split_rows(gate2.tanh()), torch.zeros_like(scale1[:1, None]))
+
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # only the target segment has every key and matches the layout
+            image_starts = [start for start, _, mask in segments if mask is None]
+            grids = [(prefix_len, 1)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (H, W)]
+            texts = [(start, end) for start, end, mask in segments if mask is not None]
+            # a copy: layout tensors left in the caller's dict would outlive the memory compiler region
+            transformer_options = {**transformer_options, "torus": [torus_layout(hidden_states.shape[1], grids, texts, (1, H, W), tiling, pe[0, -H * W:, 0], q_start=prefix_len)]}
 
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         cache, cached = None, False
