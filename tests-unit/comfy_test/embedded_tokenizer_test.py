@@ -33,6 +33,18 @@ def test_embedded_tokenizers_are_scoped_and_invalid_json_is_not_ignored():
         sd1_clip.SDTokenizer(tokenizer_data={"clip_l_tokenizer_json": "not json"})
 
 
+def test_embedded_tokenizer_leaves_padding_and_chunking_to_sd_tokenizer():
+    tokenizer = Tokenizer.from_str(tokenizer_json())
+    tokenizer.enable_padding(length=8, pad_token="[PAD]", pad_id=5)
+    tokenizer.enable_truncation(max_length=3)
+    wrapped = sd1_clip.SDTokenizer(tokenizer_data={"clip_l_tokenizer_json": tokenizer.to_str()}, max_length=8)
+    batches = wrapped.tokenize_with_weights("alpha beta " * 4)
+    ids = [[t[0] for t in batch] for batch in batches]
+    assert ids == [[1, 3, 4, 3, 4, 3, 4, 2], [1, 3, 4, 2, 2, 2, 2, 2]]
+    assert wrapped.decode(torch.tensor(ids)) == ["alpha beta alpha beta alpha beta", "alpha beta"]
+    assert wrapped.decode([5, 3]) == "alpha"
+
+
 def test_clip_metadata_survives_load_clone_save_and_reload(tmp_path, monkeypatch):
     config = {"hidden_size": 8, "intermediate_size": 16, "num_attention_heads": 2, "num_hidden_layers": 2, "vocab_size": 5}
     options = {"clip_l_model_config": config, "model_config": config, "load_device": torch.device("cpu"), "offload_device": torch.device("cpu"), "initial_device": torch.device("cpu"), "dtype": torch.float32}

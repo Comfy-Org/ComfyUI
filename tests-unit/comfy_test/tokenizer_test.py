@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from comfy.text_encoders import tokenizer
 
 
@@ -22,3 +24,37 @@ def test_byt5_bytes_and_sentinels():
     assert ids == [198, 172, 35, 0, 2, 259, 234, 143, 174, 383, 1]
     assert byt5.decode(ids) == "é <pad><unk><extra_id_0>猫<extra_id_124></s>"
     assert byt5.decode(ids, skip_special_tokens=True) == "é <extra_id_0>猫<extra_id_124>"
+
+
+def test_t5_whitespace_around_sentinels():
+    t5 = tokenizer.T5TokenizerFast.from_pretrained(ENCODERS / "t5_tokenizer")
+    assert t5("")["input_ids"] == [1]
+    ids = t5("café  dog <extra_id_0>cat !</s>")["input_ids"]
+    assert ids == [11949, 1782, 32099, 1712, 3, 55, 1, 1]
+    assert t5.decode(ids) == "café dog<extra_id_0> cat!</s></s>"
+    assert t5.decode(ids, skip_special_tokens=True) == "café dog cat!"
+    assert t5.decode(t5("I 'm  sure !")["input_ids"], skip_special_tokens=True) == "I'm sure!"
+
+
+@pytest.mark.parametrize("name,ids", [
+    ("qwen25", [151644, 34, 2577, 963, 220, 16, 17, 18, 198, 151667, 151655, 151645]),
+    ("qwen35", [248045, 34, 2492, 933, 220, 16, 17, 18, 198, 248068, 248056, 248046]),
+])
+def test_qwen_tokenizer(name, ids):
+    qwen = tokenizer.Qwen2Tokenizer.from_pretrained(ENCODERS / (name + "_tokenizer"))
+    assert qwen("")["input_ids"] == []
+    text = "<|im_start|>Cafe\u0301 123\n<think><|image_pad|><|im_end|>"
+    assert qwen(text)["input_ids"] == ids
+    assert qwen.decode(ids, skip_special_tokens=True) == "Café 123\n<think>"
+    assert qwen.decode(ids) == "<|im_start|>Café 123\n<think><|image_pad|><|im_end|>"
+
+
+def test_clip_tokenizer():
+    clip = tokenizer.CLIPTokenizer.from_pretrained(ENCODERS.parent / "sd1_tokenizer")
+    assert clip("")["input_ids"] == [49406, 49407]
+    ids = clip("Cafe\u0301  WE'RE\t123 🦊")["input_ids"]
+    assert ids == [49406, 15304, 649, 982, 272, 273, 274, 6040, 488, 49407]
+    assert clip.decode(ids, skip_special_tokens=True) == "café we 're 1 2 3 🦊"
+    assert clip.decode(ids) == "<|startoftext|>café we 're 1 2 3 🦊 <|endoftext|>"
+    assert clip("<|STARTOFTEXT|>Hi<|ENDOFTEXT|>")["input_ids"] == [49406, 49406, 1883, 49407, 49407]
+    assert clip("X\u1c89.")["input_ids"] == [49406, 87, 157, 110, 488, 269, 49407]
