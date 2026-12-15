@@ -725,14 +725,16 @@ def _any_hit_rays_bvh(orig, dirs, tri, bvh, tmin=0.0, tmax=1e30, max_stack=64):
     """Any-hit ray test over the BVH: comfy-kitchen's closest hit, else pure torch (slab cull + Möller-Trumbore,
     rays stop at their first hit). Returns bool [N]: True if the ray hits any triangle in (tmin, tmax)."""
     if "ck" in bvh:
-        return bvh["closest_hit"](bvh["ck"], orig.contiguous(), dirs.contiguous(), tmin=float(tmin), tmax=float(tmax))[1] >= 0
+        far = float(tmax.max()) if torch.is_tensor(tmax) else float(tmax)
+        t, face = bvh["closest_hit"](bvh["ck"], orig.contiguous(), dirs.contiguous(), tmin=float(tmin), tmax=far)
+        return (face >= 0) & (t < tmax) if torch.is_tensor(tmax) else face >= 0
     dev = orig.device
     N = orig.shape[0]
     LEAF = bvh['LEAF']
     nmin, nmax = bvh['nmin'], bvh['nmax']
     left, right, order = bvh['left'], bvh['right'], bvh['order']
     inv = 1.0 / torch.where(dirs.abs() < 1e-20, torch.full_like(dirs, 1e-20), dirs)
-    tmaxN = torch.full((N,), float(tmax), device=dev)
+    tmaxN = tmax if torch.is_tensor(tmax) else torch.full((N,), float(tmax), device=dev)
     hit = torch.zeros(N, dtype=torch.bool, device=dev)
     # int32 stack: node indices fit in 31 bits and this [N, max_stack] array dominates memory.
     stack = torch.full((N, max_stack), -1, dtype=torch.int32, device=dev)
