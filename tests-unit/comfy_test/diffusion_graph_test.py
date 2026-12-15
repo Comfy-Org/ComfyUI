@@ -17,6 +17,17 @@ def test_diffusion_graphs_cli():
     assert parser.parse_args(["--fast", "diffusion_graphs"]).fast == [PerformanceFeature.DiffusionGraphs]
 
 
+@pytest.mark.parametrize("fast,backend,expected", [
+    ([PerformanceFeature.DiffusionGraphs], "cudaMallocAsync", True),
+    ([PerformanceFeature.DiffusionGraphs], "native", False),
+    ([], "cudaMallocAsync", False),
+])
+def test_diffusion_graphs_require_cuda_malloc(monkeypatch, fast, backend, expected):
+    monkeypatch.setattr(comfy.model_prefetch.args, "fast", fast)
+    monkeypatch.setattr(torch.cuda, "get_allocator_backend", lambda: backend)
+    assert comfy.model_prefetch.diffusion_graphs_enabled() is expected
+
+
 @pytest.mark.parametrize("kind", ["qwen21", "krea2"])
 def test_graph_path_preserves_tiny_cpu_forward(monkeypatch, kind):
     monkeypatch.setattr(comfy.model_management, "in_training", True)
@@ -40,7 +51,11 @@ def test_graph_path_preserves_tiny_cpu_forward(monkeypatch, kind):
     candidate = cls(**kwargs, **common)
     candidate.load_state_dict(state)
     candidate.diffusion_graphs = True
-    torch.testing.assert_close(candidate(*inputs), reference(*inputs), rtol=0, atol=0)
+    output = candidate(*inputs)
+    torch.testing.assert_close(output, reference(*inputs), rtol=0, atol=0)
+    if kind == "krea2":
+        output.square().mean().backward()
+        assert candidate.blocks[0].attn.wq.weight.grad is not None
 
 
 @pytest.mark.parametrize("ready", [None, False, True])
@@ -150,7 +165,9 @@ def test_qwen_cache_pins_surround_prefetch_and_replay(monkeypatch, graphs, repla
 
 
 @pytest.mark.parametrize("graphs", [False, True])
-def test_krea_records_preparation_in_both_modes(monkeypatch, graphs):
+@pytest.mark.parametrize("training,patches", [(False, {}), (False, {"attn1_patch": [object()]}), (True, {})])
+def test_krea_records_only_unpatched_inference(monkeypatch, graphs, training, patches):
+    monkeypatch.setattr(comfy.model_management, "in_training", training)
     events = []
 
     @contextmanager
@@ -165,8 +182,8 @@ def test_krea_records_preparation_in_both_modes(monkeypatch, graphs):
     model.diffusion_graphs = graphs
     x = torch.empty(1, 4, 2, 2)
     model._forward = lambda *args, **kwargs: events.append("forward") or x
-    assert model(x, torch.ones(1), torch.empty(1, 3, 8)) is x
-    assert events == ["begin", "forward", "end"]
+    assert model(x, torch.ones(1), torch.empty(1, 3, 8), transformer_options={"patches": patches}) is x
+    assert events == (["forward"] if training or patches else ["begin", "forward", "end"])
 
 
 def test_blas_warmup_uses_requested_device(monkeypatch):

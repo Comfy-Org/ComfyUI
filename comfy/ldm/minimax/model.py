@@ -22,6 +22,7 @@ import torch
 import torch.nn as nn
 
 import comfy.ldm.common_dit
+import comfy.ldm.modules.torus
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -655,8 +656,22 @@ class MiniMaxH3Model(nn.Module):
 
     def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
         device = h.device
+        angles = self.rope_freqs(layout.position_ids, device)
         # rotation table computed once per forward, consumed by the kitchen split-half rope
-        rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), h.dtype)
+        rope_freqs = rope_rotation_table(angles, h.dtype)
+
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # image rows on the target's grid wrap with it, text and audio move with each block
+            _, latent_t, lat_h, lat_w, _ = layout.signature
+            va, vb, _ = layout.segments[-1]
+            n = (vb - va) // latent_t
+            frame = layout.position_ids[va:va + n, 1:]
+            grids = [(va, latent_t)] + [(a, (b - a) // n) for a, b, k in layout.segments[:-1]
+                                        if k in ("cond", "ref_img") and (b - a) % n == 0 and torch.equal(layout.position_ids[a:b, 1:], frame.repeat((b - a) // n, 1))]
+            texts = [(a, b) for a, b, k in layout.segments if k in ("text", "audio", "cond_audio", "ref_audio")]
+            frame_pe = rope_rotation_table(angles[va:va + n], torch.float32)[0, :, 0]
+            transformer_options = {**transformer_options, "torus": [comfy.ldm.modules.torus.torus_layout(layout.seq_len, grids, texts, (latent_t, lat_h // self.patch_size[1], lat_w // self.patch_size[2]), tiling, frame_pe, split_half=True)]}
 
         patches_replace = transformer_options.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})

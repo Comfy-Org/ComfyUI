@@ -510,7 +510,11 @@ class CLIP:
     def is_dynamic(self):
         return self.patcher.is_dynamic()
 
+SEAMLESS_PAD = 18  # latent cells wrapped around each tiling edge
+
 class VAE:
+    seamless_tiling = (False, False)  # (y, x) edges that wrap around
+
     def __init__(self, sd=None, device=None, config=None, dtype=None, metadata=None, no_init=False):
         if no_init:
             return
@@ -1251,6 +1255,7 @@ class VAE:
         n.device = self.device
         n.vae_dtype = self.vae_dtype
         n.output_device = self.output_device
+        n.seamless_tiling = self.seamless_tiling
         n.multigpu_clones = {d: c.clone() for d, c in self.multigpu_clones.items()}
         if hasattr(self, "conv_out_channels"):
             n.conv_out_channels = self.conv_out_channels
@@ -1296,6 +1301,22 @@ class VAE:
 
                 pixels = torch.nn.functional.pad(pixels, (0, self.output_channels - pixels.shape[-1]), mode=mode, value=value)
         return pixels
+
+    def seamless_pad(self, x, dims, scale):
+        # wrap the tiling edges around past the VAE's receptive field so the cropped result is periodic
+        for dim, tile in zip(dims, self.seamless_tiling):
+            if tile:
+                pad = SEAMLESS_PAD * scale
+                x = x.index_select(dim, torch.arange(-pad, x.shape[dim] + pad, device=x.device) % x.shape[dim])
+        return x
+
+    def seamless_crop(self, x, dims, scale):
+        if not any(self.seamless_tiling):
+            return x
+        for dim, tile in zip(dims, self.seamless_tiling):
+            if tile:
+                x = x.narrow(dim, SEAMLESS_PAD * scale, x.shape[dim] - 2 * SEAMLESS_PAD * scale)
+        return x.contiguous()
 
     def vae_output_dtype(self):
         return model_management.intermediate_dtype()
@@ -1581,6 +1602,7 @@ class VAE:
 
     def decode(self, samples_in, vae_options={}):
         self.throw_exception_if_invalid()
+        samples_in = self.seamless_pad(samples_in, (-2, -1), 1)
         pixel_samples = None
         do_tile = False
         if self.latent_dim == 2 and samples_in.ndim == 5:
@@ -1709,7 +1731,7 @@ class VAE:
                         pixel_samples = self.decode_tiled_3d(samples_in, tile_t=tile_t, tile_x=tile, tile_y=tile, overlap=(1, overlap, overlap))
 
         pixel_samples = pixel_samples.to(self.output_device).movedim(1,-1)
-        return pixel_samples
+        return self.seamless_crop(pixel_samples, (-3, -2), self.spacial_compression_decode())
 
     def prepare_decode(self, sample_shape, memory_required=None):
         """For VAEs whose real decode entry point bypasses decode()"""
@@ -1741,6 +1763,7 @@ class VAE:
 
     def decode_tiled(self, samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
         self.throw_exception_if_invalid()
+        samples = self.seamless_pad(samples, (-2, -1), 1)
         memory_used = self.memory_used_decode(self._tile_bounded_shape(samples.shape, tile_x, tile_y, tile_t), self.vae_dtype)
         model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
         dims = samples.ndim - 2
@@ -1769,11 +1792,12 @@ class VAE:
                     args["tile_t"] = max(2, tile_t)
 
                 output = self.decode_tiled_3d(samples, **args)
-        return output.movedim(1, -1)
+        return self.seamless_crop(output.movedim(1, -1), (-3, -2), self.spacial_compression_decode())
 
     def encode(self, pixel_samples):
         self.throw_exception_if_invalid()
         pixel_samples = self.vae_encode_crop_pixels(pixel_samples)
+        pixel_samples = self.seamless_pad(pixel_samples, (-3, -2), self.spacial_compression_encode())
         pixel_samples = pixel_samples.movedim(-1, 1)
         do_tile = False
         if self.latent_dim == 3 and pixel_samples.ndim < 5:
@@ -1851,6 +1875,7 @@ class VAE:
                 else:
                     samples = self.encode_tiled_(pixel_samples)
 
+        samples = self.seamless_crop(samples, (-2, -1), 1)
         if self.format_encoded is not None:
             samples = self.format_encoded(samples)
         return samples
@@ -1858,6 +1883,7 @@ class VAE:
     def encode_tiled(self, pixel_samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
         self.throw_exception_if_invalid()
         pixel_samples = self.vae_encode_crop_pixels(pixel_samples)
+        pixel_samples = self.seamless_pad(pixel_samples, (-3, -2), self.spacial_compression_encode())
         dims = self.latent_dim
         pixel_samples = pixel_samples.movedim(-1, 1)
         if dims == 3 and pixel_samples.ndim < 5:
@@ -1903,6 +1929,7 @@ class VAE:
 
                     samples = self.encode_tiled_3d(pixel_samples[:,:,:maximum], **args)
 
+        samples = self.seamless_crop(samples, (-2, -1), 1)
         if self.format_encoded is not None:
             samples = self.format_encoded(samples)
         return samples
