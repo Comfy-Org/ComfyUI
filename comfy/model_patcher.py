@@ -1006,6 +1006,20 @@ class ModelPatcher:
                 loading.append(sort_criteria + (module_mem, n, m, params))
         return loading
 
+    def _patch_non_leaf_params(self):
+        # Parameters owned by a module that also has child modules with parameters
+        # (e.g. Wan "blocks.N.modulation", "head.modulation") are left out of
+        # _load_list(), so the per-module loops in load() never apply their patches.
+        # Patch them in place on whatever device they currently live on.
+        for n, m in self.model.named_modules():
+            own = dict(m.named_parameters(recurse=False))
+            if len(own) == 0 or all(name in own for name, _ in m.named_parameters(recurse=True)):
+                continue
+            for param_name, param in own.items():
+                key = key_param_name_to_key(n, param_name)
+                if key in self.patches and key not in self.backup:
+                    self.patch_weight_to_device(key, device_to=param.device)
+
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         with self.use_ejected():
             self.unpatch_hooks()
@@ -1014,6 +1028,7 @@ class ModelPatcher:
             lowvram_counter = 0
             lowvram_mem_counter = 0
             loading = self._load_list()
+            self._patch_non_leaf_params()
 
             load_completely = []
             offloaded = []
@@ -1969,6 +1984,7 @@ class ModelPatcherDynamic(ModelPatcher):
                 vbar.prioritize()
 
             loading = self._load_list(for_dynamic=True, default_device=device_to)
+            self._patch_non_leaf_params()
             loading.sort()
 
             get_units = getattr(self.model, "get_dynamic_vram__units", None)
