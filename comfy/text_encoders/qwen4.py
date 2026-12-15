@@ -1305,6 +1305,7 @@ class Qwen4Attention(nn.Module):
         graph_rope_pos: Optional[torch.Tensor] = None,
         graph_rope_cs: Optional[torch.Tensor] = None,
         graph_kv_arange: Optional[torch.Tensor] = None,
+        graph_tail_len: Optional[torch.Tensor] = None,
     ):
         batch_size, seq_length, _ = x.shape
 
@@ -1327,9 +1328,14 @@ class Qwen4Attention(nn.Module):
             and self.compress_ratio > 1
             and self.indexer_budget >= self.compress_ratio
         )
+        is_int8_sink5_graph = (
+            past_key_value is not None
+            and getattr(past_key_value, "kv_cache_mode", "bf16") == "int8_sink5"
+        )
 
-        # Fused single-token BF16 decode path (whole-model CUDA-Graph safe):
-        # qwen4_qsa_qknorm_rope_kv_bf16 + optional qwen4_qsa_indexer_update_step_bf16 + flash_attention_decode_gqa.
+        # Fused single-token BF16 / int8_sink5 decode path (whole-model CUDA-Graph safe):
+        # qwen4_qsa_qknorm_rope_kv_bf16 + optional qwen4_qsa_indexer_update_step_bf16 +
+        # flash_attention_decode_gqa (BF16) or qwen4_kv_append_int8_sink5_step + mt8_stage1 + sink_merge (int8_sink5).
         if (
             graph_kv_pos is not None
             and graph_rope_cs is not None
@@ -1357,7 +1363,101 @@ class Qwen4Attention(nn.Module):
                 or past_key_value.k_raw is None
                 or (idx_step_op is not None and graph_rope_pos is not None)
             )
-            if qknorm_rope_kv_op is not None and indexer_ready:
+            if qknorm_rope_kv_op is not None and indexer_ready and is_int8_sink5_graph:
+                kv_append_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_kv_append_int8_sink5_step", x.device)
+                sink_merge_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("gqa_d256_sink_merge_bf16", x.device)
+                stage1_i8_fn = None
+                try:
+                    import comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels as _mt8_mod  # type: ignore
+
+                    stage1_i8_fn = getattr(_mt8_mod, "mt8_butterfly_gqa_d256_int8_stage1_cuda", None)
+                except Exception:
+                    stage1_i8_fn = None
+                if (
+                    kv_append_op is not None
+                    and sink_merge_op is not None
+                    and stage1_i8_fn is not None
+                    and graph_tail_len is not None
+                    and self.head_dim == 256
+                    and past_key_value.k_i8 is not None
+                    and past_key_value.k_sc is not None
+                    and past_key_value.v_i8 is not None
+                    and past_key_value.v_sc is not None
+                ):
+                    xq, gate, xk_out, xv_out = qknorm_rope_kv_op(
+                        qg,
+                        xk,
+                        xv,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        graph_rope_cs,
+                        None,
+                        None,
+                        None,
+                        num_heads=self.num_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        rotary_dim=self.rotary_dim,
+                        eps=self.q_norm.eps,
+                        norm_add_one=bool(self.q_norm.add),
+                        q_gate_split=True,
+                        return_kv=True,
+                    )
+                    kv_append_op(
+                        xk_out,
+                        xv_out,
+                        past_key_value.key,
+                        past_key_value.value,
+                        past_key_value.k_i8,
+                        past_key_value.k_sc,
+                        past_key_value.v_i8,
+                        past_key_value.v_sc,
+                        graph_kv_pos,
+                    )
+                    if use_qsa and past_key_value.k_raw is not None:
+                        qk_idx = self.indexer.index_qk_proj(x)
+                        _, k_raw_new = qk_idx.split(
+                            (self.indexer.num_heads * self.indexer.head_dim, self.indexer.head_dim), dim=-1
+                        )
+                        idx_step_op(
+                            k_raw_new,
+                            past_key_value.k_raw,
+                            past_key_value.pos_raw,
+                            past_key_value.k_pool,
+                            self.indexer.k_layernorm.weight,
+                            self._get_rope_inv_freq(x.device),
+                            graph_kv_pos,
+                            graph_rope_pos,
+                            compress_ratio=self.compress_ratio,
+                            mrope_section=tuple(int(s) for s in self.mrope_section),
+                            mrope_interleaved=True,
+                            eps=self.indexer.k_layernorm.eps,
+                        )
+                    q_3d = xq.view(1, self.num_heads, 256)
+                    scale = self.head_dim ** -0.5
+                    part_o, part_m, part_l = stage1_i8_fn(
+                        q_3d,
+                        past_key_value.k_i8[0],
+                        past_key_value.k_sc[0],
+                        past_key_value.v_i8[0],
+                        past_key_value.v_sc[0],
+                        causal=False,
+                        scale=scale,
+                        kv_len_tensor=graph_tail_len,
+                    )
+                    out_3d = sink_merge_op(
+                        q_3d,
+                        past_key_value.key[0],
+                        past_key_value.value[0],
+                        part_o,
+                        part_m,
+                        part_l,
+                        scale=scale,
+                    )
+                    output = out_3d.reshape(batch_size, seq_length, self.inner_size)
+                    output = output * torch.sigmoid(gate.float()).to(output.dtype)
+                    return self.o_proj(output), past_key_value
+            elif qknorm_rope_kv_op is not None and indexer_ready and not is_int8_sink5_graph:
                 xq, gate = qknorm_rope_kv_op(
                     qg,
                     xk,
@@ -2031,7 +2131,11 @@ class Qwen4SparseMoe(nn.Module):
                     return contextlib.nullcontext((proj.weight, None))
 
                 out_dt = torch.bfloat16 if flat.dtype == torch.bfloat16 else torch.float32
-                x_gathered = flat.index_select(0, gather_tok_idx.long()).contiguous()
+                x_gathered = (
+                    flat.expand(int(gather_tok_idx.shape[0]), hidden).contiguous()
+                    if m == 1
+                    else flat.index_select(0, gather_tok_idx.long()).contiguous()
+                )
                 with _cast_primary(gu_proj) as (gu_primary, _):
                     gu_w4_q, gu_w4_bs, gu_w4_gs, gu_st16 = _resolve_bank_tensors(gu_proj, gu_dyn, gu_out_dim, hidden, gu_primary)
                     gu_out = grouped_op(
@@ -2165,7 +2269,7 @@ class Qwen4SparseMoe(nn.Module):
         if self.num_experts == 256 and self.top_k == 8:
             if has_quant_moe:
                 route_topk8_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_topk8_compact_256", flat.device)
-            route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
+                route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
             if route_op is None:
                 route_op = resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
         shared_fused = False
@@ -2886,6 +2990,7 @@ class Qwen4TransformerBlock(nn.Module):
         graph_rope_pos: Optional[torch.Tensor] = None,
         graph_rope_cs: Optional[torch.Tensor] = None,
         graph_kv_arange: Optional[torch.Tensor] = None,
+        graph_tail_len: Optional[torch.Tensor] = None,
     ):
         if self.ple is not None:
             if pregathered_ple_emb is not None:
@@ -2910,6 +3015,7 @@ class Qwen4TransformerBlock(nn.Module):
                 graph_rope_pos=graph_rope_pos,
                 graph_rope_cs=graph_rope_cs,
                 graph_kv_arange=graph_kv_arange,
+                graph_tail_len=graph_tail_len,
             )
         x = self.attn_hyper_connection.post_combine(x, h, attn_inject, inplace=True)
 
@@ -3078,6 +3184,7 @@ class Qwen4Transformer(nn.Module):
                             execution_dtype,
                             shared,
                             storage_device=device,
+                            kv_cache_mode=kv_mode,
                         )
                     )
             extra = []
@@ -3139,6 +3246,7 @@ class Qwen4Transformer(nn.Module):
         kv_sig: list[Any] = []
         kv_cap = 0
         kv_mode = "bf16"
+        sink5_checked = False
         for i, layer in enumerate(self.layers):
             if getattr(layer, "_v_block", None) is not None:
                 return None
@@ -3157,8 +3265,7 @@ class Qwen4Transformer(nn.Module):
                     or pkv.value.dtype != torch.bfloat16
                 ):
                     return None
-                layer_cap = int(pkv.key.shape[2])
-                kv_cap = layer_cap if kv_cap == 0 else min(kv_cap, layer_cap)
+                layer_mode = str(getattr(pkv, "kv_cache_mode", "bf16"))
                 idx_sig: Any = None
                 if layer.self_attn.indexer is not None and pkv.k_raw is not None:
                     if (
@@ -3178,13 +3285,66 @@ class Qwen4Transformer(nn.Module):
                         int(pkv.k_pool.data_ptr()),
                         int(pkv.pos_raw.data_ptr()),
                     )
-                kv_sig.append((
-                    "qsa_bf16",
-                    int(pkv.key.data_ptr()),
-                    tuple(pkv.key.shape),
-                    int(pkv.value.data_ptr()),
-                    idx_sig,
-                ))
+                if layer_mode == "int8_sink5":
+                    kv_mode = "int8_sink5"
+                    if not sink5_checked:
+                        sink5_checked = True
+                        if layer.self_attn.head_dim != 256:
+                            return None
+                        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_kv_append_int8_sink5_step", device) is None:
+                            return None
+                        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("gqa_d256_sink_merge_bf16", device) is None:
+                            return None
+                        try:
+                            import inspect
+                            import comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels as _mt8_mod  # type: ignore
+
+                            st1 = getattr(_mt8_mod, "mt8_butterfly_gqa_d256_int8_stage1_cuda", None)
+                            if st1 is None or "kv_len_tensor" not in inspect.signature(st1).parameters:
+                                return None
+                        except Exception:
+                            return None
+                    if (
+                        pkv.k_i8 is None
+                        or pkv.k_sc is None
+                        or pkv.v_i8 is None
+                        or pkv.v_sc is None
+                        or pkv.k_i8.is_meta
+                        or pkv.k_sc.is_meta
+                        or pkv.v_i8.is_meta
+                        or pkv.v_sc.is_meta
+                        or pkv.k_i8.device != device
+                        or pkv.k_sc.device != device
+                        or pkv.v_i8.device != device
+                        or pkv.v_sc.device != device
+                    ):
+                        return None
+                    sink_n = int(getattr(pkv, "sink_len", 0))
+                    tail_cap = int(pkv.k_i8.shape[2])
+                    layer_cap = sink_n + tail_cap
+                    kv_cap = layer_cap if kv_cap == 0 else min(kv_cap, layer_cap)
+                    kv_sig.append((
+                        "qsa_int8_sink5",
+                        int(pkv.key.data_ptr()),
+                        int(pkv.value.data_ptr()),
+                        int(pkv.k_i8.data_ptr()),
+                        int(pkv.k_sc.data_ptr()),
+                        int(pkv.v_i8.data_ptr()),
+                        int(pkv.v_sc.data_ptr()),
+                        sink_n,
+                        tail_cap,
+                        idx_sig,
+                    ))
+                else:
+                    layer_cap = int(pkv.key.shape[2])
+                    kv_cap = layer_cap if kv_cap == 0 else min(kv_cap, layer_cap)
+                    kv_sig.append((
+                        "qsa_bf16",
+                        int(pkv.key.data_ptr()),
+                        tuple(pkv.key.shape),
+                        int(pkv.value.data_ptr()),
+                        idx_sig,
+                    ))
             else:
                 if (
                     pkv.conv_state is None
@@ -3220,9 +3380,19 @@ class Qwen4Transformer(nn.Module):
                     return None
                 gu_proj = mlp.experts.gate_up_proj
                 dn_proj = mlp.experts.down_proj
+                gu_dyn = getattr(gu_proj, "dyn_bank", None)
+                dn_dyn = getattr(dn_proj, "dyn_bank", None)
                 gu_nvfp4 = getattr(gu_proj, "nvfp4_bank", None)
                 dn_nvfp4 = getattr(dn_proj, "nvfp4_bank", None)
-                if gu_nvfp4 is not None and dn_nvfp4 is not None:
+                if gu_dyn is not None and dn_dyn is not None:
+                    if comfy.ops.resolve_comfy_kitchen_nvrtc_op("dyn2tier_moe_grouped_dp4a_ws", device) is None:
+                        return None
+                    if (
+                        comfy.ops.resolve_comfy_kitchen_nvrtc_op("dyn2tier_swiglu_quant_k128_grouped_i8", device) is None
+                        and comfy.ops.resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", device) is None
+                    ):
+                        return None
+                elif gu_nvfp4 is not None and dn_nvfp4 is not None:
                     if comfy.ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_dp4a_ws", device) is None:
                         return None
                 else:
@@ -3288,6 +3458,7 @@ class Qwen4Transformer(nn.Module):
         static_kv_pos: torch.Tensor,
         static_kv_seqlen: torch.Tensor,
         static_rope_pos: torch.Tensor,
+        static_tail_len: torch.Tensor,
         static_ple_emb: Optional[torch.Tensor],
         static_kv_arange: Optional[torch.Tensor],
         rope_table: torch.Tensor,
@@ -3322,6 +3493,7 @@ class Qwen4Transformer(nn.Module):
                 graph_rope_pos=static_rope_pos,
                 graph_rope_cs=step_rope_cs,
                 graph_kv_arange=static_kv_arange,
+                graph_tail_len=static_tail_len,
             )
 
         out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
@@ -3451,6 +3623,7 @@ class Qwen4Transformer(nn.Module):
                 sm[1:2],
                 sm[2:3],
                 sm[3:6],
+                sm[6:7],
                 warm["static_ple_emb"],
                 warm["static_kv_arange"],
                 rope_table,
@@ -3482,6 +3655,7 @@ class Qwen4Transformer(nn.Module):
                 sm[1:2],
                 sm[2:3],
                 sm[3:6],
+                sm[6:7],
                 warm["static_ple_emb"],
                 warm["static_kv_arange"],
                 rope_table,
@@ -4460,6 +4634,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             and cfg.indexer_budget >= cfg.indexer_compress_ratio
         )
         indexer_dense_limit = int(cfg.indexer_budget) if has_qsa_indexer else max_cache_len
+        sink_len = 0
+        min_graph_past = 1
+        for kv_item in past_key_values:
+            if getattr(kv_item, "kv_cache_mode", "bf16") == "int8_sink5":
+                sink_len = int(getattr(kv_item, "sink_len", 5))
+                min_graph_past = max(1, sink_len)
+                break
 
         whole_graph_stack: Optional[contextlib.ExitStack] = None
         whole_graph_sig: Optional[tuple[Any, ...]] = None
@@ -4527,7 +4708,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 past_len = int(past_key_values[0].index) if past_key_values else 0
 
-                if not whole_graph_checked and decode_tokens.shape[0] == 1:
+                if not whole_graph_checked and decode_tokens.shape[0] == 1 and past_len >= min_graph_past:
                     whole_graph_checked = True
                     # Check that no KV WritableWeight uses DynamicVRAM cast before opening persistent cast context.
                     kv_all_resident = True
@@ -4574,7 +4755,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 if pending_graph_out is not None or (
                     whole_graph_sig is not None
                     and last_host_token_id is not None
-                    and past_len > 0
+                    and past_len >= min_graph_past
                     and past_len < max_graph_past
                 ):
                     if pending_graph_out is not None:
@@ -4593,6 +4774,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             execution_dtype,
                             whole_graph_kv_cap,
                             counters,
+                            sink_len=sink_len,
                         )
                         for kv_item in past_key_values:
                             kv_item.advance(1)
@@ -4628,6 +4810,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         and (step + 1) < max_length
                         and whole_graph_sig is not None
                         and self.model._whole_graph is not None
+                        and next_step_past >= min_graph_past
                         and next_step_past < max_graph_past
                     ):
                         comfy.model_management.throw_exception_if_processing_interrupted()
@@ -4643,6 +4826,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             execution_dtype,
                             whole_graph_kv_cap,
                             counters,
+                            sink_len=sink_len,
                         )
                         for kv_item in past_key_values:
                             kv_item.advance(1)

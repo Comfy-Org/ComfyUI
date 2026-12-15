@@ -698,3 +698,115 @@ def test_cuda_graceful_fallback_without_optional_kernels(monkeypatch: pytest.Mon
     assert c["gqa_i8_prefill_calls"] == 0
     assert c["device_route_compact_calls"] == 0
 
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA device")
+def test_int8_sink5_whole_model_cuda_graph_parity_and_short_prompt_transition() -> None:
+    """Verify int8_sink5 whole-model CUDA Graph matches eager parity across <5 eager -> >=5 graph transition & hot Run 2."""
+    torch.manual_seed(53)
+    device = torch.device("cuda:0")
+    ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    cfg = {
+        "vocab_size": 256,
+        "hidden_size": 128,
+        "hc_count": 4,
+        "hc_lowrank": 32,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10000.0,
+        "mrope_section": [11, 11, 10],
+        "indexer_n_heads": 2,
+        "indexer_head_dim": 64,
+        "indexer_compress_ratio": 4,
+        "indexer_budget": 16,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 32,
+        "conv_kernel_size": 4,
+        "num_experts": 0,
+        "intermediate_size": 256,
+        "ple_layer_idx": -1,
+        "lm_head": True,
+        "mtp": False,
+        "has_vision": False,
+        "stop_tokens": [0, 1],
+        "kv_cache_mode": "int8_sink5",
+    }
+
+    def _init_weights(model: torch.nn.Module) -> None:
+        with torch.no_grad():
+            for mod in model.modules():
+                if hasattr(mod, "in_features") and hasattr(mod, "out_features") and not hasattr(mod, "weight"):
+                    mod.weight = torch.nn.Parameter(
+                        torch.randn(mod.out_features, mod.in_features, device=device, dtype=torch.bfloat16) * 0.02,
+                        requires_grad=False,
+                    )
+            for p in model.parameters():
+                if not p.is_meta and p.dtype in (torch.float32, torch.float16, torch.bfloat16):
+                    p.normal_(0.0, 0.02)
+
+    model_e = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
+    _init_weights(model_e)
+    with torch.no_grad():
+        model_e.model.lm_head.weight.mul_(5.0)
+    model_e.model.enable_block_cuda_graphs = False
+    model_e.model.enable_whole_model_cuda_graph = False
+
+    model_g = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
+    _init_weights(model_g)
+    model_g.load_state_dict(model_e.state_dict(), strict=True)
+    model_g.model.enable_block_cuda_graphs = True
+    model_g.model.enable_whole_model_cuda_graph = True
+    model_g.persist_cuda_graphs = True
+    counters = qwen4_mod.attach_qwen4_execution_counters(model_g)
+
+    # Short prompt (len=3 < sink_len=5): steps at past_len=3,4 run eager, then past_len>=5 captures & replays whole-model graph!
+    prompt_ids = torch.tensor([[5, 9, 13]], dtype=torch.long, device=device)
+    with torch.inference_mode():
+        prompt_emb = model_e.model.embed_tokens(prompt_ids, out_dtype=torch.bfloat16)
+        toks_e = model_e.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=10,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        toks_g1 = model_g.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=10,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        assert len(toks_e) == 10 and len(toks_g1) == 10
+        assert toks_g1 == toks_e
+        assert counters.whole_graph_captures == 1
+        assert counters.whole_graph_replays >= 4
+
+        # Hot Run 2 (prompt len=7 >= sink_len=5): ZERO recaptures!
+        captures_before = counters.whole_graph_captures
+        replays_before = counters.whole_graph_replays
+        prompt_long = torch.tensor([[5, 9, 13, 17, 21, 25, 29]], dtype=torch.long, device=device)
+        emb_long = model_e.model.embed_tokens(prompt_long, out_dtype=torch.bfloat16)
+        toks_e2 = model_e.generate(
+            embeds=emb_long,
+            do_sample=False,
+            max_length=8,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        toks_g2 = model_g.generate(
+            embeds=emb_long,
+            do_sample=False,
+            max_length=8,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        assert toks_g2 == toks_e2
+        assert counters.whole_graph_captures == captures_before
+        assert counters.whole_graph_replays == replays_before + 7
+
