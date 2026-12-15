@@ -65,6 +65,9 @@ _start_args = None
 _frontend_args = None
 # Set once shutdown begins; activation then starts nothing new.
 _stopped = False
+# Set when shutdown stopped waiting for an activation; that activation then
+# stops the host it started itself.
+_stop_gave_up = False
 _activate_lock = threading.Lock()
 # How long shutdown waits for an in-flight activation before stopping anyway.
 _STOP_WAIT = 30.0
@@ -275,11 +278,14 @@ def activate() -> dict | None:
                 logging.warning("The installed comfy-agent can't be started in this session; restart ComfyUI to use the agent.")
                 _failure = {"state": "failed", "reason": "restart_required"}
                 emit_event("agent_error", reason="restart_required")
-            elif _start_args is not None:
+            elif _start_args is not None and not _stopped:
                 # Already off the event loop: run the host's start() inline here.
                 server, scheme, address, port = _start_args
                 start(SimpleNamespace(loop=None, send_sync=server.send_sync), scheme, address, port)
                 _start_args = (server, scheme, address, port)
+                if _stop_gave_up:
+                    # Shutdown gave up waiting for this activation; stop what it started.
+                    _stop_host()
                 if _frontend_args is not None:
                     check_frontend(*_frontend_args)
         _notify()
@@ -340,18 +346,25 @@ def start(server, scheme: str, address: str, port: int) -> None:
 def stop() -> None:
     """Stop the host on shutdown. Waits for an in-flight activation so the host
     it starts is the one stopped, and no later activation starts another."""
-    global _stopped
+    global _stopped, _stop_gave_up
     _stopped = True
     locked = _activate_lock.acquire(timeout=_STOP_WAIT)
+    # Set before stopping: either the activation sees it after its start() and
+    # stops its own host, or its start() has finished and the stop below gets it.
+    _stop_gave_up = not locked
     try:
-        if _host is not None:
-            try:
-                _host.stop()
-            except (Exception, SystemExit):
-                logging.exception("The local agent could not be stopped.")
+        _stop_host()
     finally:
         if locked:
             _activate_lock.release()
+
+
+def _stop_host() -> None:
+    if _host is not None:
+        try:
+            _host.stop()
+        except (Exception, SystemExit):
+            logging.exception("The local agent could not be stopped.")
 
 
 def _publish_flag():

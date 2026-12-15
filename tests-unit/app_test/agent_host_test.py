@@ -55,6 +55,7 @@ def _reset(monkeypatch):
     monkeypatch.setattr(agent_host, "_start_args", None)
     monkeypatch.setattr(agent_host, "_frontend_args", None)
     monkeypatch.setattr(agent_host, "_stopped", False)
+    monkeypatch.setattr(agent_host, "_stop_gave_up", False)
     # The loader publishes the agent flag by mutating this shared dict; keep that
     # leakage out of other tests.
     feature_flags.SERVER_FEATURE_FLAGS.pop("agent", None)
@@ -693,3 +694,52 @@ def test_shutdown_waits_for_an_activation_in_flight(monkeypatch):
     activating.join(5)
     stopping.join(5)
     assert agent_host._host.stopped == 1, "the host activation started is the one stopped"
+
+
+def test_an_activation_that_outlasts_the_shutdown_wait_starts_no_host(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    real_load = agent_host.load
+
+    def slow_load():
+        entered.set()
+        release.wait(5)
+        return real_load()
+
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    _entry_points(monkeypatch, {"v1": HandlingHost})
+    monkeypatch.setattr(agent_host, "load", slow_load)
+    monkeypatch.setattr(agent_host, "_STOP_WAIT", 0.05)
+    activating = threading.Thread(target=agent_host.activate)
+    activating.start()
+    assert entered.wait(5)
+    agent_host.stop()  # gives up waiting while load() is still running
+    release.set()
+    activating.join(5)
+    assert agent_host._host.started is None, "no host starts after shutdown"
+
+
+def test_a_host_started_while_shutdown_gave_up_is_stopped(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowHost(HandlingHost):
+        def start(self, **kwargs):
+            entered.set()
+            release.wait(5)
+            super().start(**kwargs)
+
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    _entry_points(monkeypatch, {"v1": SlowHost})
+    monkeypatch.setattr(agent_host, "_STOP_WAIT", 0.05)
+    activating = threading.Thread(target=agent_host.activate)
+    activating.start()
+    assert entered.wait(5)
+    agent_host.stop()
+    release.set()
+    activating.join(5)
+    assert agent_host._host.stopped >= 1, "the activation stops the host it started after shutdown"
