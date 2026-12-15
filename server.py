@@ -1361,10 +1361,11 @@ class PromptServer():
             # routes to add /api prefix.
             if isinstance(route, web.RouteDef):
                 api_routes.route(route.method, "/api" + route.path)(route.handler, **route.kwargs)
-                if route.path not in ("/", "/ws") and not route.path.startswith("/api/"):
-                    _unprefixed_api_routes.add(route.path)
         self.app.add_routes(api_routes)
-        self.app.add_routes(self.routes)
+        for route in self.app.add_routes(self.routes):
+            path = route.resource.canonical
+            if not isinstance(route.resource, web.StaticResource) and path not in ("/", "/ws") and not path.startswith("/api/"):
+                _unprefixed_api_routes.add(path)
         # Registered after the /api duplication above, so these exist only under /api.
         self.deploy_to_cloud_routes.add_routes(self.app)
 

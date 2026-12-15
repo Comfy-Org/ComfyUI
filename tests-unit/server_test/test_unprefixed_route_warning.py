@@ -1,6 +1,7 @@
 """Tests for the deprecation warning on API routes used without the /api prefix"""
 
 import logging
+from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
@@ -52,3 +53,13 @@ async def test_prefixed_and_exempt_routes_do_not_warn(app, caplog):
         assert (await client.get("/ws")).status == 200
         assert (await client.get("/missing")).status == 404
     assert warnings(caplog) == []
+
+
+def test_add_routes_records_canonical_unprefixed_paths(monkeypatch):
+    monkeypatch.setattr(server, "_unprefixed_api_routes", set())
+    prompt_server = server.PromptServer(None, MagicMock(enabled=False))
+    prompt_server.add_routes()
+    assert "/prompt" in server._unprefixed_api_routes
+    assert "/experiment/models/preview/{folder}/{path_index}/{filename}" in server._unprefixed_api_routes
+    assert not {"/", "/ws"} & server._unprefixed_api_routes
+    assert not any(path.startswith("/api/") for path in server._unprefixed_api_routes)
