@@ -53,6 +53,8 @@ def _reset(monkeypatch):
     monkeypatch.setattr(agent_host, "_dispatching", False)
     monkeypatch.setattr(agent_host, "_install_progress", None)
     monkeypatch.setattr(agent_host, "_start_args", None)
+    monkeypatch.setattr(agent_host, "_frontend_args", None)
+    monkeypatch.setattr(agent_host, "_stopped", False)
     # The loader publishes the agent flag by mutating this shared dict; keep that
     # leakage out of other tests.
     feature_flags.SERVER_FEATURE_FLAGS.pop("agent", None)
@@ -519,6 +521,7 @@ def test_install_progress_is_published_while_the_package_is_missing(monkeypatch)
             assert (await client.post(agent_host.PROGRESS_PATH, json={"progress": 140})).status == 400
             assert (await client.post(agent_host.PROGRESS_PATH, json={"progress": True})).status == 400
             assert (await client.post(agent_host.PROGRESS_PATH, data="nope")).status == 400
+            assert (await client.post(agent_host.PROGRESS_PATH, json={})).status == 400, "a missing key does not clear progress"
         finally:
             await client.close()
 
@@ -640,3 +643,53 @@ def test_progress_needs_an_object(monkeypatch, body):
             await client.close()
 
     _run(go())
+
+
+def test_a_host_activated_late_gets_the_frontend_check(monkeypatch, caplog):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.check_frontend("1.50.0", None)
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    _entry_points(monkeypatch, {"v1": HandlingHost})
+    with caplog.at_level(logging.WARNING):
+        assert agent_host.activate() == {"state": "starting", "frontend_outdated": True}
+    assert "too old for the agent panel" in caplog.text
+
+
+def test_shutdown_stops_activation_from_starting_a_host(monkeypatch):
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    agent_host.stop()
+    _entry_points(monkeypatch, {"v1": HandlingHost})
+    assert agent_host.activate() == {"state": "failed", "reason": "package_missing"}
+    assert agent_host._host is None
+
+
+def test_shutdown_waits_for_an_activation_in_flight(monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+
+    class SlowHost(HandlingHost):
+        def start(self, **kwargs):
+            entered.set()
+            release.wait(5)
+            super().start(**kwargs)
+
+    _entry_points(monkeypatch, {})
+    agent_host.load()
+    agent_host.register(web.Application())
+    agent_host.start(_server([]), "http", "127.0.0.1", 8188)
+    _entry_points(monkeypatch, {"v1": SlowHost})
+    activating = threading.Thread(target=agent_host.activate)
+    activating.start()
+    assert entered.wait(5)
+    stopping = threading.Thread(target=agent_host.stop)
+    stopping.start()
+    time.sleep(0.1)
+    assert stopping.is_alive(), "shutdown waits for the activation"
+    release.set()
+    activating.join(5)
+    stopping.join(5)
+    assert agent_host._host.stopped == 1, "the host activation started is the one stopped"

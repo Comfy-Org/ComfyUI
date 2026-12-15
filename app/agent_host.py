@@ -61,7 +61,13 @@ _dispatching = False
 _install_progress = None
 # What start() was called with, so activate() can start a host loaded later.
 _start_args = None
+# check_frontend()'s arguments, so a host activated later is checked too.
+_frontend_args = None
+# Set once shutdown begins; activation then starts nothing new.
+_stopped = False
 _activate_lock = threading.Lock()
+# How long shutdown waits for an in-flight activation before stopping anyway.
+_STOP_WAIT = 30.0
 
 _ROUTES = ("/api/agent", "/api/workflows")
 ACTIVATE_PATH = "/internal/agent/activate"
@@ -116,7 +122,8 @@ def check_frontend(served: str | None, pinned: str | None, front_end_root: str |
     comfyui-frontend-package (a pin that fell back to it did not load); None means
     unknown. A custom root has no version to compare. The host's state
     is left alone: it describes the host, and a newer frontend can still use it."""
-    global _frontend_outdated
+    global _frontend_outdated, _frontend_args
+    _frontend_args = (served, pinned, front_end_root, bundled)
     if _failure is not None or _host is None or served is None or front_end_root is not None:
         return
     if pinned == DEFAULT_VERSION_STRING:
@@ -206,7 +213,9 @@ async def _progress_route(request):
         payload = None
     if not isinstance(payload, dict):
         return web.json_response({"error": "expected {\"progress\": 0-100}"}, status=400)
-    progress = payload.get("progress")
+    if "progress" not in payload:
+        return web.json_response({"error": "expected {\"progress\": 0-100}"}, status=400)
+    progress = payload["progress"]
     if progress is not None and (isinstance(progress, bool) or not isinstance(progress, (int, float)) or not 0 <= progress <= 100):
         return web.json_response({"error": "progress must be 0-100 or null"}, status=400)
     return web.json_response(report_install_progress(progress))
@@ -243,7 +252,7 @@ def activate() -> dict | None:
     reports ``restart_required``. Blocking: call it off the event loop."""
     global _host, _failure, _install_progress, _status_logged, _start_args
     with _activate_lock:
-        if not _dispatching:
+        if not _dispatching or _stopped:
             return feature_flag()
         if _host is not None and _failure is None:
             try:
@@ -271,6 +280,8 @@ def activate() -> dict | None:
                 server, scheme, address, port = _start_args
                 start(SimpleNamespace(loop=None, send_sync=server.send_sync), scheme, address, port)
                 _start_args = (server, scheme, address, port)
+                if _frontend_args is not None:
+                    check_frontend(*_frontend_args)
         _notify()
         return feature_flag()
 
@@ -327,11 +338,20 @@ def start(server, scheme: str, address: str, port: int) -> None:
 
 
 def stop() -> None:
-    if _host is not None:
-        try:
-            _host.stop()
-        except (Exception, SystemExit):
-            logging.exception("The local agent could not be stopped.")
+    """Stop the host on shutdown. Waits for an in-flight activation so the host
+    it starts is the one stopped, and no later activation starts another."""
+    global _stopped
+    _stopped = True
+    locked = _activate_lock.acquire(timeout=_STOP_WAIT)
+    try:
+        if _host is not None:
+            try:
+                _host.stop()
+            except (Exception, SystemExit):
+                logging.exception("The local agent could not be stopped.")
+    finally:
+        if locked:
+            _activate_lock.release()
 
 
 def _publish_flag():
