@@ -42,7 +42,8 @@ folder_names_and_paths["upscale_models"] = ([os.path.join(models_dir, "upscale_m
 
 folder_names_and_paths["latent_upscale_models"] = ([os.path.join(models_dir, "latent_upscale_models")], supported_pt_extensions)
 
-folder_names_and_paths["custom_nodes"] = ([os.path.join(base_path, "custom_nodes")], set())
+custom_nodes_directory = os.path.join(base_path, "custom_nodes")
+folder_names_and_paths["custom_nodes"] = ([custom_nodes_directory], set())
 
 folder_names_and_paths["datasets"] = ([os.path.join(base_path, "datasets")], set())
 
@@ -114,11 +115,11 @@ def map_legacy(folder_name: str) -> str:
               "clip": "text_encoders"}
     return legacy.get(folder_name, folder_name)
 
-if not os.path.exists(input_directory):
+for default_directory in (input_directory, custom_nodes_directory):
     try:
-        os.makedirs(input_directory)
-    except:
-        logging.error("Failed to create input directory")
+        os.makedirs(default_directory, exist_ok=True)
+    except OSError:
+        logging.error(f"Failed to create {default_directory}")
 
 def set_output_directory(output_dir: str) -> None:
     global output_directory
