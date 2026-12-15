@@ -3204,6 +3204,91 @@ def g32_linear_group_forward(
     return tuple(outputs)
 
 
+def is_g32_prequant_eligible(mod: torch.nn.Module, device: torch.device) -> bool:
+    """Return True if ``mod`` can consume pre-quantized G32 INT8 activations via ``w8a8_g32_dp4a_dense_prequant``."""
+    adp = getattr(mod, "_dp4a_adapter", None)
+    if (
+        adp is None
+        or not adp.is_group32
+        or adp.convrot
+        or getattr(mod, "pre_quant_scale", None) is not None
+        or len(getattr(mod, "weight_function", ())) > 0
+        or len(getattr(mod, "bias_function", ())) > 0
+    ):
+        return False
+    return resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", device) is not None
+
+
+def g32_linear_prequant_forward(
+    mod: torch.nn.Module,
+    x_i8x4: torch.Tensor,
+    x_sc: torch.Tensor,
+    lead_shape: tuple[int, ...],
+    out_dtype: torch.dtype,
+    *,
+    counters: object | None = None,
+) -> torch.Tensor | None:
+    """Execute a Group-32 INT8 linear layer directly on pre-quantized ``(x_i8x4, x_sc)`` activations."""
+    if not x_i8x4.is_cuda or out_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        return None
+    adp = getattr(mod, "_dp4a_adapter", None)
+    if (
+        adp is None
+        or not adp.is_group32
+        or adp.convrot
+        or getattr(mod, "pre_quant_scale", None) is not None
+        or len(getattr(mod, "weight_function", ())) > 0
+        or len(getattr(mod, "bias_function", ())) > 0
+    ):
+        return None
+    prequant_op = resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense_prequant", x_i8x4.device)
+    if prequant_op is None:
+        return None
+
+    run_every_op()
+    dev = x_i8x4.device
+    w_amax = getattr(mod, "_dp4a_w_amax", None)
+    if w_amax is None:
+        w_amax = adp.w_amax_f16
+    if w_amax is None:
+        return None
+    w_amax_dev = w_amax if w_amax.device == dev else w_amax.to(device=dev)
+    if w_amax_dev.dtype != torch.float16 or not w_amax_dev.is_contiguous():
+        w_amax_dev = w_amax_dev.to(dtype=torch.float16).contiguous()
+
+    def _run(qw_raw: torch.Tensor, bias_raw: torch.Tensor | None) -> torch.Tensor:
+        if isinstance(qw_raw, QuantizedTensor):
+            qw_raw = qw_raw._qdata
+        qw_dev = qw_raw if qw_raw.device == dev else qw_raw.to(device=dev)
+        bias_f32 = (
+            bias_raw.to(device=dev, dtype=torch.float32).contiguous()
+            if bias_raw is not None
+            else None
+        )
+        out = prequant_op(x_i8x4, x_sc, qw_dev, w_amax_dev, bias_f32, out_dtype=out_dtype)
+        adp.w8a8_g32_calls += 1
+        adp.w8a8_g32_cuda_calls += 1
+        eff_counters = counters if counters is not None else adp._exec_counters
+        if eff_counters is not None:
+            if hasattr(eff_counters, "w8a8_g32_calls"):
+                eff_counters.w8a8_g32_calls += 1
+            if hasattr(eff_counters, "w8a8_g32_cuda_calls"):
+                eff_counters.w8a8_g32_cuda_calls += 1
+        return out.reshape(*lead_shape, int(qw_dev.shape[0])).to(dtype=out_dtype)
+
+    if getattr(mod, "comfy_cast_weights", False) and mod.weight is not None:
+        with CastBiasWeightContext(
+            mod,
+            input=None,
+            dtype=mod.weight.dtype,
+            device=dev,
+            bias_dtype=out_dtype,
+            offloadable=True,
+        ) as (qw, bias):
+            return _run(qw, bias)
+    return _run(mod.weight, getattr(mod, "bias", None))
+
+
 class W8A8G32LinearAdapter(Dp4aInt8LinearAdapter):
     """Explicit Group-32 INT8 (W8A8-G32) linear adapter."""
 

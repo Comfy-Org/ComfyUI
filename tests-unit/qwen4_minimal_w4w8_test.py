@@ -91,11 +91,15 @@ def _pack_comfy_nvfp4_weights(
 
 
 def _init_missing_linear_weights(module: torch.nn.Module, *, device: str | torch.device, dtype: torch.dtype) -> None:
-    """Populate random dense weights on uninitialized MixedPrecisionOps.Linear layers for unit tests."""
-    for mod in module.modules():
-        if hasattr(mod, "in_features") and hasattr(mod, "out_features") and not hasattr(mod, "weight"):
-            w = torch.randn(mod.out_features, mod.in_features, device=device, dtype=dtype) * 0.02
-            mod.weight = torch.nn.Parameter(w, requires_grad=False)
+    """Populate deterministic finite weights on uninitialized test modules (avoiding uninitialized CUDA memory)."""
+    with torch.no_grad():
+        for mod in module.modules():
+            if hasattr(mod, "in_features") and hasattr(mod, "out_features") and not hasattr(mod, "weight"):
+                w = torch.randn(mod.out_features, mod.in_features, device=device, dtype=dtype) * 0.02
+                mod.weight = torch.nn.Parameter(w, requires_grad=False)
+        for p in module.parameters():
+            if not p.is_meta and p.dtype in (torch.float32, torch.float16, torch.bfloat16):
+                p.normal_(0.0, 0.02)
 
 
 def test_cliploader_qwen4_detection_textgen_and_logits() -> None:
@@ -456,3 +460,246 @@ def test_inference_mode_and_resident_block_cuda_graphs_parity_and_invalidation()
     dropped = model_graph.model.invalidate_cuda_graphs()
     assert dropped == 2
     assert len(model_graph.model._block_graphs) == 0
+
+
+def test_fast_python_ple_hash_and_sharded_fp8_gather_parity() -> None:
+    torch.manual_seed(31)
+    ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    cfg = qwen4_mod.Qwen4Config(
+        vocab_size=256,
+        hidden_size=64,
+        hc_count=4,
+        num_hidden_layers=1,
+        ple_layer_idx=0,
+        ngram_size=3,
+        ple_n_heads=4,
+        ple_head_dim=16,
+        ple_conv_kernel_size=2,
+        ple_shard_sizes=[32, 32, 32, 32],
+        ple_fp8=True,
+        ple_eos_token_id=2,
+    )
+    ple = qwen4_mod.Qwen4PLE(cfg, device="cpu", dtype=torch.bfloat16, ops=ops)
+    _init_missing_linear_weights(ple, device="cpu", dtype=torch.bfloat16)
+    with torch.no_grad():
+        ple.ple_embedding.layer_multipliers.copy_(torch.tensor([11400714819323198485 - (1 << 64), 31337, 65537], dtype=torch.int64))
+        ple.ple_embedding.ngram_heads_offsets.copy_(torch.tensor([0, 32, 64, 96], dtype=torch.int64))
+        ple.ple_embedding.ngram_heads_vocab_sizes.copy_(torch.tensor([32, 32, 32, 32], dtype=torch.int64))
+        ple.ple_embedding.ngram_embedding.weight_scale.fill_(0.25)
+        for s in range(4):
+            emb = getattr(ple.ple_embedding.ngram_embedding, f"shard_{s}")
+            emb.weight = torch.nn.Parameter(
+                (torch.randn(32, 16, dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn),
+                requires_grad=False,
+            )
+    ple.ple_embedding.ngram_embedding._invalidate_shard_cache()
+
+    prev = [7, 19]
+    tok = 42
+    rows_np, hist_np = ple.ple_embedding.hash_ngrams_cpu(None, prev, host_token_ids=[tok])
+    rows_py, hist_py = ple.ple_embedding.hash_single_token_py(tok, prev)
+    assert rows_py == rows_np[0, 0].tolist()
+    assert hist_py == hist_np
+
+    # Verify fast sharded FP8 gather matches general host_rows_from_cpu_indices bitwise.
+    ref = ple.ple_embedding.ngram_embedding.host_rows_from_cpu_indices(
+        rows_np, target_device=torch.device("cpu"), out_dtype=torch.bfloat16
+    ).reshape(1, 1, -1)
+    fast = ple.ple_embedding.ngram_embedding.gather_single_token_pinned(
+        rows_py, torch.bfloat16, pin=False
+    )
+    assert torch.equal(fast, ref)
+
+    # EOS reset edge case in history window.
+    rows_np_eos, hist_np_eos = ple.ple_embedding.hash_ngrams_cpu(None, [9, 2], host_token_ids=[15])
+    rows_py_eos, hist_py_eos = ple.ple_embedding.hash_single_token_py(15, [9, 2])
+    assert rows_py_eos == rows_np_eos[0, 0].tolist()
+    assert hist_py_eos == hist_np_eos
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for whole-model CUDA Graph tests")
+def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_invalidation(monkeypatch) -> None:
+    torch.manual_seed(47)
+    device = torch.device("cuda:0")
+    ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    # Include GDN + QSA with indexer + PLE + dense MLP (and head_dim=256 so flash_attention_decode_gqa runs on SM80+).
+    cfg = _make_tiny_qwen4_config(
+        vocab_size=256,
+        hidden_size=128,
+        hc_count=4,
+        hc_lowrank=32,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=256,
+        partial_rotary_factor=0.25,
+        mrope_section=[11, 11, 10],
+        indexer_n_heads=2,
+        indexer_head_dim=64,
+        indexer_compress_ratio=4,
+        indexer_budget=8,  # Small budget to test exact >indexer_budget sparse handoff!
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        ple_layer_idx=0,
+        ngram_size=3,
+        ple_n_heads=4,
+        ple_head_dim=16,
+        ple_conv_kernel_size=2,
+        ple_shard_sizes=[32, 32],
+        ple_fp8=True,
+        ple_eos_token_id=1,
+        stop_tokens=[0, 1],
+    )
+
+    model_eager = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
+    _init_missing_linear_weights(model_eager, device=device, dtype=torch.bfloat16)
+    # Initialize PLE host tables & hash buffers cleanly on CPU.
+    ple_e = model_eager.model.layers[0].ple.ple_embedding
+    with torch.no_grad():
+        ple_e.layer_multipliers.copy_(torch.tensor([1315423911, 2654435761, 40503], dtype=torch.int64, device=device))
+        ple_e.ngram_heads_offsets.copy_(torch.tensor([0, 16, 32, 48], dtype=torch.int64, device=device))
+        ple_e.ngram_heads_vocab_sizes.copy_(torch.tensor([16, 16, 16, 16], dtype=torch.int64, device=device))
+        ple_e.ngram_embedding.weight_scale.fill_(0.5)
+        for s in range(2):
+            emb = getattr(ple_e.ngram_embedding, f"shard_{s}")
+            emb.weight = torch.nn.Parameter(
+                (torch.randn(32, 16, dtype=torch.float32) * 0.25).to(torch.float8_e4m3fn),
+                requires_grad=False,
+            )
+    # Attach W8A8-G32 adapter on GDN out_proj to exercise qwen4_gdn_norm_gate_quant_g32_i8 -> prequant!
+    gdn_out = model_eager.model.layers[0].linear_attn.out_proj
+    g32_adp = comfy_ops.W8A8G32LinearAdapter.from_float_weight(gdn_out.weight.detach().cpu(), group_size=32)
+    qconf = torch.tensor(
+        list(json.dumps({"format": "w8a8_g32", "group_size": 32, "scale_is_amax": True}).encode("utf-8")),
+        dtype=torch.uint8,
+    )
+    gdn_out.load_state_dict(
+        {"weight": g32_adp.qweight.to(device), "weight_scale": g32_adp.w_amax_f16.to(device), "comfy_quant": qconf},
+        strict=True,
+    )
+    # Give lm_head a well-conditioned scale so greedy argmax isn't a 1-ULP random BF16 tie.
+    with torch.no_grad():
+        model_eager.model.lm_head.weight.mul_(5.0)
+    model_eager.model.enable_block_cuda_graphs = False
+    model_eager.model.enable_whole_model_cuda_graph = False
+
+    model_graph = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
+    _init_missing_linear_weights(model_graph, device=device, dtype=torch.bfloat16)
+    model_graph.load_state_dict(model_eager.state_dict(), strict=True)
+    # Ensure host-only PLE shards stay on CPU after load_state_dict.
+    for s in range(2):
+        se = getattr(model_eager.model.layers[0].ple.ple_embedding.ngram_embedding, f"shard_{s}")
+        sg = getattr(model_graph.model.layers[0].ple.ple_embedding.ngram_embedding, f"shard_{s}")
+        sg.weight = torch.nn.Parameter(se.weight.detach().cpu().clone(), requires_grad=False)
+    model_graph.model.layers[0].ple.ple_embedding.ngram_embedding._invalidate_shard_cache()
+    model_graph.model.enable_block_cuda_graphs = True
+    model_graph.model.enable_whole_model_cuda_graph = True
+    counters = qwen4_mod.attach_qwen4_execution_counters(model_graph)
+
+    # 1. Greedy parity + exact >indexer_budget (8) handoff inside torch.inference_mode().
+    prompt_ids = torch.tensor([[5, 9, 13, 17]], dtype=torch.long, device=device)
+    with torch.inference_mode():
+        prompt_emb = model_eager.model.embed_tokens(prompt_ids, out_dtype=torch.bfloat16)
+        toks_eager = model_eager.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=10,
+            stop_tokens=[],
+            initial_input_ids=prompt_ids,
+            execution_dtype=torch.bfloat16,
+        )
+        toks_graph_run1 = model_graph.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=10,
+            stop_tokens=[],
+            initial_input_ids=prompt_ids,
+            execution_dtype=torch.bfloat16,
+        )
+        assert len(toks_eager) == 10 and len(toks_graph_run1) == 10
+        assert toks_graph_run1 == toks_eager
+        assert counters.whole_graph_captures == 1
+        assert counters.whole_graph_replays >= 2
+
+        # 2. Hot Run 2 must incur ZERO recaptures (reuses resident KV pool + whole-model graph).
+        captures_before = counters.whole_graph_captures
+        replays_before = counters.whole_graph_replays
+        toks_graph_run2 = model_graph.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=10,
+            stop_tokens=[],
+            initial_input_ids=prompt_ids,
+            execution_dtype=torch.bfloat16,
+        )
+        assert toks_graph_run2 == toks_eager
+        assert counters.whole_graph_captures == captures_before
+        assert counters.whole_graph_replays > replays_before
+
+        # 3. Sampled + repetition penalty parity using the exact same captured graph (0 recaptures!).
+        toks_samp_e = model_eager.generate(
+            embeds=prompt_emb,
+            do_sample=True,
+            temperature=0.05,
+            top_k=8,
+            top_p=0.95,
+            repetition_penalty=1.15,
+            seed=123,
+            max_length=6,
+            stop_tokens=[],
+            initial_input_ids=prompt_ids,
+            execution_dtype=torch.bfloat16,
+        )
+        toks_samp_g = model_graph.generate(
+            embeds=prompt_emb,
+            do_sample=True,
+            temperature=0.05,
+            top_k=8,
+            top_p=0.95,
+            repetition_penalty=1.15,
+            seed=123,
+            max_length=6,
+            stop_tokens=[],
+            initial_input_ids=prompt_ids,
+            execution_dtype=torch.bfloat16,
+        )
+        assert toks_samp_g == toks_samp_e
+        assert counters.whole_graph_captures == captures_before
+
+        # 4. LoRA / weight_function invalidation must automatically fall back to eager without crashing.
+        fb_before = counters.whole_graph_eager_fallbacks
+        model_graph.model.layers[1].self_attn.q_proj.weight_function = [lambda w: w]
+        toks_lora = model_graph.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=4,
+            stop_tokens=[],
+            initial_input_ids=prompt_ids,
+            execution_dtype=torch.bfloat16,
+        )
+        assert len(toks_lora) == 4
+        assert counters.whole_graph_eager_fallbacks == fb_before + 1
+        model_graph.model.layers[1].self_attn.q_proj.weight_function = []
+
+        # 5. --disable-cuda-graphs must bypass whole-model capture cleanly.
+        monkeypatch.setattr(mm.args, "disable_cuda_graphs", True)
+        replays_before_dis = counters.whole_graph_replays
+        toks_dis = model_graph.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=4,
+            stop_tokens=[],
+            initial_input_ids=prompt_ids,
+            execution_dtype=torch.bfloat16,
+        )
+        assert len(toks_dis) == 4
+        assert counters.whole_graph_replays == replays_before_dis
+        monkeypatch.setattr(mm.args, "disable_cuda_graphs", False)
+
+    # 6. Offload (_apply) clears captured graphs & pooled KV cleanly.
+    model_graph.model.to("cpu")
+    assert model_graph.model._whole_graph is None
+    assert len(model_graph.model._resident_kv_pool) == 0
