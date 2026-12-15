@@ -125,6 +125,8 @@ async def send_socket_catch_exception(function, message):
 
 # Track deprecated paths that have been warned about to only warn once per file
 _deprecated_paths_warned = set()
+# Routes also served without the /api prefix, filled in by PromptServer.add_routes.
+_unprefixed_api_routes = set()
 
 @web.middleware
 async def deprecation_warning(request: web.Request, handler):
@@ -139,6 +141,14 @@ async def deprecation_warning(request: web.Request, handler):
                 f"[DEPRECATION WARNING] Detected import of deprecated legacy API: {path}. "
                 f"This is likely caused by a custom node extension using outdated APIs. "
                 f"Please update your extensions or contact the extension author for an updated version."
+            )
+    elif request.match_info.route.resource is not None:
+        route_path = request.match_info.route.resource.canonical
+        if route_path in _unprefixed_api_routes and route_path not in _deprecated_paths_warned:
+            _deprecated_paths_warned.add(route_path)
+            logging.warning(
+                f"[DEPRECATION WARNING] {request.method} {route_path} was called without the /api prefix. "
+                f"Unprefixed API routes are deprecated and will be removed; use /api{route_path} instead."
             )
 
     response: web.Response = await handler(request)
@@ -1342,14 +1352,17 @@ class PromptServer():
         # Prefix every route with /api for easier matching for delegation.
         # This is very useful for frontend dev server, which need to forward
         # everything except serving of static files.
-        # Currently both the old endpoints without prefix and new endpoints with
-        # prefix are supported.
+        # The old endpoints without prefix are still served but deprecated: the
+        # deprecation_warning middleware logs once per route when one is used.
+        # The index page and the websocket stay unprefixed.
         api_routes = web.RouteTableDef()
         for route in self.routes:
             # Custom nodes might add extra static routes. Only process non-static
             # routes to add /api prefix.
             if isinstance(route, web.RouteDef):
                 api_routes.route(route.method, "/api" + route.path)(route.handler, **route.kwargs)
+                if route.path not in ("/", "/ws") and not route.path.startswith("/api/"):
+                    _unprefixed_api_routes.add(route.path)
         self.app.add_routes(api_routes)
         self.app.add_routes(self.routes)
         # Registered after the /api duplication above, so these exist only under /api.
