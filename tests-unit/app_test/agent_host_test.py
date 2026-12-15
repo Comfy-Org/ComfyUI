@@ -740,6 +740,8 @@ def test_a_host_started_while_shutdown_gave_up_is_stopped(monkeypatch):
     activating.start()
     assert entered.wait(5)
     agent_host.stop()
+    before = agent_host._host.stopped
     release.set()
     activating.join(5)
-    assert agent_host._host.stopped >= 1, "the activation stops the host it started after shutdown"
+    assert not activating.is_alive()
+    assert agent_host._host.stopped == before + 1, "the activation stops the host it started after shutdown"
