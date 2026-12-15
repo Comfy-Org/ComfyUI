@@ -1,29 +1,34 @@
 import math
+import sys
+from unittest.mock import MagicMock
+
 import pytest
 import torch
-from unittest.mock import MagicMock, patch
 
 from comfy.cli_args import args as cli_args
 
 if not torch.cuda.is_available():
     cli_args.cpu = True
 
-with patch.dict("sys.modules", {"server": MagicMock()}):
-    import comfy.model_management
-    from comfy_extras import nodes_light_3d
-    from comfy_extras.nodes_images import srgb_to_linear
-    from comfy_extras.nodes_mesh_postprocess import _any_hit_rays_bvh
-    from comfy_extras.nodes_light_3d import (
-        CreateLightInfo,
-        RenderLight,
-        _clean_light,
-        _hex_to_rgb01,
-        _normalize_light,
-        environment_contribution,
-        light_info_lights,
-        linear_to_srgb,
-        normalize_environment,
-    )
+previous_server = sys.modules.get("server")
+sys.modules["server"] = MagicMock()
+import comfy.model_management  # noqa: E402
+from comfy_extras.mesh3d import lighting  # noqa: E402
+from comfy_extras.mesh3d.lighting import (  # noqa: E402
+    clean_light,
+    environment_contribution,
+    hex_to_rgb01,
+    light_info_lights,
+    normalize_environment,
+    normalize_light,
+)
+from comfy_extras.mesh3d.raycast import any_hit_rays_bvh  # noqa: E402
+from comfy_extras.nodes_images import linear_to_srgb, srgb_to_linear  # noqa: E402
+from comfy_extras.nodes_light_3d import CreateLightInfo, RenderLight  # noqa: E402
+if previous_server is None:
+    sys.modules.pop("server")
+else:
+    sys.modules["server"] = previous_server
 
 
 def directional(**overrides):
@@ -40,22 +45,22 @@ def directional(**overrides):
 
 class TestHexToRgb01:
     def test_six_digit(self):
-        assert _hex_to_rgb01("#ff8000") == pytest.approx([1.0, 128 / 255, 0.0])
+        assert hex_to_rgb01("#ff8000") == pytest.approx([1.0, 128 / 255, 0.0])
 
     def test_three_digit(self):
-        assert _hex_to_rgb01("#fff") == pytest.approx([1.0, 1.0, 1.0])
+        assert hex_to_rgb01("#fff") == pytest.approx([1.0, 1.0, 1.0])
 
     def test_invalid_falls_back_to_white(self):
-        assert _hex_to_rgb01("not-a-color") == [1.0, 1.0, 1.0]
+        assert hex_to_rgb01("not-a-color") == [1.0, 1.0, 1.0]
 
 
 class TestCleanLight:
     def test_unknown_type_raises(self):
         with pytest.raises(ValueError, match="Unsupported light type"):
-            _clean_light({"type": "laser"})
+            clean_light({"type": "laser"})
 
     def test_directional_drops_range_and_cones(self):
-        cleaned = _clean_light(directional(range=5.0, innerConeAngle=10.0))
+        cleaned = clean_light(directional(range=5.0, innerConeAngle=10.0))
         assert cleaned["type"] == "directional"
         assert "range" not in cleaned
         assert "innerConeAngle" not in cleaned
@@ -69,18 +74,18 @@ class TestCleanLight:
         (30.0, 120.0, (30.0, 90.0)),
     ])
     def test_spot_cones_are_clamped(self, inner, outer, expected):
-        cleaned = _clean_light({"type": "spot", "innerConeAngle": inner, "outerConeAngle": outer})
+        cleaned = clean_light({"type": "spot", "innerConeAngle": inner, "outerConeAngle": outer})
         assert (cleaned["innerConeAngle"], cleaned["outerConeAngle"]) == expected
 
     def test_radius_and_cast_shadow_round_trip(self):
-        cleaned = _clean_light(directional(radius=0.5, castShadow=False))
+        cleaned = clean_light(directional(radius=0.5, castShadow=False))
         assert cleaned["radius"] == 0.5
         assert cleaned["castShadow"] is False
-        assert "radius" not in _clean_light(directional(radius=0))
-        assert "castShadow" not in _clean_light(directional())
+        assert "radius" not in clean_light(directional(radius=0))
+        assert "castShadow" not in clean_light(directional())
 
     def test_point_drops_target_and_keeps_positive_range(self):
-        cleaned = _clean_light({
+        cleaned = clean_light({
             "type": "point",
             "position": {"x": 1, "y": 2, "z": 3},
             "range": 8.0,
@@ -91,11 +96,11 @@ class TestCleanLight:
         assert cleaned["position"] == {"x": 1.0, "y": 2.0, "z": 3.0}
 
     def test_point_zero_range_is_omitted(self):
-        cleaned = _clean_light({"type": "point", "range": 0.0})
+        cleaned = clean_light({"type": "point", "range": 0.0})
         assert "range" not in cleaned
 
     def test_spot_keeps_cone_angles(self):
-        cleaned = _clean_light({
+        cleaned = clean_light({
             "type": "spot",
             "innerConeAngle": 15,
             "outerConeAngle": 25,
@@ -104,17 +109,17 @@ class TestCleanLight:
         assert cleaned["outerConeAngle"] == 25.0
 
     def test_defaults_fill_missing_fields(self):
-        cleaned = _clean_light({"type": "directional"})
+        cleaned = clean_light({"type": "directional"})
         assert cleaned["color"] == "#ffffff"
         assert cleaned["intensity"] == 1.0
         assert cleaned["position"] == {"x": 0.0, "y": 1.8, "z": 1.8}
 
     def test_negative_intensity_clamps_to_zero(self):
-        assert _clean_light(directional(intensity=-3))["intensity"] == 0.0
+        assert clean_light(directional(intensity=-3))["intensity"] == 0.0
 
     def test_hemisphere_is_not_a_light_type(self):
         with pytest.raises(ValueError, match="Unsupported light type"):
-            _clean_light({"type": "hemisphere", "color": "#ffffff"})
+            clean_light({"type": "hemisphere", "color": "#ffffff"})
 
 
 class TestEnvironment:
@@ -158,7 +163,7 @@ class TestCreateLightInfo:
         assert result[1]["outerConeAngle"] == 45.0
 
     def test_empty_editor_outputs_empty_list(self):
-        assert CreateLightInfo.execute(editor_state=None).result[0] == {"lights": []}
+        assert CreateLightInfo.execute(editor_state=None).result[0]["lights"] == []
 
     def test_non_dict_entries_are_skipped(self):
         out = CreateLightInfo.execute(editor_state=[None, "junk", directional()])
@@ -168,10 +173,10 @@ class TestCreateLightInfo:
 class TestNormalizeLight:
     def test_unknown_type_raises(self):
         with pytest.raises(ValueError, match="Unsupported light type"):
-            _normalize_light({"type": "laser"})
+            normalize_light({"type": "laser"})
 
     def test_defaults_fill_missing_fields(self):
-        light = _normalize_light({"type": "directional"})
+        light = normalize_light({"type": "directional"})
         assert light["color"] == [1.0, 1.0, 1.0]
         assert light["intensity"] == 1.0
         assert light["target"] == [0.0, 0.0, 0.0]
@@ -184,7 +189,7 @@ class TestNormalizeLight:
         (30.0, 120.0, (30.0, 90.0)),
     ])
     def test_spot_cones_are_clamped_like_create_light_info(self, inner, outer, expected):
-        light = _normalize_light({"type": "spot", "innerConeAngle": inner, "outerConeAngle": outer})
+        light = normalize_light({"type": "spot", "innerConeAngle": inner, "outerConeAngle": outer})
         assert (light["inner_cone"], light["outer_cone"]) == expected
 
 
@@ -305,9 +310,9 @@ class TestRenderLight:
         def trace_then_cancel(*args, **kwargs):
             traced.append(1)
             comfy.model_management.interrupt_current_processing(True)
-            return _any_hit_rays_bvh(*args, **kwargs)
+            return any_hit_rays_bvh(*args, **kwargs)
 
-        monkeypatch.setattr(nodes_light_3d, "_any_hit_rays_bvh", trace_then_cancel)
+        monkeypatch.setattr(lighting, "any_hit_rays_bvh", trace_then_cancel)
         lights = CreateLightInfo.execute(editor_state=[directional(radius=5.0)]).result[0]
         try:
             with pytest.raises(comfy.model_management.InterruptProcessingException):
@@ -322,9 +327,9 @@ class TestRenderLight:
         def trace_then_cancel(*args, **kwargs):
             traced.append(1)
             comfy.model_management.interrupt_current_processing(True)
-            return _any_hit_rays_bvh(*args, **kwargs)
+            return any_hit_rays_bvh(*args, **kwargs)
 
-        monkeypatch.setattr(nodes_light_3d, "_any_hit_rays_bvh", trace_then_cancel)
+        monkeypatch.setattr(lighting, "any_hit_rays_bvh", trace_then_cancel)
         lights = CreateLightInfo.execute(editor_state=[directional(), directional()]).result[0]
         try:
             with pytest.raises(comfy.model_management.InterruptProcessingException):

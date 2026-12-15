@@ -164,14 +164,31 @@ def _quat_to_matrix(x: float, y: float, z: float, w: float) -> np.ndarray:
     ], dtype=np.float32)
 
 
-def _node_local_matrix(node: dict) -> np.ndarray:
+def _node_local_matrix(node: dict, animated: dict | None = None) -> np.ndarray:
+    """Local matrix of a node; `animated` (an animation pose for this node) overrides its translation, rotation
+    and scale, as three.js AnimationMixer does."""
     if "matrix" in node:
-        return np.array(node["matrix"], np.float32).reshape(4, 4).T  # glTF stores column-major
+        base = np.array(node["matrix"], np.float32).reshape(4, 4).T  # glTF stores column-major
+        if not animated:
+            return base
+        scale = np.linalg.norm(base[:3, :3], axis=0)
+        rot = base[:3, :3] / np.maximum(scale, 1e-12)
+        translation = base[:3, 3]
+    else:
+        rot = _quat_to_matrix(*node.get("rotation", (0.0, 0.0, 0.0, 1.0)))
+        scale = np.array(node.get("scale", (1.0, 1.0, 1.0)), np.float32)
+        translation = np.array(node.get("translation", (0.0, 0.0, 0.0)), np.float32)
+    animated = animated or {}
+    if "rotation" in animated:
+        q = np.asarray(animated["rotation"], np.float64)
+        rot = _quat_to_matrix(*(q / max(float(np.linalg.norm(q)), 1e-12)))
+    if "scale" in animated:
+        scale = np.asarray(animated["scale"], np.float32)
+    if "translation" in animated:
+        translation = np.asarray(animated["translation"], np.float32)
     m = np.eye(4, dtype=np.float32)
-    rot = _quat_to_matrix(*node.get("rotation", (0.0, 0.0, 0.0, 1.0)))
-    scale = np.array(node.get("scale", (1.0, 1.0, 1.0)), np.float32)
     m[:3, :3] = rot * scale
-    m[:3, 3] = node.get("translation", (0.0, 0.0, 0.0))
+    m[:3, 3] = translation
     return m
 
 
@@ -200,27 +217,44 @@ def _instance_matrices(gltf: dict, buffers: list[bytes], node: dict, warn):
     return matrices
 
 
-def _iter_mesh_nodes(gltf: dict, buffers: list[bytes], warn):
+def _scene_roots(gltf: dict) -> list[int]:
     nodes = gltf.get("nodes", [])
     scenes = gltf.get("scenes")
     if scenes:
-        roots = scenes[gltf.get("scene", 0)].get("nodes", [])
-    elif nodes:
-        children = {c for n in nodes for c in n.get("children", [])}
-        roots = [i for i in range(len(nodes)) if i not in children]
-    else:
+        return list(scenes[gltf.get("scene", 0)].get("nodes", []))
+    children = {c for n in nodes for c in n.get("children", [])}
+    return [i for i in range(len(nodes)) if i not in children]
+
+
+def _node_world_matrices(gltf: dict, pose: dict) -> dict[int, np.ndarray]:
+    """World matrix of every node reachable from the active scene, with the pose applied."""
+    nodes = gltf.get("nodes", [])
+    world: dict[int, np.ndarray] = {}
+    stack = [(i, np.eye(4, dtype=np.float32)) for i in _scene_roots(gltf)]
+    while stack:
+        index, parent = stack.pop()
+        if index in world:
+            continue
+        world[index] = parent @ _node_local_matrix(nodes[index], pose.get(index))
+        stack.extend((child, world[index]) for child in nodes[index].get("children", []))
+    return world
+
+
+def _iter_mesh_nodes(gltf: dict, buffers: list[bytes], warn, pose: dict):
+    nodes = gltf.get("nodes", [])
+    if not gltf.get("scenes") and not nodes:
         for i in range(len(gltf.get("meshes", []))):
             yield {"mesh": i}, np.eye(4, dtype=np.float32)
         return
     seen = set()
-    stack = [(i, np.eye(4, dtype=np.float32)) for i in roots]
+    stack = [(i, np.eye(4, dtype=np.float32)) for i in _scene_roots(gltf)]
     while stack:
         index, parent = stack.pop()
         if index in seen:
             continue
         seen.add(index)
         node = nodes[index]
-        world = parent @ _node_local_matrix(node)
+        world = parent @ _node_local_matrix(node, pose.get(index))
         if "mesh" in node:
             instances = _instance_matrices(gltf, buffers, node, warn)
             if instances is None:
@@ -256,16 +290,54 @@ def _vertex_attr(gltf, buffers, accessor_index, n_verts, warn, label):
     return arr[:n_verts]
 
 
-def load_scene_geometry(gltf: dict, buffers: list[bytes], warn) -> list[dict]:
+def _skin_matrices(gltf, buffers, skin, worlds):
+    """Joint world matrix x inverse bind matrix for every joint of a skin (glTF 2.0 skins)."""
+    joints = skin["joints"]
+    if "inverseBindMatrices" in skin:
+        ibm = to_float(*read_accessor(gltf, buffers, skin["inverseBindMatrices"])).astype(np.float64)
+        ibm = ibm.reshape(-1, 4, 4).transpose(0, 2, 1)[:len(joints)]
+    else:
+        ibm = np.tile(np.eye(4), (len(joints), 1, 1))
+    joint_world = np.stack([worlds.get(j, np.eye(4)) for j in joints]).astype(np.float64)
+    return joint_world @ ibm
+
+
+def _skin_attributes(gltf, buffers, attrs, n_verts):
+    if "JOINTS_0" not in attrs or "WEIGHTS_0" not in attrs:
+        return None
+    joints = read_accessor(gltf, buffers, attrs["JOINTS_0"])[0][:n_verts].astype(np.int64)
+    arr, normalized = read_accessor(gltf, buffers, attrs["WEIGHTS_0"])
+    weights = to_float(arr, normalized or arr.dtype != np.float32)[:n_verts].astype(np.float64)
+    return joints, weights
+
+
+def _skin(positions, joints, weights, matrices):
+    """Per-vertex blended skin matrices (weights normalized, as three.js normalizeSkinWeights) and the skinned
+    positions (linear blend skinning)."""
+    weights = weights / np.maximum(weights.sum(axis=1, keepdims=True), 1e-8)
+    blended = (weights[:, :, None, None] * matrices[joints]).sum(axis=1)
+    return blended, np.einsum("nij,nj->ni", blended[:, :3, :3], positions) + blended[:, :3, 3]
+
+
+def _unit(vectors):
+    return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+
+
+def load_scene_geometry(gltf: dict, buffers: list[bytes], warn, pose: dict | None = None) -> list[dict]:
+    """Triangle primitives in scene space. `pose` (node index -> animated translation / rotation / scale) poses
+    the scene; skinned meshes follow their skeleton and ignore their own node transform, as the glTF spec and
+    three.js GLTFLoader do."""
+    pose = pose or {}
     required = set(gltf.get("extensionsRequired", []))
     unsupported = required - _SUPPORTED_REQUIRED
     if unsupported:
         raise ValueError(f"glTF requires extensions this loader does not support: {sorted(unsupported)}")
 
     prims = []
-    for node, world in _iter_mesh_nodes(gltf, buffers, warn):
-        if "skin" in node:
-            warn("skin", "skinned mesh: joints/weights ignored, geometry imported in bind pose")
+    nodes = gltf.get("nodes", [])
+    worlds = _node_world_matrices(gltf, pose) if any("skin" in n for n in nodes) else {}
+    for node, world in _iter_mesh_nodes(gltf, buffers, warn, pose):
+        skin_matrices = _skin_matrices(gltf, buffers, gltf["skins"][node["skin"]], worlds) if "skin" in node else None
         linear = world[:3, :3]
         det = float(np.linalg.det(linear))
         normal_mat = np.linalg.inv(linear).T if abs(det) > 1e-12 else linear
@@ -283,7 +355,15 @@ def load_scene_geometry(gltf: dict, buffers: list[bytes], warn) -> list[dict]:
             n_verts = pos.shape[0]
             if n_verts == 0:
                 continue
-            pos = pos @ linear.T + world[:3, 3]
+            skin_attrs = _skin_attributes(gltf, buffers, attrs, n_verts) if skin_matrices is not None else None
+            if skin_matrices is not None and skin_attrs is None:
+                warn("skin-attrs", "skinned primitive without JOINTS_0 / WEIGHTS_0; placed by its node transform")
+            blended = None
+            if skin_attrs is not None:
+                blended, pos = _skin(pos.astype(np.float64), *skin_attrs, skin_matrices)
+            else:
+                pos = pos @ linear.T + world[:3, 3]
+            mirrored = flip_winding and blended is None
 
             if "indices" in prim:
                 indices = read_accessor(gltf, buffers, prim["indices"])[0].reshape(-1).astype(np.int64)
@@ -294,7 +374,7 @@ def load_scene_geometry(gltf: dict, buffers: list[bytes], warn) -> list[dict]:
                 continue
             if faces.min() < 0 or faces.max() >= n_verts:
                 raise ValueError("primitive contains a face index outside its POSITION accessor")
-            if flip_winding:
+            if mirrored:
                 faces = np.ascontiguousarray(faces[:, ::-1])
             if prim.get("targets"):
                 warn("morph", "morph targets ignored; base geometry imported")
@@ -313,15 +393,19 @@ def load_scene_geometry(gltf: dict, buffers: list[bytes], warn) -> list[dict]:
             if "NORMAL" in attrs:
                 nrm = _vertex_attr(gltf, buffers, attrs["NORMAL"], n_verts, warn, "NORMAL")
                 if nrm is not None:
-                    nrm = nrm[:, :3] @ normal_mat.T
-                    out["normals"] = np.ascontiguousarray(
-                        nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12), np.float32)
+                    if blended is not None:
+                        nrm = np.einsum("nij,nj->ni", blended[:, :3, :3], nrm[:, :3].astype(np.float64))
+                    else:
+                        nrm = nrm[:, :3] @ normal_mat.T
+                    out["normals"] = np.ascontiguousarray(_unit(nrm), np.float32)
             if "TANGENT" in attrs:
                 tan = _vertex_attr(gltf, buffers, attrs["TANGENT"], n_verts, warn, "TANGENT")
                 if tan is not None and tan.shape[1] == 4:
-                    txyz = tan[:, :3] @ linear.T
-                    txyz /= np.maximum(np.linalg.norm(txyz, axis=1, keepdims=True), 1e-12)
-                    tw = tan[:, 3:4] * (-1.0 if flip_winding else 1.0)
+                    if blended is not None:
+                        txyz = _unit(np.einsum("nij,nj->ni", blended[:, :3, :3], tan[:, :3].astype(np.float64)))
+                    else:
+                        txyz = _unit(tan[:, :3] @ linear.T)
+                    tw = tan[:, 3:4] * (-1.0 if mirrored else 1.0)
                     out["tangents"] = np.ascontiguousarray(np.concatenate([txyz, tw], axis=1), np.float32)
             prims.append(out)
     return prims
@@ -398,13 +482,15 @@ def extract_material(gltf: dict, buffers: list[bytes], base_dir: str | None, mat
     return result
 
 
-def load_gltf(data: bytes, base_dir: str | None, warn):
+def load_gltf(data: bytes, base_dir: str | None, warn, pose_for=None):
+    """(gltf, buffers, primitives); `pose_for(gltf, buffers)` returns the animation pose to load the scene in."""
     gltf, bin_chunk = parse_container(data)
     version = str(gltf.get("asset", {}).get("version", ""))
     if version.partition(".")[0] != "2":
         raise ValueError(f"unsupported glTF asset version {version or 'unknown'}; only glTF 2.x is supported")
     buffers = load_buffers(gltf, bin_chunk, base_dir)
-    return gltf, buffers, load_scene_geometry(gltf, buffers, warn)
+    pose = pose_for(gltf, buffers) if pose_for is not None else None
+    return gltf, buffers, load_scene_geometry(gltf, buffers, warn, pose)
 
 
 __all__ = ["load_gltf", "extract_material", "parse_container", "read_accessor", "to_float"]

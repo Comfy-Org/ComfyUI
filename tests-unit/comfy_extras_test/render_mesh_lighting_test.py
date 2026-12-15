@@ -23,8 +23,10 @@ from comfy_api.latest import Types  # noqa: E402
 from comfy_extras.mesh3d.fileio import gltf_pose, gltf_read  # noqa: E402
 from comfy_extras.nodes_load_3d import Load3DAdvanced  # noqa: E402
 from comfy_extras.nodes_mesh_io import Get3DComponents  # noqa: E402
+from comfy_extras.nodes_light_3d import CreateLightInfo  # noqa: E402
 from comfy_extras.nodes_mesh_postprocess import (  # noqa: E402
     ApplyTextureToMesh,
+    MeshSmoothNormals,
     RenderMesh,
     _material_slot_surface,
     _process_mesh_batch,
@@ -175,7 +177,8 @@ def render(mesh, mode="texture", **kwargs):
 def posed_positions(glb: bytes, clip, t):
     gltf, bin_chunk = gltf_read.parse_container(glb)
     buffers = gltf_read.load_buffers(gltf, bin_chunk, None)
-    return gltf_pose.load_posed_primitives(gltf, buffers, clip, t, lambda *_: None)
+    pose = gltf_pose.sample_pose(gltf, buffers, clip, t) if clip is not None else None
+    return gltf_read.load_scene_geometry(gltf, buffers, lambda *_: None, pose)
 
 
 def behind_light():
@@ -251,6 +254,21 @@ def single_joint_skinned_glb(extra_attrs=None, inverse_bind_count=None) -> bytes
 
 
 class TestPosedAttributes:
+    def test_skinned_primitives_warn_like_rigid_ones(self):
+        b = GltfBuilder()
+        joints = np.zeros((4, 4), np.uint8)
+        weights = np.array([[1, 0, 0, 0]] * 4, np.float32)
+        prim = b.quad_primitive(extra_attrs={"JOINTS_0": b.accessor(joints, "VEC4", 5121),
+                                             "WEIGHTS_0": b.accessor(weights, "VEC4", 5126)}, uvs=QUAD_UVS[:2])
+        b.gltf.update({"scenes": [{"nodes": [0, 1]}], "nodes": [{"name": "joint"}, {"mesh": 0, "skin": 0}],
+                       "meshes": [{"primitives": [prim]}], "skins": [{"joints": [0]}]})
+        gltf, bin_chunk = gltf_read.parse_container(b.glb())
+        warnings = []
+        (posed,) = gltf_read.load_scene_geometry(gltf, gltf_read.load_buffers(gltf, bin_chunk, None),
+                                                 lambda key, message: warnings.append(key))
+        assert posed["uvs"] is None
+        assert "count:TEXCOORD_0" in warnings
+
     def test_extra_inverse_bind_matrices_are_ignored(self):
         (posed,) = posed_positions(single_joint_skinned_glb(inverse_bind_count=3), None, 0.0)
         np.testing.assert_allclose(posed["positions"], QUAD_POSITIONS, atol=1e-6)
@@ -522,6 +540,14 @@ class TestEmissive:
         image, _ = render(get_mesh(single_material_glb(material, emissive_rgb)), mode="auto", light_info=DARK)
         assert image[LEFT].tolist() == pytest.approx(expected, abs=2e-3)
 
+    def test_a_texture_override_is_not_covered_by_the_material_emission(self):
+        mesh = get_mesh(single_material_glb({**BLACK_BASE, "emissiveFactor": [1, 1, 1]}, (255, 0, 0)))
+        green = torch.zeros((1, 2, 2, 3))
+        green[..., 1] = 1.0
+        light_info = {"lights": [], "environment": {"color": "#ffffff", "intensity": math.pi}}
+        image, _ = render(mesh, texture=green, light_info=light_info)
+        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=2e-3)
+
     def test_without_light_info_emission_is_not_drawn(self):
         mesh = get_mesh(single_material_glb({**BLACK_BASE, "emissiveFactor": [1, 1, 1]}, (255, 0, 0)))
         image, _ = render(mesh, mode="auto")
@@ -558,7 +584,22 @@ class TestSingleMaterialLighting:
         assert image[LEFT].tolist() == pytest.approx([0.0, 0.0, 1.0], abs=2e-3)
 
 
+class TestCreateLightInfoEnvironment:
+    def test_the_editor_fill_lights_surfaces_the_lights_miss(self):
+        light_info = CreateLightInfo.execute(editor_state=[behind_light()]).result[0]
+        assert light_info["environment"] == {"color": "#ffffff", "groundColor": "#808080", "intensity": 0.2}
+        image, _ = render(get_mesh(two_material_glb()), light_info=light_info)
+        assert image[LEFT][0] > 0.1
+
+
 class TestMaterialSlotsAreDroppedWithTheirFaces:
+    def test_a_crease_split_keeps_the_slots(self):
+        mesh = get_mesh(two_material_glb())
+        out = MeshSmoothNormals.execute(mesh, 30.0).result[0]
+        assert torch.equal(out.face_material_ids, mesh.face_material_ids)
+        assert out.material_slots is mesh.material_slots
+
+
     def test_topology_nodes_drop_the_slots(self):
         mesh = get_mesh(two_material_glb())
         out = _process_mesh_batch(mesh, lambda v, f, c: (v, f, c)).result[0]

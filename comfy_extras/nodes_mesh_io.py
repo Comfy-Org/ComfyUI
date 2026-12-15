@@ -156,10 +156,12 @@ class Get3DComponents(IO.ComfyNode):
         face_material_ids = material_slots = None
         if fmt in ("glb", "gltf"):
             base_dir = os.path.dirname(model_3d.get_source()) if model_3d.is_disk_backed else None
-            gltf, buffers, prims = gltf_read.load_gltf(data, base_dir, warn_once)
-            clip, t = _animation_frame(model_3d_info, len(gltf.get("animations", [])))
-            if clip is not None or any("skin" in node for node in gltf.get("nodes", [])):
-                prims = gltf_pose.load_posed_primitives(gltf, buffers, clip, t, warn_once)
+
+            def pose_for(gltf, buffers):
+                clip, t = _animation_frame(model_3d_info, len(gltf.get("animations", [])))
+                return gltf_pose.sample_pose(gltf, buffers, clip, t) if clip is not None else None
+
+            gltf, buffers, prims = gltf_read.load_gltf(data, base_dir, warn_once, pose_for)
             if not prims:
                 raise ValueError("Get3DComponents: no triangle geometry found in the glTF scene")
             material_indices = [p["material"] for p in prims if p["material"] is not None]

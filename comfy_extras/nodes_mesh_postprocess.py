@@ -11,7 +11,15 @@ from comfy_extras.mesh3d.postprocess.qem_decimate import QEMConfig, qem_simplify
 from comfy_extras.mesh3d.postprocess.remesh import remesh_narrow_band_dc, _point_tri_closest
 from comfy_extras.nodes_save_3d import get_mesh_batch_item, pack_variable_mesh_batch
 from comfy_extras.nodes_camera import camera_list, _xyz
-from comfy_extras.nodes_images import srgb_to_linear
+from comfy_extras.mesh3d.lighting import (
+    environment_contribution,
+    light_contribution,
+    light_info_lights,
+    normalize_environment,
+    normalize_light,
+)
+from comfy_extras.mesh3d.raycast import any_hit_rays_bvh as _any_hit_rays_bvh
+from comfy_extras.nodes_images import linear_to_srgb, srgb_to_linear
 from comfy_extras.mesh3d.uv_unwrap import mesh as _uv_mesh
 from comfy_extras.mesh3d.uv_unwrap import segment as _uv_seg
 from comfy_extras.mesh3d.uv_unwrap import parameterize as _uv_param
@@ -705,74 +713,6 @@ def _back_project_positions(position_map, mask, ref_v, ref_f, max_query_res=1024
     out = position_map.copy()
     out[mask] = position_map[mask] + corr[mask]
     return out
-
-
-def _ray_tri_hit(o, d, tri, tmin, tmax):
-    """Möller-Trumbore any-hit per (ray, triangle) pair, double-sided. Returns bool [N]."""
-    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
-    e1, e2 = b - a, c - a
-    p = torch.cross(d, e2, dim=-1)
-    det = (e1 * p).sum(-1)
-    inv = 1.0 / torch.where(det.abs() < 1e-20, torch.full_like(det, 1e-20), det)
-    tvec = o - a
-    u = (tvec * p).sum(-1) * inv
-    q = torch.cross(tvec, e1, dim=-1)
-    v = (d * q).sum(-1) * inv
-    t = (e2 * q).sum(-1) * inv
-    return (det.abs() > 1e-20) & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > tmin) & (t < tmax)
-
-
-def _any_hit_rays_bvh(orig, dirs, tri, bvh, tmin=0.0, tmax=1e30, max_stack=64):
-    """Any-hit ray test over the BVH: comfy-kitchen's closest hit, else pure torch (slab cull + Möller-Trumbore,
-    rays stop at their first hit). Returns bool [N]: True if the ray hits any triangle in (tmin, tmax)."""
-    if "ck" in bvh:
-        far = float(tmax.max()) if torch.is_tensor(tmax) else float(tmax)
-        t, face = bvh["closest_hit"](bvh["ck"], orig.contiguous(), dirs.contiguous(), tmin=float(tmin), tmax=far)
-        return (face >= 0) & (t < tmax) if torch.is_tensor(tmax) else face >= 0
-    dev = orig.device
-    N = orig.shape[0]
-    LEAF = bvh['LEAF']
-    nmin, nmax = bvh['nmin'], bvh['nmax']
-    left, right, order = bvh['left'], bvh['right'], bvh['order']
-    inv = 1.0 / torch.where(dirs.abs() < 1e-20, torch.full_like(dirs, 1e-20), dirs)
-    tmaxN = tmax if torch.is_tensor(tmax) else torch.full((N,), float(tmax), device=dev)
-    hit = torch.zeros(N, dtype=torch.bool, device=dev)
-    # int32 stack: node indices fit in 31 bits and this [N, max_stack] array dominates memory.
-    stack = torch.full((N, max_stack), -1, dtype=torch.int32, device=dev)
-    sp = torch.ones(N, dtype=torch.long, device=dev)
-    stack[:, 0] = 0
-    active = torch.arange(N, device=dev)
-
-    def slab(node, o, i, tmx):
-        t1 = (nmin[node] - o) * i
-        t2 = (nmax[node] - o) * i
-        tnear = torch.minimum(t1, t2).amax(-1)
-        tfar = torch.maximum(t1, t2).amin(-1)
-        return (tfar >= tnear.clamp_min(tmin)) & (tnear <= tmx) & (tfar >= tmin)
-
-    while active.numel() > 0:
-        a = active
-        node = stack[a, sp[a] - 1]
-        sp[a] = sp[a] - 1
-        within = slab(node, orig[a], inv[a], tmaxN[a])
-        isleaf = node >= LEAF
-        lv = within & isleaf
-        if bool(lv.any()):
-            ga = a[lv]
-            tt = tri[order[node[lv] - LEAF]]
-            h = _ray_tri_hit(orig[ga], dirs[ga], tt, tmin, tmaxN[ga])
-            hit[ga[h]] = True
-        iv = within & ~isleaf
-        if bool(iv.any()):
-            gi = a[iv]
-            s0 = sp[gi]
-            stack[gi, s0.clamp(max=max_stack - 1)] = left[node[iv]].to(torch.int32)
-            sp[gi] = (s0 + 1).clamp(max=max_stack)
-            s1 = sp[gi]
-            stack[gi, s1.clamp(max=max_stack - 1)] = right[node[iv]].to(torch.int32)
-            sp[gi] = (s1 + 1).clamp(max=max_stack)
-        active = a[(sp[a] > 0) & ~hit[a]]                  # drop finished + already-hit rays
-    return hit
 
 
 def _ray_tri_intersect(o, d, tri, tmin, tmax, cull_backface=False):
@@ -1932,10 +1872,6 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
     the single-texture / vertex-colour / clay paths of _render_view. Lighting follows the three.js shaders the
     viewer draws with (BRDF_Lambert, getDistanceAttenuation, getSpotAttenuation, hemisphere irradiance), with
     the emitted radiance added after lighting as in three.js (outgoingLight = diffuse + totalEmissiveRadiance)."""
-    from comfy_extras.nodes_light_3d import (
-        _light_contribution, _normalize_light, environment_contribution, light_info_lights, linear_to_srgb,
-        normalize_environment)
-
     if resolved not in ("texture", "vertex colors", "solid"):
         return None
     slot_ids = getattr(mesh, "face_material_ids", None)
@@ -1956,7 +1892,8 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
     overrides = getattr(mesh, "material", None) or {}
     own_material = texture is None and getattr(mesh, "material", None) is not None
     base_factor = overrides.get("base_color_factor", (1.0, 1.0, 1.0)) if own_material else (1.0, 1.0, 1.0)
-    emissive_factor = (torch.as_tensor(overrides.get("emissive_factor", (0.0, 0.0, 0.0)), dtype=torch.float32)
+    emissive_factor = (torch.as_tensor(overrides.get("emissive_factor", (0.0, 0.0, 0.0)) if own_material
+                                       else (0.0, 0.0, 0.0), dtype=torch.float32)
                        * float(overrides.get("emissive_strength", 1.0)))
     emissive_map = mesh.emissive[0] if getattr(mesh, "emissive", None) is not None and texture is None else None
     gltf_repeat = (10497, 10497)
@@ -1997,7 +1934,7 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
             return linear_to_srgb(albedo)
         return surface
 
-    lights = [_normalize_light(light) for light in light_info_lights(light_info)]
+    lights = [normalize_light(light) for light in light_info_lights(light_info)]
     environment = normalize_environment(light_info.get("environment"))
     normals = getattr(mesh, "normals", None)
     if normals is not None:
@@ -2005,8 +1942,7 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
         if model_transform is not None:
             vnorms = _apply_model_transform(vnorms, model_transform, is_normal=True)
     else:
-        vnorms = torch.from_numpy(_smooth_vertex_normals(lv.cpu().numpy().astype(np.float32),
-                                                         lf.cpu().numpy().astype(np.int64), weld=False)).to(dev)
+        vnorms = _compute_vertex_normals(lv, lf, weld=False)
 
     def surface(fh, bary, ray_dir):
         albedo, unlit, emission = base_surface(fh, bary)
@@ -2016,7 +1952,7 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
         irradiance = environment_contribution(environment, normal, dev)
         for light in lights:
             comfy.model_management.throw_exception_if_processing_interrupted()
-            irradiance = irradiance + _light_contribution(light, point, normal, tri, bvh, dev,
+            irradiance = irradiance + light_contribution(light, point, normal, tri, bvh, dev,
                                                           RENDER_MESH_SHADOW_SAMPLES)
         lit = torch.where(unlit[:, None], albedo, albedo * irradiance / math.pi + emission)
         return linear_to_srgb(lit)
@@ -3740,6 +3676,8 @@ class MeshSmoothNormals(IO.ComfyNode):
             tangents=t_list, normal_map=mesh.normal_map,
             occlusion_in_mr=mesh.occlusion_in_mr,
             material=mesh.material, emissive=mesh.emissive)
+        out.face_material_ids = mesh.face_material_ids
+        out.material_slots = mesh.material_slots
         return IO.NodeOutput(out)
 
 
