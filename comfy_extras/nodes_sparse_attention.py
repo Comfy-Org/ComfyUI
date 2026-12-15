@@ -222,7 +222,7 @@ def _ineligible(q, k, v, dim_head):
     if not ck.sol_attn_is_available(q.device, dim_head):
         return f"no compiled sol_attn kernel for head_dim {dim_head} on this GPU"
     if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return f"dtype {q.dtype} (kernel takes bf16/fp16)"
+        return f"unsupported dtype {q.dtype}"
     if q.shape != k.shape or q.shape != v.shape:
         return "cross-attention or GQA (kept dense)"
     if k.dtype != q.dtype or v.dtype != q.dtype:
@@ -266,7 +266,7 @@ def make_attention_override(patch: SparseAttnPatch, previous):
         if patch.sink_conditioning == "text_and_audio" and sink[1]:
             patch.log_once("text_and_audio_generic", "text_and_audio needs the H3 producer path; all conditioning stays exact here")
         extra = {"key_order_from": sink[1] * BLOCK_SIZE} if patch.spark_attn else {}   # as on the H3 path
-        if q.dtype == torch.float32:   # the kernel quantizes to int8 anyway; bf16 keeps the fp32 range
+        if q.dtype == torch.float32 and (torch.version.hip or torch.cuda.get_device_capability(q.device) >= (8, 0)):
             qs, ks, vs = (t.to(torch.bfloat16) for t in (qs, ks, vs))
         out = ck.sol_attn(qs, ks, vs, tau=patch.tau, scale=kwargs.get("scale"),
                           sink_blocks=list(sink), sink_q=list(sink_q), topk_ratio=patch.topk_ratio,
@@ -295,7 +295,7 @@ def install_override(patch: SparseAttnPatch, transformer_options):
 def h3_eligible(attn, x, rope_freqs, transformer_options, patch: SparseAttnPatch, block_index):
     """Whether this H3 block call takes the sparse producer (decided before any work)."""
     n_tokens = x.shape[0]
-    if rope_freqs is None or x.dtype != torch.bfloat16 or x.device.type != "cuda" or attn.head_dim != HEAD_DIM:
+    if rope_freqs is None or x.dtype not in (torch.bfloat16, torch.float16) or x.device.type != "cuda" or attn.head_dim != HEAD_DIM:
         return False
     reason = patch.dense_reason(transformer_options, n_tokens, block_index)
     if reason is None and not ck.sol_attn_is_available(x.device):
