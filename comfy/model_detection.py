@@ -826,8 +826,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["guidance_embed"] = "{}guidance_in.in_layer.weight".format(key_prefix) in state_dict_keys
         return dit_config
 
-    if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
-        return {"image_model": "direct3d_v3"}
+    if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys and f"{key_prefix}decoder.input_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
+        return {"image_model": "direct3d_v3", "depth": count_blocks(state_dict_keys, f"{key_prefix}blocks.{{}}."),
+                "decoder_channels": state_dict[f"{key_prefix}decoder.input_proj.weight"].shape[0]}
 
     if f"{key_prefix}t_embedder.mlp.2.weight" in state_dict_keys and f"{key_prefix}blocks.0.attn1.k_norm.weight" in state_dict_keys:  # Hunyuan 3D 2.1
         dit_config = {}
@@ -1128,6 +1129,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["encoder_intermediate_size"] = state_dict['{}encoder.lyric_encoder.layers.0.mlp.gate_proj.weight'.format(key_prefix)].shape[0]
         dit_config["num_dit_layers"] = count_blocks(state_dict_keys, '{}decoder.layers.'.format(key_prefix) + '{}.')
         return dit_config
+
+    if '{}embeddings.hk_music_token_pair_proj.weight'.format(key_prefix) in state_dict_keys and '{}layers.23.refiner_key'.format(key_prefix) in state_dict_keys:
+        return {"audio_model": "ace_music_flash"}
 
     if '{}encoder.pan_blocks.1.cv4.conv.weight'.format(key_prefix) in state_dict_keys: # RT-DETR_v4
         dit_config = {}

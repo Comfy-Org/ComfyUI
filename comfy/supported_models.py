@@ -16,6 +16,7 @@ import comfy.text_encoders.genmo
 import comfy.text_encoders.lt
 import comfy.text_encoders.hunyuan_video
 import comfy.text_encoders.minimax
+import comfy.text_encoders.ace_music_flash
 import comfy.text_encoders.minimax_music
 import comfy.text_encoders.cosmos
 import comfy.text_encoders.lumina2
@@ -1707,6 +1708,14 @@ class Direct3DV3(supported_models_base.BASE):
     def clip_target(self, state_dict={}):
         return None
 
+class Direct3DV3_1_1(Direct3DV3):
+    unet_config = {
+        "image_model": "direct3d_v3",
+        "depth": 22,
+    }
+
+    supported_inference_dtypes = [torch.bfloat16, torch.float32]  # the decoder's per-voxel state exceeds the fp16 range
+
 class TripoSplat(supported_models_base.BASE):
     # Image -> 3D gaussian splat flow denoiser
     unet_config = {
@@ -2490,6 +2499,23 @@ class YuE2(supported_models_base.BASE):
         return supported_models_base.ClipTarget(comfy.text_encoders.yue2.YuE2Tokenizer, comfy.text_encoders.yue2.te(**detect))
 
 
+class AceMusicFlash(supported_models_base.BASE):
+    unet_config = {"audio_model": "ace_music_flash"}
+    unet_extra_config = {}
+    latent_format = comfy.latent_formats.AceMusicFlash
+    supported_inference_dtypes = [torch.bfloat16, torch.float32]
+    sampling_settings = {"multiplier": 1.0}
+    vae_key_prefix = ["vae."]
+    text_encoder_key_prefix = ["text_encoders."]
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.AceMusicFlash(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return supported_models_base.ClipTarget(comfy.text_encoders.ace_music_flash.AceMusicFlashTokenizer,
+                                                comfy.text_encoders.ace_music_flash.AceMusicFlashTextEncoder)
+
+
 class MiniMaxMusic3(supported_models_base.BASE):
     unet_config = {
         "audio_model": "minimax_music3",
@@ -2810,6 +2836,7 @@ models = [
     ChromaRadiance,
     ACEStep,
     ACEStep15,
+    AceMusicFlash,
     MiniMaxMusic3,
     YuE2,
     Omnigen2,
@@ -2839,6 +2866,7 @@ models = [
     CogVideoX_T2V,
     SVD_img2vid,
     Trellis2,
+    Direct3DV3_1_1,
     Direct3DV3,
     DepthAnything3,
 ]
