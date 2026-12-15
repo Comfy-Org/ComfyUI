@@ -1986,7 +1986,9 @@ class Qwen4SparseMoe(nn.Module):
             and (hidden % 16) == 0
         ):
             grouped_op = resolve_comfy_kitchen_nvrtc_op("dyn2tier_moe_grouped_dp4a_ws", flat.device)
-            swiglu_op = resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", flat.device)
+            swiglu_op = resolve_comfy_kitchen_nvrtc_op("dyn2tier_swiglu_quant_k128_grouped_i8", flat.device)
+            if swiglu_op is None:
+                swiglu_op = resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", flat.device)
             if grouped_op is not None and swiglu_op is not None:
                 dev = flat.device
                 gu_out_dim = gu_dyn.out_features
@@ -3605,7 +3607,10 @@ class Qwen4Transformer(nn.Module):
             if gu_dyn is not None and dn_dyn is not None:
                 if (
                     resolve_comfy_kitchen_nvrtc_op("dyn2tier_moe_grouped_dp4a_ws", dev) is None
-                    or resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", dev) is None
+                    or (
+                        resolve_comfy_kitchen_nvrtc_op("dyn2tier_swiglu_quant_k128_grouped_i8", dev) is None
+                        and resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", dev) is None
+                    )
                 ):
                     return None
             elif gu_nvfp4 is not None and dn_nvfp4 is not None:
