@@ -221,6 +221,8 @@ def test_w8a8_g32_adapter_roundtrip_apply_weight_fn_and_shared_quant() -> None:
 
     # 1. Build G32 adapter from float weight & test scale_is_amax=True vs False parity.
     adp_amax = comfy_ops.Dp4aInt8LinearAdapter.from_float_weight(w_ref, bias=b_ref, group_size=32)
+    adp_g32_cls = comfy_ops.W8A8G32LinearAdapter.from_float_weight(w_ref, bias=b_ref, group_size=32)
+    assert isinstance(adp_g32_cls, comfy_ops.W8A8G32LinearAdapter) and adp_g32_cls.is_group32
     assert adp_amax.is_group32
     assert adp_amax.w_amax_f16 is not None
     w_scale_div127 = adp_amax.w_amax_f16.float() / 127.0
@@ -234,6 +236,7 @@ def test_w8a8_g32_adapter_roundtrip_apply_weight_fn_and_shared_quant() -> None:
     y1 = adp_amax(x, use_dp4a_kernel=False)
     y2 = adp_step(x, use_dp4a_kernel=False)
     assert torch.allclose(y1, y2, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(y1, adp_g32_cls(x, use_dp4a_kernel=False), atol=1e-5)
 
     # 2. Load into MixedPrecisionOps.Linear, verify state_dict roundtrip and weight_function safety.
     lin = ops.Linear(k, n, bias=True, device="cpu", dtype=torch.float32)

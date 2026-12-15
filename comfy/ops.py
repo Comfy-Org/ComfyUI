@@ -2888,9 +2888,14 @@ class Dp4aInt8LinearAdapter:
             if k <= 0 or (k % 32) != 0:
                 raise ValueError(f"Group-32 INT8 requires K % 32 == 0, got K={k}")
             try:
-                from comfy_kitchen.backends.nvrtc.w8a8_g32_and_sink_kernels import (  # type: ignore
-                    quantize_weights_g32_i8,
-                )
+                try:
+                    from comfy_kitchen.backends.nvrtc.w8a8_g32_dense_kernels import (  # type: ignore
+                        quantize_weights_g32_i8,
+                    )
+                except ImportError:
+                    from comfy_kitchen.backends.nvrtc.w8a8_g32_and_sink_kernels import (  # type: ignore
+                        quantize_weights_g32_i8,
+                    )
 
                 w_i8, w_amax_f16, _ = quantize_weights_g32_i8(weight)
             except Exception:
@@ -3211,8 +3216,13 @@ class W8A8G32LinearAdapter(Dp4aInt8LinearAdapter):
         convrot_groupsize: int = 256,
         bias: torch.Tensor | None = None,
         scale_is_amax: bool = True,
+        group_size: int | None = 32,
+        g32_scale_is_amax: bool | None = None,
         exec_counters: object | None = None,
     ) -> None:
+        if group_size not in (None, 32):
+            raise ValueError(f"W8A8G32LinearAdapter requires group_size=32, got {group_size}")
+        eff_scale_is_amax = scale_is_amax if g32_scale_is_amax is None else bool(g32_scale_is_amax)
         super().__init__(
             qweight,
             w_amax_f16,
@@ -3220,6 +3230,6 @@ class W8A8G32LinearAdapter(Dp4aInt8LinearAdapter):
             convrot_groupsize=convrot_groupsize,
             bias=bias,
             group_size=32,
-            g32_scale_is_amax=scale_is_amax,
+            g32_scale_is_amax=eff_scale_is_amax,
             exec_counters=exec_counters,
         )
