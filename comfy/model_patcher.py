@@ -990,6 +990,9 @@ class ModelPatcher:
             nvfp4_bank = getattr(mod, "nvfp4_bank", None)
             if nvfp4_bank is not None and hasattr(nvfp4_bank, "sync_from_module"):
                 nvfp4_bank.sync_from_module(mod)
+            dyn_bank = getattr(mod, "dyn_bank", None)
+            if dyn_bank is not None and hasattr(dyn_bank, "sync_from_module"):
+                dyn_bank.sync_from_module(mod)
 
         _move(self.model)
 

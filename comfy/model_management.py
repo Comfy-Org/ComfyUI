@@ -704,11 +704,12 @@ def estimate_dynamic_vram_resident_bytes(module) -> dict[str, int]:
     """Preflight helper reporting exact physical bytes staged vs eagerly moved under dynamic VRAM.
 
     Separates VBAR-staged primary weights/biases from eagerly transferred auxiliary buffers
-    (e.g. NVFP4 block/global scales, G32 scales) and host-only PLE tables so callers get an
-    honest minimum resident-VRAM floor before loading.
+    (e.g. ST16 tiles, W4 block/global scales, G32 scales) and host-only PLE tables so
+    callers get an honest minimum resident-VRAM floor before loading.
     """
     staged_vbar_bytes = 0
     forced_param_bytes = 0
+    st16_tile_bytes = 0
     w4_scale_bytes = 0
     g32_scale_bytes = 0
     other_buffer_bytes = 0
@@ -723,7 +724,7 @@ def estimate_dynamic_vram_resident_bytes(module) -> dict[str, int]:
 
     def _walk(mod, in_host_only: bool):
         nonlocal staged_vbar_bytes, forced_param_bytes
-        nonlocal w4_scale_bytes, g32_scale_bytes, other_buffer_bytes, host_only_bytes
+        nonlocal st16_tile_bytes, w4_scale_bytes, g32_scale_bytes, other_buffer_bytes, host_only_bytes
         host_only = in_host_only or bool(getattr(mod, "_comfy_host_only", False))
         has_cast = hasattr(mod, "comfy_cast_weights")
         # Determine if this module is small enough to be force-loaded (matches ModelPatcherDynamic 16 KiB rule).
@@ -765,7 +766,9 @@ def estimate_dynamic_vram_resident_bytes(module) -> dict[str, int]:
                     if k not in seen_device:
                         seen_device.add(k)
                         nb = int(t.nbytes)
-                        if bname in ("_nvfp4_block_scale", "_nvfp4_global_scale"):
+                        if bname == "_dyn_st16_tiles":
+                            st16_tile_bytes += nb
+                        elif bname in ("_dyn_w4_block_scale", "_dyn_w4_global_scale", "_nvfp4_block_scale", "_nvfp4_global_scale"):
                             w4_scale_bytes += nb
                         elif bname == "_dp4a_w_amax":
                             g32_scale_bytes += nb
@@ -777,12 +780,13 @@ def estimate_dynamic_vram_resident_bytes(module) -> dict[str, int]:
                 _walk(child, host_only)
 
     _walk(module, False)
-    eager_aux_buffer_bytes = w4_scale_bytes + g32_scale_bytes + other_buffer_bytes
+    eager_aux_buffer_bytes = st16_tile_bytes + w4_scale_bytes + g32_scale_bytes + other_buffer_bytes
     minimum_resident_vram_bytes = eager_aux_buffer_bytes + forced_param_bytes
     return {
         "staged_vbar_bytes": staged_vbar_bytes,
         "forced_param_bytes": forced_param_bytes,
         "eager_aux_buffer_bytes": eager_aux_buffer_bytes,
+        "st16_tile_bytes": st16_tile_bytes,
         "w4_scale_bytes": w4_scale_bytes,
         "g32_scale_bytes": g32_scale_bytes,
         "other_buffer_bytes": other_buffer_bytes,
