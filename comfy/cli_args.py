@@ -286,11 +286,16 @@ parser.add_argument("--enable-asset-hashing", action="store_true", help="Compute
 parser.add_argument("--feature-flag", type=str, action='append', default=[], metavar="KEY[=VALUE]", help="Set a server feature flag. Use KEY=VALUE to set an explicit value, or bare KEY to set it to true. Can be specified multiple times. Boolean values (true/false) and numbers are auto-converted. Examples: --feature-flag show_signin_button=true  or  --feature-flag show_signin_button")
 parser.add_argument("--list-feature-flags", action="store_true", help="Print the registry of known CLI-settable feature flags as JSON and exit.")
 
-parser.add_argument("--enable-openai-api", action="store_true", help="Enable the native OpenAI-compatible LLM/VLM API routes (/v1/models, /v1/chat/completions, /v1/completions). Off by default.")
+parser.add_argument("--enable-openai-api", action="store_true", help="Enable the native OpenAI-compatible LLM/VLM API routes (/v1/health, /v1/models, /v1/chat/completions, /v1/completions). Off by default.")
 parser.add_argument("--openai-api-key", type=str, default=None, metavar="KEY", help="Optional Bearer token required for /v1/* OpenAI-compatible routes (also reads COMFY_OPENAI_API_KEY).")
 parser.add_argument("--openai-default-model", type=str, default=None, metavar="MODEL", help="Optional default text encoder checkpoint filename under models/text_encoders/ for the OpenAI API.")
 parser.add_argument("--openai-max-seq-len", type=int, default=28672, metavar="TOKENS", help="Maximum sequence length (prompt + completion) for the OpenAI API (default: 28672).")
 parser.add_argument("--openai-prefix-cache-slots", type=int, default=8, metavar="SLOTS", help="Number of in-VRAM hybrid prefix cache session slots for the OpenAI API (default: 8, 0 disables).")
+parser.add_argument("--openai-mtp-path", type=str, default=None, metavar="PATH", help="Optional path to an MTP sidecar safetensors checkpoint for single-stream speculative decoding (auto-detected next to the model when omitted).")
+parser.add_argument("--openai-mtp-mode", type=str, default="auto", metavar="MODE", help="Default MTP speculative decoding mode for the OpenAI API: auto, off, or fixed depth 1..4 (default: auto).")
+parser.add_argument("--openai-mtp-k", type=int, default=3, metavar="K", help="Default MTP draft token count K (1..4) when --openai-mtp-mode=auto (default: 3).")
+parser.add_argument("--openai-max-batch-size", type=int, default=16, metavar="BATCH", help="Maximum concurrent requests decoded together in continuous batching (default: 16; 1 disables batching).")
+parser.add_argument("--openai-batch-kv-cap", type=int, default=8192, metavar="TOKENS", help="Per-slot KV cache capacity for concurrent batched decode; longer prompts automatically route to the full-context single-stream path (default: 8192).")
 
 if comfy.options.args_parsing:
     args = parser.parse_args()
@@ -308,6 +313,18 @@ if args.openai_max_seq_len < 64:
 
 if args.openai_prefix_cache_slots < 0:
     parser.error("--openai-prefix-cache-slots must be non-negative")
+
+if args.openai_mtp_k < 1 or args.openai_mtp_k > 4:
+    parser.error("--openai-mtp-k must be between 1 and 4")
+
+if str(args.openai_mtp_mode).strip().lower() not in ("auto", "off", "0", "1", "2", "3", "4", "k1", "k2", "k3", "k4"):
+    parser.error("--openai-mtp-mode must be one of: auto, off, 1, 2, 3, 4")
+
+if args.openai_max_batch_size < 1:
+    parser.error("--openai-max-batch-size must be at least 1")
+
+if args.openai_batch_kv_cap < 64:
+    parser.error("--openai-batch-kv-cap must be at least 64")
 
 if args.high_ram:
     args.cache_classic = True

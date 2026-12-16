@@ -6,11 +6,14 @@ and real comfy.model_management.free_memory() lifecycle hooks.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
 import subprocess
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -36,6 +39,7 @@ from api_server.routes.openai import (
     OpenAIModelManager,
     OpenAIRoutes,
     ToolCallGrammarFSM,
+    _discover_mtp_sidecar,
     build_tool_param_schemas,
     compute_root_prefix_text,
     extract_tool_calls,
@@ -294,14 +298,16 @@ def _parse_cli_flags(*argv: str) -> list[str]:
     code = (
         "import comfy.options; comfy.options.enable_args_parsing(); from comfy.cli_args import args; "
         "print(args.enable_openai_api, args.openai_api_key, args.openai_default_model, "
-        "args.openai_max_seq_len, args.openai_prefix_cache_slots)"
+        "args.openai_max_seq_len, args.openai_prefix_cache_slots, "
+        "args.openai_mtp_path, args.openai_mtp_mode, args.openai_mtp_k, "
+        "args.openai_max_batch_size, args.openai_batch_kv_cap)"
     )
     out = subprocess.run([sys.executable, "-c", code, *argv], capture_output=True, text=True, check=True)
-    return out.stdout.split()[-5:]
+    return out.stdout.split()[-10:]
 
 
 def test_cli_flags_defaults_and_overrides():
-    assert _parse_cli_flags() == ["False", "None", "None", "28672", "8"]
+    assert _parse_cli_flags() == ["False", "None", "None", "28672", "8", "None", "auto", "3", "16", "8192"]
     assert _parse_cli_flags(
         "--enable-openai-api",
         "--openai-api-key",
@@ -312,7 +318,17 @@ def test_cli_flags_defaults_and_overrides():
         "8192",
         "--openai-prefix-cache-slots",
         "4",
-    ) == ["True", "secret-key", "qwen4.safetensors", "8192", "4"]
+        "--openai-mtp-path",
+        "qwen4_mtp.safetensors",
+        "--openai-mtp-mode",
+        "2",
+        "--openai-mtp-k",
+        "2",
+        "--openai-max-batch-size",
+        "8",
+        "--openai-batch-kv-cap",
+        "4096",
+    ) == ["True", "secret-key", "qwen4.safetensors", "8192", "4", "qwen4_mtp.safetensors", "2", "2", "8", "4096"]
 
 
 @pytest.mark.asyncio
@@ -329,7 +345,7 @@ async def test_route_gating_off_by_default_and_on_when_enabled(monkeypatch):
     assert v1_paths_off == []
     assert ps_off.openai_routes is None
 
-    # Enabled -> /v1/models, /v1/chat/completions, /v1/completions registered
+    # Enabled -> /v1/health, /v1/models, /v1/chat/completions, /v1/completions registered
     monkeypatch.setattr(cli_args, "enable_openai_api", True)
     ps_on = server.PromptServer(None, MagicMock(enabled=False))
     ps_on.add_routes()
@@ -339,7 +355,7 @@ async def test_route_gating_off_by_default_and_on_when_enabled(monkeypatch):
             for r in ps_on.app.router.routes()
             if hasattr(r.resource, "canonical") and r.resource.canonical.startswith("/v1/")
         }
-        assert v1_paths_on == {"/v1/models", "/v1/chat/completions", "/v1/completions"}
+        assert v1_paths_on == {"/v1/health", "/v1/models", "/v1/chat/completions", "/v1/completions"}
     finally:
         ps_on.openai_routes.manager.close()
 
@@ -1063,3 +1079,511 @@ async def test_nvtx_hot_trace_ranges_and_profiler_bracketing():
     idx_step1 = events.index(("push", "openai.decode_step_1"))
     idx_prof_stop = events.index(("profiler", "stop"))
     assert idx_first_tok < idx_prof_start < idx_step1 < idx_prof_stop
+
+
+# ---------------------------------------------------------------------------
+# 9. /v1/health Endpoint & Auth
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_health_endpoint_status_and_auth():
+    clip, _, _ = _make_fake_qwen4_clip(["Hello"])
+    manager = OpenAIModelManager(prefix_cache_slots=4, mtp_mode="auto", mtp_k=3, max_batch_size=8)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager, api_key="health-secret")
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            r_unauth = await client.get("/v1/health")
+            assert r_unauth.status == 401
+
+            r_ok = await client.get("/v1/health", headers={"Authorization": "Bearer health-secret"})
+            assert r_ok.status == 200
+            data = await r_ok.json()
+            assert data["status"] == "ok"
+            assert data["model"] == "tiny-qwen4"
+            assert data["loaded"] is True
+            assert data["mtp_mode"] == "auto"
+            assert data["mtp_k"] == 3
+            assert data["batched_decode"]["enabled"] is True
+            assert data["batched_decode"]["configured_max_batch"] == 8
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Real CPU Qwen4 Batched Decode Parity (B=2/4/8 vs B=1, SSE, Compaction)
+# ---------------------------------------------------------------------------
+def _make_real_deterministic_qwen4_clip(seed: int = 1234) -> tuple[SimpleNamespace, qwen4_mod.Qwen4, TinyHFTokenizer]:
+    """Build a real tiny CPU Qwen4 (GDN + QSA with indexer) with deterministic real weights."""
+    torch.manual_seed(seed)
+    tok = TinyHFTokenizer()
+    for i in range(64, 240):
+        tok._id2tok.setdefault(i, f"w{i}")
+    cfg = _make_tiny_qwen4_config()
+    cfg.update(
+        {
+            "indexer_n_heads": 2,
+            "indexer_head_dim": 16,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 16,
+        }
+    )
+    qwen4 = qwen4_mod.Qwen4(
+        cfg,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        operations=comfy_ops.disable_weight_init,
+    )
+    with torch.no_grad():
+        for p in qwen4.parameters():
+            if p.is_meta or not torch.isfinite(p).all():
+                p.data = torch.randn_like(p, device="cpu", dtype=torch.float32) * 0.05
+            else:
+                p.normal_(0.0, 0.05)
+
+    class _RealCondStage(torch.nn.Module):
+        def __init__(self, tr):
+            super().__init__()
+            self.qwen4 = SimpleNamespace(transformer=tr)
+            self._tr = tr
+
+    cond_stage = _RealCondStage(qwen4)
+    patcher = mp.ModelPatcher(cond_stage, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+
+    def _tokenize(text: str, images=None, skip_template=False, min_length=1):
+        ids = tok.encode(text)
+        return {"qwen4": [[(tid, 1.0) for tid in ids]]}
+
+    clip = SimpleNamespace(
+        cond_stage_model=cond_stage,
+        patcher=patcher,
+        tokenizer=SimpleNamespace(qwen4=SimpleNamespace(tokenizer=tok)),
+        tokenize=_tokenize,
+        decode=lambda ids, skip_special_tokens=True: tok.decode(ids, skip_special_tokens=skip_special_tokens),
+    )
+    return clip, qwen4, tok
+
+
+@pytest.mark.asyncio
+async def test_batched_decode_b2_b4_b8_exact_parity_vs_b1_and_sse_streaming():
+    clip, _, _ = _make_real_deterministic_qwen4_clip(seed=777)
+
+    prompts = [
+        "alpha",
+        "beta gamma delta",
+        "one two three four five six",
+        "short msg",
+        "another independent user query with different length",
+        "epsilon zeta",
+        "final prompt seven tokens long here",
+        "omega",
+    ]
+
+    # Step 1: Collect exact B=1 ground-truth outputs sequentially
+    mgr_b1 = OpenAIModelManager(prefix_cache_slots=4, max_batch_size=1, batch_kv_cap=256)
+    mgr_b1.attach_loaded_clip("real-tiny-qwen4", clip)
+    routes_b1 = OpenAIRoutes(manager=mgr_b1)
+    app_b1 = web.Application()
+    routes_b1.register_routes(app_b1)
+
+    b1_outputs: list[str] = []
+    try:
+        async with TestClient(TestServer(app_b1)) as client:
+            for p in prompts:
+                r = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "real-tiny-qwen4",
+                        "messages": [{"role": "user", "content": p}],
+                        "temperature": 0.0,
+                        "max_tokens": 6,
+                    },
+                )
+                assert r.status == 200
+                body = await r.json()
+                assert body["timings"]["batched"] is False
+                b1_outputs.append(body["choices"][0]["message"]["content"])
+    finally:
+        mgr_b1.close()
+
+    # Step 2: Run B=2, B=4 (mixed streaming + non-streaming), and B=8 concurrently
+    mgr_batched = OpenAIModelManager(
+        prefix_cache_slots=16,
+        max_batch_size=8,
+        batch_kv_cap=256,
+        batch_coalesce_ms=30.0,
+    )
+    mgr_batched.attach_loaded_clip("real-tiny-qwen4", clip)
+    routes_b = OpenAIRoutes(manager=mgr_batched)
+    app_b = web.Application()
+    routes_b.register_routes(app_b)
+
+    try:
+        async with TestClient(TestServer(app_b)) as client:
+            # B=2 exact parity
+            r2 = await asyncio.gather(
+                *[
+                    client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "real-tiny-qwen4",
+                            "messages": [{"role": "user", "content": prompts[i]}],
+                            "temperature": 0.0,
+                            "max_tokens": 6,
+                        },
+                    )
+                    for i in range(2)
+                ]
+            )
+            b2_bodies = [await r.json() for r in r2]
+            assert [b["choices"][0]["message"]["content"] for b in b2_bodies] == b1_outputs[:2]
+            assert any(b["timings"]["batched"] for b in b2_bodies)
+
+            # B=4 with concurrent SSE streaming + continuous arrival/exit (different max_tokens)
+            async def _fetch_sse(prompt_str: str, max_tok: int) -> str:
+                async with client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "real-tiny-qwen4",
+                        "messages": [{"role": "user", "content": prompt_str}],
+                        "temperature": 0.0,
+                        "max_tokens": max_tok,
+                        "stream": True,
+                    },
+                ) as resp:
+                    assert resp.status == 200
+                    text = await resp.text()
+                parts = []
+                for line in text.splitlines():
+                    if not line.startswith("data: ") or line == "data: [DONE]":
+                        continue
+                    chunk = json.loads(line[6:])
+                    delta = chunk["choices"][0]["delta"]
+                    if "content" in delta:
+                        parts.append(delta["content"])
+                return "".join(parts)
+
+            sse_texts = await asyncio.gather(*[_fetch_sse(prompts[i], 6) for i in range(4)])
+            assert sse_texts == b1_outputs[:4]
+
+            # B=8 full concurrent batch parity (independent kv_pos, zero cross-slot leakage)
+            r8 = await asyncio.gather(
+                *[
+                    client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "real-tiny-qwen4",
+                            "messages": [{"role": "user", "content": prompts[i]}],
+                            "temperature": 0.0,
+                            "max_tokens": 6,
+                        },
+                    )
+                    for i in range(8)
+                ]
+            )
+            b8_bodies = [await r.json() for r in r8]
+            assert [b["choices"][0]["message"]["content"] for b in b8_bodies] == b1_outputs
+            assert max(b["timings"]["batch_size_peak"] for b in b8_bodies) >= 4
+
+            # Verify continuous slot compaction + arrival/exit when 6 requests share max_batch=4
+            mgr_compact = OpenAIModelManager(
+                prefix_cache_slots=8,
+                max_batch_size=4,
+                batch_kv_cap=256,
+                batch_coalesce_ms=25.0,
+            )
+            mgr_compact.attach_loaded_clip("real-tiny-qwen4", clip)
+            routes_c = OpenAIRoutes(manager=mgr_compact)
+            app_c = web.Application()
+            routes_c.register_routes(app_c)
+            try:
+                async with TestClient(TestServer(app_c)) as client_c:
+                    max_toks = [2, 6, 3, 6, 6, 6]
+                    rc = await asyncio.gather(
+                        *[
+                            client_c.post(
+                                "/v1/chat/completions",
+                                json={
+                                    "model": "real-tiny-qwen4",
+                                    "messages": [{"role": "user", "content": prompts[i]}],
+                                    "temperature": 0.0,
+                                    "max_tokens": max_toks[i],
+                                },
+                            )
+                            for i in range(6)
+                        ]
+                    )
+                    bc = [await r.json() for r in rc]
+                    assert all(r.status == 200 for r in rc)
+                    # Slots with max_tokens=6 match B=1 ground truth exactly even after compaction!
+                    for idx in (1, 3, 4, 5):
+                        assert bc[idx]["choices"][0]["message"]["content"] == b1_outputs[idx]
+            finally:
+                mgr_compact.close()
+
+            # Verify Turn 2 following batched Turn 1 reuses HybridPrefixCache
+            turn2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "real-tiny-qwen4",
+                    "messages": [
+                        {"role": "user", "content": prompts[0]},
+                        {"role": "assistant", "content": b1_outputs[0]},
+                        {"role": "user", "content": "follow up question"},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 4,
+                },
+            )
+            assert turn2.status == 200
+            t2_body = await turn2.json()
+            assert t2_body["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+    finally:
+        mgr_batched.close()
+
+
+# ---------------------------------------------------------------------------
+# 11. free_memory() Evicts BOTH PrefixCache AND Batched Pool + CUDA Graphs
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_free_memory_evicts_batched_pool_and_graphs_and_recovers():
+    clip, qwen4, _ = _make_real_deterministic_qwen4_clip(seed=42)
+    manager = OpenAIModelManager(
+        prefix_cache_slots=8,
+        max_batch_size=4,
+        batch_kv_cap=256,
+        batch_coalesce_ms=25.0,
+    )
+    manager.attach_loaded_clip("real-tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # Populate both HybridPrefixCache and _batched_kv_model
+            resps = await asyncio.gather(
+                *[
+                    client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "real-tiny-qwen4",
+                            "messages": [{"role": "user", "content": f"batch prompt {i}"}],
+                            "temperature": 0.0,
+                            "max_tokens": 5,
+                        },
+                    )
+                    for i in range(3)
+                ]
+            )
+            assert all(r.status == 200 for r in resps)
+            assert manager._batched_kv_model is not None
+            assert manager.prefix_cache.stats()["slots_used"] >= 1
+
+            # Plant a dummy captured batched graph to confirm invalidate_cuda_graphs resets it
+            reset_flag = {"called": False}
+
+            class _DummyGraph:
+                def reset(self):
+                    reset_flag["called"] = True
+
+            qwen4.model._batched_whole_graphs[4] = {"graph": _DummyGraph()}
+
+            # Trigger ComfyUI memory pressure reclamation
+            mm.free_memory(10**15, torch.device("cpu"), keep_loaded=[])
+            assert manager._batched_kv_model is None
+            assert manager.prefix_cache.stats()["slots_used"] == 0
+            assert len(qwen4.model._batched_whole_graphs) == 0
+            assert reset_flag["called"] is True
+
+            # Verify seamless auto-recovery on the next concurrent burst
+            resps2 = await asyncio.gather(
+                *[
+                    client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "model": "real-tiny-qwen4",
+                            "messages": [{"role": "user", "content": f"recovery prompt {i}"}],
+                            "temperature": 0.0,
+                            "max_tokens": 5,
+                        },
+                    )
+                    for i in range(2)
+                ]
+            )
+            assert all(r.status == 200 for r in resps2)
+            assert manager._batched_kv_model is not None
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 12. Duck-Typed 12 GB Split-Layer st16 Slab Graph Dispatch
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_duck_typed_12gb_slab_graph_dispatch():
+    clip, qwen4, tok = _make_fake_qwen4_clip(["Hello", " world", "!"])
+    vocab = tok.get_vocab()
+    slab_calls: list[tuple[int, int, int]] = []
+    slab_tokens = [vocab[" world"], vocab["!"], vocab["<|im_end|>"]]
+
+    def _validate_slab(device, exec_dtype, past_key_values, ple_state, has_padding_mask=False):
+        return ("slab", str(device), str(exec_dtype), 0, 0, 512)
+
+    def _run_slab(sig, host_tok_id, kv_pos, kv_seqlen, rope_pos_int, pkv, ple, exec_dtype, kv_cap, counters, sink_len=0):
+        idx = len(slab_calls)
+        slab_calls.append((host_tok_id, kv_pos, rope_pos_int))
+        tid = slab_tokens[idx] if idx < len(slab_tokens) else vocab["<|im_end|>"]
+        logits = torch.full((1, 256), -10.0, dtype=torch.float32)
+        logits[0, tid] = 20.0
+        next_tok = torch.tensor([[tid]], dtype=torch.long)
+        return logits, next_tok
+
+    qwen4.model._validate_slab_graph_eligibility = _validate_slab
+    qwen4.model._run_slab_graph_step = _run_slab
+
+    manager = OpenAIModelManager(prefix_cache_slots=4, max_batch_size=1)
+    manager.attach_loaded_clip("slab-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "slab-qwen4",
+                    "messages": [{"role": "user", "content": "Hi from 12GB GPU"}],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["choices"][0]["message"]["content"] == "Hello world!"
+            assert body["timings"]["slab_graph_used"] is True
+            assert len(slab_calls) == 3
+            assert manager.prefix_cache.stats()["slots_used"] >= 1
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 13. Native MTP Sidecar Discovery, extra_body={"mtp": ...}, and thinking_max_tokens
+# ---------------------------------------------------------------------------
+def test_mtp_sidecar_discovery_and_mode_resolution(tmp_path):
+    ckpt = tmp_path / "qwen4_35b_a3b_nvfp4.safetensors"
+    ckpt.write_bytes(b"main")
+
+    # 1. No sibling sidecar -> None
+    assert _discover_mtp_sidecar(str(ckpt)) is None
+
+    # 2. Sibling qwen4_mtp_nvfp4.safetensors auto-detected
+    generic_mtp = tmp_path / "qwen4_mtp_nvfp4.safetensors"
+    generic_mtp.write_bytes(b"mtp")
+    assert _discover_mtp_sidecar(str(ckpt)) == str(generic_mtp)
+
+    # 3. Stem-matched <stem>_mtp*.safetensors takes precedence over generic name
+    stem_mtp = tmp_path / "qwen4_35b_a3b_nvfp4_mtp_k3.safetensors"
+    stem_mtp.write_bytes(b"stem-mtp")
+    assert _discover_mtp_sidecar(str(ckpt)) == str(stem_mtp)
+
+    # 4. Explicit --openai-mtp-path takes highest precedence
+    explicit_mtp = tmp_path / "custom_mtp.safetensors"
+    explicit_mtp.write_bytes(b"explicit")
+    assert _discover_mtp_sidecar(str(ckpt), str(explicit_mtp)) == str(explicit_mtp)
+
+    # 5. Mode & per-request extra_body={"mtp": ...} resolution
+    mgr = OpenAIModelManager(mtp_mode="auto", mtp_k=3)
+    try:
+        # When no MTP loaded -> always off
+        assert mgr._resolve_mtp_request(None) == (0, False, "off")
+        mgr._mtp_loaded = True
+        assert mgr._resolve_mtp_request(None) == (3, True, "auto(k3)")
+        assert mgr._resolve_mtp_request("off") == (0, False, "off")
+        assert mgr._resolve_mtp_request(False) == (0, False, "off")
+        assert mgr._resolve_mtp_request(2) == (2, False, "k2")
+        assert mgr._resolve_mtp_request("4") == (4, False, "k4")
+        assert mgr._resolve_mtp_request("auto") == (3, True, "auto(k3)")
+    finally:
+        mgr.close()
+
+
+@pytest.mark.asyncio
+async def test_thinking_max_tokens_hard_cap_in_b1_and_batched():
+    clip, qwen4, _ = _make_fake_qwen4_clip(["thinking", " step", " step", " step", " answer"])
+    manager = OpenAIModelManager(prefix_cache_slots=4, max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Think briefly"}],
+                    "temperature": 0.0,
+                    "max_tokens": 10,
+                    "reasoning": {"effort": "medium", "max_tokens": 2},
+                },
+            )
+            assert resp.status == 200
+            body = await resp.json()
+            assert body["timings"]["thinking_cap_hit"] is True
+            assert body["timings"]["thinking_max_tokens"] == 2
+            assert body["choices"][0]["message"]["reasoning_content"] == "thinking step"
+            assert "answer" in body["choices"][0]["message"]["content"]
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 14. Dual-Use ComfyUI /prompt + /v1/chat/completions Coexistence
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_dual_use_comfy_prompt_coexistence_waits_and_completes():
+    clip, _, _ = _make_fake_qwen4_clip(["Hello", "!"])
+    ps = server.PromptServer(None, MagicMock(enabled=False))
+
+    # Simulate an active ComfyUI /prompt job that completes after 150 ms
+    ps.prompt_queue.currently_running[1] = (0, "fake-prompt-id", {}, {}, [])
+
+    def _finish_prompt_soon() -> None:
+        time.sleep(0.15)
+        ps.prompt_queue.currently_running.clear()
+
+    t = threading.Thread(target=_finish_prompt_soon, daemon=True)
+    t.start()
+
+    manager = OpenAIModelManager(prompt_server=ps, workflow_wait_timeout_s=5.0, max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            t0 = time.monotonic()
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Wait for workflow"}],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            elapsed = time.monotonic() - t0
+            assert resp.status == 200
+            assert elapsed >= 0.12
+            body = await resp.json()
+            assert body["choices"][0]["message"]["content"] == "Hello!"
+    finally:
+        t.join(timeout=2.0)
+        manager.close()
