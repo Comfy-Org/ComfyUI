@@ -1391,8 +1391,14 @@ class PromptServer():
         if use_legacy_templates:
             workflow_templates_path = FrontendManager.legacy_templates_path()
             if workflow_templates_path:
+                # follow_symlinks: the package is installed trusted (its code
+                # already runs in-process), and package managers such as uv
+                # link individual installed FILES, not only directories - with
+                # the default, every asset behind such a link 404'd while the
+                # unlinked ones loaded. The URI is still confined to the
+                # route: aiohttp normalizes it lexically before resolving.
                 self.app.add_routes([
-                    web.static('/templates', workflow_templates_path)
+                    web.static('/templates', workflow_templates_path, follow_symlinks=True)
                 ])
         else:
             handler = FrontendManager.template_asset_handler()
@@ -1403,14 +1409,16 @@ class PromptServer():
         embedded_docs_path = FrontendManager.embedded_docs_path()
         if embedded_docs_path:
             self.app.add_routes([
-                web.static('/docs', embedded_docs_path)
+                web.static('/docs', embedded_docs_path, follow_symlinks=True)
             ])
 
         async def get_user_css(request):
             return user_css_file_response(os.path.join(self.web_root, "user.css"))
         self.app.router.add_get("/user.css", get_user_css)
         self.app.add_routes([
-            web.static('/', self.web_root),
+            # follow_symlinks: see the templates route above - uv installs
+            # link individual files, not only directories.
+            web.static('/', self.web_root, follow_symlinks=True),
         ])
 
     def get_queue_info(self):
