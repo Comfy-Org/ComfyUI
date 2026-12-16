@@ -86,6 +86,7 @@ class CacheKeySetInputSignature(CacheKeySet):
         super().__init__(dynprompt, node_ids, is_changed_cache)
         self.dynprompt = dynprompt
         self.is_changed_cache = is_changed_cache
+        self.has_switch = any(n["class_type"] == "ComfySwitchNode" for n in dynprompt.original_prompt.values())
 
     def include_node_id_in_input(self) -> bool:
         return False
@@ -100,9 +101,57 @@ class CacheKeySetInputSignature(CacheKeySet):
             self.keys[node_id] = await self.get_node_signature(self.dynprompt, node_id)
             self.subcache_keys[node_id] = (node_id, node["class_type"])
 
+    def _switch_view(self, dynprompt, node_id, ancestors):
+        # Output nodes (including PNG metadata) and custom nodes may read the full prompt.
+        if dynprompt.node_overrides or dynprompt.ephemeral_prompt:
+            return dynprompt
+        graph = dynprompt.original_prompt
+        consumers = (nodes.CLIPTextEncode, nodes.ConditioningZeroOut, nodes.ConditioningCombine,
+                     nodes.KSampler, nodes.VAEDecode)
+        sources = (nodes.UNETLoader, nodes.CLIPLoader, nodes.VAELoader, nodes.EmptyLatentImage)
+        view = dynprompt
+        for current in (node_id, *ancestors):
+            if current not in graph:
+                return dynprompt
+            node = graph[current]
+            kind = node["class_type"]
+            cls = nodes.NODE_CLASS_MAPPINGS[kind]
+            if cls in consumers or cls in sources:
+                continue
+            # Built-in extensions can be imported directly or through load_custom_node.
+            module = vars(cls).get("RELATIVE_PYTHON_MODULE", cls.__module__)
+            if module == "comfy_extras.nodes_primitive" and kind == "Primitive" + cls.__name__ and cls.__name__ in ("String", "Int"):
+                continue
+            if kind != "ComfySwitchNode" or module != "comfy_extras.nodes_logic" or cls.__name__ != "SwitchNode":
+                return dynprompt
+            inputs = node["inputs"]
+            if type(inputs.get("switch")) is not bool:
+                continue
+            left, right = inputs.get("on_false"), inputs.get("on_true")
+            if not all(is_link(link) and link[1] == 0 and dynprompt.has_node(link[0])
+                       for link in (left, right)):
+                continue
+            a, b = (dynprompt.get_node(link[0]) for link in (left, right))
+            scalar = {"PrimitiveString": str, "PrimitiveInt": int}.get(a["class_type"])
+            if not scalar or a["class_type"] != b["class_type"]:
+                continue
+            if any(set(n["inputs"]) != {"value"} or type(n["inputs"]["value"]) is not scalar for n in (a, b)):
+                continue
+            if view is dynprompt:
+                view = DynamicPrompt(dynprompt.original_prompt)
+            selected = inputs.copy()
+            del selected["on_false" if inputs["switch"] else "on_true"]
+            view.override_node(current, {**node, "inputs": selected})
+        return view
+
     async def get_node_signature(self, dynprompt, node_id):
         signature = []
         ancestors, order_mapping = self.get_ordered_ancestry(dynprompt, node_id)
+        if self.has_switch:
+            projected = self._switch_view(dynprompt, node_id, ancestors)
+            if projected is not dynprompt:
+                dynprompt = projected
+                ancestors, order_mapping = self.get_ordered_ancestry(dynprompt, node_id)
         signature.append(await self.get_immediate_node_signature(dynprompt, node_id, order_mapping))
         for ancestor_id in ancestors:
             signature.append(await self.get_immediate_node_signature(dynprompt, ancestor_id, order_mapping))
