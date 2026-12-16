@@ -240,21 +240,22 @@ class ElevenLabsSpeechToText(IO.ComfyNode):
 class ElevenLabsVoiceSelector(IO.ComfyNode):
     @classmethod
     def define_schema(cls) -> IO.Schema:
+        names_by_id = {voice_id: name for voice_id, name, *_ in ELEVENLABS_VOICES}
+        aliases = ", ".join(
+            f"{label.partition(' (')[0]} → {names_by_id[voice_id]}"
+            for label, voice_id in _LEGACY_ELEVENLABS_VOICE_MAP.items()
+        )
         return IO.Schema(
             node_id="ElevenLabsVoiceSelector",
             display_name="ElevenLabs Voice Selector",
             category="partner/audio/ElevenLabs",
             description="Select a predefined ElevenLabs voice for text-to-speech generation. "
-            "Legacy pre-Dec-31 default voice names are retained as backwards-compatible aliases "
-            "that resolve to their official ElevenLabs Infinity replacement voices.",
+            "Legacy names remain available for saved workflows and may sound different.",
             inputs=[
                 IO.Combo.Input(
                     "voice",
                     options=ELEVENLABS_VOICE_OPTIONS + list(_LEGACY_ELEVENLABS_VOICE_MAP.keys()),
-                    tooltip="Choose a predefined ElevenLabs voice. Legacy pre-Dec-31 names at the end of the list "
-                    "(Roger, Sarah, Laura, Charlie, George, River, Harry, Liam, Alice, Matilda, Will, Jessica, "
-                    "Eric, Chris, Brian, Daniel, Lily, Bill, Adam) are backwards-compatible aliases mapped to their "
-                    "replacement Infinity voices for saved workflows.",
+                    tooltip=f"Legacy aliases at the end of the list (saved name → current voice): {aliases}.",
                 ),
             ],
             outputs=[
