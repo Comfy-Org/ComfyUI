@@ -1062,8 +1062,15 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
             if current_loaded_models[i].model.is_dynamic() and for_dynamic:
                 #don't actually unload dynamic models for the sake of other dynamic models
                 #as that works on-demand.
+                if memory_to_free > 0 and invalidate_model_cuda_graphs(current_loaded_models[i].model) > 0:
+                    soft_empty_cache()
                 memory_required -= current_loaded_models[i].model.loaded_size()
                 memory_to_free = 0
+        if memory_to_free > 0:
+            if invalidate_model_cuda_graphs(current_loaded_models[i].model) > 0:
+                soft_empty_cache()
+                if not DISABLE_SMART_MEMORY and device is not None:
+                    memory_to_free = memory_required - get_free_memory(device)
         if memory_to_free > 0 and current_loaded_models[i].model_unload(memory_to_free):
             logging.debug(f"Unloading {current_loaded_models[i].model.model.__class__.__name__}")
             unloaded_model.append(i)
@@ -1200,15 +1207,37 @@ def loaded_models(only_currently_used=False):
     return output
 
 
+def invalidate_model_cuda_graphs(model) -> int:
+    """Invoke ``invalidate_cuda_graphs()`` on any module inside ``model`` that supports it."""
+    if model is None:
+        return 0
+    target = getattr(model, "model", model) if not hasattr(model, "modules") else model
+    if target is None or not hasattr(target, "modules"):
+        fn = getattr(model, "invalidate_cuda_graphs", None)
+        if callable(fn):
+            res = fn()
+            return int(res) if isinstance(res, int) else 0
+        return 0
+    invalidated = 0
+    for mod in target.modules():
+        fn = getattr(mod, "invalidate_cuda_graphs", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, int):
+                invalidated += res
+    return invalidated
+
+
 def cleanup_models_gc():
     do_gc = False
 
     for i in range(len(current_loaded_models)):
         cur = current_loaded_models[i]
         if cur.is_dead():
-            logging.info("Potential memory leak detected with model {}, doing a full garbage collect, for maximum performance avoid circular references in the model code.".format(cur.real_model().__class__.__name__))
+            invalidate_model_cuda_graphs(cur.real_model())
+            if not do_gc:
+                logging.info("Potential memory leak detected with model {}, doing a full garbage collect, for maximum performance avoid circular references in the model code.".format(cur.real_model().__class__.__name__))
             do_gc = True
-            break
 
     if do_gc:
         gc.collect()

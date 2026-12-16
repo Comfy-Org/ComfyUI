@@ -2571,6 +2571,21 @@ class Qwen4TransformerBlock(nn.Module):
         return x, present_key_value
 
 
+def _reset_cuda_graph_entry(entry: Any) -> None:
+    """Explicitly reset a captured ``torch.cuda.CUDAGraph`` so its private memory pool is released immediately."""
+    if entry is None:
+        return
+    graph = entry.get("graph") if isinstance(entry, dict) else entry
+    reset_fn = getattr(graph, "reset", None)
+    if callable(reset_fn):
+        try:
+            if torch.cuda.is_available() and isinstance(graph, torch.cuda.CUDAGraph):
+                torch.cuda.synchronize()
+            reset_fn()
+        except Exception:
+            pass
+
+
 class Qwen4Transformer(nn.Module):
     def __init__(self, config: Qwen4Config, device=None, dtype=None, ops=None):
         super().__init__()
@@ -2579,8 +2594,20 @@ class Qwen4Transformer(nn.Module):
         self.graph_dynamic_vbar_blocks = False  # MoE host sync + eager sigmoid-GDN decode
         self.enable_block_cuda_graphs = True  # Auto-enabled for resident blocks (respects --disable-cuda-graphs)
         self.enable_whole_model_cuda_graph = True  # Whole-model 40-layer + lm_head + argmax CUDA Graph for decode
+        self.persist_cuda_graphs: bool = False  # Scoped to generate() by default so downstream models see full VRAM
         self._accepts_host_token_id = True
         self.vocab_size = config.vocab_size
+
+        self._graph_generation: int = 0
+        self._block_graphs: dict[int, dict[str, Any]] = {}
+        self._block_graph_warmed: dict[int, Any] = {}
+        self._whole_graph: Optional[dict[str, Any]] = None
+        self._whole_graph_warmed: Optional[dict[str, Any]] = None
+        self._whole_verify_graphs: dict[Any, dict[str, Any]] = {}
+        self._whole_verify_warmed: dict[Any, dict[str, Any]] = {}
+        self._rope_cos_sin_tables: dict[tuple[str, int], torch.Tensor] = {}
+        self._resident_kv_pool: dict[tuple[int, str, torch.dtype, str], tuple[int, KVCacheModel]] = {}
+        self._graph_capture_streams: dict[str, Any] = {}
 
         self.embed_tokens = ops.Embedding(config.vocab_size, config.hidden_size, device=device, dtype=dtype)
         self.layers = nn.ModuleList([
@@ -2591,23 +2618,27 @@ class Qwen4Transformer(nn.Module):
         if config.lm_head:
             self.lm_head = ops.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
 
-        self._graph_generation: int = 0
-        self._block_graphs: dict[int, dict[str, Any]] = {}
-        self._block_graph_warmed: dict[int, Any] = {}
-        self._whole_graph: Optional[dict[str, Any]] = None
-        self._whole_graph_warmed: Optional[dict[str, Any]] = None
-        self._rope_cos_sin_tables: dict[tuple[str, int], torch.Tensor] = {}
-        self._resident_kv_pool: dict[tuple[int, str, torch.dtype, str], tuple[int, KVCacheModel]] = {}
-        self._graph_capture_streams: dict[str, Any] = {}
-
     def invalidate_cuda_graphs(self) -> int:
-        """Invalidate all captured block & whole-model CUDA Graphs and release pooled decode KV caches."""
-        n = len(self._block_graphs) + (1 if self._whole_graph is not None else 0)
+        """Reset and clear all captured CUDA Graphs, pooled decode KV caches, RoPE tables, and capture streams."""
+        n = (
+            len(self._block_graphs)
+            + (1 if self._whole_graph is not None else 0)
+            + len(self._whole_verify_graphs)
+        )
+        for entry in self._block_graphs.values():
+            _reset_cuda_graph_entry(entry)
+        _reset_cuda_graph_entry(self._whole_graph)
+        for entry in self._whole_verify_graphs.values():
+            _reset_cuda_graph_entry(entry)
         self._block_graphs.clear()
         self._block_graph_warmed.clear()
         self._whole_graph = None
         self._whole_graph_warmed = None
+        self._whole_verify_graphs.clear()
+        self._whole_verify_warmed.clear()
         self._resident_kv_pool.clear()
+        self._rope_cos_sin_tables.clear()
+        self._graph_capture_streams.clear()
         self._graph_generation += 1
         return n
 
@@ -3024,6 +3055,7 @@ class Qwen4Transformer(nn.Module):
 
         # Drop stale captured graph if signature changed.
         if entry is not None:
+            _reset_cuda_graph_entry(entry)
             self._whole_graph = None
 
         # Step 1 (Cold warmup): allocate static buffers & run the EXACT graph body eagerly once
@@ -3305,6 +3337,7 @@ class Qwen4Transformer(nn.Module):
 
         # Drop any stale graph for this layer_idx before warming/re-capturing.
         if entry is not None:
+            _reset_cuda_graph_entry(entry)
             self._block_graphs.pop(layer_idx, None)
 
         # Warm once eagerly on first encounter of this signature (initializes cuBLAS/NVRTC handles safely).
@@ -3608,6 +3641,12 @@ class _nullcontext:
 class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
     def __init__(self, config_dict: dict, dtype, device, operations=None, ops=None):
         super().__init__()
+        self.persist_cuda_graphs: bool = False
+        self._mtp_draft_graph: Optional[dict[str, Any]] = None
+        self._mtp_draft_warmed: Optional[dict[str, Any]] = None
+        self._mtp_sync_graph: Optional[dict[str, Any]] = None
+        self._mtp_sync_warmed: Optional[dict[str, Any]] = None
+        self._mtp_kv_pool: dict[Any, Any] = {}
         if operations is None:
             operations = ops
         valid_fields = {f.name for f in Qwen4Config.__dataclass_fields__.values()}
@@ -3631,6 +3670,30 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         else:
             self.visual = None
         self.dtype = dtype
+
+    def invalidate_cuda_graphs(self) -> int:
+        """Reset and clear all MTP and transformer CUDA Graphs, KV pools, and helper buffers."""
+        n = (1 if self._mtp_draft_graph is not None else 0) + (
+            1 if self._mtp_sync_graph is not None else 0
+        )
+        _reset_cuda_graph_entry(self._mtp_draft_graph)
+        _reset_cuda_graph_entry(self._mtp_sync_graph)
+        self._mtp_draft_graph = None
+        self._mtp_draft_warmed = None
+        self._mtp_sync_graph = None
+        self._mtp_sync_warmed = None
+        self._mtp_kv_pool.clear()
+        if hasattr(self, "model") and self.model is not None:
+            n += self.model.invalidate_cuda_graphs()
+        return n
+
+    def _apply(self, fn, recurse=True):
+        self.invalidate_cuda_graphs()
+        return super()._apply(fn, recurse)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        self.invalidate_cuda_graphs()
+        return super()._load_from_state_dict(state_dict, prefix, *args)
 
     def get_dynamic_vram__units(self):
         units, last_units = self.model.get_dynamic_vram__units()
@@ -4266,6 +4329,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         finally:
             _exit_whole_graph_stack()
             comfy.model_prefetch.cleanup_prefetch_queues()
+            if not (self.persist_cuda_graphs or getattr(self.model, "persist_cuda_graphs", False)):
+                self.invalidate_cuda_graphs()
 
         if isinstance(cache, KVCacheModel) and model_state is not None and not use_pooled_kv:
             self.save_generation_state(

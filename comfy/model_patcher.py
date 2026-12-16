@@ -1184,6 +1184,8 @@ class ModelPatcher:
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         self.eject_model()
+        if unpatch_weights or self.object_patches_backup:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
         if unpatch_weights:
             self.unpatch_hooks()
             self.unpin_all_weights()
@@ -1225,6 +1227,7 @@ class ModelPatcher:
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         with self.use_ejected():
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
             hooks_unpatched = False
             memory_freed = 0
             patch_counter = 0
@@ -2165,6 +2168,7 @@ class ModelPatcherDynamic(ModelPatcher):
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         assert not force_patch_weights #See above
         assert self.load_device != torch.device("cpu")
+        comfy.model_management.invalidate_model_cuda_graphs(self.model)
 
         vbar = self._vbar_get()
         vbar_freed = 0 if vbar is None else vbar.free_memory(memory_to_free)

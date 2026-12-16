@@ -600,6 +600,7 @@ def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_inval
     model_graph.model.layers[0].ple.ple_embedding.ngram_embedding._invalidate_shard_cache()
     model_graph.model.enable_block_cuda_graphs = True
     model_graph.model.enable_whole_model_cuda_graph = True
+    model_graph.persist_cuda_graphs = True
     counters = qwen4_mod.attach_qwen4_execution_counters(model_graph)
 
     # 1. Greedy parity + exact >indexer_budget (8) handoff inside torch.inference_mode().
@@ -706,3 +707,210 @@ def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_inval
     model_graph.model.to("cpu")
     assert model_graph.model._whole_graph is None
     assert len(model_graph.model._resident_kv_pool) == 0
+
+
+def test_cuda_graph_and_kv_pool_scoped_release_and_unload_hooks() -> None:
+    torch.manual_seed(53)
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    cfg = _make_tiny_qwen4_config(vocab_size=64, hidden_size=64, num_hidden_layers=2)
+    model = qwen4_mod.Qwen4(cfg, dtype=torch.float32, device="cpu", ops=ops)
+    _init_missing_linear_weights(model, device="cpu", dtype=torch.float32)
+
+    assert model.persist_cuda_graphs is False
+    assert model.model.persist_cuda_graphs is False
+
+    class _FakeGraph:
+        def __init__(self, *, should_raise: bool = False) -> None:
+            self.reset_calls = 0
+            self.should_raise = should_raise
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+            if self.should_raise:
+                raise RuntimeError("simulated reset error")
+
+    def _populate_caches() -> list[_FakeGraph]:
+        graphs = [
+            _FakeGraph(),
+            _FakeGraph(),
+            _FakeGraph(),
+            _FakeGraph(should_raise=True),
+            _FakeGraph(),
+            _FakeGraph(),
+        ]
+        model.model._whole_graph = {"graph": graphs[0]}
+        model.model._whole_graph_warmed = {"sig": ("whole",)}
+        model.model._whole_verify_graphs[(2, (0,))] = {"graph": graphs[1]}
+        model.model._whole_verify_warmed[(2, (0,))] = {"sig": ("verify",)}
+        model.model._block_graphs[0] = {"graph": graphs[2]}
+        model.model._block_graphs[1] = {"graph": graphs[3]}
+        model.model._block_graph_warmed[0] = ("blk0",)
+        model.model._resident_kv_pool[(1, "cuda:0", torch.bfloat16, "bf16")] = (64, object())
+        model.model._rope_cos_sin_tables[("cuda:0", 4096)] = torch.zeros(4)
+        model.model._graph_capture_streams["cuda:0"] = object()
+        model._mtp_draft_graph = {"graph": graphs[4]}
+        model._mtp_draft_warmed = {"sig": ("mtp_draft",)}
+        model._mtp_sync_graph = {"graph": graphs[5]}
+        model._mtp_sync_warmed = {"sig": ("mtp_sync",)}
+        model._mtp_kv_pool[("cuda:0", torch.bfloat16)] = (64, object())
+        return graphs
+
+    def _assert_all_cleared(graphs: list[_FakeGraph]) -> None:
+        assert all(g.reset_calls == 1 for g in graphs)
+        assert model.model._whole_graph is None
+        assert model.model._whole_graph_warmed is None
+        assert len(model.model._whole_verify_graphs) == 0
+        assert len(model.model._whole_verify_warmed) == 0
+        assert len(model.model._block_graphs) == 0
+        assert len(model.model._block_graph_warmed) == 0
+        assert len(model.model._resident_kv_pool) == 0
+        assert len(model.model._rope_cos_sin_tables) == 0
+        assert len(model.model._graph_capture_streams) == 0
+        assert model._mtp_draft_graph is None
+        assert model._mtp_draft_warmed is None
+        assert model._mtp_sync_graph is None
+        assert model._mtp_sync_warmed is None
+        assert len(model._mtp_kv_pool) == 0
+
+    prompt_emb = torch.randn(1, 3, 64, dtype=torch.float32)
+
+    # 1. Default persist_cuda_graphs=False releases all graphs, pools, and buffers on generate() exit.
+    gen_before = model.model._graph_generation
+    graphs = _populate_caches()
+    toks = model.generate(
+        embeds=prompt_emb,
+        do_sample=False,
+        max_length=2,
+        stop_tokens=[],
+        execution_dtype=torch.float32,
+    )
+    assert len(toks) == 2
+    assert model.model._graph_generation > gen_before
+    _assert_all_cleared(graphs)
+
+    # 2. persist_cuda_graphs=True retains caches across generate(), then ModelPatcher.partially_unload() clears them.
+    model.persist_cuda_graphs = True
+    graphs = _populate_caches()
+    toks2 = model.generate(
+        embeds=prompt_emb,
+        do_sample=False,
+        max_length=2,
+        stop_tokens=[],
+        execution_dtype=torch.float32,
+    )
+    assert len(toks2) == 2
+    assert all(g.reset_calls == 0 for g in graphs)
+    assert model.model._whole_graph is not None
+    assert len(model.model._resident_kv_pool) == 1
+    assert model._mtp_draft_graph is not None
+
+    patcher = mp.ModelPatcher(model, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+    patcher.partially_unload(torch.device("cpu"), memory_to_free=1024)
+    _assert_all_cleared(graphs)
+
+    # 3. ModelPatcher.unpatch_model() clears all graphs & pools even with persist_cuda_graphs=True.
+    graphs = _populate_caches()
+    patcher.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    _assert_all_cleared(graphs)
+
+    # 4. Qwen4._apply() and Qwen4._load_from_state_dict() invalidate both parent MTP and transformer graphs.
+    graphs = _populate_caches()
+    model.to("cpu")
+    _assert_all_cleared(graphs)
+
+    graphs = _populate_caches()
+    model.load_state_dict(model.state_dict(), strict=True)
+    _assert_all_cleared(graphs)
+
+    # 5. Duck-typed model_management.invalidate_model_cuda_graphs() helper works via ModelPatcher.
+    graphs = _populate_caches()
+    dropped = mm.invalidate_model_cuda_graphs(patcher)
+    assert dropped == 6
+    _assert_all_cleared(graphs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for CUDA Graph lifecycle test")
+def test_cuda_graph_generate_default_releases_all_pools_and_model_patcher_unload() -> None:
+    torch.manual_seed(59)
+    device = torch.device("cuda:0")
+    ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    cfg = _make_tiny_qwen4_config(vocab_size=128, hidden_size=128, num_hidden_layers=2, head_dim=64)
+    model = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
+    _init_missing_linear_weights(model, device=device, dtype=torch.bfloat16)
+    model.model.enable_block_cuda_graphs = True
+    model.model.enable_whole_model_cuda_graph = True
+    counters = qwen4_mod.attach_qwen4_execution_counters(model)
+
+    assert model.persist_cuda_graphs is False
+    prompt_ids = torch.tensor([[5, 9, 13]], dtype=torch.long, device=device)
+
+    with torch.inference_mode():
+        prompt_emb = model.model.embed_tokens(prompt_ids, out_dtype=torch.bfloat16)
+        # 1. Default scoped-to-generate release: captures & replays during decode, then releases everything on exit.
+        toks_default = model.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=5,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        assert len(toks_default) == 5
+        assert counters.whole_graph_captures == 1
+        assert counters.whole_graph_replays >= 1
+        assert model.model._whole_graph is None
+        assert model.model._whole_graph_warmed is None
+        assert len(model.model._whole_verify_graphs) == 0
+        assert len(model.model._block_graphs) == 0
+        assert len(model.model._resident_kv_pool) == 0
+        assert len(model.model._rope_cos_sin_tables) == 0
+        assert len(model.model._graph_capture_streams) == 0
+        assert model._mtp_draft_graph is None
+        assert model._mtp_sync_graph is None
+        assert len(model._mtp_kv_pool) == 0
+
+        # 2. persist_cuda_graphs=True keeps caches across generate() calls, then ModelPatcher unload releases them.
+        model.persist_cuda_graphs = True
+        model.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=5,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        assert model.model._whole_graph is not None
+        assert len(model.model._resident_kv_pool) == 1
+        cap_after_first = counters.whole_graph_captures
+
+        model.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=5,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        assert counters.whole_graph_captures == cap_after_first
+
+    patcher = mp.ModelPatcher(model, load_device=device, offload_device=torch.device("cpu"))
+    patcher.partially_unload(torch.device("cpu"), memory_to_free=1024)
+    assert model.model._whole_graph is None
+    assert len(model.model._resident_kv_pool) == 0
+    assert len(model.model._rope_cos_sin_tables) == 0
+    assert len(model.model._graph_capture_streams) == 0
+
+    with torch.inference_mode():
+        model.to(device)
+        prompt_emb = model.model.embed_tokens(prompt_ids, out_dtype=torch.bfloat16)
+        model.generate(
+            embeds=prompt_emb,
+            do_sample=False,
+            max_length=5,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        assert model.model._whole_graph is not None
+
+    patcher.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    assert model.model._whole_graph is None
+    assert len(model.model._resident_kv_pool) == 0
+    assert len(model.model._rope_cos_sin_tables) == 0
+    assert len(model.model._graph_capture_streams) == 0
