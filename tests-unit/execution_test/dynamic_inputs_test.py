@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,6 +13,7 @@ if not torch.cuda.is_available():
 import execution
 import nodes
 from comfy_api.latest import io
+from comfy_extras.nodes_images import SaveImageAdvanced
 
 
 pytestmark = pytest.mark.asyncio
@@ -218,10 +220,6 @@ async def test_dynamic_lazy_inputs_execute_only_when_requested(monkeypatch, kind
 
 
 async def test_jxl_prompt_is_rejected_before_execution_without_plugin(monkeypatch):
-    import sys
-
-    from comfy_extras.nodes_images import SaveImageAdvanced
-
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "SaveImageAdvanced", SaveImageAdvanced)
     monkeypatch.setitem(sys.modules, "pillow_jxl", None)
     prompt = {
