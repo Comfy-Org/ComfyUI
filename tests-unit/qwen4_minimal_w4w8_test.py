@@ -400,7 +400,10 @@ def test_single_tier_nvfp4_moe_experts_roundtrip_and_dispatch(monkeypatch) -> No
 
         def _fake_grouped(x_i8x4, x_scale, w4_q, w4_bs, w4_gs, expert_ids, out=None, *, expert_offsets=None, out_dtype=None):
             calls.append((tuple(x_i8x4.shape), tuple(w4_q.shape), out_dtype))
-            return torch.zeros((x_i8x4.shape[0], w4_q.shape[1]), dtype=out_dtype or torch.float32, device=x_i8x4.device)
+            t_out = int(expert_ids.shape[0]) if (expert_offsets is None and expert_ids is not None) else int(x_i8x4.shape[0])
+            if out is not None:
+                return out.zero_()
+            return torch.zeros((t_out, w4_q.shape[1]), dtype=out_dtype or torch.float32, device=x_i8x4.device)
 
         def _fake_resolve(op_name, device=None):
             if op_name == "device_route_compact_256":
