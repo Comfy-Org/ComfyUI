@@ -360,8 +360,7 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
         if (return_weights and orig.dtype != dtype) or len(fns) > 0:
             x = to_dequant(x, dtype)
         if not resident and lowvram_fn is not None:
-            merge_dtype = comfy.model_management.lora_merge_dtype(device) if isinstance(orig, QuantizedTensor) else None
-            x = to_dequant(x, merge_dtype or (dtype if compute_dtype is None else compute_dtype))
+            x = to_dequant(x, dtype if compute_dtype is None else compute_dtype)
             x = lowvram_fn(x)
             if (want_requant and len(fns) == 0 or update_weight):
                 seed = comfy.utils.string_to_seed(s.seed_key)
