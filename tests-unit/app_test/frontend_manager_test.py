@@ -1,10 +1,13 @@
 import argparse
+import asyncio
 import os
 from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, mock_open
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from requests.exceptions import HTTPError
 
 from app.frontend_management import (
@@ -593,15 +596,12 @@ def test_symlinked_static_files_are_served(tmp_path):
     requested asset: the per-route follow_symlinks=True is what lets a
     symlinked asset load while a '../' escape is still refused (issue #17190).
     """
-    import asyncio
-
-    from aiohttp import web
-    from aiohttp.test_utils import TestClient, TestServer
-
     cache = tmp_path / "cache"
     real_static = cache / "static"
     (real_static / "assets").mkdir(parents=True)
     (cache / "secret.txt").write_text("outside")
+    (tmp_path / "site-packages" / "secret.txt").parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "site-packages" / "secret.txt").write_text("outside")
     (real_static / "index.html").write_text("<html>real index</html>")
     (real_static / "assets" / "app.js").write_text("console.log(1)")
 
@@ -632,9 +632,12 @@ def test_symlinked_static_files_are_served(tmp_path):
             leak = await client.get("/assets/leak.txt")
             assert leak.status == 200
             assert (await leak.text()) == "outside"
-            # ...while a URI that walks out of the route is still refused
+            # ...while a URI that walks out of the route is still refused.
+            # The sentinel at served.parent makes the refusal meaningful: an
+            # escaped read would find a file and answer 200.
             escape = await client.get("/../secret.txt")
             assert escape.status == 404
+            assert (await escape.text()) != "outside"
         finally:
             await client.close()
 
