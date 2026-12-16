@@ -3,7 +3,6 @@
 import logging
 
 import torch
-from tokenizers import Tokenizer
 
 import comfy.model_management
 import comfy.model_prefetch
@@ -11,6 +10,7 @@ import comfy.ops
 import comfy.utils
 from comfy.ldm.yue2.model import model_config
 from comfy.text_encoders.llama import FixedKV, Llama2_, rope_matrix
+from comfy.text_encoders.tokenizer import tokenizer_from_json
 
 
 EOD = 151643
@@ -71,7 +71,7 @@ class YuE2Tokenizer:
         if torch.is_tensor(data):
             data = data.numpy().tobytes()
         self.tokenizer_json = data
-        self.tokenizer = Tokenizer.from_str(data.decode("utf-8"))
+        self.tokenizer = tokenizer_from_json(data)
 
     def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
         cot = kwargs.get("cot", "full")

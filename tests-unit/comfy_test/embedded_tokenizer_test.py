@@ -1,7 +1,9 @@
+import json
+
 import pytest
 import safetensors.torch
 import torch
-from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, processors
+from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
 
 from comfy.cli_args import args
 
@@ -14,12 +16,21 @@ from comfy.text_encoders import qwen35
 from comfy_extras.nodes_model_merging import CLIPSave
 
 
-def tokenizer_json(first="alpha", second="beta"):
-    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "[BOS]": 1, "[EOS]": 2, first: 3, second: 4}, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-    tokenizer.add_special_tokens(["[UNK]", "[BOS]", "[EOS]"])
-    tokenizer.post_processor = processors.TemplateProcessing(single="[BOS] $A [EOS]", special_tokens=[("[BOS]", 1), ("[EOS]", 2)])
-    return tokenizer.to_str()
+def tokenizer_json(first="alpha", second="beta", padded=False):
+    # Exercise the tokenizer.json format used in existing checkpoints on both library versions.
+    vocab = {"[UNK]": 0, "[BOS]": 1, "[EOS]": 2, first: 3, second: 4}
+    data = {
+        "version": "1.0",
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": {"type": "BertProcessing", "cls": ["[BOS]", 1], "sep": ["[EOS]", 2]},
+        "added_tokens": [{"id": i, "content": word, "special": True, "normalized": False,
+                          "single_word": False, "lstrip": False, "rstrip": False} for word, i in vocab.items() if i < 3],
+    }
+    if padded:
+        data["padding"] = {"strategy": {"Fixed": 8}, "direction": "Right", "pad_token": "[PAD]", "pad_id": 5, "pad_type_id": 0}
+        data["truncation"] = {"max_length": 3, "strategy": "LongestFirst", "direction": "Right", "stride": 0}
+    return json.dumps(data)
 
 
 def test_embedded_tokenizers_are_scoped_and_invalid_json_is_not_ignored():
@@ -34,10 +45,7 @@ def test_embedded_tokenizers_are_scoped_and_invalid_json_is_not_ignored():
 
 
 def test_embedded_tokenizer_leaves_padding_and_chunking_to_sd_tokenizer():
-    tokenizer = Tokenizer.from_str(tokenizer_json())
-    tokenizer.enable_padding(length=8, pad_token="[PAD]", pad_id=5)
-    tokenizer.enable_truncation(max_length=3)
-    wrapped = sd1_clip.SDTokenizer(tokenizer_data={"clip_l_tokenizer_json": tokenizer.to_str()}, max_length=8)
+    wrapped = sd1_clip.SDTokenizer(tokenizer_data={"clip_l_tokenizer_json": tokenizer_json(padded=True)}, max_length=8)
     batches = wrapped.tokenize_with_weights("alpha beta " * 4)
     ids = [[t[0] for t in batch] for batch in batches]
     assert ids == [[1, 3, 4, 3, 4, 3, 4, 2], [1, 3, 4, 2, 2, 2, 2, 2]]

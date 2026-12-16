@@ -8,9 +8,22 @@ from comfy.text_encoders import tokenizer
 ENCODERS = Path(tokenizer.__file__).parent
 
 
+def test_special_ids_follow_the_vocabulary(tmp_path):
+    (tmp_path / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\n[MASK]\nhi\n", encoding="utf-8")
+    bert = tokenizer.BertTokenizer.from_pretrained(tmp_path)
+    assert bert("hi")["input_ids"] == [2, 5, 3]
+
+    (tmp_path / "vocab.json").write_text('{"a</w>": 0, "<|startoftext|>": 1, "<|endoftext|>": 2}', encoding="utf-8")
+    (tmp_path / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+    clip = tokenizer.CLIPTokenizer.from_pretrained(tmp_path)
+    assert clip("a")["input_ids"] == [1, 0, 2]
+
+
 def test_hydit_bert_tokenizer():
     bert = tokenizer.BertTokenizer.from_pretrained(ENCODERS / "hydit_clip_tokenizer")
     assert bert("")["input_ids"] == [101, 102]
+    assert bert("a" * 101)["input_ids"] == [101, 100, 102]
+    assert bert("a\u061d a\u166d a\U000111c9b")["input_ids"] == [101, 100, 143, 100, 143, 100, 144, 102]
     ids = bert("CAFÉ\t世界 [MASK] 😺!?")["input_ids"]
     assert ids == [101, 8377, 686, 4518, 103, 100, 106, 136, 102]
     assert bert.decode(ids) == "[CLS] cafe 世 界 [MASK] [UNK]!? [SEP]"
@@ -58,3 +71,5 @@ def test_clip_tokenizer():
     assert clip.decode(ids) == "<|startoftext|>café we 're 1 2 3 🦊 <|endoftext|>"
     assert clip("<|STARTOFTEXT|>Hi<|ENDOFTEXT|>")["input_ids"] == [49406, 49406, 1883, 49407, 49407]
     assert clip("X\u1c89.")["input_ids"] == [49406, 87, 157, 110, 488, 269, 49407]
+    assert clip("A\ua7dd.\U0001df40")["input_ids"] == [49406, 320, 166, 253, 251, 13, 6874, 121, 478, 49407]
+    assert clip("\x0001\ua7dd")["input_ids"] == [49406, 444, 271, 272, 166, 253, 507, 49407]
