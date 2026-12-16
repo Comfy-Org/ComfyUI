@@ -100,8 +100,15 @@ def test_the_preview_pixels_match_the_golden_for_outputs_and_uploads(dirs, image
     assert uploaded.tolist() == expected, "the upload decoder's preview of the saved EXR"
 
 
+@pytest.mark.parametrize("file_format", ["png", "exr", "avif"])
+def test_other_formats_validate_without_jxl(monkeypatch, file_format):
+    monkeypatch.setitem(sys.modules, "pillow_jxl", None)
+    assert SaveImageAdvanced.validate_inputs(format={"format": file_format}) is True
+
+
 def test_jxl_requires_plugin_only_when_selected(dirs, monkeypatch):
     monkeypatch.setitem(sys.modules, "pillow_jxl", None)
+    assert "pillow-jxl-plugin" in SaveImageAdvanced.validate_inputs(format={"format": "jxl", "effort": 7})
     with pytest.raises(RuntimeError, match="pillow-jxl-plugin"):
         SaveImageAdvanced.execute(torch.zeros(1, 8, 8, 3), "test", {"format": "jxl", "effort": 7})
     assert not list((dirs / "output").iterdir())
@@ -110,6 +117,7 @@ def test_jxl_requires_plugin_only_when_selected(dirs, monkeypatch):
 @pytest.mark.parametrize("disable_metadata", [False, True])
 def test_jxl_preserves_pixels_and_respects_metadata_flag(dirs, monkeypatch, disable_metadata):
     pytest.importorskip("pillow_jxl")
+    assert SaveImageAdvanced.validate_inputs(format={"format": "jxl", "effort": 7}) is True
     monkeypatch.setattr(args, "disable_metadata", disable_metadata)
     prompt = {"1": {"class_type": "KSampler", "inputs": {}}}
     workflow = {"nodes": [], "extra": {"note": "猫" + "x" * 65536}}

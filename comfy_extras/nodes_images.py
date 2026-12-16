@@ -2031,12 +2031,14 @@ def _encode_image(
     return b"".join(bytes(p) for p in packets)
 
 
-def _encode_jxl(image: torch.Tensor, effort: int, exif: bytes | None) -> bytes:
+def _require_jxl_encoder() -> None:
     try:
         import pillow_jxl  # noqa: F401
-    except ImportError as exc:
-        raise RuntimeError("Install pillow-jxl-plugin in the ComfyUI environment to save JPEG XL images.") from exc
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("Install a working pillow-jxl-plugin in the ComfyUI environment to save JPEG XL images.") from exc
 
+
+def _encode_jxl(image: torch.Tensor, effort: int, exif: bytes | None) -> bytes:
     if image.ndim == 3 and image.shape[-1] == 1:
         image = image.squeeze(-1)
     pixels = (image * 255).clamp(0, 255).to(torch.uint8).cpu().numpy()
@@ -2224,8 +2226,19 @@ class SaveImageAdvanced(IO.ComfyNode):
         )
 
     @classmethod
+    def validate_inputs(cls, format: dict | None = None) -> bool | str:
+        if format and format.get("format") == "jxl":
+            try:
+                _require_jxl_encoder()
+            except RuntimeError as exc:
+                return str(exc)
+        return True
+
+    @classmethod
     def execute(cls, images, filename_prefix: str, format: dict) -> IO.NodeOutput:
         file_format = format["format"]
+        if file_format == "jxl":
+            _require_jxl_encoder()
         colorspace = format.get("input_color_space", "sRGB")
 
         output_dir = folder_paths.get_output_directory()
