@@ -2438,6 +2438,36 @@ class Kandinsky5Image(Kandinsky5):
         return supported_models_base.ClipTarget(comfy.text_encoders.kandinsky5.Kandinsky5TokenizerImage, comfy.text_encoders.kandinsky5.te(**hunyuan_detect))
 
 
+class KandinskyImageSR(Kandinsky5):
+    unet_config = {
+        "image_model": "kandinsky5",
+        "use_text": False,
+        "model_dim": 2560,
+    }
+
+    unet_extra_config = {
+        "visual_embed_dim": 64,
+        "axes_dims": (32, 48, 48),
+        "rope_scale_factor": (1.0, 1.0, 1.0),
+        "baked_timesteps": (0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17, 0.18, 0.1885, 0.207, 0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38),
+    }
+
+    # one step from the input latent itself, x0 = x - t * v
+    sampling_settings = {
+        "shift": 1.0,
+        "noise_scale": 0.0,
+    }
+
+    latent_format = latent_formats.KandinskyImageSR
+    supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.KandinskyImageSR(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
+
 class ACEStep15(supported_models_base.BASE):
     unet_config = {
         "audio_model": "ace1.5",
@@ -2854,6 +2884,7 @@ models = [
     Flux2,
     Flux3,
     Lens,
+    KandinskyImageSR,
     Kandinsky5Image,
     Kandinsky5,
     Anima,
