@@ -147,6 +147,7 @@ def try_host_logits(head, x):
             and not isinstance(head.weight, QuantizedTensor)
             and head.weight_lowvram_function is None and not head.weight_function
             and vbar_above_watermark(head)):
+        comfy.model_management.mark_mmap_dirty(head.weight.untyped_storage())
         # A 2D input avoids copying the transposed table for batched matmul during prefill.
         return torch.nn.functional.linear(x[:, -1].cpu(), head.weight).unsqueeze(1).to(x.device)
     return None
