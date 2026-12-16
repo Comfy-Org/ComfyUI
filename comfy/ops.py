@@ -3162,6 +3162,63 @@ def g32_linear_group_forward(
     if eff_counters is not None and hasattr(eff_counters, "g32_shared_act_quant_saves"):
         eff_counters.g32_shared_act_quant_saves += len(modules) - 1
 
+    # Single-launch M=1 multi-projection fast path (2 or 3 sibling projections sharing one x_i8x4).
+    if x_2d.shape[0] == 1 and len(modules) in (2, 3):
+        multi_op = _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense_prequant_multi", x.device)
+        if multi_op is not None:
+            lead_shape = tuple(x.shape[:-1])
+            with contextlib.ExitStack() as stack:
+                w_list: list[torch.Tensor] = []
+                ws_list: list[torch.Tensor] = []
+                b_list: list[torch.Tensor | None] = []
+                ok = True
+                for mod, adp in zip(modules, adapters):
+                    run_every_op()
+                    w_amax = getattr(mod, "_dp4a_w_amax", None)
+                    if w_amax is None:
+                        w_amax = getattr(adp, "w_amax_f16", None)
+                    if getattr(mod, "comfy_cast_weights", False) and mod.weight is not None:
+                        qw, bias = stack.enter_context(
+                            CastBiasWeightContext(
+                                mod,
+                                input=None,
+                                dtype=mod.weight.dtype,
+                                device=x.device,
+                                bias_dtype=x.dtype,
+                                offloadable=True,
+                            )
+                        )
+                        if isinstance(qw, QuantizedTensor):
+                            qw = qw._qdata
+                    else:
+                        qw = mod.weight._qdata if isinstance(mod.weight, QuantizedTensor) else mod.weight
+                        bias = mod.bias
+                    if qw is None or w_amax is None or not qw.is_cuda:
+                        ok = False
+                        break
+                    ws_dev = w_amax if w_amax.device == x.device else w_amax.to(device=x.device)
+                    b_f32 = None
+                    if bias is not None:
+                        b_f32 = bias if (bias.device == x.device and bias.dtype == torch.float32) else bias.to(device=x.device, dtype=torch.float32)
+                    w_list.append(qw)
+                    ws_list.append(ws_dev)
+                    b_list.append(b_f32)
+                if ok:
+                    raw_outs = multi_op(
+                        x_i8x4,
+                        x_sc,
+                        tuple(w_list),
+                        tuple(ws_list),
+                        tuple(b_list),
+                        out_dtype=x.dtype,
+                    )
+                    if eff_counters is not None:
+                        if hasattr(eff_counters, "w8a8_g32_calls"):
+                            eff_counters.w8a8_g32_calls += len(modules)
+                        if hasattr(eff_counters, "w8a8_g32_cuda_calls"):
+                            eff_counters.w8a8_g32_cuda_calls += len(modules)
+                    return tuple(y.reshape(*lead_shape, int(y.shape[-1])) for y in raw_outs)
+
     outputs: list[torch.Tensor] = []
     for mod, adp in zip(modules, adapters):
         run_every_op()
