@@ -447,10 +447,11 @@ class CLIP:
         return self.encode_from_tokens(tokens)
 
     def load_sd(self, sd, full_model=False):
+        has_host_only = any(getattr(m, "_comfy_host_only", False) for m in self.cond_stage_model.modules())
+        can_assign = self.patcher.is_dynamic() or has_host_only
         if full_model:
-            return self.cond_stage_model.load_state_dict(sd, strict=False, assign=self.patcher.is_dynamic())
+            return self.cond_stage_model.load_state_dict(sd, strict=False, assign=can_assign)
         else:
-            can_assign = self.patcher.is_dynamic()
             self.cond_stage_model.can_assign_sd = can_assign
 
             # The CLIP models are a pretty complex web of wrappers and its

@@ -1,11 +1,15 @@
 import bisect
 import contextlib
 import copy
+import ctypes
 import hashlib
+import inspect
 import json
 import logging
 import os
 import re
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -58,6 +62,125 @@ QWEN4_PRETOKENIZE_REGEX = (
 
 def _qwen4_layer_types(n: int, interval: int = 4) -> list[str]:
     return [("full_attention" if (i + 1) % interval == 0 else "linear_attention") for i in range(n)]
+
+
+_LIBC_MADVISE: Any = None
+_LIBC_MADVISE_INIT = False
+_MADV_RANDOM = 1  # Linux / POSIX MADV_RANDOM
+
+
+def _advise_random_host_tensor(t: torch.Tensor) -> bool:
+    """Apply page-aligned MADV_RANDOM to an mmap'd host tensor on Linux to prevent 128 KB readahead amplification."""
+    global _LIBC_MADVISE, _LIBC_MADVISE_INIT
+    if not sys.platform.startswith("linux"):
+        return False
+    if not torch.is_tensor(t) or t.device.type != "cpu" or t.is_meta:
+        return False
+    nbytes = int(t.numel()) * int(t.element_size())
+    if nbytes <= 0:
+        return False
+    if not _LIBC_MADVISE_INIT:
+        _LIBC_MADVISE_INIT = True
+        try:
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = libc.madvise
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            fn.restype = ctypes.c_int
+            _LIBC_MADVISE = fn
+        except Exception:
+            _LIBC_MADVISE = None
+    if _LIBC_MADVISE is None:
+        return False
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE"))
+        if page_size <= 0:
+            page_size = 4096
+        addr = int(t.data_ptr())
+        if addr == 0:
+            return False
+        aligned_addr = addr & ~(page_size - 1)
+        aligned_len = (addr + nbytes) - aligned_addr
+        return _LIBC_MADVISE(ctypes.c_void_p(aligned_addr), ctypes.c_size_t(aligned_len), _MADV_RANDOM) == 0
+    except Exception:
+        return False
+
+
+_MT8_BF16_KVLEN_OP_CACHE: Optional[tuple[bool, Any]] = None
+
+
+def _resolve_mt8_bf16_kv_len_gqa(device: torch.device) -> Any:
+    """Resolve NVRTC BF16/FP16 MT8 Butterfly GQA kernel with device ``kv_len_tensor`` support."""
+    global _MT8_BF16_KVLEN_OP_CACHE
+    if device.type != "cuda":
+        return None
+    if _MT8_BF16_KVLEN_OP_CACHE is None:
+        fn = None
+        try:
+            import comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels as _mt8_mod  # type: ignore
+
+            cand = getattr(_mt8_mod, "mt8_butterfly_gqa_d256_cuda", None)
+            if cand is not None and "kv_len_tensor" in inspect.signature(cand).parameters:
+                fn = cand
+        except Exception:
+            fn = None
+        _MT8_BF16_KVLEN_OP_CACHE = (True, fn)
+    return _MT8_BF16_KVLEN_OP_CACHE[1]
+
+
+class _PlePrefetchWorker:
+    """Persistent single-thread worker to overlap host PLE mmap gather with Stage-0 GPU compute."""
+
+    def __init__(self) -> None:
+        self._start_ev = threading.Event()
+        self._done_ev = threading.Event()
+        self._done_ev.set()
+        self._fn: Any = None
+        self._args: tuple[Any, ...] = ()
+        self._kwargs: dict[str, Any] = {}
+        self._result: Any = None
+        self._error: Optional[BaseException] = None
+        self._thread = threading.Thread(target=self._loop, name="qwen4-ple-prefetch", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while True:
+            self._start_ev.wait()
+            self._start_ev.clear()
+            fn = self._fn
+            if fn is None:
+                self._done_ev.set()
+                continue
+            try:
+                self._result = fn(*self._args, **self._kwargs)
+                self._error = None
+            except BaseException as exc:
+                self._result = None
+                self._error = exc
+            finally:
+                self._fn = None
+                self._args = ()
+                self._kwargs = {}
+                self._done_ev.set()
+
+    def submit(self, fn: Any, *args: Any, **kwargs: Any) -> None:
+        self._done_ev.wait()
+        self._done_ev.clear()
+        self._fn = fn
+        self._args = args
+        self._kwargs = kwargs
+        self._result = None
+        self._error = None
+        self._start_ev.set()
+
+    def join(self) -> Any:
+        self._done_ev.wait()
+        err = self._error
+        res = self._result
+        self._result = None
+        self._error = None
+        if err is not None:
+            raise err
+        return res
 
 
 def _tensor_version_safe(t: torch.Tensor) -> int:
@@ -1519,23 +1642,45 @@ class Qwen4Attention(nn.Module):
                         xq, past_key_value.key, past_key_value.value, graph_kv_seqlen
                     )
                 else:
-                    assert graph_kv_arange is not None
-                    valid = graph_kv_arange <= graph_kv_pos.view(1, 1, 1, 1)
-                    neg_inf = torch.finfo(xq.dtype).min / 4
-                    g_mask = torch.where(
-                        valid,
-                        torch.zeros((), dtype=xq.dtype, device=xq.device),
-                        torch.full((), neg_inf, dtype=xq.dtype, device=xq.device),
+                    mt8_bf16_op = (
+                        _resolve_mt8_bf16_kv_len_gqa(xq.device)
+                        if (
+                            graph_kv_seqlen is not None
+                            and self.head_dim == 256
+                            and self.num_kv_heads > 0
+                            and (self.num_heads // self.num_kv_heads) <= 8
+                        )
+                        else None
                     )
-                    gqa_kwargs = {"enable_gqa": True} if self.num_heads != self.num_kv_heads else {}
-                    attn_out = F.scaled_dot_product_attention(
-                        xq,
-                        past_key_value.key,
-                        past_key_value.value,
-                        attn_mask=g_mask,
-                        **gqa_kwargs,
-                    )
-                    output = attn_out.transpose(1, 2).reshape(batch_size, seq_length, self.inner_size)
+                    if mt8_bf16_op is not None:
+                        q_3d = xq.view(1, self.num_heads, 256)
+                        out_3d = mt8_bf16_op(
+                            q_3d,
+                            past_key_value.key[0],
+                            past_key_value.value[0],
+                            causal=False,
+                            scale=self.head_dim ** -0.5,
+                            kv_len_tensor=graph_kv_seqlen,
+                        )
+                        output = out_3d.reshape(batch_size, seq_length, self.inner_size)
+                    else:
+                        assert graph_kv_arange is not None
+                        valid = graph_kv_arange <= graph_kv_pos.view(1, 1, 1, 1)
+                        neg_inf = torch.finfo(xq.dtype).min / 4
+                        g_mask = torch.where(
+                            valid,
+                            torch.zeros((), dtype=xq.dtype, device=xq.device),
+                            torch.full((), neg_inf, dtype=xq.dtype, device=xq.device),
+                        )
+                        gqa_kwargs = {"enable_gqa": True} if self.num_heads != self.num_kv_heads else {}
+                        attn_out = F.scaled_dot_product_attention(
+                            xq,
+                            past_key_value.key,
+                            past_key_value.value,
+                            attn_mask=g_mask,
+                            **gqa_kwargs,
+                        )
+                        output = attn_out.transpose(1, 2).reshape(batch_size, seq_length, self.inner_size)
                 return self._gated_o_proj(output, gate), past_key_value
 
         qg = qg.view(batch_size, seq_length, self.num_heads, self.head_dim * 2)
@@ -3013,6 +3158,7 @@ class ShardedHostEmbedding(nn.Module):
         self._uniform_shard_size: int = 0
         self._uniform_raw_dtype: Optional[torch.dtype] = None
         self._uniform_scale: Optional[float] = None
+        self._madvise_applied: set[tuple[int, int]] = set()
         if self.single_table:
             total = shard_sizes[0] if shard_sizes else 1
             self.weight_table = ops.Embedding(total, head_dim, device=host_dev, dtype=dtype)
@@ -3093,6 +3239,8 @@ class ShardedHostEmbedding(nn.Module):
 
         self._shard_weights = weights
         self._shard_scales_f32 = scales
+        for raw in weights:
+            self._advise_tensor_random(raw)
         if len(self.shard_sizes) > 1:
             sz0 = int(self.shard_sizes[0])
             if sz0 > 0 and all(int(sz) == sz0 for sz in self.shard_sizes[:-1]):
@@ -3134,6 +3282,28 @@ class ShardedHostEmbedding(nn.Module):
                 self._buffers[key] = fn(buf)
         return self
 
+    def _advise_tensor_random(self, t: torch.Tensor) -> None:
+        if not torch.is_tensor(t) or t.device.type != "cpu" or t.is_meta:
+            return
+        nbytes = int(t.numel()) * int(t.element_size())
+        if nbytes <= 0:
+            return
+        key = (int(t.data_ptr()), nbytes)
+        if key not in self._madvise_applied:
+            if _advise_random_host_tensor(t):
+                self._madvise_applied.add(key)
+
+    def _advise_all_shards_random(self) -> None:
+        embs = [self.weight_table] if self.single_table else [
+            getattr(self, f"shard_{s}", None) for s in range(len(self.shard_sizes))
+        ]
+        for emb in embs:
+            w = getattr(emb, "weight", None) if emb is not None else None
+            if w is None or w.is_meta:
+                continue
+            raw = w._qdata.detach() if isinstance(w, comfy.ops.QuantizedTensor) else w.detach()
+            self._advise_tensor_random(raw)
+
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
         self._invalidate_shard_cache()
         if self.single_table:
@@ -3161,6 +3331,7 @@ class ShardedHostEmbedding(nn.Module):
                 if sk in state_dict:
                     state_dict[sk] = state_dict[sk].to(device="cpu")
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+        self._advise_all_shards_random()
 
     def _get_staging_buffer(self, num_rows: int, dtype: torch.dtype, pin: bool) -> torch.Tensor:
         key = (int(num_rows), dtype)
@@ -3704,6 +3875,7 @@ class Qwen4Transformer(nn.Module):
         self._whole_verify_warmed: dict[Any, dict[str, Any]] = {}
         self._slab_graph: Optional[dict[str, Any]] = None
         self._slab_graph_warmed: Optional[dict[str, Any]] = None
+        self._ple_prefetch_worker: Optional[_PlePrefetchWorker] = None
         self._slab_profile_timing: bool = False
         self._slab_profile_totals: dict[str, float] = {
             "steps": 0.0,
@@ -4395,12 +4567,22 @@ class Qwen4Transformer(nn.Module):
                 )
                 static_logits = torch.empty((1, int(self.vocab_size)), dtype=exec_dtype, device=dev)
                 static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev)
+                mt8_bf16_ok = _resolve_mt8_bf16_kv_len_gqa(dev) is not None
                 need_arange = any(
                     layer.layer_type != "linear_attention"
                     and (
                         layer.self_attn.head_dim != 256
-                        or comfy_kitchen is None
-                        or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, exec_dtype)
+                        or (
+                            (
+                                comfy_kitchen is None
+                                or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, exec_dtype)
+                            )
+                            and not (
+                                mt8_bf16_ok
+                                and layer.self_attn.num_kv_heads > 0
+                                and (layer.self_attn.num_heads // layer.self_attn.num_kv_heads) <= 8
+                            )
+                        )
                     )
                     for layer in self.layers
                 )
@@ -4754,19 +4936,13 @@ class Qwen4Transformer(nn.Module):
         prof = self._slab_profile_timing
 
         ple_layer_idx = self.config.ple_layer_idx
-        pinned_ple: Optional[torch.Tensor] = None
-        if ple_layer_idx >= 0 and ple_state is not None:
-            ple_mod = self.layers[ple_layer_idx].ple
-            assert ple_mod is not None
-            pinned_ple = ple_mod.prepare_host_embedding(
-                None,
-                ple_state=ple_state,
-                host_token_ids=[int(host_tok_id)],
-                target_device=None,
-                out_dtype=exec_dtype,
-            )
+        ple_mod = (
+            self.layers[ple_layer_idx].ple
+            if (ple_layer_idx >= 0 and ple_state is not None)
+            else None
+        )
 
-        def _update_static_inputs(entry_dict: dict[str, Any]) -> None:
+        def _update_static_meta(entry_dict: dict[str, Any]) -> None:
             hm = entry_dict["host_meta_i32"]
             hm[0] = int(host_tok_id)
             hm[1] = int(kv_pos)
@@ -4777,8 +4953,11 @@ class Qwen4Transformer(nn.Module):
             hm[6] = max(0, int(kv_seqlen) - int(sink_len))
             hm[7] = 0
             entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
-            if pinned_ple is not None and entry_dict["static_ple_emb"] is not None:
-                entry_dict["static_ple_emb"].copy_(pinned_ple, non_blocking=True)
+
+        def _update_static_inputs(entry_dict: dict[str, Any], ple_tensor: Optional[torch.Tensor]) -> None:
+            _update_static_meta(entry_dict)
+            if ple_tensor is not None and entry_dict["static_ple_emb"] is not None:
+                entry_dict["static_ple_emb"].copy_(ple_tensor, non_blocking=True)
 
         def _run_host_hook(entry_dict: dict[str, Any], hook_idx: int) -> None:
             hook = entry_dict["hooks"][hook_idx]
@@ -4816,13 +4995,63 @@ class Qwen4Transformer(nn.Module):
         entry = self._slab_graph
         if entry is not None and entry["sig"] == full_sig:
             t_step0 = time.perf_counter() if prof else 0.0
-            _update_static_inputs(entry)
             stages = entry["stages"]
             n_hooks = len(entry["hooks"])
-            stages[0].replay()
-            for k in range(n_hooks):
-                _run_host_hook(entry, k)
-                stages[k + 1].replay()
+            ple_stage_idx = int(entry.get("ple_stage_idx", 0))
+            ple_async = (
+                ple_mod is not None
+                and entry["static_ple_emb"] is not None
+                and ple_stage_idx > 0
+            )
+            ple_worker: Optional[_PlePrefetchWorker] = None
+            ple_pending = False
+            if ple_async:
+                ple_worker = self._ple_prefetch_worker
+                if ple_worker is None:
+                    ple_worker = _PlePrefetchWorker()
+                    self._ple_prefetch_worker = ple_worker
+                ple_worker.submit(
+                    ple_mod.prepare_host_embedding,
+                    None,
+                    ple_state=ple_state,
+                    host_token_ids=[int(host_tok_id)],
+                    target_device=None,
+                    out_dtype=exec_dtype,
+                )
+                ple_pending = True
+                _update_static_meta(entry)
+            else:
+                pinned_ple_sync = (
+                    ple_mod.prepare_host_embedding(
+                        None,
+                        ple_state=ple_state,
+                        host_token_ids=[int(host_tok_id)],
+                        target_device=None,
+                        out_dtype=exec_dtype,
+                    )
+                    if ple_mod is not None
+                    else None
+                )
+                _update_static_inputs(entry, pinned_ple_sync)
+
+            try:
+                stages[0].replay()
+                for k in range(n_hooks):
+                    _run_host_hook(entry, k)
+                    next_stage = k + 1
+                    if ple_pending and next_stage == ple_stage_idx:
+                        assert ple_worker is not None
+                        pinned_ple_async = ple_worker.join()
+                        ple_pending = False
+                        if pinned_ple_async is not None and entry["static_ple_emb"] is not None:
+                            entry["static_ple_emb"].copy_(pinned_ple_async, non_blocking=True)
+                    stages[next_stage].replay()
+            finally:
+                if ple_pending and ple_worker is not None:
+                    try:
+                        ple_worker.join()
+                    except BaseException:
+                        pass
             if prof:
                 cur_stream.synchronize()
                 step_dt = time.perf_counter() - t_step0
@@ -4839,7 +5068,21 @@ class Qwen4Transformer(nn.Module):
             return entry["static_logits"], entry["static_next_tok"]
 
         if entry is not None:
+            for g in entry.get("stages", ()):
+                _reset_cuda_graph_entry(g)
             self._slab_graph = None
+
+        pinned_ple: Optional[torch.Tensor] = (
+            ple_mod.prepare_host_embedding(
+                None,
+                ple_state=ple_state,
+                host_token_ids=[int(host_tok_id)],
+                target_device=None,
+                out_dtype=exec_dtype,
+            )
+            if ple_mod is not None
+            else None
+        )
 
         route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", dev)
         if route_op is None:
@@ -5065,12 +5308,22 @@ class Qwen4Transformer(nn.Module):
                 )
                 static_logits = torch.empty((1, int(self.vocab_size)), dtype=exec_dtype, device=dev)
                 static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev)
+                mt8_bf16_ok = _resolve_mt8_bf16_kv_len_gqa(dev) is not None
                 need_arange = any(
                     layer.layer_type != "linear_attention"
                     and (
                         layer.self_attn.head_dim != 256
-                        or comfy_kitchen is None
-                        or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, exec_dtype)
+                        or (
+                            (
+                                comfy_kitchen is None
+                                or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, exec_dtype)
+                            )
+                            and not (
+                                mt8_bf16_ok
+                                and layer.self_attn.num_kv_heads > 0
+                                and (layer.self_attn.num_heads // layer.self_attn.num_kv_heads) <= 8
+                            )
+                        )
                     )
                     for layer in self.layers
                 )
@@ -5111,11 +5364,23 @@ class Qwen4Transformer(nn.Module):
                             "host_eid_np": h_eid.numpy(),
                         })
 
+                ple_stage_idx = 0
+                if ple_layer_idx >= 0 and hooks:
+                    if ple_layer_idx <= hooks[0]["layer_idx"]:
+                        ple_stage_idx = 0
+                    else:
+                        ple_stage_idx = len(hooks)
+                        for hk_idx in range(len(hooks) - 1):
+                            if ple_layer_idx <= hooks[hk_idx + 1]["layer_idx"]:
+                                ple_stage_idx = hk_idx + 1
+                                break
+
             warm = {
                 "sig": full_sig,
                 "host_meta_i32": host_meta_i32,
                 "static_meta_gpu": static_meta_gpu,
                 "static_ple_emb": static_ple_emb,
+                "ple_stage_idx": ple_stage_idx,
                 "static_logits": static_logits,
                 "static_next_tok": static_next_tok,
                 "static_kv_arange": static_kv_arange,
@@ -5132,7 +5397,7 @@ class Qwen4Transformer(nn.Module):
             }
             self._slab_graph_warmed = warm
             stage_fns = _build_stage_fns(warm)
-            _update_static_inputs(warm)
+            _update_static_inputs(warm, pinned_ple)
             stage_fns[0]()
             for k in range(len(hooks)):
                 _run_host_hook(warm, k)
@@ -5151,7 +5416,7 @@ class Qwen4Transformer(nn.Module):
         graph_pool = torch.cuda.graph_pool_handle()
         stages: list[torch.cuda.CUDAGraph] = []
 
-        _update_static_inputs(warm)
+        _update_static_inputs(warm, pinned_ple)
         hooks = warm["hooks"]
         for s_idx, fn in enumerate(stage_fns):
             torch.cuda.synchronize(dev)
@@ -6036,6 +6301,39 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             return out
         return super().logits(x)
 
+    def prefill(self, embeds, past_key_values, position_ids=None, input_ids=None, ple_state=None, embeds_info=None, **kwargs):
+        seq_len = int(embeds.shape[1]) if embeds is not None else 0
+        if seq_len > 1024 and self.model._has_st16_slab_layers() and not embeds_info:
+            chunk = 1024
+            x = inter = None
+            pkv = past_key_values
+            for s0 in range(0, seq_len, chunk):
+                s1 = min(seq_len, s0 + chunk)
+                emb_c = embeds[:, s0:s1]
+                pos_c = position_ids[..., s0:s1] if position_ids is not None else None
+                ids_c = input_ids[:, s0:s1] if input_ids is not None else None
+                x, inter, pkv = self.model.forward(
+                    None,
+                    embeds=emb_c,
+                    attention_mask=None,
+                    past_key_values=pkv,
+                    position_ids=pos_c,
+                    input_ids=ids_c,
+                    ple_state=ple_state,
+                    embeds_info=None,
+                    **kwargs,
+                )
+            return x, inter, pkv
+        return super().prefill(
+            embeds,
+            past_key_values,
+            position_ids=position_ids,
+            input_ids=input_ids,
+            ple_state=ple_state,
+            embeds_info=embeds_info,
+            **kwargs,
+        )
+
     def generate(
         self,
         embeds=None,
@@ -6085,12 +6383,16 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             generator = None
 
         dynamic_vram = comfy.memory_management.aimdo_enabled and not comfy.model_management.is_device_cpu(device)
+        model_uses_dynamic_vram = dynamic_vram and any(
+            getattr(m, "comfy_cast_weights", False) and hasattr(m, "_v")
+            for m in self.model.modules()
+        )
         is_ephemeral_state = (
             model_state is None
             or (model_state in comfy.model_management.EPHEMERAL_MODELS and not bool(state))
         )
         use_pooled_kv = (
-            not dynamic_vram
+            not model_uses_dynamic_vram
             and device.type == "cuda"
             and embeds.shape[0] == 1
             and is_ephemeral_state

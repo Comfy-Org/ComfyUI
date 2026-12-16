@@ -326,3 +326,164 @@ def test_split_layer_slab_cuda_graph_parity(monkeypatch: pytest.MonkeyPatch, kv_
     stats = slab_model.model.get_st16_slab_cache_stats()
     assert stats["layers"] == 2
     assert stats["lookups"] == counters.st16_slab_lookups
+
+
+def test_madvise_random_and_ple_prefetch_worker():
+    import sys
+    from comfy.text_encoders.qwen4 import _PlePrefetchWorker, _advise_random_host_tensor
+
+    t = torch.empty((4096,), dtype=torch.uint8, device="cpu")
+    ok = _advise_random_host_tensor(t)
+    if sys.platform.startswith("linux"):
+        assert ok is True
+    assert _advise_random_host_tensor(torch.empty((0,), dtype=torch.uint8)) is False
+
+    worker = _PlePrefetchWorker()
+    worker.submit(lambda a, b=0: a + b, 19, b=23)
+    assert worker.join() == 42
+
+    def _boom():
+        raise ValueError("ple_err")
+
+    worker.submit(_boom)
+    with pytest.raises(ValueError, match="ple_err"):
+        worker.join()
+
+
+def test_clip_load_sd_assigns_zero_copy_when_host_only_present():
+    import comfy.sd
+
+    class _DummyHostSub(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._comfy_host_only = True
+            self.weight = torch.nn.Parameter(torch.empty((4, 8), dtype=torch.float32), requires_grad=False)
+
+    class _DummyStage(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shard = _DummyHostSub()
+            self.last_can_assign = None
+
+        def load_sd(self, sd):
+            self.last_can_assign = getattr(self, "can_assign_sd", False)
+            return self.load_state_dict(sd, strict=False, assign=self.last_can_assign)
+
+    class _StaticPatcher:
+        def is_dynamic(self):
+            return False
+
+    clip = comfy.sd.CLIP(no_init=True)
+    clip.cond_stage_model = _DummyStage()
+    clip.patcher = _StaticPatcher()
+
+    src_tensor = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    src_ptr = src_tensor.data_ptr()
+    clip.load_sd({"shard.weight": src_tensor}, full_model=False)
+    assert clip.cond_stage_model.last_can_assign is True
+    assert clip.cond_stage_model.shard.weight.data_ptr() == src_ptr
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_qwen4_slab_split_graph_async_ple_overlap_parity(monkeypatch):
+    """Verify async PLE prefetch worker overlaps with Stage 0 and produces bit-exact tokens vs eager."""
+    dev = torch.device("cuda:0")
+    ops = comfy.ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    cfg_dict = {
+        "vocab_size": 128,
+        "hidden_size": 512,
+        "intermediate_size": 512,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "hc_count": 4,
+        "hc_lowrank": 64,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 64,
+        "linear_value_head_dim": 64,
+        "conv_kernel_size": 4,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 256,
+        "shared_expert_intermediate_size": 256,
+        "ple_layer_idx": 1,
+        "ple_n_heads": 4,
+        "ple_head_dim": 16,
+        "ngram_size": 3,
+        "ple_shard_sizes": [64, 64],
+        "ple_fp8": False,
+        "indexer_n_heads": 0,
+        "indexer_head_dim": 0,
+        "kv_cache_mode": "bf16",
+        "stop_tokens": [0],
+    }
+
+    def _init_ple(m: Qwen4):
+        ple_emb = m.model.layers[1].ple.ple_embedding
+        ple_emb.layer_multipliers.copy_(torch.tensor([131, 257, 521], dtype=torch.int64))
+        ple_emb.ngram_heads_offsets.copy_(torch.tensor([0, 32, 64, 96], dtype=torch.int64))
+        ple_emb.ngram_heads_vocab_sizes.copy_(torch.tensor([32, 32, 32, 32], dtype=torch.int64))
+        g = torch.Generator().manual_seed(777)
+        for s in range(2):
+            sh = getattr(ple_emb.ngram_embedding, f"shard_{s}")
+            sh.weight.data.copy_((torch.randn(sh.weight.shape, generator=g) * 0.05).to(torch.bfloat16))
+
+    monkeypatch.setenv("COMFY_QWEN4_ST16_CACHE_MIB", "0")
+    ref_model = Qwen4(cfg_dict, dtype=torch.bfloat16, device="cpu", operations=ops)
+    _init_mixed_linear_weights(ref_model, seed=4040, std=0.02)
+    _init_ple(ref_model)
+    for li, layer in enumerate(ref_model.model.layers):
+        layer.mlp.experts.load_state_dict(_make_dyn2tier_state_dict(256, 32, 512, 256, seed=500 + li), strict=False)
+    ref_model.to(dev)
+
+    monkeypatch.setenv("COMFY_QWEN4_ST16_CACHE_MIB", "2600")
+    slab_model = Qwen4(cfg_dict, dtype=torch.bfloat16, device="cpu", operations=ops)
+    _init_mixed_linear_weights(slab_model, seed=4040, std=0.02)
+    _init_ple(slab_model)
+    for li, layer in enumerate(slab_model.model.layers):
+        layer.mlp.experts.load_state_dict(_make_dyn2tier_state_dict(256, 32, 512, 256, seed=500 + li), strict=False)
+    slab_model.to(dev)
+    slab_model.model.configure_st16_slab_cache(dev, cache_mib=32, warm_start=True)
+    for layer in slab_model.model.layers:
+        layer.mlp._st16_slab_cache = St16ExpertSlabCache(
+            layer.mlp.experts.gate_up_proj,
+            layer.mlp.experts.down_proj,
+            dev,
+            capacity=16,
+            warm_start=True,
+        )
+    slab_model.model.invalidate_cuda_graphs()
+    slab_model.persist_cuda_graphs = True
+
+    counters = attach_qwen4_execution_counters(slab_model)
+    prompt_ids = torch.tensor([[11, 22, 33, 44, 55, 66, 77, 88]], dtype=torch.long, device=dev)
+    with torch.no_grad():
+        ref_toks = ref_model.generate(
+            embeds=ref_model.model.embed_tokens(prompt_ids, out_dtype=torch.bfloat16),
+            initial_input_ids=prompt_ids,
+            do_sample=False,
+            max_length=12,
+            temperature=0.0,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+        slab_toks = slab_model.generate(
+            embeds=slab_model.model.embed_tokens(prompt_ids, out_dtype=torch.bfloat16),
+            initial_input_ids=prompt_ids,
+            do_sample=False,
+            max_length=12,
+            temperature=0.0,
+            stop_tokens=[],
+            execution_dtype=torch.bfloat16,
+        )
+
+    assert slab_toks == ref_toks, f"Async PLE slab mismatch: {slab_toks} != {ref_toks}"
+    assert counters.slab_graph_captures == 1
+    assert counters.slab_graph_replays >= 9
+    assert slab_model.model._slab_graph is not None
+    assert slab_model.model._slab_graph["ple_stage_idx"] == 1
+    assert slab_model.model._ple_prefetch_worker is not None
+    slab_model.invalidate_cuda_graphs()
