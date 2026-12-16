@@ -1011,7 +1011,7 @@ class ModelPatcher:
                 for param_name, param in params.items():
                     param.data = param.data.to(device=default_device, dtype=getattr(m, param_name + "_comfy_model_dtype", None))
             if not default and (hasattr(m, "comfy_cast_weights") or len(params) > 0):
-                module_mem = comfy.model_management.module_size(m)
+                module_mem = comfy.model_management.module_size(m, exclude_host_only=True)
                 module_offload_mem = module_mem
                 if hasattr(m, "comfy_cast_weights"):
                     def check_module_offload_mem(key):
@@ -1962,6 +1962,18 @@ class ModelPatcherDynamic(ModelPatcher):
         for key in list(self.backup_buffers.keys()):
             owner, buf = self.backup_buffers.pop(key)
             comfy.utils.set_attr_buffer(owner, key.rsplit(".", 1)[-1], buf)
+        if restored > 0:
+            for sub in self.model.modules():
+                if getattr(sub, "nvfp4_bank", None) is not None:
+                    sub.nvfp4_bank.sync_from_module(sub)
+                if getattr(sub, "dyn_bank", None) is not None:
+                    sub.dyn_bank.sync_from_module(sub)
+                adp = getattr(sub, "_dp4a_adapter", None)
+                if adp is not None:
+                    adp.sync_from_module(sub)
+                if getattr(sub, "_st16_slab_cache", None) is not None:
+                    sub._st16_slab_cache = None
+        self._resident_slab_loaded_device = None
         self.model.model_loaded_weight_memory = 0
         return restored
 
@@ -1978,6 +1990,17 @@ class ModelPatcherDynamic(ModelPatcher):
         assert not full_load
 
         assert device_to == self.load_device
+
+        if (
+            not dirty
+            and getattr(self, "_resident_slab_loaded_device", None) == device_to
+            and len(self.backup) > 0
+            and len(self.patches) == 0
+            and len(self.weight_wrapper_patches) == 0
+        ):
+            self.model.device = device_to
+            self.model.current_weight_patches_uuid = self.patches_uuid
+            return
 
         num_patches = 0
         allocated_size = 0
@@ -2034,6 +2057,20 @@ class ModelPatcherDynamic(ModelPatcher):
             loading.extend(last_loading)
             v_block = None
 
+            resident_slab_spine = False
+            if (
+                device_to is not None
+                and getattr(device_to, "type", None) == "cuda"
+                and len(self.patches) == 0
+                and len(self.weight_wrapper_patches) == 0
+                and any(getattr(sub, "_dyn_st16_host_only", False) for sub in self.model.modules())
+            ):
+                hot_bytes = comfy.model_management.module_size(self.model, exclude_host_only=True)
+                slab_bytes = int(comfy.ops.resolve_st16_slab_cache_mib(device_to)) * 1024 * 1024
+                total_vram = int(comfy.model_management.get_total_memory(device_to))
+                if hot_bytes > 0 and (hot_bytes + slab_bytes + 1536 * 1024 * 1024) <= total_vram:
+                    resident_slab_spine = True
+
             for x in loading:
                 *_, module_mem, n, m, params, end_of_block = x
                 if getattr(m, "_comfy_host_only", False):
@@ -2081,6 +2118,14 @@ class ModelPatcherDynamic(ModelPatcher):
                     weight, _, _ = get_key_weight(self.model, key)
                     if weight is None:
                         return
+                    if resident_slab_spine:
+                        if key not in self.backup:
+                            self.backup[key] = collections.namedtuple('Dimension', ['weight', 'inplace_update'])(weight, False)
+                        model_dtype = None if isinstance(weight, QuantizedTensor) else getattr(m, param_key + "_comfy_model_dtype", None)
+                        casted_weight = weight.to(dtype=model_dtype, device=device_to)
+                        comfy.utils.set_attr_param(self.model, key, casted_weight)
+                        self.model.model_loaded_weight_memory += casted_weight.numel() * casted_weight.element_size()
+                        return
                     if key in self.backup:
                         comfy.utils.set_attr_param(self.model, key, self.backup[key].weight)
                     self.patch_weight_to_device(key, device_to=device_to, force_cast=True)
@@ -2089,14 +2134,16 @@ class ModelPatcherDynamic(ModelPatcher):
                         self.model.model_loaded_weight_memory += weight.numel() * weight.element_size()
 
                 if hasattr(m, "comfy_cast_weights"):
-                    m.comfy_cast_weights = True
+                    m.comfy_cast_weights = not resident_slab_spine
                     m.seed_key = n
                     m._pin_state = pin_state
                     set_dirty(m, dirty)
 
                     #Models that mix tiny and giant weights can causing lopsided stream buffer
                     #rotations and stall. force the tinys over.
-                    if module_mem > 16 * 1024 or self.model.comfy_writable:
+                    if resident_slab_spine:
+                        force_load = True
+                    elif module_mem > 16 * 1024 or self.model.comfy_writable:
                         force_load, v_weight_size = setup_param(self, m, n, "weight")
                         force_load_bias, v_weight_bias = setup_param(self, m, n, "bias")
                         force_load = force_load or force_load_bias
@@ -2110,6 +2157,11 @@ class ModelPatcherDynamic(ModelPatcher):
                         if hasattr(m, "_v"):
                             comfy_aimdo.model_vbar.vbar_unpin(m._v)
                             delattr(m, "_v")
+                        if resident_slab_spine:
+                            m.weight_lowvram_function = None
+                            m.bias_lowvram_function = None
+                            m.weight_function = []
+                            m.bias_function = []
                         force_load_param(self, "weight", device_to)
                         force_load_param(self, "bias", device_to)
                     else:
@@ -2151,6 +2203,17 @@ class ModelPatcherDynamic(ModelPatcher):
                 casted_buf = buf.to(dtype=model_dtype, device=device_to)
                 comfy.utils.set_attr_buffer(self.model, key, casted_buf)
                 self.model.model_loaded_weight_memory += casted_buf.numel() * casted_buf.element_size()
+
+            if resident_slab_spine:
+                for sub in self.model.modules():
+                    if getattr(sub, "nvfp4_bank", None) is not None:
+                        sub.nvfp4_bank.sync_from_module(sub)
+                    if getattr(sub, "dyn_bank", None) is not None:
+                        sub.dyn_bank.sync_from_module(sub)
+                    adp = getattr(sub, "_dp4a_adapter", None)
+                    if adp is not None:
+                        adp.sync_from_module(sub)
+                self._resident_slab_loaded_device = device_to
 
             force_load_stat = f" Force pre-loaded {len(self.backup)} weights: {self.model.model_loaded_weight_memory // 1024} KB." if len(self.backup) > 0 else ""
             log_key = (self.patches_uuid, allocated_size, num_patches, len(self.backup), self.model.model_loaded_weight_memory)
