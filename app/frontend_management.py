@@ -224,6 +224,73 @@ def download_release_asset_zip(release: Release, destination_path: str) -> None:
             zip_ref.extractall(destination_path)
 
 
+def trusted_asset_roots(directory: str) -> tuple[str, ...]:
+    """The directories a static route under `directory` may resolve into.
+
+    The route root itself, plus - when the install links individual files
+    out of it (uv's ``symlink`` link mode points the package's assets at an
+    unpacked cache, often on another drive) - the locations the tree's OWN
+    links resolve to, derived by walking the tree once. A link created after
+    this walk - by anything, at request time - resolves outside these roots
+    and is refused by the route, exactly as aiohttp's default containment
+    would refuse it, so the traversal guard stays intact for everything the
+    install did not ship.
+    """
+    root = os.path.realpath(directory)
+    trusted = {root}
+    for current, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            entry = os.path.join(current, name)
+            try:
+                if os.path.islink(entry):
+                    trusted.add(os.path.dirname(os.path.realpath(entry)))
+            except OSError:
+                continue  # an unreadable entry is not a trusted location
+    return tuple(trusted)
+
+
+class AssetTreeResource(web.StaticResource):
+    """A ``web.static`` that serves the install tree's own symlinks and
+    refuses every other resolution.
+
+    Package managers that link the install site leave the route root itself
+    symlinked (resolved once by the caller, which is enough for whole-tree
+    links) or the package's FILES symlinked out of a real directory (uv's
+    ``symlink`` link mode), which aiohttp's default containment 404s asset by
+    asset. Following every symlink instead serves those assets but also serves
+    anything else planted in the tree pointing anywhere at all - that guard
+    is what stops a runtime symlink from escaping the web root, so it stays:
+    the requested file is resolved and must land in one of
+    ``trusted_asset_roots``' locations, and a link created later resolves
+    outside them and is refused.
+    """
+
+    def __init__(self, prefix: str, directory: str, *, name: Optional[str] = None):
+        super().__init__(prefix, directory, name=name)
+        self._trusted_roots = tuple(Path(root) for root in trusted_asset_roots(directory))
+
+    def _resolve_path_to_response(self, unresolved_path: Path) -> web.StreamResponse:
+        try:
+            file_path = unresolved_path.resolve()
+        except OSError as error:  # a circular link raises here on <3.13
+            raise web.HTTPNotFound() from error
+        if not any(file_path == root or root in file_path.parents for root in self._trusted_roots):
+            raise web.HTTPNotFound()
+        try:
+            if file_path.is_dir():
+                if self._show_index:
+                    return web.Response(
+                        text=self._directory_as_html(file_path),
+                        content_type="text/html",
+                    )
+                raise web.HTTPForbidden()
+        except PermissionError as error:
+            raise web.HTTPForbidden() from error
+        if not file_path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(file_path, chunk_size=self._chunk_size)
+
+
 class FrontendManager:
     CUSTOM_FRONTENDS_ROOT = str(Path(__file__).parents[1] / "web_custom_versions")
 
