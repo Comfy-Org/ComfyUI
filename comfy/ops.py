@@ -16,6 +16,7 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+import os
 import torch
 import logging
 import contextlib
@@ -1981,6 +1982,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 self.nvfp4_bank = None
                 self.dyn_bank = None
                 self.nvfp4_layout_id = None
+                self._dyn_st16_host_only = False
+                self._st16_host_store = None
 
             def reset_parameters(self):
                 return None
@@ -2003,9 +2006,54 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 self.register_buffer("_dyn_st16_expert_ids", bank.st16_expert_ids, persistent=False)
                 self.register_buffer("_dyn_w4_block_scale", bank.w4_block_scale, persistent=False)
                 self.register_buffer("_dyn_w4_global_scale", bank.w4_global_scale, persistent=False)
-                # Avoid duplicating the primary Parameter (self.weight) as a buffer when w4_qdata is None.
-                st16_buf = bank.st16_tiles if bank.w4_qdata is not None else None
+                # Avoid duplicating the primary Parameter (self.weight) as a buffer when w4_qdata is None,
+                # and keep st16_tiles out of GPU-movable buffers when host-only slab caching is enabled.
+                if self._dyn_st16_host_only:
+                    st16_buf = None
+                else:
+                    st16_buf = bank.st16_tiles if bank.w4_qdata is not None else None
                 self.register_buffer("_dyn_st16_tiles", st16_buf, persistent=False)
+
+            def set_st16_host_only(self, enabled: bool) -> None:
+                """Keep cold st16_tiles pinned on CPU (excluded from GPU moves) for GPU slab caching."""
+                enabled = bool(enabled)
+                if self.dyn_bank is None or self.dyn_bank.st16_tiles is None:
+                    self._dyn_st16_host_only = enabled
+                    if not enabled:
+                        self._st16_host_store = None
+                    return
+                if enabled:
+                    host_tiles = self.dyn_bank.st16_tiles
+                    if host_tiles.device.type != "cpu":
+                        host_tiles = host_tiles.detach().to(device="cpu").contiguous()
+                    self._dyn_st16_host_only = True
+                    self._st16_host_store = _HostOnlyTensorBox(host_tiles)
+                    self.dyn_bank.st16_tiles = self._st16_host_store.tensor
+                    self.register_buffer("_dyn_st16_tiles", None, persistent=False)
+                    if self.dyn_bank.w4_qdata is None:
+                        dev = self.dyn_bank.tier_mask.device
+                        self.weight = torch.nn.Parameter(
+                            torch.empty((0, self.out_features, self.in_features // 2), dtype=torch.uint8, device=dev),
+                            requires_grad=False,
+                        )
+                else:
+                    tiles = (
+                        self._st16_host_store.tensor
+                        if self._st16_host_store is not None and self._st16_host_store.tensor is not None
+                        else self.dyn_bank.st16_tiles
+                    )
+                    self._dyn_st16_host_only = False
+                    self._st16_host_store = None
+                    if tiles is not None:
+                        dev = self.dyn_bank.tier_mask.device
+                        if tiles.device != dev:
+                            tiles = tiles.to(device=dev)
+                        self.dyn_bank.st16_tiles = tiles
+                    if self.dyn_bank.w4_qdata is None and tiles is not None:
+                        self.weight = torch.nn.Parameter(tiles, requires_grad=False)
+                        self.register_buffer("_dyn_st16_tiles", None, persistent=False)
+                    else:
+                        self.register_buffer("_dyn_st16_tiles", tiles, persistent=False)
 
             def _clear_nvfp4_state(self) -> None:
                 self.nvfp4_bank = None
@@ -2014,6 +2062,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 self.quant_format = None
                 self.layout_type = None
                 self._full_precision_mm_config = False
+                self._dyn_st16_host_only = False
+                self._st16_host_store = None
                 for buf_name in (
                     "_nvfp4_block_scale",
                     "_nvfp4_global_scale",
@@ -2090,6 +2140,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 if st16_eids is None:
                     st16_eids = state_dict.pop(f"{prefix}st16_expert_ids", None)
 
+                use_st16_host_only = st16_tiles is not None and resolve_st16_slab_cache_mib() > 0
                 bank = Dyn2TierExpertBank.from_tensors(
                     num_experts=self.num_experts,
                     out_features=self.out_features,
@@ -2102,15 +2153,31 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     w4_global_scale=w4_gscale,
                     st16_tiles=st16_tiles,
                     device=device,
+                    st16_device="cpu" if use_st16_host_only else device,
                     layer_name=layer_name,
                 )
                 self.dyn_bank = bank
                 self.quant_format = DYN_2TIER_FORMAT_V1
                 self.layout_type = "Dyn2TierLayout"
                 self.nvfp4_layout_id = NVFP4_LAYOUT_DYN_LOWFIRST_LINEAR if bank.w4_qdata is not None else None
-                primary = bank.w4_qdata if bank.w4_qdata is not None else bank.st16_tiles
-                self.weight = torch.nn.Parameter(primary, requires_grad=False)
-                self._register_dyn_bank_buffers(bank)
+                if use_st16_host_only:
+                    primary = (
+                        bank.w4_qdata
+                        if bank.w4_qdata is not None
+                        else torch.empty(
+                            (0, self.out_features, self.in_features // 2),
+                            dtype=torch.uint8,
+                            device=bank.tier_mask.device,
+                        )
+                    )
+                    self.weight = torch.nn.Parameter(primary, requires_grad=False)
+                    self._dyn_st16_host_only = True
+                    self._register_dyn_bank_buffers(bank)
+                    self.set_st16_host_only(True)
+                else:
+                    primary = bank.w4_qdata if bank.w4_qdata is not None else bank.st16_tiles
+                    self.weight = torch.nn.Parameter(primary, requires_grad=False)
+                    self._register_dyn_bank_buffers(bank)
                 peer_name = "down_proj." if prefix.endswith("gate_up_proj.") else "gate_up_proj."
                 peer_has_dyn = any(
                     f"{experts_prefix}{peer_name}{suf}" in state_dict
@@ -2769,6 +2836,71 @@ def convert_comfy_nvfp4_to_dyn_layout(
     )
 
 
+def resolve_st16_slab_cache_mib(device: torch.device | str | None = None) -> int:
+    """Return configured GPU slab cache budget (MiB) for host-resident st16x256 cold experts, or 0 if disabled.
+
+    Honors ``COMFY_QWEN4_ST16_CACHE_MIB`` when set (``0``/``off`` disables, positive int sets MiB).
+    When unset, automatically enables a bounded slab cache on GPUs with < 15 GiB total VRAM so the
+    hot spine (dense weights + hot NVFP4 experts) stays 100% resident without PCIe thrashing.
+    """
+    env_val = os.environ.get("COMFY_QWEN4_ST16_CACHE_MIB", "").strip().lower()
+    if env_val:
+        if env_val in ("0", "off", "false", "no", "none"):
+            return 0
+        try:
+            return max(0, int(env_val))
+        except ValueError:
+            logging.warning("Ignoring invalid COMFY_QWEN4_ST16_CACHE_MIB=%r", env_val)
+            return 0
+
+    if not torch.cuda.is_available():
+        return 0
+    try:
+        if device is not None:
+            dev = torch.device(device)
+            if dev.type != "cuda":
+                return 0
+            idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        else:
+            dev = comfy.model_management.get_torch_device()
+            if dev.type != "cuda":
+                return 0
+            idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        total_bytes = int(torch.cuda.get_device_properties(idx).total_memory)
+    except Exception:
+        return 0
+
+    if 9 * (1024 ** 3) <= total_bytes < 15 * (1024 ** 3):
+        total_mib = total_bytes // (1024 * 1024)
+        return max(512, min(2600, total_mib - 9600))
+    return 0
+
+
+class _HostOnlyTensorBox(torch.nn.Module):
+    """Host-resident tensor container excluded from GPU ``.to(cuda)`` moves and VRAM accounting."""
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        super().__init__()
+        self._comfy_host_only = True
+        if tensor.device.type != "cpu":
+            tensor = tensor.detach().to(device="cpu").contiguous()
+        self.register_buffer("tensor", tensor, persistent=False)
+
+    def _apply(self, fn, recurse=True):
+        probe = fn(torch.empty((1,), dtype=torch.float32, device="cpu"))
+        if probe.device.type != "cpu":
+            return self
+        return super()._apply(fn, recurse)
+
+    def ensure_pinned(self) -> torch.Tensor:
+        t = self.tensor
+        assert t is not None
+        if t.device.type == "cpu" and not t.is_pinned() and torch.cuda.is_available():
+            t = t.contiguous().pin_memory()
+            self.register_buffer("tensor", t, persistent=False)
+        return t
+
+
 class Dyn2TierExpertBank:
     """Validated versioned Dyn 2-tier MoE expert bank (NVFP4 low-first linear + optional st16 tiles)."""
 
@@ -2882,6 +3014,7 @@ class Dyn2TierExpertBank:
         w4_global_scale: torch.Tensor | None,
         st16_tiles: torch.Tensor | None,
         device: torch.device | str | None = None,
+        st16_device: torch.device | str | None = None,
         layer_name: str = "",
     ) -> "Dyn2TierExpertBank":
         if tier_mask is None:
@@ -2891,11 +3024,12 @@ class Dyn2TierExpertBank:
         if st16_expert_ids is None:
             st16_expert_ids = torch.nonzero(tier_mask == 0, as_tuple=False).flatten().to(torch.int16)
 
-        def _mv(t: torch.Tensor | None) -> torch.Tensor | None:
-            if t is None or device is None:
+        def _mv(t: torch.Tensor | None, dst: torch.device | str | None = device) -> torch.Tensor | None:
+            if t is None or dst is None:
                 return t
-            return t.to(device=device)
+            return t.to(device=dst)
 
+        eff_st16_dev = device if st16_device is None else st16_device
         bank = cls(
             num_experts=num_experts,
             out_features=out_features,
@@ -2906,7 +3040,7 @@ class Dyn2TierExpertBank:
             w4_qdata=_mv(w4_qdata),
             w4_block_scale=_mv(w4_block_scale),
             w4_global_scale=_mv(w4_global_scale),
-            st16_tiles=_mv(st16_tiles),
+            st16_tiles=_mv(st16_tiles, eff_st16_dev),
         )
         bank.validate(layer_name=layer_name)
         return bank
@@ -2921,12 +3055,13 @@ class Dyn2TierExpertBank:
 
     def sync_from_module(self, module: torch.nn.Module) -> None:
         """Keep bank tensor references synchronized with module parameters/buffers after ``_apply``."""
+        st16_host_only = bool(getattr(module, "_dyn_st16_host_only", False))
         w = getattr(module, "weight", None)
         if w is not None and not isinstance(w, QuantizedTensor):
             raw = w.data if isinstance(w, torch.nn.Parameter) else w
             if self.w4_qdata is not None:
                 self.w4_qdata = raw
-            elif self.st16_tiles is not None:
+            elif self.st16_tiles is not None and not st16_host_only:
                 self.st16_tiles = raw
         for attr, buf_name in (
             ("tier_mask", "_dyn_tier_mask"),
@@ -2936,9 +3071,15 @@ class Dyn2TierExpertBank:
             ("w4_global_scale", "_dyn_w4_global_scale"),
             ("st16_tiles", "_dyn_st16_tiles"),
         ):
+            if attr == "st16_tiles" and st16_host_only:
+                continue
             buf = getattr(module, buf_name, None)
             if buf is not None:
                 setattr(self, attr, buf)
+        if st16_host_only:
+            store = getattr(module, "_st16_host_store", None)
+            if store is not None and getattr(store, "tensor", None) is not None:
+                self.st16_tiles = store.tensor
 
     def validate_compatible_pair(self, other: "Dyn2TierExpertBank", layer_name: str = "") -> None:
         """Verify two paired expert banks (e.g. gate_up_proj and down_proj) share identical ordered expert partitions."""

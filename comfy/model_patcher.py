@@ -1011,7 +1011,7 @@ class ModelPatcher:
                 for param_name, param in params.items():
                     param.data = param.data.to(device=default_device, dtype=getattr(m, param_name + "_comfy_model_dtype", None))
             if not default and (hasattr(m, "comfy_cast_weights") or len(params) > 0):
-                module_mem = comfy.model_management.module_size(m)
+                module_mem = comfy.model_management.module_size(m, exclude_host_only=True)
                 module_offload_mem = module_mem
                 if hasattr(m, "comfy_cast_weights"):
                     def check_module_offload_mem(key):

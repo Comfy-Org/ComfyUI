@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -1814,6 +1815,315 @@ class Qwen4Experts(nn.Module):
         )
 
 
+def allocate_st16_slab_capacities(
+    layer_specs: list[tuple[int, int]],
+    cache_mib: int,
+    *,
+    min_slots_per_layer: int = 8,
+) -> list[int]:
+    """Allocate per-layer GPU slab slot counts proportionally across layers within ``cache_mib``.
+
+    Each entry in ``layer_specs`` is ``(num_st16_experts, bytes_per_expert)``.
+    Guarantees at least ``min(num_st16_experts, min_slots_per_layer)`` slots for every active
+    layer so single-token top-k routing always fits in one launch, and never exceeds ``num_st16``.
+    """
+    n_layers = len(layer_specs)
+    if n_layers == 0:
+        return []
+    budget_bytes = max(0, int(cache_mib)) * 1024 * 1024
+    total_st16_bytes = sum(int(n) * int(eb) for n, eb in layer_specs)
+    if total_st16_bytes == 0:
+        return [0] * n_layers
+    if budget_bytes >= total_st16_bytes:
+        return [int(n) for n, _ in layer_specs]
+
+    caps = [min(int(n), int(min_slots_per_layer)) if int(n) > 0 else 0 for n, _ in layer_specs]
+    used_bytes = sum(caps[i] * int(layer_specs[i][1]) for i in range(n_layers))
+    remaining = max(0, budget_bytes - used_bytes)
+    extra_need_bytes = sum(max(0, int(layer_specs[i][0]) - caps[i]) * int(layer_specs[i][1]) for i in range(n_layers))
+    if remaining > 0 and extra_need_bytes > 0:
+        for i, (num_st, eb) in enumerate(layer_specs):
+            extra_cap = max(0, int(num_st) - caps[i])
+            if extra_cap == 0 or int(eb) <= 0:
+                continue
+            share_bytes = (remaining * extra_cap * int(eb)) // extra_need_bytes
+            add_slots = min(extra_cap, share_bytes // int(eb))
+            caps[i] += int(add_slots)
+            used_bytes += int(add_slots) * int(eb)
+
+    leftover = max(0, budget_bytes - used_bytes)
+    while leftover > 0:
+        best_idx = -1
+        best_deficit = -1
+        for i, (num_st, eb) in enumerate(layer_specs):
+            eb_i = int(eb)
+            if eb_i <= 0 or caps[i] >= int(num_st) or eb_i > leftover:
+                continue
+            deficit = int(num_st) - caps[i]
+            if deficit > best_deficit:
+                best_deficit = deficit
+                best_idx = i
+        if best_idx < 0:
+            break
+        caps[best_idx] += 1
+        leftover -= int(layer_specs[best_idx][1])
+    return caps
+
+
+class St16ExpertSlabCache:
+    """Per-layer GPU slab cache with O(1) CLOCK eviction for pinned-host st16x256 cold experts."""
+
+    def __init__(
+        self,
+        gu_proj: nn.Module,
+        dn_proj: nn.Module,
+        device: torch.device,
+        capacity: int,
+        *,
+        warm_start: bool = True,
+    ) -> None:
+        gu_dyn = getattr(gu_proj, "dyn_bank", None)
+        dn_dyn = getattr(dn_proj, "dyn_bank", None)
+        if gu_dyn is None or dn_dyn is None or gu_dyn.st16_tiles is None or dn_dyn.st16_tiles is None:
+            raise ValueError("St16ExpertSlabCache requires paired Dyn2TierExpertBank projections with st16_tiles")
+        gu_dyn.validate_compatible_pair(dn_dyn, layer_name="St16ExpertSlabCache")
+
+        dev = torch.device(device)
+        if dev.type != "cuda":
+            raise ValueError(f"St16ExpertSlabCache requires a CUDA device, got {dev}")
+
+        def _pin_host_tiles(proj: nn.Module, bank: Any) -> torch.Tensor:
+            store = getattr(proj, "_st16_host_store", None)
+            if store is not None and hasattr(store, "ensure_pinned"):
+                t = store.ensure_pinned()
+                bank.st16_tiles = t
+                return t
+            t = bank.st16_tiles
+            if t.device.type != "cpu":
+                t = t.detach().to(device="cpu")
+            if not t.is_contiguous():
+                t = t.contiguous()
+            if not t.is_pinned():
+                t = t.pin_memory()
+            bank.st16_tiles = t
+            return t
+
+        self.device = dev
+        self.gu_host = _pin_host_tiles(gu_proj, gu_dyn)
+        self.dn_host = _pin_host_tiles(dn_proj, dn_dyn)
+        self.num_st16 = int(self.gu_host.shape[0])
+        if self.num_st16 <= 0:
+            raise ValueError("St16ExpertSlabCache requires at least 1 cold st16 expert")
+        self.capacity = max(1, min(self.num_st16, int(capacity)))
+        self.expert_bytes = int(self.gu_host[0].nbytes + self.dn_host[0].nbytes)
+
+        with torch.inference_mode(False), torch.no_grad():
+            self.gu_slab = torch.empty(
+                (self.capacity, *self.gu_host.shape[1:]),
+                dtype=torch.int32,
+                device=dev,
+            )
+            self.dn_slab = torch.empty(
+                (self.capacity, *self.dn_host.shape[1:]),
+                dtype=torch.int32,
+                device=dev,
+            )
+        self.slab_bytes = int(self.gu_slab.nbytes + self.dn_slab.nbytes)
+
+        self.slot_of_expert: list[int] = [-1] * self.num_st16
+        self.expert_in_slot: list[int] = [-1] * self.capacity
+        self.ref_bit = bytearray(self.capacity)
+        self.pin_gen: list[int] = [0] * self.capacity
+        self._gen: int = 0
+        self._hand: int = 0
+
+        if warm_start:
+            self.gu_slab.copy_(self.gu_host[: self.capacity], non_blocking=True)
+            self.dn_slab.copy_(self.dn_host[: self.capacity], non_blocking=True)
+            for i in range(self.capacity):
+                self.slot_of_expert[i] = i
+                self.expert_in_slot[i] = i
+
+        # Reusable pinned staging buffers for fast host-device metadata exchange.
+        self._host_st_offsets = torch.empty((9,), dtype=torch.int32, device="cpu", pin_memory=True)
+        self._host_st_eids = torch.empty((8,), dtype=torch.int32, device="cpu", pin_memory=True)
+        self._host_remap = torch.empty((max(256, self.capacity),), dtype=torch.int32, device="cpu", pin_memory=True)
+        self._host_st_offsets_np = self._host_st_offsets.numpy()
+        self._host_st_eids_np = self._host_st_eids.numpy()
+        self._host_remap_np = self._host_remap.numpy()
+
+        # Telemetry & optional profiling.
+        self.lookups: int = 0
+        self.hits: int = 0
+        self.misses: int = 0
+        self.evictions: int = 0
+        self.bytes_transferred: int = 0
+        self.profile_timing: bool = False
+        self.t_sync_s: float = 0.0
+        self.t_lookup_s: float = 0.0
+        self.t_dma_s: float = 0.0
+
+    def reset_stats(self) -> None:
+        self.lookups = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.bytes_transferred = 0
+        self.t_sync_s = 0.0
+        self.t_lookup_s = 0.0
+        self.t_dma_s = 0.0
+
+    def stats_dict(self) -> dict[str, Any]:
+        hit_rate = (self.hits / self.lookups) if self.lookups > 0 else 0.0
+        return {
+            "num_st16": self.num_st16,
+            "capacity": self.capacity,
+            "slab_bytes": self.slab_bytes,
+            "expert_bytes": self.expert_bytes,
+            "lookups": self.lookups,
+            "hits": self.hits,
+            "misses": self.misses,
+            "hit_rate": hit_rate,
+            "evictions": self.evictions,
+            "bytes_transferred": self.bytes_transferred,
+            "t_sync_s": self.t_sync_s,
+            "t_lookup_s": self.t_lookup_s,
+            "t_dma_s": self.t_dma_s,
+        }
+
+    def _ensure_host_staging(self, cap_st: int) -> None:
+        if int(self._host_st_eids.shape[0]) < cap_st:
+            self._host_st_offsets = torch.empty((cap_st + 1,), dtype=torch.int32, device="cpu", pin_memory=True)
+            self._host_st_eids = torch.empty((cap_st,), dtype=torch.int32, device="cpu", pin_memory=True)
+            self._host_st_offsets_np = self._host_st_offsets.numpy()
+            self._host_st_eids_np = self._host_st_eids.numpy()
+
+    def _ensure_remap_buf(self, n_active: int) -> None:
+        if int(self._host_remap.shape[0]) < n_active:
+            self._host_remap = torch.empty((n_active,), dtype=torch.int32, device="cpu", pin_memory=True)
+            self._host_remap_np = self._host_remap.numpy()
+
+    def resolve_and_fetch_seq(
+        self,
+        active_eids: Any,
+        n_active: int,
+        dst_gpu_eids: torch.Tensor,
+        start_idx: int,
+        counters: Optional[Any] = None,
+        *,
+        host_remap_offset: int = 0,
+    ) -> int:
+        """Resolve ``active_eids[:n_active]`` into GPU slab slots, async-copy misses, and write remapped IDs."""
+        if n_active <= 0:
+            return 0
+        if n_active > self.capacity:
+            raise ValueError(
+                f"St16ExpertSlabCache batch size {n_active} exceeds slab capacity {self.capacity}; caller must chunk"
+            )
+        end_remap = host_remap_offset + n_active
+        self._ensure_remap_buf(end_remap)
+
+        prof = self.profile_timing
+        t0 = time.perf_counter() if prof else 0.0
+
+        self._gen += 1
+        gen = self._gen
+        slot_of = self.slot_of_expert
+        exp_in = self.expert_in_slot
+        ref_bit = self.ref_bit
+        pin_gen = self.pin_gen
+        cap = self.capacity
+        remap_np = self._host_remap_np
+
+        n_hits = 0
+        miss_list: list[tuple[int, int]] = []
+        for idx in range(n_active):
+            eid = int(active_eids[idx])
+            s = slot_of[eid]
+            if s >= 0:
+                ref_bit[s] = 1
+                pin_gen[s] = gen
+                remap_np[host_remap_offset + idx] = s
+                n_hits += 1
+            else:
+                miss_list.append((idx, eid))
+
+        n_misses = 0
+        n_evictions = 0
+        if miss_list:
+            t_lookup_end = time.perf_counter() if prof else 0.0
+            if prof:
+                self.t_lookup_s += t_lookup_end - t0
+            hand = self._hand
+            gu_slab = self.gu_slab
+            dn_slab = self.dn_slab
+            gu_host = self.gu_host
+            dn_host = self.dn_host
+            for idx, eid in miss_list:
+                existing = slot_of[eid]
+                if existing >= 0:
+                    ref_bit[existing] = 1
+                    pin_gen[existing] = gen
+                    remap_np[host_remap_offset + idx] = existing
+                    n_hits += 1
+                    continue
+                while True:
+                    cand = hand
+                    hand = cand + 1
+                    if hand == cap:
+                        hand = 0
+                    if pin_gen[cand] == gen:
+                        continue
+                    if ref_bit[cand]:
+                        ref_bit[cand] = 0
+                        continue
+                    break
+                old_eid = exp_in[cand]
+                if old_eid >= 0:
+                    slot_of[old_eid] = -1
+                    n_evictions += 1
+                exp_in[cand] = eid
+                slot_of[eid] = cand
+                ref_bit[cand] = 1
+                pin_gen[cand] = gen
+                remap_np[host_remap_offset + idx] = cand
+                gu_slab[cand].copy_(gu_host[eid], non_blocking=True)
+                dn_slab[cand].copy_(dn_host[eid], non_blocking=True)
+                n_misses += 1
+            self._hand = hand
+            dst_gpu_eids[start_idx : start_idx + n_active].copy_(
+                self._host_remap[host_remap_offset:end_remap], non_blocking=True
+            )
+            if prof:
+                torch.cuda.current_stream(self.device).synchronize()
+                self.t_dma_s += time.perf_counter() - t_lookup_end
+        else:
+            if prof:
+                self.t_lookup_s += time.perf_counter() - t0
+            dst_gpu_eids[start_idx : start_idx + n_active].copy_(
+                self._host_remap[host_remap_offset:end_remap], non_blocking=True
+            )
+
+        self.lookups += n_active
+        self.hits += n_hits
+        self.misses += n_misses
+        self.evictions += n_evictions
+        xfer = n_misses * self.expert_bytes
+        self.bytes_transferred += xfer
+        if counters is not None:
+            if hasattr(counters, "st16_slab_lookups"):
+                counters.st16_slab_lookups += n_active
+            if hasattr(counters, "st16_slab_hits"):
+                counters.st16_slab_hits += n_hits
+            if hasattr(counters, "st16_slab_misses"):
+                counters.st16_slab_misses += n_misses
+            if hasattr(counters, "st16_slab_evictions"):
+                counters.st16_slab_evictions += n_evictions
+            if hasattr(counters, "st16_slab_bytes_transferred"):
+                counters.st16_slab_bytes_transferred += xfer
+        return n_misses
+
+
 class Qwen4SparseMoe(nn.Module):
     def __init__(self, config: Qwen4Config, device=None, dtype=None, ops=None):
         super().__init__()
@@ -1824,6 +2134,47 @@ class Qwen4SparseMoe(nn.Module):
         self.shared_expert = MLP(config, device=device, dtype=dtype, ops=ops, intermediate_size=config.shared_expert_intermediate_size)
         self.shared_expert_gate = ops.Linear(config.hidden_size, 1, bias=False, device=device, dtype=dtype)
         self._tier_slot_cache: Optional[tuple[str, int, torch.Tensor, int]] = None
+        self._st16_slab_cache: Optional[St16ExpertSlabCache] = None
+
+    def uses_st16_slab_cache(self) -> bool:
+        if self._st16_slab_cache is not None:
+            return True
+        gu_proj = self.experts.gate_up_proj
+        dn_proj = self.experts.down_proj
+        return bool(getattr(gu_proj, "_dyn_st16_host_only", False) or getattr(dn_proj, "_dyn_st16_host_only", False))
+
+    def _ensure_st16_slab_cache(self, device: torch.device) -> Optional[St16ExpertSlabCache]:
+        if device.type != "cuda":
+            return None
+        cache = self._st16_slab_cache
+        if cache is not None and cache.device == device:
+            return cache
+        gu_proj = self.experts.gate_up_proj
+        dn_proj = self.experts.down_proj
+        gu_dyn = getattr(gu_proj, "dyn_bank", None)
+        dn_dyn = getattr(dn_proj, "dyn_bank", None)
+        if gu_dyn is None or dn_dyn is None or gu_dyn.st16_tiles is None or dn_dyn.st16_tiles is None:
+            return None
+        host_mode = (
+            getattr(gu_proj, "_dyn_st16_host_only", False)
+            or getattr(dn_proj, "_dyn_st16_host_only", False)
+            or gu_dyn.st16_tiles.device.type == "cpu"
+            or dn_dyn.st16_tiles.device.type == "cpu"
+        )
+        if not host_mode:
+            return None
+        if not getattr(gu_proj, "_dyn_st16_host_only", False):
+            gu_proj.set_st16_host_only(True)
+        if not getattr(dn_proj, "_dyn_st16_host_only", False):
+            dn_proj.set_st16_host_only(True)
+        cache_mib = comfy.ops.resolve_st16_slab_cache_mib(device)
+        exp_bytes = int(gu_dyn.st16_tiles[0].nbytes + dn_dyn.st16_tiles[0].nbytes)
+        if cache_mib > 0 and exp_bytes > 0:
+            default_cap = max(8, (cache_mib * 1024 * 1024) // (40 * exp_bytes))
+        else:
+            default_cap = min(int(gu_dyn.st16_tiles.shape[0]), 64)
+        self._st16_slab_cache = St16ExpertSlabCache(gu_proj, dn_proj, device, default_cap, warm_start=True)
+        return self._st16_slab_cache
 
     def _get_device_tier_slot(self, device: torch.device) -> tuple[torch.Tensor, int]:
         gu_dyn = getattr(self.experts.gate_up_proj, "dyn_bank", None)
@@ -2094,7 +2445,7 @@ class Qwen4SparseMoe(nn.Module):
                 gu_out_dim = gu_dyn.out_features
                 mid_dim = gu_out_dim // 2
 
-                def _resolve_bank_tensors(proj, bank, n_out: int, k_in: int, primary_weight: Optional[torch.Tensor]):
+                def _resolve_w4_tensors(proj, bank, n_out: int, k_in: int, primary_weight: Optional[torch.Tensor]):
                     raw_w4_q = primary_weight if (bank.w4_qdata is not None and primary_weight is not None) else bank.w4_qdata
                     raw_w4_bs = getattr(proj, "_dyn_w4_block_scale", None)
                     if raw_w4_bs is None:
@@ -2102,9 +2453,6 @@ class Qwen4SparseMoe(nn.Module):
                     raw_w4_gs = getattr(proj, "_dyn_w4_global_scale", None)
                     if raw_w4_gs is None:
                         raw_w4_gs = bank.w4_global_scale
-                    raw_st16 = getattr(proj, "_dyn_st16_tiles", None)
-                    if raw_st16 is None:
-                        raw_st16 = primary_weight if (bank.w4_qdata is None and primary_weight is not None) else bank.st16_tiles
                     w4_q = (
                         raw_w4_q if raw_w4_q.device == dev else raw_w4_q.to(device=dev)
                     ) if raw_w4_q is not None else torch.empty((0, n_out, k_in // 2), dtype=torch.uint8, device=dev)
@@ -2114,6 +2462,13 @@ class Qwen4SparseMoe(nn.Module):
                     w4_gs = (
                         raw_w4_gs if raw_w4_gs.device == dev else raw_w4_gs.to(device=dev)
                     ) if raw_w4_gs is not None else torch.empty((0,), dtype=torch.float32, device=dev)
+                    return w4_q, w4_bs, w4_gs
+
+                def _resolve_bank_tensors(proj, bank, n_out: int, k_in: int, primary_weight: Optional[torch.Tensor]):
+                    w4_q, w4_bs, w4_gs = _resolve_w4_tensors(proj, bank, n_out, k_in, primary_weight)
+                    raw_st16 = getattr(proj, "_dyn_st16_tiles", None)
+                    if raw_st16 is None:
+                        raw_st16 = primary_weight if (bank.w4_qdata is None and primary_weight is not None) else bank.st16_tiles
                     st16 = (
                         raw_st16 if raw_st16.device == dev else raw_st16.to(device=dev)
                     ) if raw_st16 is not None else torch.empty((0, n_out // 16, max(1, k_in // 256), 328), dtype=torch.int32, device=dev)
@@ -2136,6 +2491,156 @@ class Qwen4SparseMoe(nn.Module):
                     if m == 1
                     else flat.index_select(0, gather_tok_idx.long()).contiguous()
                 )
+                slab_cache = self._ensure_st16_slab_cache(dev)
+                if slab_cache is not None and cap_st > 0:
+                    slab_cache._ensure_host_staging(cap_st)
+                    prof = slab_cache.profile_timing
+                    t_sync0 = time.perf_counter() if prof else 0.0
+                    slab_cache._host_st_offsets[: cap_st + 1].copy_(
+                        expert_offsets[cap_w4 : cap_w4 + cap_st + 1], non_blocking=True
+                    )
+                    slab_cache._host_st_eids[:cap_st].copy_(
+                        expert_ids[cap_w4 : cap_w4 + cap_st], non_blocking=True
+                    )
+                    torch.cuda.current_stream(dev).synchronize()
+                    if prof:
+                        slab_cache.t_sync_s += time.perf_counter() - t_sync0
+                    st_off_np = slab_cache._host_st_offsets_np
+                    st_eid_np = slab_cache._host_st_eids_np
+                    n_active = 0
+                    while n_active < cap_st and int(st_off_np[n_active + 1]) > int(st_off_np[n_active]):
+                        n_active += 1
+
+                    if n_active <= slab_cache.capacity:
+                        if n_active > 0:
+                            slab_cache.resolve_and_fetch_seq(st_eid_np, n_active, expert_ids, cap_w4, counters=counters)
+                        with _cast_primary(gu_proj) as (gu_primary, _):
+                            gu_w4_q, gu_w4_bs, gu_w4_gs = _resolve_w4_tensors(gu_proj, gu_dyn, gu_out_dim, hidden, gu_primary)
+                            gu_out = grouped_op(
+                                x_gathered,
+                                expert_offsets,
+                                gu_w4_q,
+                                gu_w4_bs,
+                                gu_w4_gs,
+                                slab_cache.gu_slab,
+                                cap_w4,
+                                expert_ids=expert_ids,
+                                out_dtype=out_dt,
+                            )
+                        mid_i8, mid_sc = swiglu_op(gu_out, expert_offsets, k_w4=cap_w4)
+                        with _cast_primary(dn_proj) as (dn_primary, _):
+                            dn_w4_q, dn_w4_bs, dn_w4_gs = _resolve_w4_tensors(dn_proj, dn_dyn, hidden, mid_dim, dn_primary)
+                            dn_out = grouped_op(
+                                x_gathered,
+                                expert_offsets,
+                                dn_w4_q,
+                                dn_w4_bs,
+                                dn_w4_gs,
+                                slab_cache.dn_slab,
+                                cap_w4,
+                                expert_ids=expert_ids,
+                                x_i8x4=mid_i8,
+                                x_sc=mid_sc,
+                                out_dtype=out_dt,
+                            )
+                    else:
+                        # Large prefill batch where active cold experts exceed per-layer slab capacity:
+                        # execute W4 rows once, then stream st16 experts in exact capacity-bounded chunks.
+                        dn_out = torch.empty((int(x_gathered.shape[0]), hidden), dtype=out_dt, device=dev)
+                        w4_end_row = int(st_off_np[0])
+                        if w4_end_row > 0 and cap_w4 > 0:
+                            w4_off = expert_offsets[: cap_w4 + 1]
+                            w4_eids = expert_ids[:cap_w4]
+                            empty_st_gu = torch.empty(
+                                (0, gu_out_dim // 16, max(1, hidden // 256), 328), dtype=torch.int32, device=dev
+                            )
+                            empty_st_dn = torch.empty(
+                                (0, hidden // 16, max(1, mid_dim // 256), 328), dtype=torch.int32, device=dev
+                            )
+                            with _cast_primary(gu_proj) as (gu_primary, _):
+                                gu_w4_q, gu_w4_bs, gu_w4_gs = _resolve_w4_tensors(gu_proj, gu_dyn, gu_out_dim, hidden, gu_primary)
+                                gu_w4_out = grouped_op(
+                                    x_gathered[:w4_end_row],
+                                    w4_off,
+                                    gu_w4_q,
+                                    gu_w4_bs,
+                                    gu_w4_gs,
+                                    empty_st_gu,
+                                    cap_w4,
+                                    expert_ids=w4_eids,
+                                    out_dtype=out_dt,
+                                )
+                            # Append one empty trailing st16 bin so swiglu_op runs the exact same
+                            # dyn2tier SwiGLU kernel (k_w4 < e_uniq) as unchunked execution.
+                            w4_off_swiglu = torch.cat((w4_off, w4_off[-1:]))
+                            mid_w4_i8, mid_w4_sc = swiglu_op(gu_w4_out, w4_off_swiglu, k_w4=cap_w4)
+                            with _cast_primary(dn_proj) as (dn_primary, _):
+                                dn_w4_q, dn_w4_bs, dn_w4_gs = _resolve_w4_tensors(dn_proj, dn_dyn, hidden, mid_dim, dn_primary)
+                                dn_out[:w4_end_row] = grouped_op(
+                                    x_gathered[:w4_end_row],
+                                    w4_off,
+                                    dn_w4_q,
+                                    dn_w4_bs,
+                                    dn_w4_gs,
+                                    empty_st_dn,
+                                    cap_w4,
+                                    expert_ids=w4_eids,
+                                    x_i8x4=mid_w4_i8,
+                                    x_sc=mid_w4_sc,
+                                    out_dtype=out_dt,
+                                )
+                        chunk_cap = slab_cache.capacity
+                        empty_w4_q_gu = torch.empty((0, gu_out_dim, hidden // 2), dtype=torch.uint8, device=dev)
+                        empty_w4_bs_gu = torch.empty((0, gu_out_dim, hidden // 16), dtype=torch.float8_e4m3fn, device=dev)
+                        empty_w4_q_dn = torch.empty((0, hidden, mid_dim // 2), dtype=torch.uint8, device=dev)
+                        empty_w4_bs_dn = torch.empty((0, hidden, mid_dim // 16), dtype=torch.float8_e4m3fn, device=dev)
+                        empty_w4_gs = torch.empty((0,), dtype=torch.float32, device=dev)
+                        chunk_slot_gpu = torch.empty((chunk_cap,), dtype=torch.int32, device=dev)
+                        for c0 in range(0, n_active, chunk_cap):
+                            c1 = min(c0 + chunk_cap, n_active)
+                            n_c = c1 - c0
+                            row0 = int(st_off_np[c0])
+                            row1 = int(st_off_np[c1])
+                            slab_cache.resolve_and_fetch_seq(
+                                st_eid_np[c0:c1],
+                                n_c,
+                                chunk_slot_gpu,
+                                0,
+                                counters=counters,
+                                host_remap_offset=c0,
+                            )
+                            c_off = (expert_offsets[cap_w4 + c0 : cap_w4 + c1 + 1] - row0).to(torch.int32)
+                            c_x = x_gathered[row0:row1]
+                            gu_c = grouped_op(
+                                c_x,
+                                c_off,
+                                empty_w4_q_gu,
+                                empty_w4_bs_gu,
+                                empty_w4_gs,
+                                slab_cache.gu_slab,
+                                0,
+                                expert_ids=chunk_slot_gpu[:n_c],
+                                out_dtype=out_dt,
+                            )
+                            mid_c_i8, mid_c_sc = swiglu_op(gu_c, c_off, k_w4=0)
+                            dn_out[row0:row1] = grouped_op(
+                                c_x,
+                                c_off,
+                                empty_w4_q_dn,
+                                empty_w4_bs_dn,
+                                empty_w4_gs,
+                                slab_cache.dn_slab,
+                                0,
+                                expert_ids=chunk_slot_gpu[:n_c],
+                                x_i8x4=mid_c_i8,
+                                x_sc=mid_c_sc,
+                                out_dtype=out_dt,
+                            )
+                    out_flat, fused_sh = self._scatter_weighted_out(
+                        dn_out, tok_row_idx, topk_weights, m, hidden, flat.dtype, shared_out_flat, shared_gate_flat
+                    )
+                    return out_flat, "dyn_grouped_cuda", fused_sh
+
                 with _cast_primary(gu_proj) as (gu_primary, _):
                     gu_w4_q, gu_w4_bs, gu_w4_gs, gu_st16 = _resolve_bank_tensors(gu_proj, gu_dyn, gu_out_dim, hidden, gu_primary)
                     gu_out = grouped_op(
@@ -2321,6 +2826,143 @@ class Qwen4SparseMoe(nn.Module):
             return routed
         shared = torch.sigmoid(shared_gate.float()).to(x.dtype) * shared_out
         return routed + shared
+
+    def forward_pre_moe_graph(
+        self,
+        x: torch.Tensor,
+        *,
+        route_op: Any,
+        static_topk_weights: torch.Tensor,
+        static_expert_offsets: torch.Tensor,
+        static_expert_ids: torch.Tensor,
+        static_gather_tok_idx: torch.Tensor,
+        static_tok_row_idx: torch.Tensor,
+        static_x_gathered: torch.Tensor,
+        static_shared_out: torch.Tensor,
+        static_shared_gate: torch.Tensor,
+        host_st_offsets: torch.Tensor,
+        host_st_eids: torch.Tensor,
+        cap_w4: int,
+        cap_st: int,
+        counters: Optional[Any] = None,
+    ) -> None:
+        """CUDA-Graph-capturable pre-MoE step: router + shared expert + device compaction + async D2H metadata."""
+        hidden = int(x.shape[-1])
+        flat = x.reshape(1, hidden)
+        router_logits = self.gate(flat).float()
+        shared_out = self._forward_shared_expert(x, counters)
+        shared_gate = self.shared_expert_gate(x)
+        static_shared_out.copy_(shared_out.reshape(1, hidden))
+        static_shared_gate.copy_(shared_gate.reshape(1))
+
+        topk_vals, topk_idx = torch.topk(router_logits, k=8, dim=-1)
+        topk_idx_i32 = topk_idx.to(torch.int32)
+        tier_slot, n_w4 = self._get_device_tier_slot(flat.device)
+        route_op(
+            topk_vals.contiguous(),
+            topk_idx_i32.contiguous(),
+            tier_slot,
+            n_w4,
+            cap_w4,
+            cap_st,
+            topk_weights=static_topk_weights,
+            expert_offsets=static_expert_offsets,
+            expert_ids=static_expert_ids,
+            gather_tok_idx=static_gather_tok_idx,
+            tok_row_idx=static_tok_row_idx,
+        )
+        static_x_gathered.copy_(flat.expand(int(static_x_gathered.shape[0]), hidden))
+        if cap_st > 0:
+            host_st_offsets.copy_(static_expert_offsets[cap_w4 : cap_w4 + cap_st + 1], non_blocking=True)
+            host_st_eids.copy_(static_expert_ids[cap_w4 : cap_w4 + cap_st], non_blocking=True)
+
+    def forward_post_moe_graph(
+        self,
+        *,
+        grouped_op: Any,
+        swiglu_op: Any,
+        static_x_gathered: torch.Tensor,
+        static_expert_offsets: torch.Tensor,
+        static_expert_ids: torch.Tensor,
+        static_topk_weights: torch.Tensor,
+        static_tok_row_idx: torch.Tensor,
+        static_shared_out: torch.Tensor,
+        static_shared_gate: torch.Tensor,
+        cap_w4: int,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """CUDA-Graph-capturable post-MoE step reading remapped GPU slab slots."""
+        dev = static_x_gathered.device
+        hidden = int(static_x_gathered.shape[1])
+        gu_proj = self.experts.gate_up_proj
+        dn_proj = self.experts.down_proj
+        gu_dyn = gu_proj.dyn_bank
+        dn_dyn = dn_proj.dyn_bank
+        slab = self._st16_slab_cache
+        assert gu_dyn is not None and dn_dyn is not None and slab is not None
+
+        gu_out_dim = int(gu_dyn.out_features)
+        mid_dim = gu_out_dim // 2
+
+        def _w4_or_empty(proj, bank, n_out: int, k_in: int):
+            w4_q = bank.w4_qdata
+            w4_bs = getattr(proj, "_dyn_w4_block_scale", None)
+            if w4_bs is None:
+                w4_bs = bank.w4_block_scale
+            w4_gs = getattr(proj, "_dyn_w4_global_scale", None)
+            if w4_gs is None:
+                w4_gs = bank.w4_global_scale
+            if w4_q is None:
+                w4_q = torch.empty((0, n_out, k_in // 2), dtype=torch.uint8, device=dev)
+            if w4_bs is None:
+                w4_bs = torch.empty((0, n_out, k_in // 16), dtype=torch.float8_e4m3fn, device=dev)
+            if w4_gs is None:
+                w4_gs = torch.empty((0,), dtype=torch.float32, device=dev)
+            return w4_q, w4_bs, w4_gs
+
+        gu_w4_q, gu_w4_bs, gu_w4_gs = _w4_or_empty(gu_proj, gu_dyn, gu_out_dim, hidden)
+        dn_w4_q, dn_w4_bs, dn_w4_gs = _w4_or_empty(dn_proj, dn_dyn, hidden, mid_dim)
+
+        out_dt = torch.bfloat16 if out_dtype == torch.bfloat16 else torch.float32
+        gu_out = grouped_op(
+            static_x_gathered,
+            static_expert_offsets,
+            gu_w4_q,
+            gu_w4_bs,
+            gu_w4_gs,
+            slab.gu_slab,
+            cap_w4,
+            expert_ids=static_expert_ids,
+            out_dtype=out_dt,
+        )
+        mid_i8, mid_sc = swiglu_op(gu_out, static_expert_offsets, k_w4=cap_w4)
+        dn_out = grouped_op(
+            static_x_gathered,
+            static_expert_offsets,
+            dn_w4_q,
+            dn_w4_bs,
+            dn_w4_gs,
+            slab.dn_slab,
+            cap_w4,
+            expert_ids=static_expert_ids,
+            x_i8x4=mid_i8,
+            x_sc=mid_sc,
+            out_dtype=out_dt,
+        )
+        out_flat, fused_sh = self._scatter_weighted_out(
+            dn_out,
+            static_tok_row_idx,
+            static_topk_weights,
+            1,
+            hidden,
+            out_dtype,
+            static_shared_out,
+            static_shared_gate,
+        )
+        if fused_sh:
+            return out_flat.view(1, 1, hidden)
+        shared = torch.sigmoid(static_shared_gate.float()).to(out_dtype).view(1, 1) * static_shared_out
+        return (out_flat + shared).view(1, 1, hidden)
 
 
 # ==============================================================================
@@ -3048,6 +3690,7 @@ class Qwen4Transformer(nn.Module):
         self.graph_dynamic_vbar_blocks = False  # MoE host sync + eager sigmoid-GDN decode
         self.enable_block_cuda_graphs = True  # Auto-enabled for resident blocks (respects --disable-cuda-graphs)
         self.enable_whole_model_cuda_graph = True  # Whole-model 40-layer + lm_head + argmax CUDA Graph for decode
+        self.enable_slab_cuda_graphs = True  # Split-layer CUDA Graphs when st16 GPU slab cache is active
         self.persist_cuda_graphs: bool = False  # Scoped to generate() by default so downstream models see full VRAM
         self._accepts_host_token_id = True
         self.vocab_size = config.vocab_size
@@ -3059,6 +3702,16 @@ class Qwen4Transformer(nn.Module):
         self._whole_graph_warmed: Optional[dict[str, Any]] = None
         self._whole_verify_graphs: dict[Any, dict[str, Any]] = {}
         self._whole_verify_warmed: dict[Any, dict[str, Any]] = {}
+        self._slab_graph: Optional[dict[str, Any]] = None
+        self._slab_graph_warmed: Optional[dict[str, Any]] = None
+        self._slab_profile_timing: bool = False
+        self._slab_profile_totals: dict[str, float] = {
+            "steps": 0.0,
+            "stage_gpu_s": 0.0,
+            "host_sync_s": 0.0,
+            "host_lookup_s": 0.0,
+            "host_dma_s": 0.0,
+        }
         self._rope_cos_sin_tables: dict[tuple[str, int], torch.Tensor] = {}
         self._resident_kv_pool: dict[tuple[int, str, torch.dtype, str], tuple[int, KVCacheModel]] = {}
         self._graph_capture_streams: dict[str, Any] = {}
@@ -3078,23 +3731,171 @@ class Qwen4Transformer(nn.Module):
             len(self._block_graphs)
             + (1 if self._whole_graph is not None else 0)
             + len(self._whole_verify_graphs)
+            + (1 if self._slab_graph is not None else 0)
         )
         for entry in self._block_graphs.values():
             _reset_cuda_graph_entry(entry)
         _reset_cuda_graph_entry(self._whole_graph)
         for entry in self._whole_verify_graphs.values():
             _reset_cuda_graph_entry(entry)
+        if self._slab_graph is not None:
+            for g in self._slab_graph.get("stages", ()):
+                _reset_cuda_graph_entry(g)
         self._block_graphs.clear()
         self._block_graph_warmed.clear()
         self._whole_graph = None
         self._whole_graph_warmed = None
         self._whole_verify_graphs.clear()
         self._whole_verify_warmed.clear()
+        self._slab_graph = None
+        self._slab_graph_warmed = None
         self._resident_kv_pool.clear()
         self._rope_cos_sin_tables.clear()
         self._graph_capture_streams.clear()
         self._graph_generation += 1
         return n
+
+    def _has_st16_slab_layers(self) -> bool:
+        for layer in self.layers:
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, Qwen4SparseMoe) and mlp.uses_st16_slab_cache():
+                return True
+        return False
+
+    def configure_st16_slab_cache(
+        self,
+        device: Optional[torch.device | str] = None,
+        cache_mib: Optional[int] = None,
+        *,
+        warm_start: bool = True,
+    ) -> dict[str, Any]:
+        """Configure proportional per-layer GPU st16x256 slab caches and pin host cold-expert banks."""
+        dev = torch.device(device) if device is not None else self.embed_tokens.weight.device
+        if dev.type != "cuda":
+            return {"enabled": False, "reason": f"non_cuda_device:{dev}"}
+        eff_mib = comfy.ops.resolve_st16_slab_cache_mib(dev) if cache_mib is None else int(cache_mib)
+        if eff_mib <= 0 and not self._has_st16_slab_layers():
+            return {"enabled": False, "cache_mib": 0}
+        if eff_mib <= 0:
+            eff_mib = 2048
+
+        eligible: list[tuple[int, Qwen4SparseMoe, int, int]] = []
+        for idx, layer in enumerate(self.layers):
+            mlp = getattr(layer, "mlp", None)
+            if not isinstance(mlp, Qwen4SparseMoe):
+                continue
+            gu_proj = mlp.experts.gate_up_proj
+            dn_proj = mlp.experts.down_proj
+            gu_dyn = getattr(gu_proj, "dyn_bank", None)
+            dn_dyn = getattr(dn_proj, "dyn_bank", None)
+            if gu_dyn is None or dn_dyn is None or gu_dyn.st16_tiles is None or dn_dyn.st16_tiles is None:
+                continue
+            if int(gu_dyn.st16_tiles.shape[0]) <= 0:
+                continue
+            gu_proj.set_st16_host_only(True)
+            dn_proj.set_st16_host_only(True)
+            num_st = int(gu_dyn.st16_tiles.shape[0])
+            exp_bytes = int(gu_dyn.st16_tiles[0].nbytes + dn_dyn.st16_tiles[0].nbytes)
+            eligible.append((idx, mlp, num_st, exp_bytes))
+
+        if not eligible:
+            return {"enabled": False, "cache_mib": eff_mib, "layers": 0}
+
+        caps = allocate_st16_slab_capacities([(n, eb) for _, _, n, eb in eligible], eff_mib)
+        total_slab_bytes = 0
+        total_st16 = 0
+        total_slots = 0
+        for (idx, mlp, num_st, _eb), cap in zip(eligible, caps):
+            mlp._st16_slab_cache = None
+            slab = St16ExpertSlabCache(
+                mlp.experts.gate_up_proj,
+                mlp.experts.down_proj,
+                dev,
+                cap,
+                warm_start=warm_start,
+            )
+            slab.profile_timing = self._slab_profile_timing
+            mlp._st16_slab_cache = slab
+            total_slab_bytes += slab.slab_bytes
+            total_st16 += num_st
+            total_slots += slab.capacity
+        torch.cuda.current_stream(dev).synchronize()
+        self.invalidate_cuda_graphs()
+        return {
+            "enabled": True,
+            "cache_mib": eff_mib,
+            "layers": len(eligible),
+            "total_slots": total_slots,
+            "total_st16_experts": total_st16,
+            "allocated_slab_bytes": total_slab_bytes,
+            "allocated_slab_mib": total_slab_bytes / (1024.0 * 1024.0),
+            "min_slots": min(caps),
+            "max_slots": max(caps),
+            "avg_slots": total_slots / len(eligible),
+        }
+
+    def set_st16_slab_profiling(self, enabled: bool) -> None:
+        self._slab_profile_timing = bool(enabled)
+        for layer in self.layers:
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, Qwen4SparseMoe) and mlp._st16_slab_cache is not None:
+                mlp._st16_slab_cache.profile_timing = self._slab_profile_timing
+
+    def reset_st16_slab_cache_stats(self) -> None:
+        for k in self._slab_profile_totals:
+            self._slab_profile_totals[k] = 0.0
+        for layer in self.layers:
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, Qwen4SparseMoe) and mlp._st16_slab_cache is not None:
+                mlp._st16_slab_cache.reset_stats()
+
+    def get_st16_slab_cache_stats(self) -> dict[str, Any]:
+        layers = 0
+        total_slots = 0
+        total_st16 = 0
+        slab_bytes = 0
+        lookups = 0
+        hits = 0
+        misses = 0
+        evictions = 0
+        bytes_transferred = 0
+        t_sync_s = 0.0
+        t_lookup_s = 0.0
+        t_dma_s = 0.0
+        for layer in self.layers:
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, Qwen4SparseMoe) and mlp._st16_slab_cache is not None:
+                c = mlp._st16_slab_cache
+                layers += 1
+                total_slots += c.capacity
+                total_st16 += c.num_st16
+                slab_bytes += c.slab_bytes
+                lookups += c.lookups
+                hits += c.hits
+                misses += c.misses
+                evictions += c.evictions
+                bytes_transferred += c.bytes_transferred
+                t_sync_s += c.t_sync_s
+                t_lookup_s += c.t_lookup_s
+                t_dma_s += c.t_dma_s
+        return {
+            "layers": layers,
+            "total_slots": total_slots,
+            "total_st16_experts": total_st16,
+            "slab_bytes": slab_bytes,
+            "slab_mib": slab_bytes / (1024.0 * 1024.0),
+            "lookups": lookups,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate": (hits / lookups) if lookups > 0 else 0.0,
+            "evictions": evictions,
+            "bytes_transferred": bytes_transferred,
+            "mib_transferred": bytes_transferred / (1024.0 * 1024.0),
+            "t_sync_s": t_sync_s,
+            "t_lookup_s": t_lookup_s,
+            "t_dma_s": t_dma_s,
+            "slab_graph_profile": dict(self._slab_profile_totals),
+        }
 
     def _apply(self, fn, recurse=True):
         self.invalidate_cuda_graphs()
@@ -3374,6 +4175,8 @@ class Qwen4Transformer(nn.Module):
 
             mlp = layer.mlp
             if isinstance(mlp, Qwen4SparseMoe):
+                if mlp.uses_st16_slab_cache():
+                    return None
                 if mlp.num_experts != 256 or mlp.top_k != 8:
                     return None
                 if comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", device) is None:
@@ -3680,6 +4483,699 @@ class Qwen4Transformer(nn.Module):
                 counters.dense_lm_head_calls += 1
         return warm["static_logits"], warm["static_next_tok"]
 
+    def _validate_slab_graph_eligibility(
+        self,
+        device: torch.device,
+        exec_dtype: torch.dtype,
+        past_key_values: list[Any],
+        ple_state: Optional[PLEState],
+        has_padding_mask: bool,
+    ) -> Optional[tuple[Any, ...]]:
+        """Validate split-layer CUDA Graph eligibility when host-resident st16 slab caching is active."""
+        if (
+            not self.enable_slab_cuda_graphs
+            or not self.enable_block_cuda_graphs
+            or comfy.model_management.args.disable_cuda_graphs
+            or device.type != "cuda"
+            or exec_dtype != torch.bfloat16
+            or has_padding_mask
+            or past_key_values is None
+            or len(past_key_values) != len(self.layers)
+            or not self._has_st16_slab_layers()
+        ):
+            return None
+
+        # Ensure proportional slab caches are initialized on this device before capturing graphs.
+        needs_config = False
+        for layer in self.layers:
+            mlp = getattr(layer, "mlp", None)
+            if isinstance(mlp, Qwen4SparseMoe) and mlp.uses_st16_slab_cache():
+                if mlp._st16_slab_cache is None or mlp._st16_slab_cache.device != device:
+                    needs_config = True
+                    break
+        if needs_config:
+            self.configure_st16_slab_cache(device)
+
+        has_qsa = any(layer.layer_type != "linear_attention" for layer in self.layers)
+        has_qsa_indexer = any(
+            layer.layer_type != "linear_attention"
+            and layer.self_attn.indexer is not None
+            and layer.self_attn.compress_ratio > 1
+            and layer.self_attn.indexer_budget >= layer.self_attn.compress_ratio
+            for layer in self.layers
+        )
+        if has_qsa and comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_qsa_qknorm_rope_kv_bf16", device) is None:
+            return None
+        if has_qsa_indexer and comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_qsa_indexer_update_step_bf16", device) is None:
+            return None
+        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", device) is None:
+            return None
+        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("dyn2tier_moe_grouped_dp4a_ws", device) is None:
+            return None
+        if (
+            comfy.ops.resolve_comfy_kitchen_nvrtc_op("dyn2tier_swiglu_quant_k128_grouped_i8", device) is None
+            and comfy.ops.resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", device) is None
+        ):
+            return None
+
+        kv_sig: list[Any] = []
+        slab_sig: list[Any] = []
+        kv_cap = 0
+        kv_mode = "bf16"
+        sink5_checked = False
+        for i, layer in enumerate(self.layers):
+            if getattr(layer, "_v_block", None) is not None:
+                return None
+            pkv = past_key_values[i]
+            if pkv is None:
+                return None
+            if layer.layer_type != "linear_attention":
+                if (
+                    pkv.key is None
+                    or pkv.value is None
+                    or pkv.key.is_meta
+                    or pkv.value.is_meta
+                    or pkv.key.device != device
+                    or pkv.value.device != device
+                    or pkv.key.dtype != torch.bfloat16
+                    or pkv.value.dtype != torch.bfloat16
+                ):
+                    return None
+                layer_mode = str(getattr(pkv, "kv_cache_mode", "bf16"))
+                idx_sig: Any = None
+                if layer.self_attn.indexer is not None and pkv.k_raw is not None:
+                    if (
+                        pkv.k_raw.is_meta
+                        or pkv.k_pool is None
+                        or pkv.pos_raw is None
+                        or pkv.k_raw.device != device
+                        or pkv.k_pool.device != device
+                        or pkv.pos_raw.device != device
+                        or pkv.k_raw.dtype != torch.bfloat16
+                        or pkv.k_pool.dtype != torch.bfloat16
+                        or pkv.pos_raw.dtype != torch.int64
+                    ):
+                        return None
+                    idx_sig = (
+                        int(pkv.k_raw.data_ptr()),
+                        int(pkv.k_pool.data_ptr()),
+                        int(pkv.pos_raw.data_ptr()),
+                    )
+                if layer_mode == "int8_sink5":
+                    kv_mode = "int8_sink5"
+                    if not sink5_checked:
+                        sink5_checked = True
+                        if layer.self_attn.head_dim != 256:
+                            return None
+                        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_kv_append_int8_sink5_step", device) is None:
+                            return None
+                        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("gqa_d256_sink_merge_bf16", device) is None:
+                            return None
+                        try:
+                            import inspect
+                            import comfy_kitchen.backends.nvrtc.mt8_butterfly_gqa_kernels as _mt8_mod  # type: ignore
+
+                            st1 = getattr(_mt8_mod, "mt8_butterfly_gqa_d256_int8_stage1_cuda", None)
+                            if st1 is None or "kv_len_tensor" not in inspect.signature(st1).parameters:
+                                return None
+                        except Exception:
+                            return None
+                    if (
+                        pkv.k_i8 is None
+                        or pkv.k_sc is None
+                        or pkv.v_i8 is None
+                        or pkv.v_sc is None
+                        or pkv.k_i8.is_meta
+                        or pkv.k_sc.is_meta
+                        or pkv.v_i8.is_meta
+                        or pkv.v_sc.is_meta
+                        or pkv.k_i8.device != device
+                        or pkv.k_sc.device != device
+                        or pkv.v_i8.device != device
+                        or pkv.v_sc.device != device
+                    ):
+                        return None
+                    sink_n = int(getattr(pkv, "sink_len", 0))
+                    tail_cap = int(pkv.k_i8.shape[2])
+                    layer_cap = sink_n + tail_cap
+                    kv_cap = layer_cap if kv_cap == 0 else min(kv_cap, layer_cap)
+                    kv_sig.append((
+                        "qsa_int8_sink5",
+                        int(pkv.key.data_ptr()),
+                        int(pkv.value.data_ptr()),
+                        int(pkv.k_i8.data_ptr()),
+                        int(pkv.k_sc.data_ptr()),
+                        int(pkv.v_i8.data_ptr()),
+                        int(pkv.v_sc.data_ptr()),
+                        sink_n,
+                        tail_cap,
+                        idx_sig,
+                    ))
+                else:
+                    layer_cap = int(pkv.key.shape[2])
+                    kv_cap = layer_cap if kv_cap == 0 else min(kv_cap, layer_cap)
+                    kv_sig.append((
+                        "qsa_bf16",
+                        int(pkv.key.data_ptr()),
+                        tuple(pkv.key.shape),
+                        int(pkv.value.data_ptr()),
+                        idx_sig,
+                    ))
+            else:
+                if (
+                    pkv.conv_state is None
+                    or pkv.recurrent_state is None
+                    or pkv.conv_state.is_meta
+                    or pkv.recurrent_state.is_meta
+                    or pkv.conv_state.device != device
+                    or pkv.recurrent_state.device != device
+                    or pkv.recurrent_state.dtype != torch.float32
+                ):
+                    return None
+                kv_sig.append((
+                    "gdn",
+                    int(pkv.conv_state.data_ptr()),
+                    int(pkv.recurrent_state.data_ptr()),
+                ))
+
+            if layer.has_ple:
+                if (
+                    ple_state is None
+                    or ple_state.conv_state is None
+                    or ple_state.conv_state.is_meta
+                    or ple_state.conv_state.device != device
+                ):
+                    return None
+                kv_sig.append(("ple", int(ple_state.conv_state.data_ptr()), tuple(ple_state.conv_state.shape)))
+
+            mlp = layer.mlp
+            if isinstance(mlp, Qwen4SparseMoe):
+                if mlp.num_experts != 256 or mlp.top_k != 8:
+                    return None
+                gu_proj = mlp.experts.gate_up_proj
+                dn_proj = mlp.experts.down_proj
+                if gu_proj.bias is not None or dn_proj.bias is not None:
+                    return None
+                if mlp._st16_slab_cache is not None:
+                    sc = mlp._st16_slab_cache
+                    if sc.device != device:
+                        return None
+                    slab_sig.append((i, int(sc.gu_slab.data_ptr()), int(sc.dn_slab.data_ptr()), sc.capacity))
+
+        if not slab_sig:
+            return None
+
+        host_skip_ids: set[int] = set()
+        for layer in self.layers:
+            if layer.ple is not None:
+                for hm in layer.ple.ple_embedding.modules():
+                    host_skip_ids.add(id(hm))
+
+        weight_sig: list[Any] = []
+        for sub in self.modules():
+            if id(sub) in host_skip_ids or getattr(sub, "_comfy_host_only", False):
+                continue
+            if len(getattr(sub, "weight_function", ())) > 0 or len(getattr(sub, "bias_function", ())) > 0:
+                return None
+            if getattr(sub, "weight_lowvram_function", None) is not None:
+                return None
+            if hasattr(sub, "_v"):
+                if getattr(sub, "comfy_cast_weights", False):
+                    return None
+                if getattr(sub, "_v_signature", None) is None:
+                    return None
+            for p in sub._parameters.values():
+                if p is None:
+                    continue
+                raw = p._qdata if isinstance(p, comfy.ops.QuantizedTensor) else p
+                if raw.is_meta or raw.device != device:
+                    return None
+                weight_sig.append((int(raw.data_ptr()), _tensor_version_safe(raw)))
+            for b in sub._buffers.values():
+                if b is None:
+                    continue
+                if b.is_meta or b.device != device:
+                    return None
+                weight_sig.append((int(b.data_ptr()), _tensor_version_safe(b)))
+
+        return (
+            "slab_split_graph",
+            self._graph_generation,
+            str(device),
+            str(exec_dtype),
+            kv_mode,
+            kv_cap,
+            tuple(kv_sig),
+            tuple(slab_sig),
+            tuple(weight_sig),
+        )
+
+    def _run_slab_graph_step(
+        self,
+        sig: tuple[Any, ...],
+        host_tok_id: int,
+        kv_pos: int,
+        kv_seqlen: int,
+        rope_pos_int: int,
+        past_key_values: list[Any],
+        ple_state: Optional[PLEState],
+        exec_dtype: torch.dtype,
+        kv_cap: int,
+        counters: Optional[Any],
+        sink_len: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one split-layer CUDA-Graph decode step with per-layer GPU st16 slab host hooks."""
+        from comfy.llm_streaming_controls import resolve_comfy_kitchen_nvrtc_op
+
+        dev = self.embed_tokens.weight.device
+        rope_table = self._get_rope_cos_sin_table(dev, max(kv_cap, rope_pos_int + 1))
+        full_sig = (sig, int(rope_table.data_ptr()), int(rope_table.shape[0]))
+        cur_stream = torch.cuda.current_stream(dev)
+        prof = self._slab_profile_timing
+
+        ple_layer_idx = self.config.ple_layer_idx
+        pinned_ple: Optional[torch.Tensor] = None
+        if ple_layer_idx >= 0 and ple_state is not None:
+            ple_mod = self.layers[ple_layer_idx].ple
+            assert ple_mod is not None
+            pinned_ple = ple_mod.prepare_host_embedding(
+                None,
+                ple_state=ple_state,
+                host_token_ids=[int(host_tok_id)],
+                target_device=None,
+                out_dtype=exec_dtype,
+            )
+
+        def _update_static_inputs(entry_dict: dict[str, Any]) -> None:
+            hm = entry_dict["host_meta_i32"]
+            hm[0] = int(host_tok_id)
+            hm[1] = int(kv_pos)
+            hm[2] = int(kv_seqlen)
+            hm[3] = int(rope_pos_int)
+            hm[4] = int(rope_pos_int)
+            hm[5] = int(rope_pos_int)
+            hm[6] = max(0, int(kv_seqlen) - int(sink_len))
+            hm[7] = 0
+            entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
+            if pinned_ple is not None and entry_dict["static_ple_emb"] is not None:
+                entry_dict["static_ple_emb"].copy_(pinned_ple, non_blocking=True)
+
+        def _run_host_hook(entry_dict: dict[str, Any], hook_idx: int) -> None:
+            hook = entry_dict["hooks"][hook_idx]
+            cap_st = hook["cap_st"]
+            if cap_st <= 0:
+                return
+            t_sync0 = time.perf_counter() if prof else 0.0
+            cur_stream.synchronize()
+            if prof:
+                self._slab_profile_totals["host_sync_s"] += time.perf_counter() - t_sync0
+            off_np = hook["host_off_np"]
+            eid_np = hook["host_eid_np"]
+            n_active = 0
+            while n_active < cap_st and int(off_np[n_active + 1]) > int(off_np[n_active]):
+                n_active += 1
+            if n_active > 0:
+                slab: St16ExpertSlabCache = hook["slab"]
+                t_lu0 = time.perf_counter() if prof else 0.0
+                prev_lu = slab.t_lookup_s
+                prev_dma = slab.t_dma_s
+                slab.resolve_and_fetch_seq(
+                    eid_np,
+                    n_active,
+                    hook["static_expert_ids"],
+                    hook["cap_w4"],
+                    counters=counters,
+                )
+                if prof:
+                    self._slab_profile_totals["host_lookup_s"] += slab.t_lookup_s - prev_lu
+                    self._slab_profile_totals["host_dma_s"] += slab.t_dma_s - prev_dma
+                    if not slab.profile_timing:
+                        self._slab_profile_totals["host_lookup_s"] += time.perf_counter() - t_lu0
+
+        # Fast path: split-layer graphs already captured for this exact signature!
+        entry = self._slab_graph
+        if entry is not None and entry["sig"] == full_sig:
+            t_step0 = time.perf_counter() if prof else 0.0
+            _update_static_inputs(entry)
+            stages = entry["stages"]
+            n_hooks = len(entry["hooks"])
+            stages[0].replay()
+            for k in range(n_hooks):
+                _run_host_hook(entry, k)
+                stages[k + 1].replay()
+            if prof:
+                cur_stream.synchronize()
+                step_dt = time.perf_counter() - t_step0
+                self._slab_profile_totals["steps"] += 1.0
+                self._slab_profile_totals["stage_gpu_s"] += step_dt
+            if counters is not None:
+                counters.forward_calls += 1
+                counters.tokens_processed += 1
+                counters.layers_executed += len(self.layers)
+                if hasattr(counters, "slab_graph_replays"):
+                    counters.slab_graph_replays += 1
+                if hasattr(self, "lm_head"):
+                    counters.dense_lm_head_calls += 1
+            return entry["static_logits"], entry["static_next_tok"]
+
+        if entry is not None:
+            self._slab_graph = None
+
+        route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", dev)
+        if route_op is None:
+            route_op = resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", dev)
+        grouped_op = resolve_comfy_kitchen_nvrtc_op("dyn2tier_moe_grouped_dp4a_ws", dev)
+        swiglu_op = resolve_comfy_kitchen_nvrtc_op("dyn2tier_swiglu_quant_k128_grouped_i8", dev)
+        if swiglu_op is None:
+            swiglu_op = resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", dev)
+
+        def _build_stage_fns(w: dict[str, Any]):
+            sm = w["static_meta_gpu"]
+            static_tok_id = sm[0:1].view(1, 1)
+            static_kv_pos = sm[1:2]
+            static_kv_seqlen = sm[2:3]
+            static_rope_pos = sm[3:6]
+            static_tail_len = sm[6:7]
+            static_ple_emb = w["static_ple_emb"]
+            static_kv_arange = w["static_kv_arange"]
+            static_rope_cs = w["static_rope_cs"]
+            static_res_hc = w["static_res_hc"]
+            static_mlp_inject = w["static_mlp_inject"]
+            static_shared_out = w["static_shared_out"]
+            static_shared_gate = w["static_shared_gate"]
+            static_x_gathered = w["static_x_gathered"]
+            static_topk_weights = w["static_topk_weights"]
+            static_gather_tok_idx = w["static_gather_tok_idx"]
+            static_tok_row_idx = w["static_tok_row_idx"]
+            static_logits = w["static_logits"]
+            static_next_tok = w["static_next_tok"]
+            hooks = w["hooks"]
+            split_set = {h["layer_idx"]: h for h in hooks}
+            half_rot = int(rope_table.shape[-1])
+
+            def _run_attn_and_pre_mlp(li: int, layer: Qwen4TransformerBlock, res_hc: torch.Tensor):
+                if layer.ple is not None:
+                    res_hc = layer.ple.forward_gpu(res_hc, static_ple_emb, ple_state=ple_state)
+                attn_in, attn_inject = layer.attn_hyper_connection.pre_mix(res_hc)
+                if layer.layer_type == "linear_attention":
+                    h, _ = layer.linear_attn(attn_in, past_key_value=past_key_values[li])
+                else:
+                    h, _ = layer.self_attn(
+                        attn_in,
+                        attention_mask=None,
+                        freqs_cis=None,
+                        optimized_attention=None,
+                        past_key_value=past_key_values[li],
+                        position_ids=None,
+                        has_padding_mask=False,
+                        graph_kv_pos=static_kv_pos,
+                        graph_kv_seqlen=static_kv_seqlen,
+                        graph_rope_pos=static_rope_pos,
+                        graph_rope_cs=static_rope_cs,
+                        graph_kv_arange=static_kv_arange,
+                        graph_tail_len=static_tail_len,
+                    )
+                res_hc = layer.attn_hyper_connection.post_combine(res_hc, h, attn_inject, inplace=True)
+                mlp_in, mlp_inject = layer.mlp_hyper_connection.pre_mix(res_hc)
+                return res_hc, mlp_in, mlp_inject
+
+            def _run_full_layer(li: int, layer: Qwen4TransformerBlock, res_hc: torch.Tensor) -> torch.Tensor:
+                out_hc, _ = layer(
+                    res_hc,
+                    attention_mask=None,
+                    freqs_cis=None,
+                    optimized_attention=None,
+                    past_key_value=past_key_values[li],
+                    position_ids=None,
+                    input_ids=None,
+                    ple_state=ple_state if layer.has_ple else None,
+                    pregathered_ple_emb=static_ple_emb if layer.has_ple else None,
+                    has_padding_mask=False,
+                    graph_kv_pos=static_kv_pos,
+                    graph_kv_seqlen=static_kv_seqlen,
+                    graph_rope_pos=static_rope_pos,
+                    graph_rope_cs=static_rope_cs,
+                    graph_kv_arange=static_kv_arange,
+                    graph_tail_len=static_tail_len,
+                )
+                return out_hc
+
+            stage_fns = []
+            # Stage 0: embed + layers before split_indices[0] + PreMoE(split_indices[0])
+            first_split = hooks[0]["layer_idx"]
+
+            def _stage_0():
+                h_emb = self.embed_tokens(static_tok_id, out_dtype=exec_dtype)
+                if h_emb.dtype != exec_dtype:
+                    h_emb = h_emb.to(exec_dtype)
+                res_hc = h_emb.unsqueeze(2).expand(1, 1, self.config.hc_count, self.config.hidden_size).contiguous()
+                static_rope_cs.copy_(rope_table.index_select(0, static_rope_pos[0:1]).view(2, half_rot))
+                for li in range(0, first_split):
+                    res_hc = _run_full_layer(li, self.layers[li], res_hc)
+                res_hc, mlp_in, mlp_inject = _run_attn_and_pre_mlp(first_split, self.layers[first_split], res_hc)
+                static_res_hc.copy_(res_hc)
+                static_mlp_inject.copy_(mlp_inject)
+                hk = split_set[first_split]
+                self.layers[first_split].mlp.forward_pre_moe_graph(
+                    mlp_in,
+                    route_op=route_op,
+                    static_topk_weights=static_topk_weights,
+                    static_expert_offsets=hk["static_expert_offsets"],
+                    static_expert_ids=hk["static_expert_ids"],
+                    static_gather_tok_idx=static_gather_tok_idx,
+                    static_tok_row_idx=static_tok_row_idx,
+                    static_x_gathered=static_x_gathered,
+                    static_shared_out=static_shared_out,
+                    static_shared_gate=static_shared_gate,
+                    host_st_offsets=hk["host_st_offsets"],
+                    host_st_eids=hk["host_st_eids"],
+                    cap_w4=hk["cap_w4"],
+                    cap_st=hk["cap_st"],
+                    counters=None,
+                )
+
+            stage_fns.append(_stage_0)
+
+            # Intermediate stages: PostMoE(hooks[k]) + layers between + PreMoE(hooks[k+1])
+            for k in range(len(hooks) - 1):
+                prev_li = hooks[k]["layer_idx"]
+                next_li = hooks[k + 1]["layer_idx"]
+
+                def _make_mid_stage(p_li: int, n_li: int):
+                    p_hk = split_set[p_li]
+                    n_hk = split_set[n_li]
+                    p_layer = self.layers[p_li]
+                    n_layer = self.layers[n_li]
+
+                    def _stage_mid():
+                        ffn_out = p_layer.mlp.forward_post_moe_graph(
+                            grouped_op=grouped_op,
+                            swiglu_op=swiglu_op,
+                            static_x_gathered=static_x_gathered,
+                            static_expert_offsets=p_hk["static_expert_offsets"],
+                            static_expert_ids=p_hk["static_expert_ids"],
+                            static_topk_weights=static_topk_weights,
+                            static_tok_row_idx=static_tok_row_idx,
+                            static_shared_out=static_shared_out,
+                            static_shared_gate=static_shared_gate,
+                            cap_w4=p_hk["cap_w4"],
+                            out_dtype=exec_dtype,
+                        )
+                        res_hc = p_layer.mlp_hyper_connection.post_combine(
+                            static_res_hc, ffn_out, static_mlp_inject, inplace=True
+                        )
+                        for li in range(p_li + 1, n_li):
+                            res_hc = _run_full_layer(li, self.layers[li], res_hc)
+                        res_hc, mlp_in, mlp_inject = _run_attn_and_pre_mlp(n_li, n_layer, res_hc)
+                        static_res_hc.copy_(res_hc)
+                        static_mlp_inject.copy_(mlp_inject)
+                        n_layer.mlp.forward_pre_moe_graph(
+                            mlp_in,
+                            route_op=route_op,
+                            static_topk_weights=static_topk_weights,
+                            static_expert_offsets=n_hk["static_expert_offsets"],
+                            static_expert_ids=n_hk["static_expert_ids"],
+                            static_gather_tok_idx=static_gather_tok_idx,
+                            static_tok_row_idx=static_tok_row_idx,
+                            static_x_gathered=static_x_gathered,
+                            static_shared_out=static_shared_out,
+                            static_shared_gate=static_shared_gate,
+                            host_st_offsets=n_hk["host_st_offsets"],
+                            host_st_eids=n_hk["host_st_eids"],
+                            cap_w4=n_hk["cap_w4"],
+                            cap_st=n_hk["cap_st"],
+                            counters=None,
+                        )
+
+                    return _stage_mid
+
+                stage_fns.append(_make_mid_stage(prev_li, next_li))
+
+            # Final stage: PostMoE(hooks[-1]) + remaining layers + final mixer + lm_head + argmax
+            last_li = hooks[-1]["layer_idx"]
+            last_hk = split_set[last_li]
+            last_layer = self.layers[last_li]
+
+            def _stage_last():
+                ffn_out = last_layer.mlp.forward_post_moe_graph(
+                    grouped_op=grouped_op,
+                    swiglu_op=swiglu_op,
+                    static_x_gathered=static_x_gathered,
+                    static_expert_offsets=last_hk["static_expert_offsets"],
+                    static_expert_ids=last_hk["static_expert_ids"],
+                    static_topk_weights=static_topk_weights,
+                    static_tok_row_idx=static_tok_row_idx,
+                    static_shared_out=static_shared_out,
+                    static_shared_gate=static_shared_gate,
+                    cap_w4=last_hk["cap_w4"],
+                    out_dtype=exec_dtype,
+                )
+                res_hc = last_layer.mlp_hyper_connection.post_combine(
+                    static_res_hc, ffn_out, static_mlp_inject, inplace=True
+                )
+                for li in range(last_li + 1, len(self.layers)):
+                    res_hc = _run_full_layer(li, self.layers[li], res_hc)
+                out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
+                if hasattr(self, "lm_head"):
+                    logits = self.lm_head(out)[:, -1]
+                else:
+                    emb = self.embed_tokens
+                    if not getattr(emb, "comfy_cast_weights", False):
+                        logits = F.linear(out[:, -1], emb.weight.to(out), None)
+                    else:
+                        with comfy.ops.CastBiasWeightContext(emb, out[:, -1], offloadable=True) as (weight, _bias):
+                            logits = F.linear(out[:, -1], weight, None)
+                static_logits.copy_(logits)
+                torch.argmax(logits, dim=-1, keepdim=True, out=static_next_tok)
+
+            stage_fns.append(_stage_last)
+            return stage_fns
+
+        # Step 1 (Cold warmup): allocate static buffers & run all stages eagerly once.
+        warm = self._slab_graph_warmed
+        if warm is None or warm["sig"] != full_sig:
+            with torch.inference_mode(False), torch.no_grad():
+                hidden = int(self.config.hidden_size)
+                hc_count = int(self.config.hc_count)
+                half_rot = int(rope_table.shape[-1])
+                host_meta_i32 = torch.zeros((8,), dtype=torch.int32, device="cpu", pin_memory=True)
+                static_meta_gpu = torch.zeros((8,), dtype=torch.int32, device=dev)
+                static_ple_emb = (
+                    torch.empty_like(pinned_ple, device=dev) if pinned_ple is not None else None
+                )
+                static_logits = torch.empty((1, int(self.vocab_size)), dtype=exec_dtype, device=dev)
+                static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev)
+                need_arange = any(
+                    layer.layer_type != "linear_attention"
+                    and (
+                        layer.self_attn.head_dim != 256
+                        or comfy_kitchen is None
+                        or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, exec_dtype)
+                    )
+                    for layer in self.layers
+                )
+                static_kv_arange = (
+                    torch.arange(kv_cap, dtype=torch.int32, device=dev).view(1, 1, 1, kv_cap)
+                    if (need_arange and kv_cap > 0)
+                    else None
+                )
+                static_rope_cs = torch.empty((2, half_rot), dtype=torch.float32, device=dev)
+                static_res_hc = torch.empty((1, 1, hc_count, hidden), dtype=exec_dtype, device=dev)
+                static_mlp_inject = torch.empty((1, 1, hc_count), dtype=torch.float32, device=dev)
+                static_shared_out = torch.empty((1, hidden), dtype=exec_dtype, device=dev)
+                static_shared_gate = torch.empty((1,), dtype=exec_dtype, device=dev)
+                static_x_gathered = torch.empty((8, hidden), dtype=exec_dtype, device=dev)
+                static_topk_weights = torch.empty((1, 8), dtype=torch.float32, device=dev)
+                static_gather_tok_idx = torch.empty((8,), dtype=torch.int32, device=dev)
+                static_tok_row_idx = torch.empty((1, 8), dtype=torch.int32, device=dev)
+
+                hooks: list[dict[str, Any]] = []
+                for li, layer in enumerate(self.layers):
+                    mlp = getattr(layer, "mlp", None)
+                    if isinstance(mlp, Qwen4SparseMoe) and mlp._st16_slab_cache is not None:
+                        _, n_w4 = mlp._get_device_tier_slot(dev)
+                        cap_w4 = min(n_w4, 8)
+                        cap_st = min(256 - n_w4, 8)
+                        h_off = torch.zeros((max(1, cap_st + 1),), dtype=torch.int32, device="cpu", pin_memory=True)
+                        h_eid = torch.zeros((max(1, cap_st),), dtype=torch.int32, device="cpu", pin_memory=True)
+                        hooks.append({
+                            "layer_idx": li,
+                            "slab": mlp._st16_slab_cache,
+                            "cap_w4": cap_w4,
+                            "cap_st": cap_st,
+                            "static_expert_offsets": torch.zeros((cap_w4 + cap_st + 1,), dtype=torch.int32, device=dev),
+                            "static_expert_ids": torch.zeros((cap_w4 + cap_st,), dtype=torch.int32, device=dev),
+                            "host_st_offsets": h_off[: cap_st + 1] if cap_st > 0 else h_off[:1],
+                            "host_st_eids": h_eid[:cap_st] if cap_st > 0 else h_eid[:1],
+                            "host_off_np": h_off.numpy(),
+                            "host_eid_np": h_eid.numpy(),
+                        })
+
+            warm = {
+                "sig": full_sig,
+                "host_meta_i32": host_meta_i32,
+                "static_meta_gpu": static_meta_gpu,
+                "static_ple_emb": static_ple_emb,
+                "static_logits": static_logits,
+                "static_next_tok": static_next_tok,
+                "static_kv_arange": static_kv_arange,
+                "static_rope_cs": static_rope_cs,
+                "static_res_hc": static_res_hc,
+                "static_mlp_inject": static_mlp_inject,
+                "static_shared_out": static_shared_out,
+                "static_shared_gate": static_shared_gate,
+                "static_x_gathered": static_x_gathered,
+                "static_topk_weights": static_topk_weights,
+                "static_gather_tok_idx": static_gather_tok_idx,
+                "static_tok_row_idx": static_tok_row_idx,
+                "hooks": hooks,
+            }
+            self._slab_graph_warmed = warm
+            stage_fns = _build_stage_fns(warm)
+            _update_static_inputs(warm)
+            stage_fns[0]()
+            for k in range(len(hooks)):
+                _run_host_hook(warm, k)
+                stage_fns[k + 1]()
+            if counters is not None:
+                counters.forward_calls += 1
+                counters.tokens_processed += 1
+                counters.layers_executed += len(self.layers)
+                if hasattr(self, "lm_head"):
+                    counters.dense_lm_head_calls += 1
+            return warm["static_logits"], warm["static_next_tok"]
+
+        # Step 2: Capture all L+1 stages into CUDAGraphs sharing ONE memory pool, executing each via replay!
+        stage_fns = _build_stage_fns(warm)
+        cap_stream = self._get_graph_capture_stream(dev)
+        graph_pool = torch.cuda.graph_pool_handle()
+        stages: list[torch.cuda.CUDAGraph] = []
+
+        _update_static_inputs(warm)
+        hooks = warm["hooks"]
+        for s_idx, fn in enumerate(stage_fns):
+            torch.cuda.synchronize(dev)
+            cap_stream.wait_stream(cur_stream)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, pool=graph_pool, stream=cap_stream):
+                fn()
+            cur_stream.wait_stream(cap_stream)
+            g.replay()
+            stages.append(g)
+            if s_idx < len(hooks):
+                _run_host_hook(warm, s_idx)
+
+        self._slab_graph = {**warm, "stages": stages, "graph_pool": graph_pool}
+        if counters is not None:
+            counters.forward_calls += 1
+            counters.tokens_processed += 1
+            counters.layers_executed += len(self.layers)
+            if hasattr(counters, "slab_graph_captures"):
+                counters.slab_graph_captures += 1
+            if hasattr(self, "lm_head"):
+                counters.dense_lm_head_calls += 1
+        return warm["static_logits"], warm["static_next_tok"]
+
     def _get_graph_capture_stream(self, device: torch.device):
         key = str(device)
         stream = self._graph_capture_streams.get(key)
@@ -3768,6 +5264,8 @@ class Qwen4Transformer(nn.Module):
         if isinstance(mlp, Qwen4SparseMoe):
             from comfy.llm_streaming_controls import resolve_comfy_kitchen_nvrtc_op
 
+            if mlp.uses_st16_slab_cache():
+                return None
             if mlp.num_experts != 256 or mlp.top_k != 8:
                 return None
             if resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", dev) is None:
@@ -3978,6 +5476,14 @@ class Qwen4Transformer(nn.Module):
             h_emb = self.embed_tokens(x, out_dtype=dtype)
 
         batch_size, seq_len, hidden = h_emb.shape
+        if h_emb.is_cuda and self._has_st16_slab_layers():
+            if any(
+                isinstance(getattr(layer, "mlp", None), Qwen4SparseMoe)
+                and layer.mlp.uses_st16_slab_cache()
+                and (layer.mlp._st16_slab_cache is None or layer.mlp._st16_slab_cache.device != h_emb.device)
+                for layer in self.layers
+            ):
+                self.configure_st16_slab_cache(h_emb.device)
         past_len = self.get_past_len(past_key_values) if (past_key_values is not None and len(past_key_values) > 0) else 0
         fixed_kv = past_key_values is not None and len(past_key_values) > 0 and isinstance(past_key_values[0], FixedKV)
 
@@ -4644,12 +6150,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
         whole_graph_stack: Optional[contextlib.ExitStack] = None
         whole_graph_sig: Optional[tuple[Any, ...]] = None
+        slab_graph_sig: Optional[tuple[Any, ...]] = None
         whole_graph_kv_cap = max_cache_len
         whole_graph_checked = False
         pending_graph_out: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
         def _exit_whole_graph_stack() -> None:
-            nonlocal whole_graph_stack, whole_graph_sig, pending_graph_out
+            nonlocal whole_graph_stack, whole_graph_sig, slab_graph_sig, pending_graph_out
             if pending_graph_out is not None and device.type == "cuda":
                 torch.cuda.current_stream(device).synchronize()
                 pending_graph_out = None
@@ -4657,6 +6164,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 whole_graph_stack.close()
                 whole_graph_stack = None
             whole_graph_sig = None
+            slab_graph_sig = None
 
         try:
             for step in tqdm(range(max_length), desc="Generating tokens"):
@@ -4724,7 +6232,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                     if (
                         kv_all_resident
                         and self.model.enable_block_cuda_graphs
-                        and self.model.enable_whole_model_cuda_graph
+                        and (self.model.enable_whole_model_cuda_graph or self.model.enable_slab_cuda_graphs)
                         and not comfy.model_management.args.disable_cuda_graphs
                         and device.type == "cuda"
                         and execution_dtype == torch.bfloat16
@@ -4739,13 +6247,25 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             sig = self.model._validate_whole_model_graph_eligibility(
                                 device, execution_dtype, past_key_values, ple_state, has_padding_mask=False
                             )
+                            s_sig = (
+                                None
+                                if sig is not None
+                                else self.model._validate_slab_graph_eligibility(
+                                    device, execution_dtype, past_key_values, ple_state, has_padding_mask=False
+                                )
+                            )
                         except Exception:
                             stack.close()
                             sig = None
+                            s_sig = None
                         if sig is not None:
                             whole_graph_stack = stack
                             whole_graph_sig = sig
                             whole_graph_kv_cap = int(sig[4]) if int(sig[4]) > 0 else max_cache_len
+                        elif s_sig is not None:
+                            whole_graph_stack = stack
+                            slab_graph_sig = s_sig
+                            whole_graph_kv_cap = int(s_sig[5]) if int(s_sig[5]) > 0 else max_cache_len
                         else:
                             stack.close()
                             if counters is not None and hasattr(counters, "whole_graph_eager_fallbacks"):
@@ -4753,7 +6273,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
                 max_graph_past = min(whole_graph_kv_cap, indexer_dense_limit)
                 if pending_graph_out is not None or (
-                    whole_graph_sig is not None
+                    (whole_graph_sig is not None or slab_graph_sig is not None)
                     and last_host_token_id is not None
                     and past_len >= min_graph_past
                     and past_len < max_graph_past
@@ -4763,19 +6283,35 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         pending_graph_out = None
                     else:
                         cur_rope_pos = next_pos if next_pos is not None else past_len
-                        static_logits, static_next_tok = self.model._run_whole_model_graph_step(
-                            whole_graph_sig,
-                            last_host_token_id,
-                            past_len,
-                            past_len + 1,
-                            cur_rope_pos,
-                            past_key_values,
-                            ple_state,
-                            execution_dtype,
-                            whole_graph_kv_cap,
-                            counters,
-                            sink_len=sink_len,
-                        )
+                        if whole_graph_sig is not None:
+                            static_logits, static_next_tok = self.model._run_whole_model_graph_step(
+                                whole_graph_sig,
+                                last_host_token_id,
+                                past_len,
+                                past_len + 1,
+                                cur_rope_pos,
+                                past_key_values,
+                                ple_state,
+                                execution_dtype,
+                                whole_graph_kv_cap,
+                                counters,
+                                sink_len=sink_len,
+                            )
+                        else:
+                            assert slab_graph_sig is not None
+                            static_logits, static_next_tok = self.model._run_slab_graph_step(
+                                slab_graph_sig,
+                                last_host_token_id,
+                                past_len,
+                                past_len + 1,
+                                cur_rope_pos,
+                                past_key_values,
+                                ple_state,
+                                execution_dtype,
+                                whole_graph_kv_cap,
+                                counters,
+                                sink_len=sink_len,
+                            )
                         for kv_item in past_key_values:
                             kv_item.advance(1)
                         if ple_state is not None:
@@ -5390,6 +6926,13 @@ class Qwen4ExecutionCounters:
     whole_graph_captures: int = 0
     whole_graph_replays: int = 0
     whole_graph_eager_fallbacks: int = 0
+    st16_slab_lookups: int = 0
+    st16_slab_hits: int = 0
+    st16_slab_misses: int = 0
+    st16_slab_evictions: int = 0
+    st16_slab_bytes_transferred: int = 0
+    slab_graph_captures: int = 0
+    slab_graph_replays: int = 0
 
     def reset(self) -> None:
         for fname in self.__dataclass_fields__:
