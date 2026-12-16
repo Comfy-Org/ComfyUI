@@ -44,7 +44,7 @@ from app.comfy_api_env import get_environment_overrides
 from app.deploy_environment import get_deploy_environment
 import node_helpers
 from comfyui_version import __version__
-from app.frontend_management import FrontendManager, parse_version
+from app.frontend_management import AssetTreeResource, FrontendManager, parse_version
 from comfy_api.internal import _ComfyNodeInternal
 from app.assets.event_log import emit
 from app.database.db import dependencies_available
@@ -1391,14 +1391,15 @@ class PromptServer():
         if use_legacy_templates:
             workflow_templates_path = FrontendManager.legacy_templates_path()
             if workflow_templates_path:
-                # follow_symlinks: the package is installed trusted (its code
-                # already runs in-process), and package managers such as uv
-                # link individual installed FILES, not only directories - with
-                # the default, every asset behind such a link 404'd while the
-                # unlinked ones loaded. The URI is still confined to the
-                # route: aiohttp normalizes it lexically before resolving.
+                # Package managers such as uv link individual installed FILES
+                # out of a real directory (and whole trees out of an install
+                # site), so the plain default 404'd every linked asset while
+                # the unlinked ones loaded. AssetTreeResource serves the
+                # install tree's own links and still refuses any other
+                # resolution, keeping the containment guard aiohttp's default
+                # exists for.
                 self.app.add_routes([
-                    web.static('/templates', workflow_templates_path, follow_symlinks=True)
+                    AssetTreeResource('/templates', workflow_templates_path)
                 ])
         else:
             handler = FrontendManager.template_asset_handler()
@@ -1409,16 +1410,16 @@ class PromptServer():
         embedded_docs_path = FrontendManager.embedded_docs_path()
         if embedded_docs_path:
             self.app.add_routes([
-                web.static('/docs', embedded_docs_path, follow_symlinks=True)
+                AssetTreeResource('/docs', embedded_docs_path)
             ])
 
         async def get_user_css(request):
             return user_css_file_response(os.path.join(self.web_root, "user.css"))
         self.app.router.add_get("/user.css", get_user_css)
         self.app.add_routes([
-            # follow_symlinks: see the templates route above - uv installs
-            # link individual files, not only directories.
-            web.static('/', self.web_root, follow_symlinks=True),
+            # see the templates route above: the install tree's own links are
+            # served, any other resolution is refused.
+            AssetTreeResource('/', self.web_root),
         ])
 
     def get_queue_info(self):
