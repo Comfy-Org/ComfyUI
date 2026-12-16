@@ -1,4 +1,5 @@
 import argparse
+import os
 from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, mock_open
@@ -538,11 +539,7 @@ def test_default_frontend_path_resolves_install_symlinks(tmp_path):
     points site-packages entries at a cache that may live on another drive)
     left the static route rooted behind a symlink, and aiohttp's web.static
     refuses to follow symlinks inside the served tree by design — so every
-    static asset 404'd (issue #17190). The package paths are resolved to their
-    real directories once at startup; symlinks created inside the tree at
-    request time are still refused."""
-    import os
-
+    static asset 404'd (issue #17190)."""
     real_static = tmp_path / "cache" / "static"
     real_static.mkdir(parents=True)
     site = tmp_path / "site-packages" / "comfyui_frontend_package"
@@ -556,3 +553,57 @@ def test_default_frontend_path_resolves_install_symlinks(tmp_path):
         path = FrontendManager.default_frontend_path()
 
     assert path == os.path.realpath(str(real_static))
+
+
+def test_symlinked_static_files_are_served(tmp_path):
+    """The uv symlink layout links individual FILES, not only directories
+    (uv 0.9.0's linker creates per-file symlinks), and aiohttp resolves every
+    requested asset: the per-route follow_symlinks=True is what lets a
+    symlinked asset load while a '../' escape is still refused (issue #17190).
+    """
+    import asyncio
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    cache = tmp_path / "cache"
+    real_static = cache / "static"
+    (real_static / "assets").mkdir(parents=True)
+    (cache / "secret.txt").write_text("outside")
+    (real_static / "index.html").write_text("<html>real index</html>")
+    (real_static / "assets" / "app.js").write_text("console.log(1)")
+
+    # the served tree: real directory, one symlinked file pointing outside it
+    served = tmp_path / "site-packages" / "comfyui_frontend_package" / "static"
+    served.mkdir(parents=True)
+    (served / "index.html").write_text("<html>linked copy</html>")
+    (served / "assets").mkdir()
+    (served / "assets" / "app.js").write_text((real_static / "assets" / "app.js").read_text())
+    try:
+        os.symlink(cache / "secret.txt", served / "assets" / "leak.txt")
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+
+    app = web.Application()
+    app.router.add_routes([web.static("/", str(served), follow_symlinks=True)])
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            ok = await client.get("/index.html")
+            assert ok.status == 200
+            assert "linked copy" in await ok.text()
+            inside = await client.get("/assets/app.js")
+            assert inside.status == 200
+            # the in-tree link to an installed file is served...
+            leak = await client.get("/assets/leak.txt")
+            assert leak.status == 200
+            assert (await leak.text()) == "outside"
+            # ...while a URI that walks out of the route is still refused
+            escape = await client.get("/../secret.txt")
+            assert escape.status == 404
+        finally:
+            await client.close()
+
+    asyncio.run(run())
