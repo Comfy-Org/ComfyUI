@@ -1776,13 +1776,18 @@ class Qwen4SparseMoe(nn.Module):
         counters = getattr(self, "_exec_counters", None)
         shared_out = self._forward_shared_expert(x, counters)
         shared_gate = self.shared_expert_gate(x)
+        has_quant_moe = (
+            getattr(self.experts.gate_up_proj, "nvfp4_bank", None) is not None
+            and getattr(self.experts.down_proj, "nvfp4_bank", None) is not None
+        )
         route_topk8_op = None
         route_op = None
         if self.num_experts == 256 and self.top_k == 8:
-            route_topk8_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_topk8_compact_256", flat.device)
+            if has_quant_moe:
+                route_topk8_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_topk8_compact_256", flat.device)
             route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
         shared_fused = False
-        if route_op is not None or route_topk8_op is not None:
+        if route_op is not None or (route_topk8_op is not None and has_quant_moe):
             routed_flat, dispatch_path, shared_fused = self._forward_routed_device_compact(
                 flat,
                 router_logits_raw,
