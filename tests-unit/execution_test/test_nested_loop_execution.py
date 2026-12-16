@@ -660,14 +660,48 @@ def test_iteration_cache_policy_and_end_cache(cache_iterations, expected_calls):
 
     assert run.success
     assert Increment.calls == expected_calls
+    # A cached loop is skipped along with its End Loop, so nodes after it stay cached too.
+    assert Capture.values == expected_calls
     assert Progress.messages == [
         ("Iteration 0 / 2", "loop"),
         ("Iteration 1 / 2", "loop"),
         ("Iteration 2 / 2", "loop"),
-    ] * 2
-    assert Progress.body_call_counts == [0, 1, 2] + ([2, 2, 2] if cache_iterations else [2, 3, 4])
+    ] * (1 if cache_iterations else 2)
+    assert Progress.body_call_counts == [0, 1, 2] + ([] if cache_iterations else [2, 3, 4])
     assert prompt["close"]["inputs"]["output_value"] == ["increment", 0]
     assert second_prompt["close"]["inputs"]["output_value"] == ["increment", 0]
+
+
+def test_cached_loop_start_expands_again_when_body_changes():
+    Increment.calls = []
+    Capture.values = []
+    prompt = {
+        "loop": {
+            "class_type": "StartLoop",
+            "inputs": {
+                "mode": "simple",
+                "mode.num_iterations": 2,
+                "cache_iterations": True,
+            },
+        },
+        "increment": {"class_type": "TestIncrement", "inputs": {"value": ["loop", 0]}},
+        "close": {
+            "class_type": "EndLoop",
+            "inputs": {"output_value": ["increment", 0], "accumulate": True},
+        },
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["close", 0]}},
+    }
+    second_prompt = copy.deepcopy(prompt)
+    second_prompt["increment_again"] = {"class_type": "TestIncrement", "inputs": {"value": ["increment", 0]}}
+    second_prompt["close"]["inputs"]["output_value"] = ["increment_again", 0]
+    executor = PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+
+    run = executor.execute(prompt, "changed-body-first", execute_outputs=["capture"])
+    assert run.success
+    run = executor.execute(second_prompt, "changed-body-second", execute_outputs=["capture"])
+
+    assert run.success
+    assert Capture.values == [1, 2, 2, 3]
 
 
 def test_iteration_cache_still_expands_when_only_termination_is_requested():
