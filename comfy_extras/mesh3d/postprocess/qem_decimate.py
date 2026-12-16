@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+import contextvars
 import math
 
 import torch
@@ -823,8 +824,13 @@ def _repair_nonmanifold_edges(
     return verts[src], labels.view(nf, 3).to(faces.dtype), src
 
 
+_kitchen_disabled = contextvars.ContextVar("kitchen_disabled", default=False)
+
+
 def _kitchen_op(name: str, tensor: torch.Tensor):
     """comfy-kitchen's op `name` when its CUDA or HIP backend can run it on `tensor`, else None."""
+    if _kitchen_disabled.get():
+        return None
     ck = getattr(comfy.quant_ops, "ck", None)
     if ck is None or not hasattr(ck, name) or not tensor.is_cuda:
         return None

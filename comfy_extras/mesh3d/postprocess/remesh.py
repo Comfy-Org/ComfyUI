@@ -2,18 +2,20 @@
 from __future__ import annotations
 
 import functools
+import logging
 import math
 from typing import Optional, Tuple
 
 import numpy as np
 import torch
 import scipy.spatial
+import comfy.model_management
 import comfy.quant_ops
 import comfy.utils
 from tqdm import tqdm as _tqdm
 from comfy.model_management import throw_exception_if_processing_interrupted
 
-from .qem_decimate import _connected_labels, _kitchen_op, _sorted_edge_halfedges, _split_touching_sheets
+from .qem_decimate import _connected_labels, _kitchen_disabled, _kitchen_op, _sorted_edge_halfedges, _split_touching_sheets
 
 
 def _point_tri_closest(points: torch.Tensor, tris: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -1008,6 +1010,28 @@ def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: 
     return tet_pts, tets, nbr, solid.to(device), tri.to(tri_verts.dtype).to(device)
 
 
+def _retry_without_kitchen(remesh):
+    """Rerun `remesh` on the slower torch and scipy fallbacks, which need less VRAM, when it runs out with comfy-kitchen's ops."""
+    @functools.wraps(remesh)
+    def run(vertices, *args, **kwargs):
+        try:
+            return remesh(vertices, *args, **kwargs)
+        except Exception as e:
+            comfy.model_management.raise_non_oom(e)
+            if _kitchen_op("mesh_bvh", vertices) is None:
+                raise
+            logging.warning(f"[RemeshMesh] comfy-kitchen ran out of memory ({e}); retrying with the slower fallbacks")
+        # outside the except block: the traceback keeps the failed run's tensors alive
+        comfy.model_management.soft_empty_cache()
+        token = _kitchen_disabled.set(True)
+        try:
+            return remesh(vertices, *args, **kwargs)
+        finally:
+            _kitchen_disabled.reset(token)
+    return run
+
+
+@_retry_without_kitchen
 def remesh_narrow_band_dc(
     vertices: torch.Tensor,
     faces: torch.Tensor,
