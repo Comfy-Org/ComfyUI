@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from comfy.cli_args import args
@@ -34,7 +35,7 @@ class QuantLinear(torch.nn.Module):
         self.weight = torch.nn.Parameter(weight, requires_grad=False)
 
 
-def _patch_quantized(monkeypatch, merge_dtype):
+def _patch_quantized(monkeypatch, merge_dtype, device_to):
     torch.manual_seed(0)
     weight = QuantizedTensor.from_float(torch.randn(64, 64), "TensorWiseINT8Layout")
     model = torch.nn.Module()
@@ -44,74 +45,29 @@ def _patch_quantized(monkeypatch, merge_dtype):
     patcher = comfy.model_patcher.ModelPatcher(model, torch.device("cpu"), torch.device("cpu"))
     patcher.patches = {"layer.weight": [patch]}
 
-    seen = []
+    seen, asked = [], []
     calculate_weight = comfy.lora.calculate_weight
 
     def record(patches, weight, key, *args, **kwargs):
         seen.append(weight.dtype)
         return calculate_weight(patches, weight, key, *args, **kwargs)
 
-    monkeypatch.setattr(comfy.lora, "calculate_weight", record)
-    monkeypatch.setattr(comfy.model_management, "lora_compute_dtype", lambda device: torch.bfloat16)
-    monkeypatch.setattr(comfy.model_management, "lora_merge_dtype", lambda device: merge_dtype)
-    patcher.patch_weight_to_device("layer.weight", device_to=torch.device("cpu"))
-    return seen, model.layer.weight
-
-
-def test_quantized_weight_merges_in_lora_compute_dtype_by_default(monkeypatch):
-    seen, weight = _patch_quantized(monkeypatch, None)
-    assert seen == [torch.bfloat16]
-    assert isinstance(weight, QuantizedTensor)
-
-
-def test_quantized_weight_merges_in_lora_merge_dtype(monkeypatch):
-    seen, weight = _patch_quantized(monkeypatch, torch.float32)
-    assert seen == [torch.float32]
-    assert isinstance(weight, QuantizedTensor)
-
-
-def _patch_quantized_without_device(monkeypatch, weight_device_is_mps):
-    # device_to=None keeps the weight on its own device, so the merge dtype must come from that device.
-    seen = []
-    real_merge_dtype = comfy.model_management.lora_merge_dtype
-
-    def merge_dtype(device):
-        seen.append(device)
-        # Pretend the weight's device is MPS without needing an Apple GPU.
-        return torch.float32 if weight_device_is_mps and device is not None and device.type == "cpu" else real_merge_dtype(device)
-
-    monkeypatch.setattr(comfy.model_management, "lora_merge_dtype", merge_dtype)
-    monkeypatch.setattr(comfy.model_management, "lora_compute_dtype", lambda device: torch.bfloat16)
-    torch.manual_seed(0)
-    weight = QuantizedTensor.from_float(torch.randn(64, 64), "TensorWiseINT8Layout")
-    model = torch.nn.Module()
-    model.layer = QuantLinear(weight)
-    lora_up, lora_down = torch.randn(64, 4) * 1e-3, torch.randn(4, 64) * 1e-3
-    patch = (1.0, comfy.weight_adapter.lora.LoRAAdapter(set(), (lora_up, lora_down, None, None, None, None)), 1.0, None, None)
-    patcher = comfy.model_patcher.ModelPatcher(model, torch.device("cpu"), torch.device("cpu"))
-    patcher.patches = {"layer.weight": [patch]}
-
-    merge_dtypes = []
-    calculate_weight = comfy.lora.calculate_weight
-
-    def record(patches, weight, key, *args, **kwargs):
-        merge_dtypes.append(weight.dtype)
-        return calculate_weight(patches, weight, key, *args, **kwargs)
+    def merge_dtype_for(device):
+        asked.append(device)
+        return merge_dtype
 
     monkeypatch.setattr(comfy.lora, "calculate_weight", record)
-    patcher.patch_weight_to_device("layer.weight", device_to=None)
-    return seen, merge_dtypes, model.layer.weight
+    monkeypatch.setattr(comfy.model_management, "lora_compute_dtype", lambda device: torch.bfloat16)
+    monkeypatch.setattr(comfy.model_management, "lora_merge_dtype", merge_dtype_for)
+    patcher.patch_weight_to_device("layer.weight", device_to=device_to)
+    return seen, asked, model.layer.weight
 
 
-def test_no_device_merge_uses_weight_device(monkeypatch):
-    seen, merge_dtypes, weight = _patch_quantized_without_device(monkeypatch, weight_device_is_mps=True)
-    assert seen == [torch.device("cpu")]
-    assert merge_dtypes == [torch.float32]
-    assert isinstance(weight, QuantizedTensor)
-
-
-def test_no_device_merge_unchanged_off_mps(monkeypatch):
-    seen, merge_dtypes, weight = _patch_quantized_without_device(monkeypatch, weight_device_is_mps=False)
-    assert seen == [torch.device("cpu")]
-    assert merge_dtypes == [torch.bfloat16]
+@pytest.mark.parametrize("device_to", [torch.device("cpu"), None], ids=["device", "no_device"])
+@pytest.mark.parametrize("merge_dtype, expected_dtype", [(None, torch.bfloat16), (torch.float32, torch.float32)], ids=["default", "fp32"])
+def test_quantized_weight_merge_dtype(monkeypatch, device_to, merge_dtype, expected_dtype):
+    # With device_to=None the merge dtype must come from the weight's own device (cpu), not None.
+    seen, asked, weight = _patch_quantized(monkeypatch, merge_dtype, device_to)
+    assert asked == [torch.device("cpu")]
+    assert seen == [expected_dtype]
     assert isinstance(weight, QuantizedTensor)
