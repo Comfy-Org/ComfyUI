@@ -1,0 +1,1065 @@
+"""Unit & integration tests for native ComfyUI OpenAI-compatible API routes (api_server/routes/openai.py).
+
+Runs completely on CPU (no GPU required) using real tiny Qwen4 models, real aiohttp TestClient,
+and real comfy.model_management.free_memory() lifecycle hooks.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from PIL import Image
+
+from comfy.cli_args import args as cli_args
+
+cli_args.cpu = True
+
+import comfy.model_management as mm
+import comfy.model_patcher as mp
+import comfy.ops as comfy_ops
+import folder_paths
+import server
+from api_server.routes.openai import (
+    GrammarVocabIndex,
+    HotTraceContext,
+    OpenAIAPIError,
+    OpenAIModelManager,
+    OpenAIRoutes,
+    ToolCallGrammarFSM,
+    build_tool_param_schemas,
+    compute_root_prefix_text,
+    extract_tool_calls,
+    load_image_with_hash,
+)
+from comfy.text_encoders import qwen4 as qwen4_mod
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Tiny Word-Level Tokenizer & Tiny Real CPU Qwen4 Fixture
+# ---------------------------------------------------------------------------
+class TinyHFTokenizer:
+    """Minimal deterministic tokenizer supporting special tags (<think>, <tool_call>, <|im_end|>)."""
+
+    SPECIAL_TOKENS = [
+        "<pad>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|im_start|>",
+        "<think>",
+        "</think>",
+        "<tool_call>",
+        "</tool_call>",
+        "<|vision_start|>",
+        "<|image_pad|>",
+        "<|vision_end|>",
+    ]
+
+    def __init__(self) -> None:
+        self._tok2id: dict[str, int] = {}
+        self._id2tok: dict[int, str] = {}
+        for tok in self.SPECIAL_TOKENS:
+            self._add(tok)
+        self.all_special_ids = [self._tok2id[t] for t in self.SPECIAL_TOKENS]
+        # Pre-seed common ASCII pieces so fixed output sequences decode cleanly
+        for piece in (
+            "Hello",
+            " world",
+            "!",
+            "thinking",
+            " step",
+            " answer",
+            "42",
+            "\n",
+            " ",
+            "<function=get_weather>",
+            "<parameter=city>",
+            "Paris",
+            "</parameter>",
+            "<parameter=days>",
+            "3",
+            "<parameter=metric>",
+            "true",
+            "</function>",
+            '{"name": "calc", "arguments": {"x": 7}}',
+        ):
+            self._add(piece)
+
+    def _add(self, tok: str) -> int:
+        if tok not in self._tok2id:
+            tid = len(self._tok2id)
+            self._tok2id[tok] = tid
+            self._id2tok[tid] = tok
+        return self._tok2id[tok]
+
+    def get_vocab(self) -> dict[str, int]:
+        return dict(self._tok2id)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        ids: list[int] = []
+        i = 0
+        n = len(text)
+        specials_sorted = sorted(self.SPECIAL_TOKENS, key=len, reverse=True)
+        while i < n:
+            matched = None
+            for sp in specials_sorted:
+                if text.startswith(sp, i):
+                    matched = sp
+                    break
+            if matched is not None:
+                ids.append(self._tok2id[matched])
+                i += len(matched)
+                continue
+            # Group short word/punct chunks up to 8 chars (keeping deterministic ids < 256)
+            j = i + 1
+            while j < n and j - i < 8 and text[j] not in " \n<>":
+                j += 1
+            chunk = text[i:j]
+            if chunk in self._tok2id:
+                ids.append(self._tok2id[chunk])
+            else:
+                # Hash deterministically into reserved printable range [64, 240)
+                h = 64 + (sum(ord(c) * (idx + 1) for idx, c in enumerate(chunk)) % 176)
+                self._id2tok.setdefault(h, chunk)
+                ids.append(h)
+            i = j
+        return ids
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+        out: list[str] = []
+        special_set = set(self.all_special_ids)
+        for tid in ids:
+            if skip_special_tokens and tid in special_set:
+                continue
+            out.append(self._id2tok.get(int(tid), ""))
+        return "".join(out)
+
+    def batch_decode(self, seqs: list[list[int]], skip_special_tokens: bool = False) -> list[str]:
+        return [self.decode(s, skip_special_tokens=skip_special_tokens) for s in seqs]
+
+
+class ScriptedQwen4(qwen4_mod.Qwen4):
+    """Real tiny CPU Qwen4 whose ``logits()`` emits a scripted sequence of token IDs cleanly."""
+
+    def __init__(self, config_dict: dict, scripted_ids: list[int], vocab_size: int = 256) -> None:
+        super().__init__(
+            config_dict,
+            dtype=torch.float32,
+            device=torch.device("cpu"),
+            operations=comfy_ops.disable_weight_init,
+        )
+        with torch.no_grad():
+            for mod in self.modules():
+                if hasattr(mod, "in_features") and hasattr(mod, "out_features") and not hasattr(mod, "weight"):
+                    w = torch.randn(mod.out_features, mod.in_features, dtype=torch.float32) * 0.02
+                    mod.weight = torch.nn.Parameter(w, requires_grad=False)
+            for p in self.parameters():
+                if p.is_meta or not torch.isfinite(p).all():
+                    p.data = torch.randn_like(p, device="cpu", dtype=torch.float32) * 0.02
+                else:
+                    p.normal_(0.0, 0.02)
+        self._scripted_ids: list[int] = list(scripted_ids)
+        self._emit_cursor: int = 0
+        self._vocab_size = vocab_size
+        self.prefill_call_lengths: list[int] = []
+        self.invalidate_calls: int = 0
+
+    def set_scripted_ids(self, ids: list[int]) -> None:
+        self._scripted_ids = list(ids)
+        self._emit_cursor = 0
+
+    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
+        self.prefill_call_lengths.append(int(embeds.shape[1]))
+        return super().prefill(embeds, past_key_values, position_ids=position_ids, **kwargs)
+
+    def logits(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.full((x.shape[0], x.shape[1], self._vocab_size), -10.0, device=x.device, dtype=torch.float32)
+        if self._emit_cursor < len(self._scripted_ids):
+            tid = self._scripted_ids[self._emit_cursor]
+            self._emit_cursor += 1
+        else:
+            tid = 1  # <|im_end|>
+        out[:, -1, tid] = 20.0
+        # Give a safe fallback token a secondary positive score so masking <tool_call> yields clean prose
+        out[:, -1, self._vocab_size - 1] = 5.0
+        return out
+
+    def preprocess_embed(self, embed: dict, device: torch.device):
+        # Deterministic 2-token visual embedding derived from image pixel mean
+        img = embed["data"].to(device=device, dtype=torch.float32)
+        val = float(img.mean().item())
+        vis_emb = torch.full((1, 2, self.model.config.hidden_size), val, device=device, dtype=torch.float32)
+        grid = torch.tensor([[1, 2, 2]], dtype=torch.long, device=device)
+        return vis_emb, grid
+
+    def invalidate_cuda_graphs(self) -> int:
+        self.invalidate_calls += 1
+        return super().invalidate_cuda_graphs() + 1
+
+
+def _make_tiny_qwen4_config() -> dict:
+    return {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "hc_count": 4,
+        "num_hidden_layers": 2,
+        "layer_types": ["linear_attention", "full_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10000.0,
+        "mrope_section": [2, 1, 1],
+        "indexer_n_heads": 0,
+        "indexer_head_dim": 0,
+        "indexer_compress_ratio": 0,
+        "indexer_budget": 0,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "conv_kernel_size": 4,
+        "num_experts": 0,
+        "intermediate_size": 128,
+        "ple_layer_idx": -1,
+        "lm_head": True,
+        "mtp": False,
+        "has_vision": False,
+        "stop_tokens": [1, 2],
+    }
+
+
+def _make_fake_qwen4_clip(scripted_pieces: list[str]) -> tuple[SimpleNamespace, ScriptedQwen4, TinyHFTokenizer]:
+    tok = TinyHFTokenizer()
+    vocab = tok.get_vocab()
+    # Reserve last token id for clean fallback prose when <tool_call> is masked
+    tok._id2tok[255] = "No tool used."
+    scripted_ids = [vocab[p] for p in scripted_pieces] + [vocab["<|im_end|>"]]
+    qwen4 = ScriptedQwen4(_make_tiny_qwen4_config(), scripted_ids=scripted_ids)
+
+    class _FakeCondStage(torch.nn.Module):
+        def __init__(self, tr):
+            super().__init__()
+            self.qwen4 = SimpleNamespace(transformer=tr)
+            self._tr = tr
+
+    cond_stage = _FakeCondStage(qwen4)
+    patcher = mp.ModelPatcher(cond_stage, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+
+    img_pad_id = vocab["<|image_pad|>"]
+
+    def _tokenize(text: str, images=None, skip_template=False, min_length=1):
+        ids = tok.encode(text)
+        items = []
+        img_idx = 0
+        for tid in ids:
+            if tid == img_pad_id and images and img_idx < len(images):
+                items.append(({"type": "image", "data": images[img_idx]}, 1.0))
+                img_idx += 1
+            else:
+                items.append((tid, 1.0))
+        return {"qwen4": [items]}
+
+    clip = SimpleNamespace(
+        cond_stage_model=cond_stage,
+        patcher=patcher,
+        tokenizer=SimpleNamespace(qwen4=SimpleNamespace(tokenizer=tok)),
+        tokenize=_tokenize,
+        decode=lambda ids, skip_special_tokens=True: tok.decode(ids, skip_special_tokens=skip_special_tokens),
+    )
+    return clip, qwen4, tok
+
+
+def _png_data_uri(rgb: tuple[int, int, int]) -> str:
+    img = Image.new("RGB", (8, 8), color=rgb)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+# ---------------------------------------------------------------------------
+# 1. CLI Flag Parsing & Route Gating
+# ---------------------------------------------------------------------------
+def _parse_cli_flags(*argv: str) -> list[str]:
+    code = (
+        "import comfy.options; comfy.options.enable_args_parsing(); from comfy.cli_args import args; "
+        "print(args.enable_openai_api, args.openai_api_key, args.openai_default_model, "
+        "args.openai_max_seq_len, args.openai_prefix_cache_slots)"
+    )
+    out = subprocess.run([sys.executable, "-c", code, *argv], capture_output=True, text=True, check=True)
+    return out.stdout.split()[-5:]
+
+
+def test_cli_flags_defaults_and_overrides():
+    assert _parse_cli_flags() == ["False", "None", "None", "28672", "8"]
+    assert _parse_cli_flags(
+        "--enable-openai-api",
+        "--openai-api-key",
+        "secret-key",
+        "--openai-default-model",
+        "qwen4.safetensors",
+        "--openai-max-seq-len",
+        "8192",
+        "--openai-prefix-cache-slots",
+        "4",
+    ) == ["True", "secret-key", "qwen4.safetensors", "8192", "4"]
+
+
+@pytest.mark.asyncio
+async def test_route_gating_off_by_default_and_on_when_enabled(monkeypatch):
+    # Disabled by default -> 0 /v1/* routes registered
+    monkeypatch.setattr(cli_args, "enable_openai_api", False)
+    ps_off = server.PromptServer(None, MagicMock(enabled=False))
+    ps_off.add_routes()
+    v1_paths_off = [
+        r.resource.canonical
+        for r in ps_off.app.router.routes()
+        if hasattr(r.resource, "canonical") and r.resource.canonical.startswith("/v1/")
+    ]
+    assert v1_paths_off == []
+    assert ps_off.openai_routes is None
+
+    # Enabled -> /v1/models, /v1/chat/completions, /v1/completions registered
+    monkeypatch.setattr(cli_args, "enable_openai_api", True)
+    ps_on = server.PromptServer(None, MagicMock(enabled=False))
+    ps_on.add_routes()
+    try:
+        v1_paths_on = {
+            r.resource.canonical
+            for r in ps_on.app.router.routes()
+            if hasattr(r.resource, "canonical") and r.resource.canonical.startswith("/v1/")
+        }
+        assert v1_paths_on == {"/v1/models", "/v1/chat/completions", "/v1/completions"}
+    finally:
+        ps_on.openai_routes.manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. Bearer Auth (hmac.compare_digest)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_bearer_auth_enforced_and_env_fallback(monkeypatch):
+    monkeypatch.setattr(folder_paths, "get_filename_list", lambda folder: ["demo_llm.safetensors"])
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    routes = OpenAIRoutes(manager=manager, api_key="sk-test-token-123")
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            r_missing = await client.get("/v1/models")
+            assert r_missing.status == 401
+            body = await r_missing.json()
+            assert body["error"]["code"] == "invalid_api_key"
+
+            r_wrong = await client.get("/v1/models", headers={"Authorization": "Bearer wrong"})
+            assert r_wrong.status == 401
+
+            r_ok = await client.get("/v1/models", headers={"Authorization": "Bearer sk-test-token-123"})
+            assert r_ok.status == 200
+            data = await r_ok.json()
+            assert data["object"] == "list"
+            assert any(m["id"] == "demo_llm.safetensors" for m in data["data"])
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. /v1/chat/completions (Non-Streaming + True SSE Streaming) & /v1/completions
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_chat_completions_non_streaming_and_sse_streaming():
+    clip, qwen4, tok = _make_fake_qwen4_clip(["thinking", " step", "</think>", "Hello", " world", "!"])
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # Non-streaming with thinking enabled -> separates reasoning_content & content
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Say hello"}],
+                    "enable_thinking": True,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                },
+            )
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["object"] == "chat.completion"
+            msg = data["choices"][0]["message"]
+            assert msg["reasoning_content"] == "thinking step"
+            assert msg["content"] == "Hello world!"
+            assert data["choices"][0]["finish_reason"] == "stop"
+            assert data["usage"]["completion_tokens_details"]["reasoning_tokens"] > 0
+            assert "timings" in data
+
+            # Reset scripted sequence and test true SSE streaming
+            vocab = tok.get_vocab()
+            qwen4.set_scripted_ids(
+                [vocab[p] for p in ("thinking", "</think>", "Hello", "!")] + [vocab["<|im_end|>"]]
+            )
+            resp_s = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Stream hello"}],
+                    "enable_thinking": True,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "stream": True,
+                },
+            )
+            assert resp_s.status == 200
+            assert "text/event-stream" in resp_s.headers["Content-Type"]
+            raw = await resp_s.text()
+            lines = [ln for ln in raw.splitlines() if ln.startswith("data: ")]
+            assert lines[-1] == "data: [DONE]"
+            chunks = [json.loads(ln[6:]) for ln in lines[:-1]]
+            assert chunks[0]["choices"][0]["delta"]["role"] == "assistant"
+            reasoning_streamed = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in chunks)
+            content_streamed = "".join(c["choices"][0]["delta"].get("content", "") for c in chunks)
+            assert reasoning_streamed == "thinking"
+            assert content_streamed == "Hello!"
+            assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+            assert "usage" in chunks[-1]
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_completions_endpoint_non_streaming_and_streaming():
+    clip, qwen4, tok = _make_fake_qwen4_clip(["Hello", " world"])
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/completions",
+                json={"model": "tiny-qwen4", "prompt": "Say:", "temperature": 0.0, "max_tokens": 16},
+            )
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["object"] == "text_completion"
+            assert data["choices"][0]["text"] == "Hello world"
+
+            vocab = tok.get_vocab()
+            qwen4.set_scripted_ids([vocab["42"], vocab["<|im_end|>"]])
+            resp_s = await client.post(
+                "/v1/completions",
+                json={"model": "tiny-qwen4", "prompt": "Answer:", "temperature": 0.0, "max_tokens": 16, "stream": True},
+            )
+            assert resp_s.status == 200
+            raw = await resp_s.text()
+            lines = [ln for ln in raw.splitlines() if ln.startswith("data: ")]
+            assert lines[-1] == "data: [DONE]"
+            chunks = [json.loads(ln[6:]) for ln in lines[:-1]]
+            assert "".join(c["choices"][0]["text"] for c in chunks) == "42"
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Tools, XML/JSON Parsing + Schema Coercion, tool_choice="none", Grammar FSM
+# ---------------------------------------------------------------------------
+def test_xml_and_json_tool_call_parsing_and_coercion():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "metric": {"type": "boolean"},
+                    },
+                },
+            },
+        }
+    ]
+    schemas = build_tool_param_schemas(tools)
+    xml_text = (
+        "Let me check.\n"
+        "<tool_call>\n"
+        "<function=get_weather>\n"
+        "<parameter=city>\nParis\n</parameter>\n"
+        "<parameter=days>\n3\n</parameter>\n"
+        "<parameter=metric>\ntrue\n</parameter>\n"
+        "</function>\n"
+        "</tool_call>"
+    )
+    rem, calls = extract_tool_calls(xml_text, schemas)
+    assert rem == "Let me check."
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "Paris", "days": 3, "metric": True}
+
+    json_text = '<tool_call>{"name": "calc", "arguments": {"x": 7}}</tool_call>'
+    rem2, calls2 = extract_tool_calls(json_text, schemas)
+    assert rem2 == ""
+    assert len(calls2) == 1
+    assert calls2[0]["function"]["name"] == "calc"
+    assert json.loads(calls2[0]["function"]["arguments"]) == {"x": 7}
+
+
+@pytest.mark.asyncio
+async def test_prefix_preserving_tool_choice_none_and_tool_calls_response():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather forecast.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "metric": {"type": "boolean"},
+                    },
+                },
+            },
+        }
+    ]
+    clip, qwen4, tok = _make_fake_qwen4_clip(
+        [
+            "<tool_call>",
+            "<function=get_weather>",
+            "<parameter=city>",
+            "Paris",
+            "</parameter>",
+            "<parameter=days>",
+            "3",
+            "</parameter>",
+            "<parameter=metric>",
+            "true",
+            "</parameter>",
+            "</function>",
+            "</tool_call>",
+        ]
+    )
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1) tool_choice="auto" emits structured tool_call with coerced types
+            r1 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {"role": "system", "content": "You are a helpful weather assistant."},
+                        {"role": "user", "content": "Weather in Paris for 3 days?"},
+                    ],
+                    "tools": tools,
+                    "tool_choice": "auto",
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                },
+            )
+            assert r1.status == 200
+            d1 = await r1.json()
+            assert d1["choices"][0]["finish_reason"] == "tool_calls"
+            tc = d1["choices"][0]["message"]["tool_calls"][0]
+            assert tc["function"]["name"] == "get_weather"
+            assert json.loads(tc["function"]["arguments"]) == {"city": "Paris", "days": 3, "metric": True}
+
+            # 2) Switch to tool_choice="none" on same conversation:
+            #    # Tools stays in prefix -> prefix cache STILL HITS, and <tool_call> token is masked!
+            vocab = tok.get_vocab()
+            qwen4.set_scripted_ids([vocab["<tool_call>"], vocab["<|im_end|>"]])
+            r2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {"role": "system", "content": "You are a helpful weather assistant."},
+                        {"role": "user", "content": "Weather in Paris for 3 days?"},
+                    ],
+                    "tools": tools,
+                    "tool_choice": "none",
+                    "temperature": 0.0,
+                    "max_tokens": 4,
+                },
+            )
+            assert r2.status == 200
+            d2 = await r2.json()
+            # Prefix cache hit from Turn 1's pinned root snapshot!
+            assert d2["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+            # <tool_call> was masked to -inf, so fallback token was chosen instead
+            assert "tool_calls" not in d2["choices"][0]["message"]
+            assert d2["choices"][0]["message"]["content"] == "No tool used."
+    finally:
+        manager.close()
+
+
+def test_tool_call_grammar_fsm_passive_outside_and_constrains_inside():
+    tok = TinyHFTokenizer()
+    vocab = tok.get_vocab()
+    gvocab = GrammarVocabIndex.from_hf_tokenizer(tok, vocab["</tool_call>"])
+    fsm = ToolCallGrammarFSM(
+        gvocab,
+        {"get_weather": {"city": "string"}},
+        vocab["<tool_call>"],
+        vocab["</tool_call>"],
+    )
+    assert not fsm.active
+    assert fsm.allowed_token_ids() is None
+    fsm.on_token(vocab["<tool_call>"])
+    assert fsm.active
+    allowed = fsm.allowed_token_ids()
+    assert allowed is not None
+    assert vocab["<function=get_weather>"] in allowed
+    assert vocab["Hello"] not in allowed
+    fsm.on_token(vocab["</tool_call>"])
+    assert not fsm.active
+
+
+# ---------------------------------------------------------------------------
+# 5. Pinned Root-Prefix Cache + Multi-Turn Reuse + SHA256 VLM Image Isolation
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_pinned_root_prefix_and_multiturn_cache_and_vlm_sha256_isolation():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "Lookup facts in a knowledge base.",
+                "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+            },
+        }
+    ]
+    clip, qwen4, tok = _make_fake_qwen4_clip(["Hello", "!"])
+    # Small session cap (max_slots=3) to test both multi-turn reuse and pinned root survival under churn
+    manager = OpenAIModelManager(prefix_cache_slots=3)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    sys_msg = {"role": "system", "content": "You are a precise assistant following strict formatting rules."}
+    root_text = compute_root_prefix_text([sys_msg, {"role": "user", "content": "q1"}], effort="off", tools=tools)
+    assert "# Tools" in root_text and "strict formatting rules" in root_text
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            vocab = tok.get_vocab()
+
+            # Turn 1 (Conversation A): cold -> saves pinned root snapshot + session snapshot
+            r1 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [sys_msg, {"role": "user", "content": "Conversation A question one."}],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert r1.status == 200
+            d1 = await r1.json()
+            assert d1["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+            assert manager.prefix_cache.stats()["root_slots_used"] == 1
+
+            # Turn 1 of NEW Conversation B (same system + tools): hits pinned root!
+            qwen4.set_scripted_ids([vocab["42"], vocab["<|im_end|>"]])
+            r2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [sys_msg, {"role": "user", "content": "Brand new conversation B query."}],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert r2.status == 200
+            d2 = await r2.json()
+            root_cached = d2["usage"]["prompt_tokens_details"]["cached_tokens"]
+            assert root_cached > 0
+            assert manager.prefix_cache.root_hits >= 1
+
+            # Turn 2 of Conversation A: hits longer multi-turn session snapshot (> root_cached)!
+            qwen4.set_scripted_ids([vocab[" answer"], vocab["<|im_end|>"]])
+            r3 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        sys_msg,
+                        {"role": "user", "content": "Conversation A question one."},
+                        {"role": "assistant", "content": "Hello!"},
+                        {"role": "user", "content": "Follow-up on A."},
+                    ],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert r3.status == 200
+            d3 = await r3.json()
+            assert d3["usage"]["prompt_tokens_details"]["cached_tokens"] > root_cached
+
+            # Saturate session LRU slots with unrelated conversations; pinned root must survive!
+            for idx in range(4):
+                qwen4.set_scripted_ids([vocab["42"], vocab["<|im_end|>"]])
+                rc = await client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "tiny-qwen4",
+                        "messages": [{"role": "user", "content": f"Unrelated churn session {idx}"}],
+                        "temperature": 0.0,
+                        "max_tokens": 4,
+                    },
+                )
+                assert rc.status == 200
+            assert manager.prefix_cache.stats()["root_slots_used"] == 1
+            qwen4.set_scripted_ids([vocab["42"], vocab["<|im_end|>"]])
+            r_after_churn = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [sys_msg, {"role": "user", "content": "Brand new conversation C after churn."}],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 4,
+                },
+            )
+            assert r_after_churn.status == 200
+            d_after = await r_after_churn.json()
+            assert d_after["usage"]["prompt_tokens_details"]["cached_tokens"] == root_cached
+
+            # Multimodal VLM SHA256 isolation: two different images with identical prompt text
+            red_uri = _png_data_uri((255, 0, 0))
+            blue_uri = _png_data_uri((0, 0, 255))
+
+            qwen4.set_scripted_ids([vocab["Hello"], vocab["<|im_end|>"]])
+            rv1 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": red_uri}},
+                                {"type": "text", "text": "Describe this image."},
+                            ],
+                        }
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert rv1.status == 200
+            assert len(manager.vision_cache) == 1
+
+            # Same text, DIFFERENT image -> must NOT collide on red image's visual prefix slots!
+            qwen4.set_scripted_ids([vocab["Hello"], vocab["<|im_end|>"]])
+            rv2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": blue_uri}},
+                                {"type": "text", "text": "Describe this image."},
+                            ],
+                        }
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert rv2.status == 200
+            dv2 = await rv2.json()
+            assert len(manager.vision_cache) == 2
+            # Only pre-image header tokens could ever match, never the visual slots or post-image text
+            assert dv2["usage"]["prompt_tokens_details"]["cached_tokens"] == 0
+
+            # Follow-up with SAME red image -> reuses red image prefix snapshot!
+            qwen4.set_scripted_ids([vocab["42"], vocab["<|im_end|>"]])
+            rv3 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": red_uri}},
+                                {"type": "text", "text": "Describe this image."},
+                            ],
+                        },
+                        {"role": "assistant", "content": "Hello"},
+                        {"role": "user", "content": "What color is it?"},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert rv3.status == 200
+            dv3 = await rv3.json()
+            assert dv3["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+    finally:
+        manager.close()
+
+
+def test_remote_image_disabled_by_default_and_ssrf_guard():
+    # Remote HTTP(S) disabled by default
+    with pytest.raises(OpenAIAPIError) as exc_info:
+        load_image_with_hash("https://example.com/test.png", allow_remote_images=False)
+    assert exc_info.value.status == 400
+
+    # Even when opted in, loopback/private/link-local addresses are blocked
+    for blocked in ("http://127.0.0.1/secret.png", "http://169.254.169.254/latest/meta-data/"):
+        with pytest.raises(OpenAIAPIError) as exc_ssrf:
+            load_image_with_hash(blocked, allow_remote_images=True)
+        assert exc_ssrf.value.status == 400
+
+
+# ---------------------------------------------------------------------------
+# 6. ComfyUI model_management.free_memory() Coexistence & Recovery Test
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_free_memory_evicts_openai_caches_and_graphs_and_recovers():
+    tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
+    clip, qwen4, tok = _make_fake_qwen4_clip(["Hello", " world"])
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1) Serve an initial request (populates prefix_cache, root_entries, vision_cache, persist_cuda_graphs)
+            r1 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {"role": "system", "content": "System prompt for cache lifecycle verification."},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": _png_data_uri((10, 20, 30))}},
+                                {"type": "text", "text": "Hello"},
+                            ],
+                        },
+                    ],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert r1.status == 200
+            assert manager.prefix_cache.stats()["slots_used"] > 0
+            assert manager.prefix_cache.stats()["root_slots_used"] == 1
+            assert len(manager.vision_cache) == 1
+            assert qwen4.persist_cuda_graphs is True
+
+            # Simulate a captured graph entry on qwen4.model
+            qwen4.model._whole_graph = {"graph": None, "signature": ("fake",)}
+            prev_invalidations = qwen4.invalidate_calls
+
+            # 2) free_memory with keep_loaded=[LoadedModel(clip.patcher)] must NOT evict our own caches!
+            mm.free_memory(1e12, torch.device("cpu"), keep_loaded=[mm.LoadedModel(clip.patcher)])
+            assert manager.prefix_cache.stats()["slots_used"] > 0
+            assert len(manager.vision_cache) == 1
+            assert qwen4.model._whole_graph is not None
+
+            # 3) Downstream diffusion/video model requests VRAM -> free_memory(keep_loaded=[])
+            mm.free_memory(1e30, torch.device("cpu"), keep_loaded=[])
+
+            # Prove ZERO lingering GPU caches or captured graphs!
+            assert manager.prefix_cache.stats()["slots_used"] == 0
+            assert manager.prefix_cache.stats()["root_slots_used"] == 0
+            assert len(manager.vision_cache) == 0
+            assert qwen4.model._whole_graph is None
+            assert qwen4.persist_cuda_graphs is False
+            assert qwen4.invalidate_calls > prev_invalidations
+
+            # 4) Subsequent /v1/chat/completions request cleanly recovers and repopulates caches!
+            vocab = tok.get_vocab()
+            qwen4.set_scripted_ids([vocab["42"], vocab["<|im_end|>"]])
+            r2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {"role": "system", "content": "System prompt for cache lifecycle verification."},
+                        {"role": "user", "content": "Recover after diffusion workflow."},
+                    ],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert r2.status == 200
+            d2 = await r2.json()
+            assert d2["choices"][0]["message"]["content"] == "42"
+            assert manager.prefix_cache.stats()["root_slots_used"] == 1
+            assert qwen4.persist_cuda_graphs is True
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_busy_comfy_workflow_returns_503_on_timeout():
+    clip, _, _ = _make_fake_qwen4_clip(["Hello"])
+    fake_queue = SimpleNamespace(get_current_queue_volatile=lambda: (["active_workflow"], []))
+    fake_server = SimpleNamespace(prompt_queue=fake_queue)
+    manager = OpenAIModelManager(prompt_server=fake_server, workflow_wait_timeout_s=0.05)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(prompt_server=fake_server, manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "tiny-qwen4", "messages": [{"role": "user", "content": "Hi"}]},
+            )
+            assert resp.status == 503
+            body = await resp.json()
+            assert body["error"]["code"] == "server_busy"
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Generic BaseGenerate Fallback (Non-Qwen4 Text Encoders)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_generic_base_generate_fallback():
+    tok = TinyHFTokenizer()
+    vocab = tok.get_vocab()
+
+    class _FakeGenericTransformer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = SimpleNamespace(config=SimpleNamespace(stop_tokens=[vocab["<|im_end|>"]]))
+
+    tr = _FakeGenericTransformer()
+    cond_stage = SimpleNamespace(llama=SimpleNamespace(transformer=tr))
+    patcher = mp.ModelPatcher(torch.nn.Linear(4, 4), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+    generic_clip = SimpleNamespace(
+        cond_stage_model=cond_stage,
+        patcher=patcher,
+        tokenizer=SimpleNamespace(llama=SimpleNamespace(tokenizer=tok)),
+        tokenize=lambda text, **kw: {"llama": [[(tid, 1.0) for tid in tok.encode(text)]]},
+        generate=lambda tokens, **kw: [vocab["Hello"], vocab["!"], vocab["<|im_end|>"]],
+        decode=lambda ids, skip_special_tokens=True: tok.decode(ids, skip_special_tokens=skip_special_tokens),
+    )
+
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    manager.attach_loaded_clip("generic-llama", generic_clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "generic-llama",
+                    "messages": [{"role": "user", "content": "Say hi"}],
+                    "temperature": 0.0,
+                    "max_tokens": 16,
+                },
+            )
+            assert resp.status == 200
+            data = await resp.json()
+            assert data["choices"][0]["message"]["content"] == "Hello!"
+    finally:
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Deterministic Hot-Trace NVTX + cudaProfilerApi Hook Verification
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_nvtx_hot_trace_ranges_and_profiler_bracketing():
+    clip, _, _ = _make_fake_qwen4_clip(["Hello", " world", "!"])
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+
+    events: list[tuple[str, str]] = []
+
+    def _trace_factory(enabled: bool, cuda_prof: bool | None) -> HotTraceContext:
+        return HotTraceContext(
+            enabled=enabled,
+            cuda_profiler_range=cuda_prof,
+            nvtx_push=lambda name: events.append(("push", name)),
+            nvtx_pop=lambda: events.append(("pop", "")),
+            profiler_start=lambda: events.append(("profiler", "start")),
+            profiler_stop=lambda: events.append(("profiler", "stop")),
+        )
+
+    routes = OpenAIRoutes(manager=manager, trace_factory=_trace_factory)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Trace me"}],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                    "extra_body": {"nvtx_trace": True},
+                },
+            )
+            assert resp.status == 200
+    finally:
+        manager.close()
+
+    pushes = [name for kind, name in events if kind == "push"]
+    pops = [kind for kind, _ in events if kind == "pop"]
+    assert len(pushes) == len(pops)
+    assert "openai.request" in pushes
+    assert "openai.prefill" in pushes
+    assert "openai.prefill_chunk_0" in pushes
+    assert "openai.first_token" in pushes
+    assert "openai.decode_total" in pushes
+    assert "openai.decode_step_1" in pushes
+
+    # Verify cudaProfilerStart/Stop strictly brackets hot steady-state decode (after first_token)
+    idx_first_tok = events.index(("push", "openai.first_token"))
+    idx_prof_start = events.index(("profiler", "start"))
+    idx_step1 = events.index(("push", "openai.decode_step_1"))
+    idx_prof_stop = events.index(("profiler", "stop"))
+    assert idx_first_tok < idx_prof_start < idx_step1 < idx_prof_stop

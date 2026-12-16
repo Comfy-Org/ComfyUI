@@ -1036,6 +1036,13 @@ def minimum_inference_memory():
 
 def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins_required=0, ram_required=0):
     cleanup_models_gc()
+    needs_callback_free = (
+        device is None
+        or DISABLE_SMART_MEMORY
+        or (memory_required - get_free_memory(device)) > 0
+    )
+    if needs_callback_free and _invoke_memory_free_callbacks(device, memory_required, keep_loaded) > 0:
+        soft_empty_cache()
     if not for_dynamic:
         detail("Non dynamic memory free called! memory_required=%s pins_required=%s ram_required=%s", memory_required, pins_required, ram_required)
     unloaded_model = []
@@ -1205,6 +1212,35 @@ def loaded_models(only_currently_used=False):
 
         output.append(m.model)
     return output
+
+
+_memory_free_callbacks = []
+
+
+def register_memory_free_callback(callback):
+    """Register a callback invoked as ``callback(device, memory_required, keep_loaded)`` during ``free_memory()``."""
+    if callback not in _memory_free_callbacks:
+        _memory_free_callbacks.append(callback)
+
+
+def unregister_memory_free_callback(callback):
+    """Remove a previously registered memory-free callback."""
+    try:
+        _memory_free_callbacks.remove(callback)
+    except ValueError:
+        pass
+
+
+def _invoke_memory_free_callbacks(device, memory_required, keep_loaded) -> int:
+    evicted = 0
+    for cb in list(_memory_free_callbacks):
+        try:
+            res = cb(device, memory_required, keep_loaded)
+            if isinstance(res, int):
+                evicted += res
+        except Exception:
+            logging.warning("Memory-free callback failed", exc_info=True)
+    return evicted
 
 
 def invalidate_model_cuda_graphs(model) -> int:
