@@ -816,7 +816,19 @@ class Qwen4GatedDeltaNet(nn.Module):
                 with torch.inference_mode(False), torch.no_grad():
                     w_ba = torch.cat([wb.to(dtype=x.dtype), wa.to(dtype=x.dtype)], dim=0).contiguous()
                 self._ba_fused_cache = (ba_sig, w_ba)
-            ba = F.linear(x, w_ba)
+            ba = None
+            if (
+                x.is_cuda
+                and x.dtype == torch.bfloat16
+                and 1 <= int(x.shape[0] * x.shape[1]) <= 5
+                and (int(x.shape[-1]) % 8) == 0
+                and w_ba.dtype == torch.bfloat16
+            ):
+                bf16_sm_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", x.device)
+                if bf16_sm_op is not None:
+                    ba = bf16_sm_op(x, w_ba)
+            if ba is None:
+                ba = F.linear(x, w_ba)
             b, a = ba.split((self.num_value_heads, self.num_value_heads), dim=-1)
         else:
             b = self.in_proj_b(x)
@@ -1250,10 +1262,23 @@ class Qwen4Attention(nn.Module):
                     q_gate_split=True,
                 )
                 if use_qsa and past_key_value.k_raw is not None:
-                    qk_idx = self.indexer.index_qk_proj(x)
-                    _, k_raw_new = qk_idx.split(
+                    idx_proj = self.indexer.index_qk_proj
+                    qk_idx = None
+                    if (
+                        1 <= seq_length <= 5
+                        and (int(x.shape[-1]) % 8) == 0
+                        and HyperConnection._is_plain_resident_linear(idx_proj, x.device)
+                        and idx_proj.bias is None
+                    ):
+                        bf16_sm_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", x.device)
+                        if bf16_sm_op is not None:
+                            qk_idx = bf16_sm_op(x, idx_proj.weight)
+                    if qk_idx is None:
+                        qk_idx = idx_proj(x)
+                    _, k_raw_all = qk_idx.split(
                         (self.indexer.num_heads * self.indexer.head_dim, self.indexer.head_dim), dim=-1
                     )
+                    k_raw_new = k_raw_all
                     idx_step_op(
                         k_raw_new,
                         past_key_value.k_raw,
@@ -1772,10 +1797,29 @@ class Qwen4SparseMoe(nn.Module):
     def forward(self, x: torch.Tensor, norm=None) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         flat = x.reshape(-1, hidden)
-        router_logits_raw = self.gate(flat)
+        bf16_sm_op = (
+            comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", flat.device)
+            if (1 <= int(flat.shape[0]) <= 5 and flat.is_cuda and flat.dtype == torch.bfloat16 and (hidden % 8) == 0)
+            else None
+        )
+        if (
+            bf16_sm_op is not None
+            and HyperConnection._is_plain_resident_linear(self.gate, flat.device)
+            and self.gate.bias is None
+        ):
+            router_logits_raw = bf16_sm_op(flat, self.gate.weight)
+        else:
+            router_logits_raw = self.gate(flat)
         counters = getattr(self, "_exec_counters", None)
         shared_out = self._forward_shared_expert(x, counters)
-        shared_gate = self.shared_expert_gate(x)
+        if (
+            bf16_sm_op is not None
+            and HyperConnection._is_plain_resident_linear(self.shared_expert_gate, flat.device)
+            and self.shared_expert_gate.bias is None
+        ):
+            shared_gate = bf16_sm_op(x, self.shared_expert_gate.weight)
+        else:
+            shared_gate = self.shared_expert_gate(x)
         has_quant_moe = (
             getattr(self.experts.gate_up_proj, "nvfp4_bank", None) is not None
             and getattr(self.experts.down_proj, "nvfp4_bank", None) is not None
