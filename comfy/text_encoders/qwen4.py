@@ -1138,6 +1138,24 @@ class Qwen4Attention(nn.Module):
             return position_ids.to(device=device, dtype=torch.long).expand(3, seq_len).contiguous()
         return position_ids[:3].to(device=device, dtype=torch.long).contiguous()
 
+    def _gated_o_proj(self, output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        if (
+            output.is_cuda
+            and not output.requires_grad
+            and (int(output.shape[-1]) % 32) == 0
+            and comfy.ops.is_g32_prequant_eligible(self.o_proj, output.device)
+        ):
+            fused_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_sigmoid_mul_quant_g32_i8", output.device)
+            if fused_op is not None:
+                o_i8x4, o_sc = fused_op(output, gate)
+                counters = getattr(self, "_exec_counters", None)
+                proj_out = comfy.ops.g32_linear_prequant_forward(
+                    self.o_proj, o_i8x4, o_sc, tuple(output.shape[:-1]), output.dtype, counters=counters
+                )
+                if proj_out is not None:
+                    return proj_out
+        return self.o_proj(output * torch.sigmoid(gate.float()).to(output.dtype))
+
     def _run_attention(self, xq, xk, xv, mask, optimized_attention):
         gqa_kwargs = {"enable_gqa": True} if self.num_heads != self.num_kv_heads else {}
         q, k, v = map(AttentionTensorContainer, (xq, xk, xv))
@@ -1277,8 +1295,7 @@ class Qwen4Attention(nn.Module):
                         **gqa_kwargs,
                     )
                     output = attn_out.transpose(1, 2).reshape(batch_size, seq_length, self.inner_size)
-                output = output * torch.sigmoid(gate.float()).to(output.dtype)
-                return self.o_proj(output), past_key_value
+                return self._gated_o_proj(output, gate), past_key_value
 
         qg = qg.view(batch_size, seq_length, self.num_heads, self.head_dim * 2)
         xq, gate = qg[..., :self.head_dim], qg[..., self.head_dim:]
@@ -1320,8 +1337,7 @@ class Qwen4Attention(nn.Module):
                 **gqa_kwargs,
             )
             output = attn_out.transpose(1, 2).reshape(batch_size, seq_length, self.inner_size)
-            output = output * torch.sigmoid(gate.float()).to(output.dtype)
-            return self.o_proj(output), past_key_value
+            return self._gated_o_proj(output, gate), past_key_value
         if past_key_value is not None:
             full_k, full_v = past_key_value.append(xk, xv)
         else:
@@ -1433,8 +1449,7 @@ class Qwen4Attention(nn.Module):
                 sparse_attn = optimized_attention_for_device(x.device, mask=True, small_input=True)
                 output = self._run_attention(xq, full_k, full_v, qsa_mask, sparse_attn)
 
-        output = output * torch.sigmoid(gate.float()).to(output.dtype)
-        return self.o_proj(output), past_key_value
+        return self._gated_o_proj(output, gate), past_key_value
 
 
 # ==============================================================================
@@ -1552,24 +1567,41 @@ class Qwen4SparseMoe(nn.Module):
         counters: Optional[Any],
         shared_out_flat: Optional[torch.Tensor] = None,
         shared_gate_flat: Optional[torch.Tensor] = None,
+        route_topk8_op: Optional[Any] = None,
     ) -> tuple[torch.Tensor, str, bool]:
         m, hidden = int(flat.shape[0]), int(flat.shape[1])
         if m == 0:
             return torch.empty_like(flat), "empty", False
 
-        topk_vals, topk_idx = torch.topk(router_logits, k=8, dim=-1)
-        topk_idx_i32 = topk_idx.to(torch.int32)
         tier_slot = self._get_identity_tier_slot(flat.device)
         cap_w4 = min(256, m * 8)
 
-        topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_op(
-            topk_vals.contiguous(),
-            topk_idx_i32.contiguous(),
-            tier_slot,
-            256,
-            cap_w4,
-            0,
-        )
+        gu_proj = self.experts.gate_up_proj
+        dn_proj = self.experts.down_proj
+        gu_nvfp4 = getattr(gu_proj, "nvfp4_bank", None)
+        dn_nvfp4 = getattr(dn_proj, "nvfp4_bank", None)
+
+        topk_idx: Optional[torch.Tensor] = None
+        if route_topk8_op is not None and gu_nvfp4 is not None and dn_nvfp4 is not None:
+            topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_topk8_op(
+                router_logits.contiguous(),
+                tier_slot,
+                256,
+                cap_w4,
+                0,
+            )
+        else:
+            rl_f32 = router_logits if router_logits.dtype == torch.float32 else router_logits.float()
+            topk_vals, topk_idx = torch.topk(rl_f32, k=8, dim=-1)
+            topk_idx_i32 = topk_idx.to(torch.int32)
+            topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_op(
+                topk_vals.contiguous(),
+                topk_idx_i32.contiguous(),
+                tier_slot,
+                256,
+                cap_w4,
+                0,
+            )
         if counters is not None:
             if flat.is_cuda:
                 if hasattr(counters, "device_route_compact_calls"):
@@ -1578,11 +1610,6 @@ class Qwen4SparseMoe(nn.Module):
                     counters.device_route_cuda_calls += 1
             elif hasattr(counters, "device_route_cpu_calls"):
                 counters.device_route_cpu_calls += 1
-
-        gu_proj = self.experts.gate_up_proj
-        dn_proj = self.experts.down_proj
-        gu_nvfp4 = getattr(gu_proj, "nvfp4_bank", None)
-        dn_nvfp4 = getattr(dn_proj, "nvfp4_bank", None)
 
         # Fast path 1: Zero-sync grouped single-tier NVFP4 CUDA MoE (CUDA Graph safe).
         if (
@@ -1637,12 +1664,24 @@ class Qwen4SparseMoe(nn.Module):
                     return contextlib.nullcontext((proj.weight, None))
 
                 out_dt = torch.bfloat16 if flat.dtype == torch.bfloat16 else torch.float32
-                x_gathered = (
-                    flat.expand(int(gather_tok_idx.shape[0]), hidden).contiguous()
-                    if m == 1
-                    else flat.index_select(0, gather_tok_idx.long()).contiguous()
-                )
-                x_i8x4, x_sc = _quant_k128_i8(x_gathered)
+                use_m1_bcast = m == 1 and cap_w4 == 8
+                if use_m1_bcast:
+                    x_i8x4, x_sc = _quant_k128_i8(flat)
+                    gu_out_buf: Optional[torch.Tensor] = torch.empty(
+                        (cap_w4, gu_nvfp4.out_features), dtype=out_dt, device=dev
+                    )
+                    dn_out_buf: Optional[torch.Tensor] = torch.empty((cap_w4, hidden), dtype=out_dt, device=dev)
+                    eff_offsets = None
+                else:
+                    x_gathered = (
+                        flat.expand(int(gather_tok_idx.shape[0]), hidden).contiguous()
+                        if m == 1
+                        else flat.index_select(0, gather_tok_idx.long()).contiguous()
+                    )
+                    x_i8x4, x_sc = _quant_k128_i8(x_gathered)
+                    gu_out_buf = None
+                    dn_out_buf = None
+                    eff_offsets = expert_offsets
                 with _cast_primary(gu_proj) as (gu_primary, _):
                     gu_w4_q, gu_w4_bs, gu_w4_gs = _resolve_nvfp4_tensors(gu_proj, gu_nvfp4, gu_primary)
                     gu_out = grouped_op(
@@ -1652,7 +1691,8 @@ class Qwen4SparseMoe(nn.Module):
                         gu_w4_bs,
                         gu_w4_gs,
                         expert_ids,
-                        expert_offsets=expert_offsets,
+                        out=gu_out_buf,
+                        expert_offsets=eff_offsets,
                         out_dtype=out_dt,
                     )
                 if swiglu_op is not None:
@@ -1671,7 +1711,8 @@ class Qwen4SparseMoe(nn.Module):
                         dn_w4_bs,
                         dn_w4_gs,
                         expert_ids,
-                        expert_offsets=expert_offsets,
+                        out=dn_out_buf,
+                        expert_offsets=eff_offsets,
                         out_dtype=out_dt,
                     )
                 out_flat, fused_sh = self._scatter_weighted_out(
@@ -1731,28 +1772,29 @@ class Qwen4SparseMoe(nn.Module):
     def forward(self, x: torch.Tensor, norm=None) -> torch.Tensor:
         batch, seq_len, hidden = x.shape
         flat = x.reshape(-1, hidden)
-        router_logits = self.gate(flat).float()
+        router_logits_raw = self.gate(flat)
         counters = getattr(self, "_exec_counters", None)
         shared_out = self._forward_shared_expert(x, counters)
         shared_gate = self.shared_expert_gate(x)
-        route_op = (
-            comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
-            if (self.num_experts == 256 and self.top_k == 8)
-            else None
-        )
+        route_topk8_op = None
+        route_op = None
+        if self.num_experts == 256 and self.top_k == 8:
+            route_topk8_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_topk8_compact_256", flat.device)
+            route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
         shared_fused = False
-        if route_op is not None:
+        if route_op is not None or route_topk8_op is not None:
             routed_flat, dispatch_path, shared_fused = self._forward_routed_device_compact(
                 flat,
-                router_logits,
+                router_logits_raw,
                 route_op,
                 counters,
                 shared_out_flat=shared_out.reshape(-1, hidden),
                 shared_gate_flat=shared_gate.reshape(-1),
+                route_topk8_op=route_topk8_op,
             )
             routed = routed_flat.view(batch, seq_len, hidden)
         else:
-            probs = F.softmax(router_logits, dim=-1)
+            probs = F.softmax(router_logits_raw.float(), dim=-1)
             topk_weight, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
             topk_weight = (topk_weight / topk_weight.sum(dim=-1, keepdim=True)).to(flat.dtype)
             routed = self.experts(flat, topk_idx, topk_weight).view(batch, seq_len, hidden)
