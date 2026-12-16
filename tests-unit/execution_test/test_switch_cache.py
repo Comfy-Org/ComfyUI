@@ -14,13 +14,14 @@ import execution
 import nodes
 from comfy_execution.caching import CacheKeySetInputSignature
 from comfy_execution.graph import DynamicPrompt
-from comfy_extras.nodes_logic import SwitchNode
-from comfy_extras.nodes_primitive import Boolean, Int, String
+from comfy_extras.nodes_logic import NotNode, SwitchNode
+from comfy_extras.nodes_primitive import Boolean, Int, String, StringMultiline
 
 
 @pytest.fixture
 def graph(monkeypatch):
     for name, cls in [("ComfySwitchNode", SwitchNode), ("PrimitiveString", String),
+                      ("PrimitiveStringMultiline", StringMultiline), ("ComfyNotNode", NotNode),
                       ("PrimitiveBoolean", Boolean), ("PrimitiveInt", Int)]:
         monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, name, cls)
 
@@ -72,10 +73,11 @@ def test_inactive_text(graph):
     assert keys(graph)["sample"] == before["sample"]
 
 
-@pytest.mark.parametrize("case", ["linked", "shared", "replacement", "primitive", "missing", "wrong_type"])
+@pytest.mark.parametrize("case", ["computed", "shared", "replacement", "primitive", "missing", "wrong_type"])
 def test_keep_other_dependencies(graph, monkeypatch, case):
-    if case == "linked":
-        graph["s"]["inputs"]["switch"] = ["flag", 0]
+    if case == "computed":
+        graph["negate"] = {"class_type": "ComfyNotNode", "inputs": {"value": ["flag", 0]}}
+        graph["s"]["inputs"]["switch"] = ["negate", 0]
     elif case == "shared":
         graph["sample"]["inputs"]["steps"] = ["b", 0]
     elif case == "replacement":
@@ -92,4 +94,45 @@ def test_keep_other_dependencies(graph, monkeypatch, case):
         graph["a"]["inputs"]["value"] = True
     before = keys(graph)
     graph["b"]["inputs"]["value"] += 1
+    assert keys(graph)["sample"] != before["sample"]
+
+
+@pytest.mark.parametrize("kind", ["PrimitiveInt", "PrimitiveString", "PrimitiveStringMultiline"])
+@pytest.mark.parametrize("selected", [False, True])
+def test_constant_boolean_link(graph, selected, kind):
+    graph["flag"]["inputs"]["value"] = selected
+    graph["s"]["inputs"]["switch"] = ["flag", 0]
+    if kind != "PrimitiveInt":
+        for name in ("a", "b"):
+            graph[name] = {"class_type": kind, "inputs": {"value": name}}
+        graph["encode"] = {"class_type": "CLIPTextEncode", "inputs": {"text": ["s", 0]}}
+        graph["sample"]["inputs"] = {"positive": ["encode", 0]}
+
+    before = keys(graph)
+    graph["a" if selected else "b"]["inputs"]["value"] = 42 if kind == "PrimitiveInt" else "changed"
+    after = keys(graph)
+    assert before["sample"] == after["sample"]
+    assert before["save"] != after["save"]
+    graph["flag"]["inputs"]["value"] = not selected
+    assert keys(graph)["sample"] != after["sample"]
+
+
+@pytest.mark.parametrize("case", ["shared", "replacement", "chain", "advanced"])
+def test_linked_selector_fallback(graph, monkeypatch, case):
+    graph["s"]["inputs"]["switch"] = ["flag", 0]
+    if case == "shared":
+        graph["sample"]["inputs"]["steps"] = ["a", 0]
+    elif case == "replacement":
+        class Inverted(Boolean):
+            @classmethod
+            def execute(cls, value):
+                return super().execute(not value)
+        monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "PrimitiveBoolean", Inverted)
+    elif case == "chain":
+        graph["negate"] = {"class_type": "ComfyNotNode", "inputs": {"value": True}}
+        graph["flag"]["inputs"]["value"] = ["negate", 0]
+    elif case == "advanced":
+        graph["sample"] = {"class_type": "KSamplerAdvanced", "inputs": {"noise_seed": ["s", 0]}}
+    before = keys(graph)
+    graph["a"]["inputs"]["value"] += 1
     assert keys(graph)["sample"] != before["sample"]
