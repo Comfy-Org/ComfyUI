@@ -11,9 +11,11 @@ from aiohttp.test_utils import TestClient, TestServer
 from requests.exceptions import HTTPError
 
 from app.frontend_management import (
+    AssetTreeResource,
     FrontendManager,
     FrontEndProvider,
     Release,
+    trusted_asset_roots,
 )
 from comfy.cli_args import DEFAULT_VERSION_STRING
 
@@ -558,11 +560,37 @@ def test_default_frontend_path_resolves_install_symlinks(tmp_path):
     assert path == os.path.realpath(str(real_static))
 
 
+def test_trusted_asset_roots_cover_the_install_links_and_nothing_else(tmp_path):
+    """The trusted roots are the tree itself plus exactly where its OWN links
+    point: a link's parent directory is trusted (that is the install layout),
+    the directory ABOVE it is not, and a tree with no links trusts nothing
+    new."""
+    cache = tmp_path / "cache" / "static"
+    (cache / "assets").mkdir(parents=True)
+    (cache / "index.html").write_text("real")
+    served = tmp_path / "site-packages" / "comfyui_frontend_package" / "static"
+    served.mkdir(parents=True)
+    try:
+        os.symlink(cache / "index.html", served / "index.html")
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+
+    roots = {os.path.realpath(r) for r in trusted_asset_roots(str(served))}
+    assert os.path.realpath(served) in roots
+    assert os.path.realpath(cache) in roots
+    assert os.path.realpath(cache.parent) not in roots
+    plain = tmp_path / "plain"
+    (plain / "index.html").parent.mkdir(parents=True)
+    (plain / "index.html").write_text("plain")
+    assert {os.path.realpath(r) for r in trusted_asset_roots(str(plain))} == {os.path.realpath(plain)}
+
+
 def test_symlinked_static_files_are_served(tmp_path):
     """The uv symlink layout links individual FILES, not only directories
-    (uv 0.9.0's linker creates per-file symlinks), and aiohttp resolves every
-    requested asset: the per-route follow_symlinks=True is what lets a
-    symlinked asset load while a '../' escape is still refused (issue #17190).
+    (uv 0.9.0's linker creates per-file symlinks), so the assets sit behind
+    links out of a real route root and every one of them 404'd under the
+    default containment. The route serves the install tree's own links, and
+    still refuses a link created LATER pointing anywhere else (issue #17190).
     """
     cache = tmp_path / "cache"
     real_static = cache / "static"
@@ -573,36 +601,40 @@ def test_symlinked_static_files_are_served(tmp_path):
     (real_static / "index.html").write_text("<html>real index</html>")
     (real_static / "assets" / "app.js").write_text("console.log(1)")
 
-    # the served tree: real directory, one symlinked file pointing outside it
+    # the served tree: a real directory whose files are links into the cache
     served = tmp_path / "site-packages" / "comfyui_frontend_package" / "static"
     served.mkdir(parents=True)
-    (served / "index.html").write_text("<html>linked copy</html>")
     (served / "assets").mkdir()
-    (served / "assets" / "app.js").write_text((real_static / "assets" / "app.js").read_text())
     try:
-        os.symlink(cache / "secret.txt", served / "assets" / "leak.txt")
+        os.symlink(real_static / "index.html", served / "index.html")
+        os.symlink(real_static / "assets" / "app.js", served / "assets" / "app.js")
     except OSError:
         pytest.skip("creating symlinks requires privileges on this platform")
+    # the resource walks the tree once at construction: these two links are
+    # the install's own, the one planted below is not.
+    resource = AssetTreeResource("/", str(served))
+    os.symlink(cache / "secret.txt", served / "leak.txt")
 
     app = web.Application()
-    app.router.add_routes([web.static("/", str(served), follow_symlinks=True)])
+    app.router.add_routes([resource])
 
     async def run():
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
-            ok = await client.get("/index.html")
-            assert ok.status == 200
-            assert "linked copy" in await ok.text()
+            index = await client.get("/index.html")
+            assert index.status == 200
+            assert "real index" in await index.text()
             inside = await client.get("/assets/app.js")
             assert inside.status == 200
-            # the in-tree link to an installed file is served...
-            leak = await client.get("/assets/leak.txt")
-            assert leak.status == 200
-            assert (await leak.text()) == "outside"
-            # ...while a URI that walks out of the route is still refused.
-            # The sentinel at served.parent makes the refusal meaningful: an
-            # escaped read would find a file and answer 200.
+            # a link planted after the walk, pointing outside the install,
+            # is refused exactly as aiohttp's default would refuse it.
+            leak = await client.get("/leak.txt")
+            assert leak.status == 404
+            assert (await leak.text()) != "outside"
+            # ...and so is a URI that walks out of the route. The sentinel at
+            # served.parent makes the refusal meaningful: an escaped read
+            # would find a file and answer 200.
             escape = await client.get("/../secret.txt")
             assert escape.status == 404
             assert (await escape.text()) != "outside"
