@@ -664,7 +664,9 @@ class Gemma4Base(BaseLlama, BaseGenerate, torch.nn.Module):
         self.vision_model = Gemma4VisionEncoder(config.vision_config, dtype=dtype, device=device, ops=operations)
 
     def logits(self, x):
-        logits = super().logits(x)
+        logits = comfy.ops.try_host_logits(self.model.embed_tokens, x)
+        if logits is None:
+            logits = super().logits(x)
         cap = self.model.config.final_logit_softcapping
         if cap:
             logits = cap * torch.tanh(logits / cap)
