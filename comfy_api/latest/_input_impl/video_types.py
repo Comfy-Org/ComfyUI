@@ -1,7 +1,7 @@
 from av.bitstream import BitStreamFilterContext
 from av.container import InputContainer
 from av.subtitles.stream import SubtitleStream
-from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc
+from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc, VideoReformatter
 from fractions import Fraction
 from typing import Optional
 from .._input import AudioInput, VideoInput
@@ -12,6 +12,7 @@ import json
 import numpy as np
 import math
 import os
+import struct
 import torch
 from .._util import VideoContainer, VideoCodec, VideoComponents, normalize_crop_rect
 import comfy.memory_management
@@ -396,6 +397,48 @@ def _rotation_quadrant(frame: av.VideoFrame) -> int:
     return int(round(frame.rotation // 90)) % 4 if frame.rotation else 0
 
 
+class _FrameOrientationReader:
+    def __init__(self):
+        self.graph = av.filter.Graph()
+        self.encoder = None
+        self.reformatter = None
+
+    def read(self, frame: av.VideoFrame) -> tuple[int, bool]:
+        if not self.graph.configured:
+            self.graph.threads = 1
+            self.graph.link_nodes(self.graph.add_buffer(template=frame),
+                                  self.graph.add("sidedata", "mode=select:type=DISPLAYMATRIX"),
+                                  self.graph.add("buffersink"))
+            self.graph.configure()
+        self.graph.push(frame)
+        try:
+            sample = self.graph.pull()
+        except av.error.BlockingIOError:  # No display matrix on this frame.
+            return 0, False
+
+        # FFmpeg's TIFF encoder converts the matrix to EXIF orientation. Reading the
+        # one-pixel TIFF avoids PyAV 17-19 wrapping metadata owned by other side data.
+        if self.encoder is None:
+            self.encoder = av.CodecContext.create("tiff", "w")
+            self.encoder.width = self.encoder.height = 1
+            self.encoder.pix_fmt = "gray"
+            self.encoder.time_base = frame.time_base
+            self.encoder.thread_count = 1
+            # frame.reformat() would reconfigure PyAV's shared converter between full-size frames.
+            self.reformatter = VideoReformatter()
+        sample = self.reformatter.reformat(sample, 1, 1, "gray", interpolation="POINT", threads=1)
+        packet, = self.encoder.encode(sample)
+        # The TIFF encoder writes a little-endian directory with an inline SHORT for Orientation.
+        data = memoryview(packet)
+        directory, = struct.unpack_from("<I", data, 4)
+        count, = struct.unpack_from("<H", data, directory)
+        start = directory + 2
+        for tag, value in struct.iter_unpack("<H6xH2x", data[start:start + 12 * count]):
+            if tag == 274:
+                return _rotation_quadrant(frame), value in (2, 4, 5, 7)
+        return 0, False
+
+
 def conformed_output_slot(start, end, last_slot):
     slot = math.floor(start + Fraction(1, 2))
     return None if slot == last_slot or slot >= end else slot
@@ -689,6 +732,9 @@ class VideoFromFile(VideoInput):
         streams = [video_stream]
         has_first_audio_frame = False
         checked_alpha = False
+        orientation_reader = _FrameOrientationReader()
+        orientation = None
+        apng = container.format.name == "apng"
         crop_rect = None
         crop_resolved = False
 
@@ -710,6 +756,9 @@ class VideoFromFile(VideoInput):
                     continue
                 try:
                     for frame in packet.decode():
+                        # APNG carries the file's display matrix on the first frame only.
+                        if orientation is None or not apng:
+                            orientation = orientation_reader.read(frame)
                         if frame.pts < start_pts:
                             continue
                         if duration and frame.pts >= end_pts:
@@ -775,9 +824,11 @@ class VideoFromFile(VideoInput):
                             img = np.ascontiguousarray(align_graph[2].pull().to_ndarray(format=image_format)[:frame.height, :frame.width])
                         else:
                             img = frame.to_ndarray(format=image_format)
-                        rotation_quadrant = _rotation_quadrant(frame)
-                        if rotation_quadrant:
-                            img = np.rot90(img, k=rotation_quadrant, axes=(0, 1)).copy()
+                        rotation_quadrant, mirrored = orientation
+                        if mirrored:
+                            img = img[::-1]
+                        if rotation_quadrant or mirrored:
+                            img = np.rot90(img, k=rotation_quadrant).copy()
                         if self.__crop is not None:
                             if not crop_resolved:
                                 crop_rect = normalize_crop_rect(*self.__crop, img.shape[1], img.shape[0])
