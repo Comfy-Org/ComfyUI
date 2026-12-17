@@ -55,6 +55,8 @@ from .llama import (
 )
 from .qwen35 import Qwen35VisionModel, QWEN35_VISION_DEFAULTS, apply_partial_rope
 from .qwen4_dflash2 import Qwen4DFlash2Drafter, load_dflash2_weights
+
+from .qwen4_ple_cache import DEFAULT_CACHE_BYTES, HostPLEStagingCache, advise_random_rows
 from .token_stream import report_generated_tokens
 
 
@@ -130,6 +132,7 @@ class Qwen4Config:
     ple_conv_kernel_size: int = 4
     ple_shard_sizes: list = field(default_factory=list)
     ple_fp8: bool = False
+    ple_cache_bytes: int = DEFAULT_CACHE_BYTES
     ple_eos_token_id: int = 248046
     ple_image_token_id: int = 248056
     # Shared params
@@ -2264,7 +2267,7 @@ class PLEState(FixedKV):
 class ShardedHostEmbedding(nn.Module):
     """Host/mmap-resident sharded embedding table supporting raw HF ``shard_{s}.weight`` + optional scalar FP8 scale."""
 
-    def __init__(self, shard_sizes: list[int], head_dim: int, fp8: bool = False, device=None, dtype=None, ops=None):
+    def __init__(self, shard_sizes: list[int], head_dim: int, fp8: bool = False, device=None, dtype=None, ops=None, cache_bytes=DEFAULT_CACHE_BYTES):
         super().__init__()
         self.shard_sizes = list(shard_sizes)
         self.head_dim = head_dim
@@ -2272,16 +2275,14 @@ class ShardedHostEmbedding(nn.Module):
         self.single_table = len(shard_sizes) <= 1
         # Host-only PLE tables MUST always be constructed on CPU (even under --gpu-only).
         host_dev = torch.device("cpu")
-        self._pinned_row_cache: dict[tuple[int, torch.dtype], torch.Tensor] = {}
-        self._raw_gather_cache: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+        self._comfy_host_only = True
+        self.staging = HostPLEStagingCache(head_dim, max_bytes=cache_bytes)
         self._offsets_np = np.asarray(self.offsets, dtype=np.int64)
         self._shard_cache_built: bool = False
         self._shard_cache_fast: bool = False
+        self._uniform_shards = False
         self._shard_weights: list[torch.Tensor] = []
         self._shard_scales_f32: list[Optional[float]] = []
-        self._uniform_shard_size: int = 0
-        self._uniform_raw_dtype: Optional[torch.dtype] = None
-        self._uniform_scale: Optional[float] = None
         if self.single_table:
             total = shard_sizes[0] if shard_sizes else 1
             self.weight_table = ops.Embedding(total, head_dim, device=host_dev, dtype=dtype)
@@ -2298,13 +2299,11 @@ class ShardedHostEmbedding(nn.Module):
                 self.register_parameter("weight_scale", None)
 
     def _invalidate_shard_cache(self) -> None:
+        self.staging.close()
         self._shard_cache_built = False
         self._shard_cache_fast = False
         self._shard_weights = []
         self._shard_scales_f32 = []
-        self._uniform_shard_size = 0
-        self._uniform_raw_dtype = None
-        self._uniform_scale = None
 
     def _ensure_shard_cache(self) -> bool:
         if self._shard_cache_built:
@@ -2313,9 +2312,6 @@ class ShardedHostEmbedding(nn.Module):
         self._shard_cache_fast = False
         self._shard_weights = []
         self._shard_scales_f32 = []
-        self._uniform_shard_size = 0
-        self._uniform_raw_dtype = None
-        self._uniform_scale = None
 
         global_scale: Optional[float] = None
         if not self.single_table and self.weight_scale is not None:
@@ -2360,17 +2356,11 @@ class ShardedHostEmbedding(nn.Module):
                 weights.append(raw)
                 scales.append(sc_val)
 
+        self._uniform_shards = all(w.dtype == weights[0].dtype and sc == scales[0] for w, sc in zip(weights, scales))
         self._shard_weights = weights
         self._shard_scales_f32 = scales
-        if len(self.shard_sizes) > 1:
-            sz0 = int(self.shard_sizes[0])
-            if sz0 > 0 and all(int(sz) == sz0 for sz in self.shard_sizes[:-1]):
-                self._uniform_shard_size = sz0
-        dt0 = weights[0].dtype
-        sc0 = scales[0]
-        if all(w.dtype == dt0 for w in weights) and all(sc == sc0 for sc in scales):
-            self._uniform_raw_dtype = dt0
-            self._uniform_scale = sc0
+        for weight in weights:
+            advise_random_rows(weight)
         self._shard_cache_fast = True
         return True
 
@@ -2431,27 +2421,39 @@ class ShardedHostEmbedding(nn.Module):
                     state_dict[sk] = state_dict[sk].to(device="cpu")
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
-    def _get_staging_buffer(self, num_rows: int, dtype: torch.dtype, pin: bool) -> torch.Tensor:
-        key = (int(num_rows), dtype)
-        buf = self._pinned_row_cache.get(key)
-        if buf is None or (pin and not buf.is_pinned()):
-            with torch.inference_mode(False), torch.no_grad():
-                buf = torch.empty((int(num_rows), self.head_dim), dtype=dtype, device="cpu", pin_memory=pin)
-            if len(self._pinned_row_cache) >= 8:
-                self._pinned_row_cache.clear()
-            self._pinned_row_cache[key] = buf
-        return buf
+    def _read_rows(self, row_indices: list[int], dtype: torch.dtype) -> torch.Tensor:
+        """Read unique misses, retaining single-token FP8 scale and rounding order."""
+        fast = self._ensure_shard_cache()
+        if fast and not self.single_table and self._uniform_shards and len(row_indices) <= 128:
+            # Small windows often need just one row per shard. Scale once across all misses.
+            selected = []
+            for row in row_indices:
+                shard = bisect.bisect_right(self.offsets, row) - 1
+                selected.append(self._shard_weights[shard][row - self.offsets[shard]])
+            raw = torch.stack(selected)
+            scale = self._shard_scales_f32[0]
+            return (raw.float() * scale if scale is not None else raw).to(dtype=dtype)
 
-    def _get_raw_gather_buffer(self, num_rows: int, dtype: torch.dtype) -> torch.Tensor:
-        key = (int(num_rows), dtype)
-        buf = self._raw_gather_cache.get(key)
-        if buf is None:
-            with torch.inference_mode(False), torch.no_grad():
-                buf = torch.empty((int(num_rows), self.head_dim), dtype=dtype, device="cpu")
-            if len(self._raw_gather_cache) >= 8:
-                self._raw_gather_cache.clear()
-            self._raw_gather_cache[key] = buf
-        return buf
+        def select(shard, local):
+            index = torch.from_numpy(local)
+            if fast:
+                raw = self._shard_weights[shard].index_select(0, index)
+                scale = self._shard_scales_f32[shard]
+            else:
+                emb = self.weight_table if self.single_table else getattr(self, f"shard_{shard}")
+                raw = emb.host_rows(index, out_dtype=dtype).detach()
+                scale = None if self.single_table or self.weight_scale is None else self.weight_scale.item()
+            return (raw.float() * scale if scale is not None else raw).to(dtype=dtype)
+
+        flat = np.asarray(row_indices, dtype=np.int64)
+        if self.single_table:
+            return select(0, flat)
+        shard_ids = np.searchsorted(self._offsets_np, flat, side="right") - 1
+        rows = torch.empty((len(flat), self.head_dim), device="cpu", dtype=dtype)
+        for shard in np.unique(shard_ids):
+            mask = shard_ids == shard
+            rows[torch.from_numpy(mask)] = select(shard, flat[mask] - self.offsets[shard])
+        return rows
 
     def gather_single_token_pinned(
         self,
@@ -2460,84 +2462,10 @@ class ShardedHostEmbedding(nn.Module):
         *,
         pin: bool = True,
     ) -> torch.Tensor:
-        """Fast CPU gather of ``len(row_indices)`` rows into a reusable pinned ``[1, 1, H*D]`` host buffer."""
-        n_rows = len(row_indices)
-        staging = self._get_staging_buffer(n_rows, target_dtype, pin=pin)
-        if n_rows == 0:
-            return staging.view(1, 1, 0)
-        if self._ensure_shard_cache():
-            sw = self._shard_weights
-            if self._uniform_raw_dtype is not None:
-                raw_buf = self._get_raw_gather_buffer(n_rows, self._uniform_raw_dtype)
-                if len(sw) == 1:
-                    w0 = sw[0]
-                    for h, r in enumerate(row_indices):
-                        raw_buf[h].copy_(w0[r])
-                elif self._uniform_shard_size > 0:
-                    usz = self._uniform_shard_size
-                    for h, r in enumerate(row_indices):
-                        s, lr = divmod(r, usz)
-                        raw_buf[h].copy_(sw[s][lr])
-                else:
-                    offsets = self.offsets
-                    for h, r in enumerate(row_indices):
-                        s = bisect.bisect_right(offsets, r) - 1
-                        raw_buf[h].copy_(sw[s][r - offsets[s]])
-                sc = self._uniform_scale
-                if sc is not None:
-                    staging.copy_((raw_buf.float() * sc).to(dtype=target_dtype))
-                elif self._uniform_raw_dtype == target_dtype:
-                    staging.copy_(raw_buf)
-                else:
-                    staging.copy_(raw_buf.to(dtype=target_dtype))
-                return staging.view(1, 1, n_rows * self.head_dim)
-
-            scales = self._shard_scales_f32
-            offsets = self.offsets
-            usz = self._uniform_shard_size
-            for h, r in enumerate(row_indices):
-                if len(sw) == 1:
-                    s, lr = 0, r
-                elif usz > 0:
-                    s, lr = divmod(r, usz)
-                else:
-                    s = bisect.bisect_right(offsets, r) - 1
-                    lr = r - offsets[s]
-                row = sw[s][lr]
-                sc = scales[s]
-                if sc is not None:
-                    staging[h].copy_((row.float() * sc).to(dtype=target_dtype))
-                elif row.dtype == target_dtype:
-                    staging[h].copy_(row)
-                else:
-                    staging[h].copy_(row.to(dtype=target_dtype))
-            return staging.view(1, 1, n_rows * self.head_dim)
-
-        flat_idx = np.asarray(row_indices, dtype=np.int64)
-        self._gather_cpu_into_buffer(flat_idx, target_dtype, staging)
-        return staging.view(1, 1, n_rows * self.head_dim)
-
-    def _gather_cpu_into_buffer(self, flat_idx: np.ndarray, target_dtype: torch.dtype, out_cpu: torch.Tensor) -> None:
-        if self.single_table:
-            idx_t = torch.from_numpy(flat_idx).long()
-            rows = self.weight_table.host_rows(idx_t, out_dtype=target_dtype)
-            out_cpu.copy_(rows.to(device="cpu", dtype=target_dtype))
-            return
-        offsets_arr = self._offsets_np
-        shard_ids = np.searchsorted(offsets_arr, flat_idx, side="right") - 1
-        scale_val = (
-            float(self.weight_scale.detach().cpu().float().item())
-            if self.weight_scale is not None
-            else None
+        rows, _ = self.staging.lookup(
+            None, lambda: (row_indices, None), self._read_rows, target_dtype, torch.device("cpu"), pin=pin
         )
-        for s in np.unique(shard_ids):
-            mask = shard_ids == s
-            local_idx = torch.from_numpy(flat_idx[mask] - int(offsets_arr[s])).long()
-            emb = getattr(self, f"shard_{int(s)}")
-            rows = emb.host_rows(local_idx, out_dtype=target_dtype).to(device="cpu", dtype=target_dtype)
-            if scale_val is not None:
-                rows = (rows.float() * scale_val).to(dtype=target_dtype)
-            out_cpu[torch.from_numpy(mask)] = rows
+        return rows.view(1, 1, len(row_indices) * self.head_dim)
 
     def host_rows_from_cpu_indices(
         self,
@@ -2549,13 +2477,9 @@ class ShardedHostEmbedding(nn.Module):
         """Gather all selected PLE rows on CPU into ONE reusable pinned buffer and perform ONE HtoD transfer."""
         target_dtype = out_dtype if out_dtype is not None else torch.float32
         flat_idx = np.ascontiguousarray(indices_np, dtype=np.int64).reshape(-1)
-        use_pin = target_device.type == "cuda" and flat_idx.size > 0
-        staging = self._get_staging_buffer(flat_idx.size, target_dtype, pin=use_pin)
-        self._gather_cpu_into_buffer(flat_idx, target_dtype, staging)
-        if target_device.type == "cpu":
-            out = staging.clone()
-        else:
-            out = staging.to(device=target_device, non_blocking=use_pin)
+        out, _ = self.staging.lookup(
+            None, lambda: (flat_idx.tolist(), None), self._read_rows, target_dtype, target_device
+        )
         return out.view(*indices_np.shape, self.head_dim)
 
     def host_rows(self, indices: torch.Tensor, out_dtype=None) -> torch.Tensor:
@@ -2577,18 +2501,16 @@ class Qwen4PLEEmbedding(nn.Module):
         self.register_buffer("ngram_heads_offsets", torch.zeros(config.ple_n_heads, dtype=torch.int64, device=device))
         self.register_buffer("ngram_heads_vocab_sizes", torch.ones(config.ple_n_heads, dtype=torch.int64, device=device))
         self.ngram_embedding = ShardedHostEmbedding(
-            config.ple_shard_sizes, config.ple_head_dim, fp8=config.ple_fp8, device=device, dtype=dtype, ops=ops
+            config.ple_shard_sizes, config.ple_head_dim, fp8=config.ple_fp8, device=device, dtype=dtype, ops=ops,
+            cache_bytes=config.ple_cache_bytes,
         )
-        self._hash_const_cache: Optional[tuple[Any, np.ndarray, np.ndarray, np.ndarray]] = None
         self._hash_const_py_cache: Optional[tuple[Any, tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = None
 
     def _apply(self, fn, recurse=True):
-        self._hash_const_cache = None
         self._hash_const_py_cache = None
         return super()._apply(fn, recurse)
 
     def _load_from_state_dict(self, state_dict, prefix, *args):
-        self._hash_const_cache = None
         self._hash_const_py_cache = None
         super()._load_from_state_dict(state_dict, prefix, *args)
 
@@ -2613,8 +2535,11 @@ class Qwen4PLEEmbedding(nn.Module):
 
     def hash_single_token_py(self, token_id: int, prev_tokens: list[int]) -> tuple[list[int], list[int]]:
         """Compute exact 64-bit unsigned XOR n-gram row indices for one decode token in pure Python int."""
+        return self._hash_token(token_id, prev_tokens, self._get_hash_constants_py())
+
+    def _hash_token(self, token_id, prev_tokens, constants):
         mask64 = 0xFFFFFFFFFFFFFFFF
-        mults, offsets, vocabs = self._get_hash_constants_py()
+        mults, offsets, vocabs = constants
         eos = int(self.eos_token_id)
         eos_u = eos & mask64
         ngram = self.ngram_size
@@ -2656,89 +2581,51 @@ class Qwen4PLEEmbedding(nn.Module):
             new_hist = list(prev_tokens) + [tok]
         return rows, new_hist
 
-    def _get_hash_constants(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        sig = (
-            int(self.layer_multipliers.data_ptr()),
-            _tensor_version_safe(self.layer_multipliers),
-            int(self.ngram_heads_offsets.data_ptr()),
-            _tensor_version_safe(self.ngram_heads_offsets),
-            int(self.ngram_heads_vocab_sizes.data_ptr()),
-            _tensor_version_safe(self.ngram_heads_vocab_sizes),
-        )
-        cached = self._hash_const_cache
-        if cached is not None and cached[0] == sig:
-            return cached[1], cached[2], cached[3]
-        mults = self.layer_multipliers.detach().cpu().numpy().astype(np.uint64)
-        offsets = self.ngram_heads_offsets.detach().cpu().numpy().astype(np.int64)
-        vocabs = self.ngram_heads_vocab_sizes.detach().cpu().numpy().astype(np.uint64)
-        self._hash_const_cache = (sig, mults, offsets, vocabs)
-        return mults, offsets, vocabs
+    def _hash_window(self, sequences, histories, constants):
+        rows, updated = [], []
+        for sequence, history in zip(sequences, histories):
+            history = list(history)
+            for token in sequence:
+                indices, history = self._hash_token(token, history, constants)
+                rows.extend(indices)
+            updated.append(history)
+        return rows, updated[0] if len(updated) == 1 else updated
+
+    def lookup_request(self, token_ids, prev_tokens, host_token_ids):
+        if host_token_ids is None:
+            host_token_ids = token_ids
+        if torch.is_tensor(host_token_ids):
+            host_token_ids = host_token_ids.detach().cpu().tolist()
+        if not host_token_ids or not isinstance(host_token_ids[0], (list, tuple)):
+            host_token_ids = [host_token_ids]
+        sequences = tuple(tuple(map(int, seq)) for seq in host_token_ids)
+        batch, length = len(sequences), len(sequences[0])
+        if batch == 1:
+            histories = (tuple(prev_tokens),)
+        elif not prev_tokens:
+            histories = ((),) * batch
+        else:
+            histories = tuple(map(tuple, prev_tokens))
+        if len(histories) != batch or any(len(seq) != length for seq in sequences):
+            raise ValueError("PLE requires equal sequence lengths and one history per batch slot")
+        # Snapshot device constants on the caller. The worker only reads host data.
+        key = sequences, histories, self._get_hash_constants_py()
+        return key, partial(self._hash_window, *key), (batch, length)
 
     def hash_ngrams_cpu(
         self,
         token_ids: Optional[torch.Tensor],
-        prev_tokens: list[int] | list[list[int]],
+        prev_tokens: list,
         *,
-        host_token_ids: Optional[list[int]] = None,
-    ) -> tuple[np.ndarray, list[int] | list[list[int]]]:
-        """Compute exact 64-bit unsigned XOR n-gram row indices strictly on CPU (zero GPU row-index round trip)."""
-        if host_token_ids is not None:
-            sequences = [host_token_ids]
-        else:
-            sequences = token_ids.detach().cpu().tolist()
-        batch = len(sequences)
-        seq_len = len(sequences[0])
-        histories = [prev_tokens] if batch == 1 else (prev_tokens or [[] for _ in sequences])
-        if len(histories) != batch:
-            raise ValueError("Expected one PLE token history per slot")
+        host_token_ids: Optional[list] = None,
+    ) -> tuple[np.ndarray, list]:
+        """Return unsigned XOR n-gram indices and independent per-slot histories."""
+        _, prepare, shape = self.lookup_request(token_ids, prev_tokens, host_token_ids)
+        rows, history = prepare()
+        return np.asarray(rows, dtype=np.int64).reshape(*shape, self.n_heads), history
 
-        mults, offsets, vocabs = self._get_hash_constants()
-        eos = int(self.eos_token_id)
-        ngram = self.ngram_size
-        h_per_ng = self.heads_per_ngram
-
-        rows = np.empty((batch, seq_len, self.n_heads), dtype=np.int64)
-        updated = []
-        for slot, (seq_list, prev) in enumerate(zip(sequences, histories)):
-            hist = list(prev)
-            full_seq = hist + seq_list
-            hist_len = len(hist)
-            with np.errstate(over="ignore"):
-                for t in range(seq_len):
-                    pos = hist_len + t
-                    window = np.empty(ngram, dtype=np.uint64)
-                    window[0] = np.uint64(full_seq[pos] & 0xFFFFFFFFFFFFFFFF)
-                    cut = False
-                    for s in range(1, ngram):
-                        if not cut:
-                            p = pos - s
-                            if p < 0 or full_seq[p] == eos:
-                                cut = True
-                                window[s] = np.uint64(eos & 0xFFFFFFFFFFFFFFFF)
-                            else:
-                                window[s] = np.uint64(full_seq[p] & 0xFFFFFFFFFFFFFFFF)
-                        else:
-                            window[s] = np.uint64(eos & 0xFFFFFFFFFFFFFFFF)
-
-                    mixed = np.uint64(0)
-                    for n in range(1, ngram):
-                        if n == 1:
-                            mixed = np.uint64(window[0] * mults[0]) ^ np.uint64(window[1] * mults[1])
-                        else:
-                            mixed = mixed ^ np.uint64(window[n] * mults[n])
-                        base_h = (n - 1) * h_per_ng
-                        for g in range(h_per_ng):
-                            h = base_h + g
-                            rows[slot, t, h] = int(mixed % vocabs[h]) + int(offsets[h])
-            keep = ngram - 1
-            new_hist = full_seq[-keep:] if keep > 0 else []
-            updated.append(new_hist)
-        return rows, updated[0] if batch == 1 else updated
-
-    def hash_ngrams(
-        self, token_ids: torch.Tensor, prev_tokens: list[int] | list[list[int]]
-    ) -> tuple[torch.Tensor, list[int] | list[list[int]]]:
-        """Compute exact 64-bit unsigned XOR n-gram table row indices on host (numpy.uint64)."""
+    def hash_ngrams(self, token_ids: torch.Tensor, prev_tokens: list) -> tuple[torch.Tensor, list]:
+        """Compute exact 64-bit unsigned XOR n-gram table row indices on host."""
         rows_np, new_hist = self.hash_ngrams_cpu(token_ids, prev_tokens)
         return torch.from_numpy(rows_np).to(device=token_ids.device, dtype=torch.long), new_hist
 
@@ -2769,41 +2656,38 @@ class Qwen4PLE(nn.Module):
             dtype=dtype,
         )
 
+    def prefetch_tokens(self, host_token_ids, ple_state=None, *, out_dtype=torch.bfloat16, pin=False):
+        """Start a host gather without advancing the live decode or verify state."""
+        history = ple_state.token_history if ple_state is not None and ple_state.index > 0 else []
+        key, prepare, (batch, length) = self.ple_embedding.lookup_request(None, history, host_token_ids)
+        table = self.ple_embedding.ngram_embedding
+        size = batch * length * self.ple_embedding.n_heads * table.head_dim * out_dtype.itemsize
+        if not size or size > table.staging.max_bytes:
+            table.staging.cancel_prefetch()
+            return
+        table.staging.prefetch_tokens(key, prepare, table._read_rows, out_dtype, pin)
+
     def prepare_host_embedding(
         self,
         token_ids: Optional[torch.Tensor],
         ple_state: Optional[PLEState] = None,
         *,
-        host_token_ids: Optional[list[int]] = None,
+        host_token_ids: Optional[list] = None,
         target_device: Optional[torch.device] = None,
         out_dtype: torch.dtype = torch.bfloat16,
+        out: Optional[torch.Tensor] = None,
+        update_history: bool = True,
     ) -> torch.Tensor:
-        """Compute PLE n-gram indices & gather host rows on CPU; optionally transfer to ``target_device``."""
-        prev_tokens = ple_state.token_history if (ple_state is not None and ple_state.index > 0) else []
-        if host_token_ids is not None and len(host_token_ids) == 1:
-            rows_py, new_hist = self.ple_embedding.hash_single_token_py(int(host_token_ids[0]), prev_tokens)
-            if ple_state is not None:
-                ple_state.token_history = new_hist
-            use_pin = target_device is None or target_device.type == "cuda"
-            pinned = self.ple_embedding.ngram_embedding.gather_single_token_pinned(
-                rows_py, out_dtype, pin=use_pin
-            )
-            if target_device is None:
-                return pinned
-            if target_device.type == "cpu":
-                return pinned.clone()
-            return pinned.to(device=target_device, non_blocking=use_pin)
-
-        rows_np, new_hist = self.ple_embedding.hash_ngrams_cpu(
-            token_ids, prev_tokens, host_token_ids=host_token_ids
+        history = ple_state.token_history if ple_state is not None and ple_state.index > 0 else []
+        key, prepare, shape = self.ple_embedding.lookup_request(token_ids, history, host_token_ids)
+        table = self.ple_embedding.ngram_embedding
+        rows, new_hist = table.staging.lookup(
+            key, prepare, table._read_rows, out_dtype, target_device or torch.device("cpu"),
+            out=out, pin=target_device is None and torch.cuda.is_available(),
         )
-        if ple_state is not None:
+        if update_history and ple_state is not None:
             ple_state.token_history = new_hist
-        dev = target_device if target_device is not None else torch.device("cpu")
-        emb = self.ple_embedding.ngram_embedding.host_rows_from_cpu_indices(
-            rows_np, target_device=dev, out_dtype=out_dtype
-        )
-        return emb.reshape(rows_np.shape[0], rows_np.shape[1], -1)
+        return rows.view(*shape, self.ple_embedding.n_heads * table.head_dim)
 
     def forward_gpu(
         self,
@@ -3232,6 +3116,9 @@ class Qwen4Transformer(nn.Module):
         self._whole_graph_warmed = None
         self._whole_verify_graphs.clear()
         self._whole_verify_warmed.clear()
+        for layer in self.layers:
+            if layer.has_ple:
+                layer.ple.ple_embedding.ngram_embedding._invalidate_shard_cache()
         self._resident_kv_pool.clear()
         self._rope_cos_sin_tables.clear()
         self._graph_capture_streams.clear()
@@ -3648,22 +3535,12 @@ class Qwen4Transformer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one whole-model decode step: replay if captured, warm on 1st cold step, capture on 2nd."""
         dev = self.embed_tokens.weight.device
+        ple_layer_idx = self.config.ple_layer_idx
+        ple_mod = self.layers[ple_layer_idx].ple if ple_layer_idx >= 0 and ple_state is not None else None
+        if ple_mod is not None:
+            ple_mod.prefetch_tokens([int(host_tok_id)], ple_state, out_dtype=exec_dtype, pin=True)
         rope_table = self._get_rope_cos_sin_table(dev, max(kv_cap, rope_pos_int + 1))
         full_sig = (sig, int(rope_table.data_ptr()), int(rope_table.shape[0]))
-
-        # Pre-gather CPU PLE host embedding (~0.04 ms) BEFORE GPU copy / graph replay.
-        ple_layer_idx = self.config.ple_layer_idx
-        pinned_ple: Optional[torch.Tensor] = None
-        if ple_layer_idx >= 0 and ple_state is not None:
-            ple_mod = self.layers[ple_layer_idx].ple
-            assert ple_mod is not None
-            pinned_ple = ple_mod.prepare_host_embedding(
-                None,
-                ple_state=ple_state,
-                host_token_ids=[int(host_tok_id)],
-                target_device=None,
-                out_dtype=exec_dtype,
-            )
 
         def _update_static_inputs(entry_dict: dict[str, Any]) -> None:
             hm = entry_dict["host_meta_i32"]
@@ -3676,8 +3553,11 @@ class Qwen4Transformer(nn.Module):
             hm[6] = max(0, int(kv_seqlen) - int(sink_len))
             hm[7] = 0
             entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
-            if pinned_ple is not None and entry_dict["static_ple_emb"] is not None:
-                entry_dict["static_ple_emb"].copy_(pinned_ple, non_blocking=True)
+            if ple_mod is not None:
+                ple_mod.prepare_host_embedding(
+                    None, ple_state, host_token_ids=[int(host_tok_id)], target_device=dev,
+                    out_dtype=exec_dtype, out=entry_dict["static_ple_emb"],
+                )
 
         # Fast path: whole-model CUDA Graph already captured for this exact signature!
         entry = self._whole_graph
@@ -3709,8 +3589,8 @@ class Qwen4Transformer(nn.Module):
                 host_meta_i32 = torch.zeros((8,), dtype=torch.int32, device="cpu", pin_memory=True)
                 static_meta_gpu = torch.zeros((8,), dtype=torch.int32, device=dev)
                 static_ple_emb = (
-                    torch.empty_like(pinned_ple, device=dev)
-                    if pinned_ple is not None
+                    torch.empty((1, 1, self.config.ple_n_heads * self.config.ple_head_dim), dtype=exec_dtype, device=dev)
+                    if ple_mod is not None
                     else None
                 )
                 static_logits = torch.empty((1, 0 if self._screened_head else int(self.vocab_size)), dtype=exec_dtype, device=dev)
@@ -3894,24 +3774,13 @@ class Qwen4Transformer(nn.Module):
         verify_m = len(cand_tok_ids)
         assert 2 <= verify_m <= 8
         dev = self.embed_tokens.weight.device
+        ple_layer_idx = self.config.ple_layer_idx
+        ple_mod = self.layers[ple_layer_idx].ple if ple_layer_idx >= 0 and ple_state is not None else None
+        if ple_mod is not None:
+            ple_mod.prefetch_tokens(cand_tok_ids, ple_state, out_dtype=exec_dtype, pin=True)
         rope_table = self._get_rope_cos_sin_table(dev, max(kv_cap, rope_pos_start + verify_m + 1))
         cache_key = (verify_m, tap_layer_indices)
         full_sig = (sig, verify_m, tap_layer_indices, id(draft_tail), int(rope_table.data_ptr()), int(rope_table.shape[0]))
-
-        ple_layer_idx = self.config.ple_layer_idx
-        pinned_ple: Optional[torch.Tensor] = None
-        if ple_layer_idx >= 0 and ple_state is not None:
-            ple_mod = self.layers[ple_layer_idx].ple
-            assert ple_mod is not None
-            saved_hist = list(ple_state.token_history)
-            pinned_ple = ple_mod.prepare_host_embedding(
-                None,
-                ple_state=ple_state,
-                host_token_ids=[int(t) for t in cand_tok_ids],
-                target_device=None,
-                out_dtype=exec_dtype,
-            )
-            ple_state.token_history = saved_hist
 
         def _update_static_inputs(entry_dict: dict[str, Any]) -> None:
             hm = entry_dict["host_meta_i32"]
@@ -3928,8 +3797,12 @@ class Qwen4Transformer(nn.Module):
             entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
             if isinstance(cand_tok_ids, torch.Tensor):
                 entry_dict["static_meta_gpu"][:verify_m].copy_(cand_tok_ids)
-            if pinned_ple is not None and entry_dict["static_ple_emb"] is not None:
-                entry_dict["static_ple_emb"].copy_(pinned_ple, non_blocking=True)
+
+            if ple_mod is not None:
+                ple_mod.prepare_host_embedding(
+                    None, ple_state, host_token_ids=cand_tok_ids, target_device=dev,
+                    out_dtype=exec_dtype, out=entry_dict["static_ple_emb"], update_history=False,
+                )
 
         gdn_commits = []
 
@@ -3982,8 +3855,8 @@ class Qwen4Transformer(nn.Module):
                 host_meta_i32 = torch.zeros((meta_len,), dtype=torch.int32, device="cpu", pin_memory=True)
                 static_meta_gpu = torch.zeros((meta_len,), dtype=torch.int32, device=dev)
                 static_ple_emb = (
-                    torch.empty_like(pinned_ple, device=dev)
-                    if pinned_ple is not None
+                    torch.empty((1, verify_m, self.config.ple_n_heads * self.config.ple_head_dim), dtype=exec_dtype, device=dev)
+                    if ple_mod is not None
                     else None
                 )
                 ple_hist_len = (
@@ -4160,6 +4033,11 @@ class Qwen4Transformer(nn.Module):
             tok_ids_t = cand_tok_ids.view(1, -1)
         else:
             tok_ids_t = torch.tensor([cand_tok_ids], dtype=torch.long, device=device)
+
+        ple_layer_idx = self.config.ple_layer_idx
+        ple_mod = self.layers[ple_layer_idx].ple if ple_layer_idx >= 0 else None
+        if ple_mod is not None:
+            ple_mod.prefetch_tokens(cand_tok_ids, ple_state, out_dtype=exec_dtype, pin=device.type == "cuda")
         embed = self.embed_tokens
         if (
             hasattr(embed, "_v")
@@ -4177,9 +4055,13 @@ class Qwen4Transformer(nn.Module):
             rope_pos_start, rope_pos_start + verify_m, device=device, dtype=torch.long
         ).unsqueeze(0)
         fixed_kv = bool(past_key_values) and isinstance(past_key_values[0], FixedKV)
-        ple_layer_idx = self.config.ple_layer_idx
-        orig_ple_hist = list(ple_state.token_history) if ple_state is not None else []
-        ple_padded = None
+        ple_emb = None
+        if ple_mod is not None:
+            ple_emb = ple_mod.prepare_host_embedding(
+                None, ple_state, host_token_ids=cand_tok_ids, target_device=device, out_dtype=exec_dtype, update_history=False
+            )
+        ple_hist_len = 0
+        ple_padded: Optional[torch.Tensor] = None
         if ple_layer_idx >= 0 and ple_state is not None:
             with (_cast_verify_cache(ple_state, device) if fixed_kv else _nullcontext()):
                 if ple_state.conv_state is not None:
@@ -4195,10 +4077,8 @@ class Qwen4Transformer(nn.Module):
         out, res_hc, _ = self.forward(
             None, embeds=h_emb, position_ids=step_pos_ids, past_key_values=past_key_values,
             input_ids=tok_ids_t, ple_state=ple_state, host_token_ids=cand_tok_ids, return_hc_hidden=True,
-            gdn_commits=gdn_commits, spec_ple_padded_out=ple_padded, tap_outs=tap_outs,
+            gdn_commits=gdn_commits, spec_ple_padded_out=ple_padded, tap_outs=tap_outs, pregathered_ple_emb=ple_emb,
         )
-        if ple_state is not None:
-            ple_state.token_history = orig_ple_hist
 
         if self._screened_head is not None:
             logits = out.new_empty((verify_m, 0))
@@ -5398,6 +5278,12 @@ class Qwen4Transformer(nn.Module):
             h_emb = self.embed_tokens(x, out_dtype=dtype)
 
         batch_size, seq_len, hidden = h_emb.shape
+        ple_emb = kwargs.get("pregathered_ple_emb")
+        host_token_ids = kwargs.get("host_token_ids")
+        ple_mod = None
+        if ple_emb is None and host_token_ids is not None and self.config.ple_layer_idx >= 0 and h_emb.is_cuda:
+            ple_mod = self.layers[self.config.ple_layer_idx].ple
+            ple_mod.prefetch_tokens(host_token_ids, ple_state, out_dtype=h_emb.dtype, pin=True)
         past_len = self.get_past_len(past_key_values) if (past_key_values is not None and len(past_key_values) > 0) else 0
         fixed_kv = past_key_values is not None and len(past_key_values) > 0 and isinstance(past_key_values[0], FixedKV)
 
@@ -5483,8 +5369,12 @@ class Qwen4Transformer(nn.Module):
         )
 
         gdn_commits = kwargs.get("gdn_commits")
-        host_token_ids = kwargs.get("host_token_ids", None)
         host_rope_pos = kwargs.get("host_rope_pos", None)
+
+        if ple_mod is not None:
+            ple_emb = ple_mod.prepare_host_embedding(
+                None, ple_state, host_token_ids=host_token_ids, target_device=h_emb.device, out_dtype=h_emb.dtype
+            )
         next_key_values = list(past_key_values) if past_key_values is not None else []
         counters = getattr(self, "execution_counters", None)
         if counters is not None:
@@ -5692,7 +5582,9 @@ class Qwen4Transformer(nn.Module):
                                 elif independent:
                                     raise ValueError("Independent QSA decode requires BF16 with the QSA backend")
                             if not tapped and self.enable_block_cuda_graphs and res_hc.is_cuda and not has_padding_mask:
-                                if layer.has_ple and (input_ids is not None or host_token_ids is not None):
+                                if layer.has_ple and ple_emb is not None:
+                                    inputs["pregathered_ple_emb"] = ple_emb
+                                elif layer.has_ple and (input_ids is not None or host_token_ids is not None):
                                     inputs["pregathered_ple_emb"] = layer.ple.prepare_host_embedding(
                                         input_ids, layer_ple, host_token_ids=host_token_ids,
                                         target_device=res_hc.device, out_dtype=res_hc.dtype,
@@ -5822,9 +5714,13 @@ class Qwen4Transformer(nn.Module):
                             layer = self.layers[idx]
                             past_kv = past_key_values[idx] if (past_key_values is not None and len(past_key_values) > 0) else None
                             layer_ple = ple_state if layer.has_ple else None
+                            if not slot_decode:
+                                inputs = {}
                             if (not slot_decode and decode and layer.layer_type != "linear_attention"
                                     and layer.self_attn.graph_cache_signature(past_kv, res_hc.device) is not None):
-                                inputs = decode
+                                inputs.update(decode)
+                            if layer.has_ple and ple_emb is not None:
+                                inputs["pregathered_ple_emb"] = ple_emb
                             out_hc, current_kv = layer(
                                 res_hc,
                                 attention_mask=mask,
@@ -5839,7 +5735,7 @@ class Qwen4Transformer(nn.Module):
                                 gdn_commits=gdn_commits,
                                 spec_ple_padded_out=kwargs.get("spec_ple_padded_out") if layer.has_ple else None,
                                 attention_input_out=tap_outs.get(idx - 1) if tap_outs else None,
-                                **(inputs if slot_decode or layer.layer_type != "linear_attention" else {}),
+                                **inputs,
                             )
                             res_hc = out_hc
                             if next_key_values:
