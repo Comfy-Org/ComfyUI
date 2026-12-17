@@ -189,3 +189,44 @@ def test_final_executing_event_has_workflow_metadata(monkeypatch):
     with pytest.raises(LoopEscape):
         main.prompt_worker(queue, server, AssetManager())
     assert server.workflow_metadata == {}
+
+
+class FlagQueue(Queue):
+    def __init__(self, flags, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.flags = dict(flags)
+
+    def get_flags(self):
+        flags, self.flags = self.flags, {}
+        return flags
+
+
+def test_prompt_worker_unloads_models_between_prompts_while_queued(monkeypatch) -> None:
+    monkeypatch.setattr(main.execution, "PromptExecutor", Executor)
+    monkeypatch.setattr(main.time, "perf_counter", lambda: 1.0)
+    unloaded: list[bool] = []
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", lambda: unloaded.append(True))
+    seen: list[bool] = []
+    queue = FlagQueue({"unload_models": True}, queued_after_first=1, on_second_get=lambda: seen.append(bool(unloaded)))
+
+    with pytest.raises(LoopEscape, match="^prompt worker requested a second item$"):
+        main.prompt_worker(queue, Server(), AssetManager())
+
+    assert seen == [True]
+
+
+def test_prompt_worker_collects_garbage_between_prompts_while_queued(monkeypatch) -> None:
+    monkeypatch.setattr(main.execution, "PromptExecutor", Executor)
+    # Past the 10 s GC interval, so the finished prompt triggers a collection.
+    monkeypatch.setattr(main.time, "perf_counter", lambda: 100.0)
+    collections: list[bool] = []
+    monkeypatch.setattr(main.gc, "collect", lambda *args: collections.append(True))
+    asset_manager = AssetManager()
+    seen: list[tuple[bool, bool]] = []
+    queue = Queue(queued_after_first=1, on_second_get=lambda: seen.append((bool(collections), asset_manager.paused)))
+
+    with pytest.raises(LoopEscape, match="^prompt worker requested a second item$"):
+        main.prompt_worker(queue, Server(), asset_manager)
+
+    # Collected before the next prompt, while the asset scan stays paused for the queued prompts.
+    assert seen == [(True, True)]
