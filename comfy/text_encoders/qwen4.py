@@ -8,6 +8,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Optional
 
 import numpy as np
@@ -53,6 +54,7 @@ from .llama import (
     validate_repetition_penalty,
 )
 from .qwen35 import Qwen35VisionModel, QWEN35_VISION_DEFAULTS, apply_partial_rope
+from .qwen4_dflash2 import Qwen4DFlash2Drafter, load_dflash2_weights
 from .token_stream import report_generated_tokens
 
 
@@ -2862,6 +2864,7 @@ class Qwen4TransformerBlock(nn.Module):
         graph_kv_arange: Optional[torch.Tensor] = None,
         gdn_commits: Optional[list] = None,
         spec_ple_padded_out: Optional[torch.Tensor] = None,
+        attention_input_out: Optional[torch.Tensor] = None,
     ):
         if self.ple is not None:
             if pregathered_ple_emb is not None:
@@ -2878,6 +2881,8 @@ class Qwen4TransformerBlock(nn.Module):
                 )
 
         attn_in, attn_inject = self.attn_hyper_connection.pre_mix(x)
+        if attention_input_out is not None:
+            attention_input_out.copy_(attn_in[:, -attention_input_out.shape[1]:])
         if self.layer_type == "linear_attention":
             h, present_key_value = self.linear_attn(
                 attn_in, past_key_value=past_key_value, gdn_commits=gdn_commits
@@ -3016,10 +3021,10 @@ def _is_vbar_module_resident(
 
 def _commit_prefix(gdn_commits, ple_state, ple_padded, n_acc, device):
     for kv, commit, inputs in gdn_commits:
-        with kv.cast(device):
+        with _cast_verify_cache(kv, device):
             commit(kv.conv_state, kv.recurrent_state, inputs, n_acc)
     if ple_padded is not None:
-        with ple_state.cast(device):
+        with _cast_verify_cache(ple_state, device):
             length = ple_state.conv_state.shape[-1]
             ple_state.conv_state.copy_(ple_padded[..., n_acc:n_acc + length])
 
@@ -3029,7 +3034,7 @@ def _advance_verified_prefix(caches, ple, tokens, n_acc, ngram_size, device):
         if isinstance(kv, QSAKVCache):
             if n_acc < len(tokens):
                 start, end = kv.index + n_acc, kv.index + len(tokens)
-                with kv.cast(device):
+                with _cast_verify_cache(kv, device):
                     if kv.k_sink is not None:
                         prefix = kv.k_sink.shape[2]
                         kv.k_sink[:, :, start:end].zero_()
@@ -3056,6 +3061,22 @@ def _advance_verified_prefix(caches, ple, tokens, n_acc, ngram_size, device):
         ple.advance(n_acc)
         keep = ngram_size - 1
         ple.token_history = (ple.token_history + tokens[:n_acc])[-keep:] if keep > 0 else []
+
+@contextlib.contextmanager
+def _cast_verify_cache(cache, device):
+    """Writable DynamicVRAM storage needs prefetch for both verification and rollback."""
+    storage = cache.storage
+    if storage is None or not any(hasattr(weight, "_v") for weight in storage.values()):
+        with cache.cast(device):
+            yield
+        return
+    queue = comfy.model_prefetch.make_prefetch_queue([storage], device, {"prefetch_dynamic_vbars": True})
+    comfy.model_prefetch.prefetch_queue_pop(queue, device, storage)
+    try:
+        with cache.cast(device):
+            yield
+    finally:
+        comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
 
 
 class Qwen4Transformer(nn.Module):
@@ -3720,6 +3741,7 @@ class Qwen4Transformer(nn.Module):
         static_last_hc: torch.Tensor,
         static_last_out: torch.Tensor,
         static_tap_outs: dict[int, torch.Tensor],
+        draft_tail=None,
     ) -> None:
         """Full 40-layer + lm_head + argmax M-token speculative verify step with deferred GDN/PLE commit."""
         h_emb = self.embed_tokens(static_tok_ids, out_dtype=exec_dtype)
@@ -3748,28 +3770,30 @@ class Qwen4Transformer(nn.Module):
                 graph_kv_arange=static_kv_arange,
                 gdn_commits=gdn_commits,
                 spec_ple_padded_out=static_ple_padded if layer.has_ple else None,
+                # Checkpoint layer k denotes the normalized attention input of block k + 1.
+                attention_input_out=static_tap_outs.get(i - 1),
             )
-            if i in static_tap_outs:
-                tap_out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
-                static_tap_outs[i].copy_(tap_out)
 
         static_last_hc.copy_(res_hc)
         out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
         static_last_out.copy_(out)
         if self._screened_head is not None:
             static_next_tok.copy_(self._select_tokens(out[0]).flatten())
-            return
-        if hasattr(self, "lm_head"):
-            logits = self.lm_head(out)[0]
         else:
-            emb = self.embed_tokens
-            if not getattr(emb, "comfy_cast_weights", False):
-                logits = F.linear(out[0], emb.weight.to(out), None)
+            if hasattr(self, "lm_head"):
+                logits = self.lm_head(out)[0]
             else:
-                with comfy.ops.CastBiasWeightContext(emb, out[0], offloadable=True) as (weight, _bias):
-                    logits = F.linear(out[0], weight, None)
-        static_logits.copy_(logits)
-        torch.argmax(logits, dim=-1, out=static_next_tok)
+                emb = self.embed_tokens
+                if not getattr(emb, "comfy_cast_weights", False):
+                    logits = F.linear(out[0], emb.weight.to(out), None)
+                else:
+                    with comfy.ops.CastBiasWeightContext(emb, out[0], offloadable=True) as (weight, _bias):
+                        logits = F.linear(out[0], weight, None)
+            static_logits.copy_(logits)
+            torch.argmax(logits, dim=-1, out=static_next_tok)
+
+        if draft_tail is not None:
+            draft_tail(static_tok_ids, static_next_tok, static_tap_outs, static_kv_pos[:1])
 
     def _run_whole_verify_graph_step(
         self,
@@ -3784,6 +3808,7 @@ class Qwen4Transformer(nn.Module):
         counters: Optional[Any],
         sink_len: int = 0,
         tap_layer_indices: tuple[int, ...] = (),
+        draft_tail=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[int, torch.Tensor], Any]:
         """Run one M-token whole-model verify step via CUDA Graph (with accepted-prefix commit graphs)."""
         verify_m = len(cand_tok_ids)
@@ -3791,7 +3816,7 @@ class Qwen4Transformer(nn.Module):
         dev = self.embed_tokens.weight.device
         rope_table = self._get_rope_cos_sin_table(dev, max(kv_cap, rope_pos_start + verify_m + 1))
         cache_key = (verify_m, tap_layer_indices)
-        full_sig = (sig, verify_m, tap_layer_indices, int(rope_table.data_ptr()), int(rope_table.shape[0]))
+        full_sig = (sig, verify_m, tap_layer_indices, id(draft_tail), int(rope_table.data_ptr()), int(rope_table.shape[0]))
 
         ple_layer_idx = self.config.ple_layer_idx
         pinned_ple: Optional[torch.Tensor] = None
@@ -3961,6 +3986,7 @@ class Qwen4Transformer(nn.Module):
                 warm["static_last_hc"],
                 warm["static_last_out"],
                 warm["static_tap_outs"],
+                draft_tail,
             )
             if counters is not None:
                 counters.forward_calls += 1
@@ -4004,6 +4030,7 @@ class Qwen4Transformer(nn.Module):
                 warm["static_last_hc"],
                 warm["static_last_out"],
                 warm["static_tap_outs"],
+                draft_tail,
             )
         commit_graphs = []
         for n_acc in range(1, verify_m + 1):
@@ -4044,6 +4071,7 @@ class Qwen4Transformer(nn.Module):
         *,
         next_pos: Optional[int] = None,
         counters: Optional[Any] = None,
+        tap_outs=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any]:
         """Run verification through the normal block prefetch and cache cast contexts."""
         verify_m = len(cand_tok_ids)
@@ -4073,7 +4101,7 @@ class Qwen4Transformer(nn.Module):
         orig_ple_hist = list(ple_state.token_history) if ple_state is not None else []
         ple_padded = None
         if ple_layer_idx >= 0 and ple_state is not None:
-            with (ple_state.cast(device) if fixed_kv else _nullcontext()):
+            with (_cast_verify_cache(ple_state, device) if fixed_kv else _nullcontext()):
                 if ple_state.conv_state is not None:
                     ple_hist_len = int(ple_state.conv_state.shape[-1])
                     if ple_hist_len > 0:
@@ -4087,7 +4115,7 @@ class Qwen4Transformer(nn.Module):
         out, res_hc, _ = self.forward(
             None, embeds=h_emb, position_ids=step_pos_ids, past_key_values=past_key_values,
             input_ids=tok_ids_t, ple_state=ple_state, host_token_ids=cand_tok_ids, return_hc_hidden=True,
-            gdn_commits=gdn_commits, spec_ple_padded_out=ple_padded,
+            gdn_commits=gdn_commits, spec_ple_padded_out=ple_padded, tap_outs=tap_outs,
         )
         if ple_state is not None:
             ple_state.token_history = orig_ple_hist
@@ -5278,6 +5306,8 @@ class Qwen4Transformer(nn.Module):
         ple_state: Optional[PLEState] = None,
         return_hc_hidden: bool = False,
         seq_lens: Optional[torch.Tensor] = None,
+
+        tap_outs=None,
         **kwargs,
     ):
         if embeds is not None:
@@ -5384,6 +5414,7 @@ class Qwen4Transformer(nn.Module):
         is_single_token_decode = (
             fixed_kv
             and not independent
+            and not tap_outs
             and batch_size == 1
             and seq_len == 1
             and not has_padding_mask
@@ -5570,6 +5601,7 @@ class Qwen4Transformer(nn.Module):
                         slot_decode = seq_len == 1 and fixed_kv and len(grp) == 1 and (
                             independent or batch_size > 1 or self.layers[grp[0]].has_ple
                         )
+                        tapped = tap_outs and any(idx - 1 in tap_outs for idx in grp)
                         if slot_decode:
                             idx = grp[0]
                             layer, past_kv = self.layers[idx], past_key_values[idx]
@@ -5579,7 +5611,7 @@ class Qwen4Transformer(nn.Module):
                                     inputs.update(decode)
                                 elif independent:
                                     raise ValueError("Independent QSA decode requires BF16 with the QSA backend")
-                            if self.enable_block_cuda_graphs and res_hc.is_cuda and not has_padding_mask:
+                            if not tapped and self.enable_block_cuda_graphs and res_hc.is_cuda and not has_padding_mask:
                                 if layer.has_ple and (input_ids is not None or host_token_ids is not None):
                                     inputs["pregathered_ple_emb"] = layer.ple.prepare_host_embedding(
                                         input_ids, layer_ple, host_token_ids=host_token_ids,
@@ -5596,7 +5628,7 @@ class Qwen4Transformer(nn.Module):
                                     )
                                 elif counters is not None:
                                     counters.graph_block_eager_fallbacks += 1
-                        elif gdn_commits is not None and len(grp) == 1 and fixed_kv:
+                        elif not tapped and gdn_commits is not None and len(grp) == 1 and fixed_kv:
                             idx = grp[0]
                             gsig, vbar_meta = self._build_block_group_graph_signature_with_pages(
                                 grp, res_hc, past_key_values, freqs_cis, has_padding_mask
@@ -5609,7 +5641,8 @@ class Qwen4Transformer(nn.Module):
                             elif counters is not None:
                                 counters.graph_block_eager_fallbacks += 1
                         elif (
-                            self.enable_block_cuda_graphs
+                            not tapped
+                            and self.enable_block_cuda_graphs
                             and not comfy.model_management.args.disable_cuda_graphs
                             and res_hc.is_cuda
                             and batch_size == 1
@@ -5725,6 +5758,7 @@ class Qwen4Transformer(nn.Module):
                                 host_token_ids=host_token_ids if layer.has_ple else None,
                                 gdn_commits=gdn_commits,
                                 spec_ple_padded_out=kwargs.get("spec_ple_padded_out") if layer.has_ple else None,
+                                attention_input_out=tap_outs.get(idx - 1) if tap_outs else None,
                                 **(inputs if slot_decode or layer.layer_type != "linear_attention" else {}),
                             )
                             res_hc = out_hc
@@ -5889,6 +5923,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         filtered = {k: v for k, v in config_dict.items() if k in valid_fields}
         config = Qwen4Config(**filtered)
         self.num_layers = config.num_hidden_layers
+        self.dflash2: Optional[Qwen4DFlash2Drafter] = None
         self.model = Qwen4Transformer(config, device=device, dtype=dtype, ops=operations)
         self.mtp = Qwen4MTPHead(config, device=device, dtype=dtype, ops=operations) if config.mtp else None
 
@@ -5976,6 +6011,17 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             return
         self.model._screened_head = (proxy, target, draft)
         self.model._screened_signature = signature
+
+    def load_dflash2_weights(self, path):
+        """Attach the optional draft checkpoint before patching, or detach it with None."""
+        draft = load_dflash2_weights(path) if path is not None else None
+        if draft is not None:
+            cfg = self.model.config
+            if (cfg.hidden_size != draft.config.hidden_size or cfg.vocab_size != draft.config.vocab_size
+                    or not cfg.lm_head or self.num_layers <= max(draft.config.target_layer_ids) + 1):
+                raise ValueError("DFlash2 requires the Qwen4-35B-A3B target architecture")
+        self.invalidate_cuda_graphs()
+        self.dflash2 = draft
 
     def _resolve_mtp_mode(self, mtp: Any) -> tuple[int, bool]:
         """Resolve ComfyUI ``TextGenerateV2`` / API ``mtp`` option into ``(draft_k, adaptive)``."""
@@ -6455,6 +6501,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         extra_last = list(last_units)
         if hasattr(self.model, "lm_head"):
             extra_last.append(self.model.embed_tokens)
+        if self.dflash2 is not None:
+            units = [*units, self.dflash2.fc, *self.dflash2.layers, self.dflash2.candidate_selector]
         return [hot, *units], extra_last
 
     def preprocess_embed(self, embed, device):
@@ -6751,6 +6799,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         visual_pos_masks=None,
         embeds_info=None,
         model_state=None,
+        spec_mode=None,
+        dflash2_block_size=8,
         **kwargs,
     ):
         mtp_opt = kwargs.pop("mtp", True)
@@ -6780,9 +6830,16 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         else:
             generator = None
 
+        is_greedy = (not do_sample) or (float(temperature) == 0.0)
+        draft = None
+        if (spec_mode == "dflash2" or mtp_opt == "dflash2") and is_greedy and embeds.shape[0] == 1 and not state:
+            draft = self.dflash2
+        if draft is not None and dflash2_block_size not in (4, 6, 8):
+            raise ValueError("dflash2_block_size must be 4, 6 or 8")
         draft_k, mtp_adaptive = self._resolve_mtp_mode(mtp_opt)
         mtp_enabled = bool(
-            self.mtp is not None
+            draft is None
+            and self.mtp is not None
             and draft_k > 0
             and embeds.shape[0] == 1
             and not bool(state)
@@ -6844,7 +6901,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         pbar = comfy.utils.ProgressBar(max_length)
         next_pos = int(position_ids[..., -1].max()) + 1 if position_ids is not None else None
         decode_tokens = torch.empty((embeds.shape[0], 1), dtype=torch.long, device=device)
-        is_greedy = (not do_sample) or (float(temperature) == 0.0)
         penalty_mask = None
         last_host_token_id: Optional[int] = None
         anchor_hc: Optional[torch.Tensor] = None
@@ -6857,6 +6913,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         whole_graph_checked = False
         pending_graph_out: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
 
+        draft_width = dflash2_block_size
+        draft_tail = None
+        pending_draft = None
         mtp_active = mtp_enabled
         policy = _MTPCostPolicy() if mtp_enabled and mtp_adaptive else None
 
@@ -6904,6 +6963,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                     anchor_hc = res_hc_prefill[:, -1:, :, :].contiguous() if res_hc_prefill is not None else None
                     del res_hc_prefill
                 else:
+                    taps = draft.tap_buffers(embeds.shape[1], device, execution_dtype) if draft else None
                     x, _, past_key_values = self.prefill(
                         embeds,
                         past_key_values,
@@ -6911,7 +6971,12 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         input_ids=initial_input_ids,
                         ple_state=ple_state,
                         embeds_info=embeds_info,
+                        tap_outs=taps,
                     )
+                    if draft is not None:
+                        draft_cache = draft.new_cache(device, execution_dtype)
+                        draft.append_context(draft_cache, taps, max(0, embeds.shape[1] - draft.config.sliding_window))
+                        del taps
 
                 logits = self.logits(x)[:, -1]
                 if penalty_mask is None and penalize:
@@ -6996,6 +7061,10 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 whole_graph_stack = stack
                                 whole_graph_sig = sig
                                 whole_graph_kv_cap = int(sig[4]) if int(sig[4]) > 0 else max_cache_len
+                                if draft is not None and not dynamic_vram and not penalize and draft.graph_safe(device):
+                                    proposals = decode_tokens.new_empty((1, dflash2_block_size - 1))
+                                    draft_tail = partial(draft.verify_tail, draft_cache, self.model, proposals,
+                                                         stop_tokens=tuple(stop_tokens_set))
                                 if mtp_active and mtp_kv is not None:
                                     mtp_graph_sig = self._validate_mtp_draft_graph_eligibility(
                                         device, execution_dtype, mtp_kv
@@ -7017,8 +7086,21 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             step_start = time.perf_counter()
                     verify_m = draft_k + 1
 
-                    # Path A: Native Qwen4MTPHead Speculative Verify (M = K + 1) — CUDA Graph OR Eager fallback
-                    if (
+                    cand_tokens = None
+                    measure = False
+                    cur_rope_start = next_pos if next_pos is not None else past_len
+                    if draft is not None and rem_tokens >= 4 and past_len > 0:
+                        verify_m = min(draft_width, 2 * (rem_tokens // 2))
+                        draft_k = verify_m - 1
+                        use_verify_graph = whole_graph_sig is not None and past_len + verify_m <= max_graph_past
+                        if not use_verify_graph:
+                            _exit_whole_graph_stack()
+                        if pending_draft is None:
+                            pending_draft = draft.draft(decode_tokens, verify_m, draft_cache, past_len, self.model)
+                        window = torch.cat((decode_tokens[0], pending_draft[0, :draft_k]))
+                        cand_tokens = window.tolist() if ple_state is not None else window
+                        pending_draft = None
+                    elif (
                         mtp_active
                         and draft_k > 0
                         and pending_graph_out is None
@@ -7046,6 +7128,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         mtp_pos_start = int(mtp_kv.index)
                         cur_rope_start = next_pos if next_pos is not None else past_len
                         draft_ids_dev[:1].fill_(last_host_token_id)
+
+                        use_verify_graph = use_mtp_graph
                         draft_q_probs: list[torch.Tensor] = []
                         cur_d_hc = anchor_hc
                         draft_pen_mask = (
@@ -7101,8 +7185,10 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
                         window = draft_ids_dev[:verify_m]
                         cand_tokens = window.tolist() if ple_state is not None else window
-                        if use_mtp_graph:
-                            v_logits, v_argmax, v_hc, _, _, v_commit_fn = self.model._run_whole_verify_graph_step(
+
+                    if cand_tokens is not None:
+                        if use_verify_graph:
+                            v_logits, v_argmax, v_hc, _, taps, v_commit_fn = self.model._run_whole_verify_graph_step(
                                 whole_graph_sig,
                                 cand_tokens,
                                 past_len,
@@ -7112,8 +7198,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 execution_dtype,
                                 whole_graph_kv_cap,
                                 counters,
+                                tap_layer_indices=draft.config.target_layer_ids if draft else (),
+                                draft_tail=draft_tail,
                             )
                         else:
+                            taps = draft.tap_buffers(verify_m, device, execution_dtype) if draft else None
                             v_logits, v_argmax, v_hc, v_commit_fn = self.model._run_eager_verify_step(
                                 cand_tokens,
                                 past_key_values,
@@ -7122,6 +7211,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 execution_dtype,
                                 next_pos=cur_rope_start,
                                 counters=counters,
+                                tap_outs=taps,
                             )
 
                         if is_greedy and penalize:
@@ -7129,7 +7219,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             predictions = []
                             for j in range(verify_m):
                                 if j:
-                                    tmp_pen.index_fill_(0, draft_ids_dev[j : j + 1], True)
+                                    tmp_pen.index_fill_(0, window[j : j + 1], True)
                                 lg_j = v_logits[j : j + 1]
                                 adjusted = torch.where(
                                     tmp_pen.unsqueeze(0),
@@ -7231,12 +7321,23 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         v_commit_fn(eff_n_acc)
                         del v_commit_fn
                         if eff_n_acc < verify_m:
-                            if counters is not None and hasattr(counters, "mtp_rollbacks"):
+                            if draft is None and counters is not None and hasattr(counters, "mtp_rollbacks"):
                                 counters.mtp_rollbacks += 1
 
-                        mtp_kept = min(eff_n_acc, draft_k)
-                        mtp_kv.index = mtp_pos_start + mtp_kept
-                        if eff_n_acc == verify_m and not step_stopped:
+                        if draft is not None:
+                            if use_verify_graph and draft_tail is not None:
+                                pending_draft = proposals
+                            else:
+                                committed = {i: rows[:, :eff_n_acc] for i, rows in taps.items()}
+                                draft.append_context(draft_cache, committed, past_len)
+                            if eff_n_acc <= 2:
+                                draft_width = max(4, verify_m - 2)
+                            elif eff_n_acc == verify_m:
+                                draft_width = min(dflash2_block_size, verify_m + 2)
+                        else:
+                            mtp_kv.index = mtp_pos_start + min(eff_n_acc, draft_k)
+                            anchor_hc = v_hc[:, eff_n_acc - 1 : eff_n_acc, :, :].clone()
+                        if draft is None and eff_n_acc == verify_m and not step_stopped:
                             sync_kv_pos = int(mtp_kv.index)
                             sync_rope_pos = cur_rope_start + draft_k
                             sync_hc = v_hc[:, draft_k - 1 : draft_k, :, :].contiguous()
@@ -7266,7 +7367,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         token_id = kept_emit[-1]
                         last_host_token_id = token_id
                         decode_tokens.fill_(int(token_id))
-                        anchor_hc = v_hc[:, eff_n_acc - 1 : eff_n_acc, :, :]
                         if penalty_mask is not None:
                             for tok in kept_emit:
                                 penalty_mask[tok] = True
@@ -7280,6 +7380,15 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             next_pos += eff_n_acc
                         pbar.update(eff_n_acc)
                         tbar.update(eff_n_acc)
+
+                        if draft is not None:
+                            if counters is not None:
+                                counters.dflash2_steps += 1
+                                counters.dflash2_draft_tokens += draft_k
+                                counters.dflash2_accepted_tokens += eff_n_acc - 1
+                            if step_stopped:
+                                break
+                            continue
 
                         if counters is not None:
                             if hasattr(counters, "mtp_steps"):
@@ -7515,7 +7624,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         finally:
             _exit_whole_graph_stack()
             comfy.model_prefetch.cleanup_prefetch_queues()
-            if not (self.persist_cuda_graphs or getattr(self.model, "persist_cuda_graphs", False)):
+            # The captured draft tail references a request-local context ring.
+            if draft is not None or not (self.persist_cuda_graphs or getattr(self.model, "persist_cuda_graphs", False)):
                 self.invalidate_cuda_graphs()
 
         if isinstance(cache, KVCacheModel) and model_state is not None and not use_pooled_kv:
@@ -7794,6 +7904,10 @@ class Qwen4ImageTokenizer(sd1_clip.SD1Tokenizer):
 # ComfyUI Clip / TE Model Wrappers
 # ==============================================================================
 
+def _attach_dflash2(transformer, incompatible_keys, *, path):
+    transformer.load_dflash2_weights(path)
+
+
 class Qwen4ClipModel(sd1_clip.SDClipModel):
     def __init__(self, device="cpu", layer="hidden", layer_idx=-2, dtype=None, attention_mask=True, model_options={}, config_dict={}):
         super().__init__(
@@ -7810,6 +7924,12 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
             model_options=model_options,
         )
         self.special_tokens = {"pad": self.transformer.model.config.stop_tokens[0]}
+        if model_options.get("dflash2_path") is not None:
+            self.transformer.register_load_state_dict_post_hook(
+                partial(_attach_dflash2, path=model_options["dflash2_path"])
+            )
+        self.spec_mode = model_options.get("spec_mode")
+        self.dflash2_block_size = model_options.get("dflash2_block_size", 8)
 
     def _expand_token_ids(self, tokens_only, embeds_info, seq_len: int, device) -> torch.Tensor:
         cfg = self.transformer.model.config
@@ -7894,6 +8014,8 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
             initial_input_ids=initial_input_ids,
             execution_dtype=execution_dtype,
             mtp=mtp,
+            spec_mode=self.spec_mode if mtp else None,
+            dflash2_block_size=self.dflash2_block_size,
             model_state=self.model_state,
         )
 
@@ -7999,6 +8121,9 @@ class Qwen4ExecutionCounters:
     whole_graph_captures: int = 0
     whole_graph_replays: int = 0
     whole_graph_eager_fallbacks: int = 0
+    dflash2_steps: int = 0
+    dflash2_draft_tokens: int = 0
+    dflash2_accepted_tokens: int = 0
     mtp_steps: int = 0
     mtp_draft_tokens: int = 0
     mtp_accepted_tokens: int = 0
