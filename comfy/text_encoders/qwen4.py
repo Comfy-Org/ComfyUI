@@ -3221,7 +3221,26 @@ class Qwen4Transformer(nn.Module):
         self._graph_generation += 1
         return n
 
-    def _invalidate_block_graph(self, group_key: Any) -> int:
+    def _rewarm_graph_capture_streams(self) -> None:
+        """Re-pin cuBLAS workspaces on live capture streams after a partial CUDAGraph.reset()."""
+        if not self._graph_capture_streams or not torch.cuda.is_available():
+            return
+        has_live = (
+            bool(self._block_graphs)
+            or self._tail_graph is not None
+            or self._whole_graph is not None
+            or bool(self._whole_verify_graphs)
+        )
+        if not has_live:
+            return
+        for dev_key, stream in self._graph_capture_streams.items():
+            dev = torch.device(dev_key)
+            with torch.cuda.device(dev), torch.cuda.stream(stream):
+                torch.cuda.current_blas_handle()
+                one = torch.empty((2, 2), device=dev, dtype=torch.float32)
+                torch.addmm(one[0], one, one)
+
+    def _invalidate_block_graph(self, group_key: Any, *, _rewarm: bool = True) -> int:
         """Reset and drop a single block or block-group CUDA Graph entry."""
         self._fast_token_plan = None
         entry = self._block_graphs.pop(group_key, None)
@@ -3229,6 +3248,8 @@ class Qwen4Transformer(nn.Module):
         if entry is None:
             return 0
         _reset_cuda_graph_entry(entry)
+        if _rewarm:
+            self._rewarm_graph_capture_streams()
         return 1
 
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
@@ -3268,7 +3289,7 @@ class Qwen4Transformer(nn.Module):
                         should_drop = True
                         break
             if should_drop:
-                dropped += self._invalidate_block_graph(group_key)
+                dropped += self._invalidate_block_graph(group_key, _rewarm=False)
 
         if self._tail_graph is not None:
             tail_vp = self._tail_graph.get("vbar_pages") or {}
@@ -3292,6 +3313,7 @@ class Qwen4Transformer(nn.Module):
                 dropped += 1
         if dropped > 0:
             self._fast_token_plan = None
+            self._rewarm_graph_capture_streams()
         return dropped
 
     def _apply(self, fn, recurse=True):
@@ -3657,6 +3679,11 @@ class Qwen4Transformer(nn.Module):
                 counters.forward_calls += 1
                 counters.tokens_processed += 1
                 counters.layers_executed += len(self.layers)
+                for lt in self.config.layer_types:
+                    if lt == "linear_attention":
+                        counters.gdn_layers_executed += 1
+                    else:
+                        counters.qsa_layers_executed += 1
                 if hasattr(counters, "whole_graph_replays"):
                     counters.whole_graph_replays += 1
                 if hasattr(counters, "graph_block_replays"):
@@ -3916,6 +3943,11 @@ class Qwen4Transformer(nn.Module):
                 counters.forward_calls += 1
                 counters.tokens_processed += verify_m
                 counters.layers_executed += len(self.layers)
+                for lt in self.config.layer_types:
+                    if lt == "linear_attention":
+                        counters.gdn_layers_executed += 1
+                    else:
+                        counters.qsa_layers_executed += 1
                 if hasattr(counters, "whole_graph_replays"):
                     counters.whole_graph_replays += 1
                 if hasattr(counters, "graph_block_replays"):
@@ -5229,6 +5261,7 @@ class Qwen4Transformer(nn.Module):
                         self._tail_graph = None
                         self._tail_graph_warmed = None
                         self._fast_token_plan = None
+                        self._rewarm_graph_capture_streams()
                 return
 
             full_sig = (
@@ -5253,6 +5286,7 @@ class Qwen4Transformer(nn.Module):
                 _reset_cuda_graph_entry(entry)
                 self._tail_graph = None
                 self._fast_token_plan = None
+                self._rewarm_graph_capture_streams()
 
             if self._tail_graph_warmed != full_sig:
                 self._tail_graph_warmed = full_sig
@@ -5618,12 +5652,14 @@ class Qwen4Transformer(nn.Module):
                         bad_vid = id(bad_vb)
                         for gk, ent in list(self._block_graphs.items()):
                             if bad_vid in (ent.get("vbar_pages") or {}):
-                                self._invalidate_block_graph(gk)
+                                self._invalidate_block_graph(gk, _rewarm=False)
                         if self._tail_graph is not None and bad_vid in (self._tail_graph.get("vbar_pages") or {}):
                             _reset_cuda_graph_entry(self._tail_graph)
                             self._tail_graph = None
                             self._tail_graph_warmed = None
                             self._fast_token_plan = None
+                    if bad_vbars:
+                        self._rewarm_graph_capture_streams()
                     vbar_snap = self._snapshot_vbar_residency()
 
         if not fast_done:

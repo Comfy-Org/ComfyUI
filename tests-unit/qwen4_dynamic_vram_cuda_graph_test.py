@@ -461,8 +461,8 @@ def _run_live_dynamic_vram_test_body() -> None:
             total_mem = torch.cuda.get_device_properties(device).total_memory
             full_vbar_pages = (vbar.offset + _VBAR_PAGE_SIZE - 1) // _VBAR_PAGE_SIZE
             non_vbar_used = max(0, aimdo_control.get_total_vram_usage() - vbar.loaded_size())
-            # Allow ~half the VBAR pages + ~256 MiB runtime/cast-buffer/graph-pool cushion.
-            budget_bytes = (full_vbar_pages // 2) * _VBAR_PAGE_SIZE + (256 << 20)
+            # Allow ~half the VBAR pages + ~64 MiB runtime cushion, strictly below full VBAR.
+            budget_bytes = (full_vbar_pages // 2) * _VBAR_PAGE_SIZE + (64 << 20)
             aimdo_control.set_simple_vram_headroom(max(0, total_mem - non_vbar_used - budget_bytes))
             counters.reset()
             toks_partial = model.generate(
