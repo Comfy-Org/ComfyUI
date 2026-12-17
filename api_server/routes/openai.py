@@ -2079,6 +2079,8 @@ class OpenAIModelManager:
             return model_id
 
     def _is_comfy_prompt_running(self) -> bool:
+        if comfy.model_management.is_unloading_models():
+            return True
         ps = self.prompt_server
         if ps is None or not hasattr(ps, "prompt_queue"):
             return False

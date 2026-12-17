@@ -2472,9 +2472,26 @@ def soft_empty_cache(force=False):
         torch.cuda.empty_cache()
         torch.cuda.ipc_collect()
 
+_unloading_models_lock = threading.Lock()
+_unloading_models_count = 0
+
+
+def is_unloading_models() -> bool:
+    """Return True while ``unload_all_models()`` is actively offloading models."""
+    with _unloading_models_lock:
+        return _unloading_models_count > 0
+
+
 def unload_all_models():
-    for device in get_all_torch_devices():
-        free_memory(1e30, device)
+    global _unloading_models_count
+    with _unloading_models_lock:
+        _unloading_models_count += 1
+    try:
+        for device in get_all_torch_devices():
+            free_memory(1e30, device)
+    finally:
+        with _unloading_models_lock:
+            _unloading_models_count -= 1
 
 def unload_model_and_clones(model: ModelPatcher, unload_additional_models=True, all_devices=False):
     'Unload only model and its clones - primarily for multigpu cloning purposes.'

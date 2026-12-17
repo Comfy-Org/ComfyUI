@@ -1587,3 +1587,82 @@ async def test_dual_use_comfy_prompt_coexistence_waits_and_completes():
     finally:
         t.join(timeout=2.0)
         manager.close()
+
+
+@pytest.mark.asyncio
+async def test_unload_all_models_sets_unloading_guard_and_blocks_requests(monkeypatch):
+    clip, _, _ = _make_fake_qwen4_clip(["Hello", "!"])
+    ps = server.PromptServer(None, MagicMock(enabled=False))
+    manager = OpenAIModelManager(prompt_server=ps, workflow_wait_timeout_s=5.0, max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    entered = threading.Event()
+    release = threading.Event()
+    observed_inside: list[tuple[bool, bool]] = []
+
+    def _slow_free_memory(*_args, **_kwargs):
+        observed_inside.append((mm.is_unloading_models(), manager._is_comfy_prompt_running()))
+        entered.set()
+        release.wait(timeout=5.0)
+
+    monkeypatch.setattr(mm, "get_all_torch_devices", lambda: [torch.device("cpu")])
+    monkeypatch.setattr(mm, "free_memory", _slow_free_memory)
+
+    try:
+        assert mm.is_unloading_models() is False
+        assert manager._is_comfy_prompt_running() is False
+
+        unload_thread = threading.Thread(target=mm.unload_all_models, daemon=True)
+        unload_thread.start()
+        assert entered.wait(timeout=2.0)
+
+        # While unload_all_models() is mid-flight, both helpers must report busy
+        assert observed_inside == [(True, True)]
+        assert mm.is_unloading_models() is True
+        assert manager._is_comfy_prompt_running() is True
+
+        # A request arriving mid-/free must cooperatively yield until unload finishes
+        def _finish_unload_soon() -> None:
+            time.sleep(0.15)
+            release.set()
+
+        releaser = threading.Thread(target=_finish_unload_soon, daemon=True)
+        releaser.start()
+
+        async with TestClient(TestServer(app)) as client:
+            t0 = time.monotonic()
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Wait for /free unload"}],
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            elapsed = time.monotonic() - t0
+            assert resp.status == 200
+            assert elapsed >= 0.12
+            body = await resp.json()
+            assert body["choices"][0]["message"]["content"] == "Hello!"
+
+        unload_thread.join(timeout=2.0)
+        releaser.join(timeout=2.0)
+        assert mm.is_unloading_models() is False
+        assert manager._is_comfy_prompt_running() is False
+
+        # Exception inside free_memory must still reset unloading state via finally
+        def _boom_free_memory(*_args, **_kwargs):
+            raise RuntimeError("simulated free error")
+
+        monkeypatch.setattr(mm, "free_memory", _boom_free_memory)
+        with pytest.raises(RuntimeError, match="simulated free error"):
+            mm.unload_all_models()
+        assert mm.is_unloading_models() is False
+        assert manager._is_comfy_prompt_running() is False
+    finally:
+        release.set()
+        manager.close()
