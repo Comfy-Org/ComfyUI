@@ -1,0 +1,236 @@
+import asyncio
+import threading
+import time
+
+import pytest
+
+import comfy.model_management
+import nodes
+from execution import PromptExecutor
+
+
+class Wait:
+    waiting = set()
+    finish = set()
+    cancelled = set()
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"name": ("STRING",)}}
+
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "execute"
+    OUTPUT_NODE = True
+
+    async def execute(self, name):
+        if name == "invalid":
+            raise ValueError("invalid")
+        self.waiting.add(name)
+        try:
+            while name not in self.finish:
+                if comfy.model_management.processing_interrupted():
+                    raise RuntimeError("Task cancelled")
+                await asyncio.sleep(0.005)
+        except asyncio.CancelledError:
+            self.cancelled.add(name)
+            raise
+        return (name,)
+
+
+class Names:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ("STRING",)
+    OUTPUT_IS_LIST = (True,)
+    FUNCTION = "execute"
+
+    def execute(self):
+        return (["a", "invalid"],)
+
+
+class ThreadWait:
+    started = threading.Event()
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "execute"
+    OUTPUT_NODE = True
+
+    async def execute(self):
+        def work():
+            self.started.set()
+            deadline = time.monotonic() + 5
+            while not comfy.model_management.processing_interrupted() and time.monotonic() < deadline:
+                time.sleep(0.005)
+        await asyncio.get_running_loop().run_in_executor(None, work)
+        raise RuntimeError("Task cancelled")
+
+
+class Fail:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "execute"
+    OUTPUT_NODE = True
+
+    async def execute(self):
+        await asyncio.sleep(0.05)
+        raise RuntimeError("failed")
+
+
+class InterruptDuringNode:
+    executor = None
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"prompt_id": ("STRING",)}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "execute"
+    OUTPUT_NODE = True
+
+    def execute(self, prompt_id):
+        self.executor.interrupt(prompt_id)
+        return ()
+
+
+class Server:
+    client_id = None
+    last_node_id = None
+    last_prompt_id = None
+
+    def send_sync(self, *args, **kwargs):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def test_nodes(monkeypatch):
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestWait", Wait)
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestFail", Fail)
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestInterruptDuringNode", InterruptDuringNode)
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestNames", Names)
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestThreadWait", ThreadWait)
+    Wait.waiting, Wait.finish, Wait.cancelled = set(), set(), set()
+    ThreadWait.started.clear()
+    comfy.model_management.interrupt_current_processing(False)
+
+
+def new_executor():
+    return PromptExecutor(Server(), cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+
+
+def start_waiting(executor, name):
+    prompt = {"wait": {"class_type": "TestWait", "inputs": {"name": name}}}
+    return asyncio.create_task(executor.execute_async(prompt, name, execute_outputs=["wait"]))
+
+
+async def until(condition):
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0.005)
+    await asyncio.wait_for(poll(), 5)
+
+
+def ended(run):
+    return run.status_messages[-1][0]
+
+
+@pytest.mark.parametrize("prompt_id", ["a", None])
+def test_interrupt_stops_a_run_waiting_on_an_async_node(prompt_id):
+    async def test():
+        executor = new_executor()
+        task = start_waiting(executor, "a")
+        await until(lambda: "a" in Wait.waiting)
+        executor.interrupt(prompt_id)
+        return await asyncio.wait_for(task, 5)
+
+    run = asyncio.run(test())
+    assert not run.success
+    assert ended(run) == "execution_interrupted"
+
+
+@pytest.mark.parametrize("interrupted,other", [("a", "b"), ("b", "a")])
+def test_interrupt_reaches_only_its_own_run(interrupted, other):
+    async def test():
+        executor = new_executor()
+        tasks = {}
+        for name in ("a", "b"):
+            tasks[name] = start_waiting(executor, name)
+            await until(lambda: name in Wait.waiting)
+        executor.interrupt(interrupted)
+        stopped = await asyncio.wait_for(tasks[interrupted], 5)
+        Wait.finish.add(other)
+        return stopped, await asyncio.wait_for(tasks[other], 5)
+
+    stopped, finished = asyncio.run(test())
+    assert ended(stopped) == "execution_interrupted"
+    assert finished.success
+
+
+def test_interrupt_of_the_turn_holder_does_not_reach_a_waiting_run():
+    async def test():
+        executor = InterruptDuringNode.executor = new_executor()
+        waiting = start_waiting(executor, "a")
+        await until(lambda: "a" in Wait.waiting)
+        prompt = {"last": {"class_type": "TestInterruptDuringNode", "inputs": {"prompt_id": "b"}}}
+        await asyncio.wait_for(executor.execute_async(prompt, "b", execute_outputs=["last"]), 5)
+        await asyncio.sleep(0.05)
+        Wait.finish.add("a")
+        return await asyncio.wait_for(waiting, 5)
+
+    assert asyncio.run(test()).success
+
+
+def test_failed_run_cancels_its_other_async_nodes():
+    async def test():
+        executor = new_executor()
+        prompt = {
+            "wait": {"class_type": "TestWait", "inputs": {"name": "a"}},
+            "fail": {"class_type": "TestFail", "inputs": {}},
+        }
+        run = await asyncio.wait_for(executor.execute_async(prompt, "a", execute_outputs=["wait", "fail"]), 5)
+        await until(lambda: Wait.cancelled)
+        return run, set(Wait.cancelled)
+
+    run, cancelled = asyncio.run(test())
+    assert ended(run) == "execution_error"
+    assert cancelled == {"a"}
+
+
+def test_failed_list_item_cancels_the_items_already_started():
+    async def test():
+        executor = new_executor()
+        prompt = {
+            "names": {"class_type": "TestNames", "inputs": {}},
+            "wait": {"class_type": "TestWait", "inputs": {"name": ["names", 0]}},
+        }
+        run = await asyncio.wait_for(executor.execute_async(prompt, "a", execute_outputs=["wait"]), 5)
+        await until(lambda: Wait.cancelled)
+        return run, set(Wait.cancelled)
+
+    run, cancelled = asyncio.run(test())
+    assert ended(run) == "execution_error"
+    assert cancelled == {"a"}
+
+
+def test_interrupt_reaches_a_thread_of_a_waiting_async_node():
+    async def test():
+        executor = new_executor()
+        prompt = {"wait": {"class_type": "TestThreadWait", "inputs": {}}}
+        task = asyncio.create_task(executor.execute_async(prompt, "t", execute_outputs=["wait"]))
+        await until(ThreadWait.started.is_set)
+        started = time.monotonic()
+        executor.interrupt("t")
+        run = await asyncio.wait_for(task, 10)
+        return run, time.monotonic() - started
+
+    run, elapsed = asyncio.run(test())
+    assert ended(run) == "execution_interrupted"
+    assert elapsed < 2
