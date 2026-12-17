@@ -176,6 +176,10 @@ class Get3DComponents(IO.ComfyNode):
                     "emissive_wrap": gltf_pose.texture_wrap(gltf, first.get("emissiveTexture")),
                     "metallic_roughness_wrap": gltf_pose.texture_wrap(gltf, pbr.get("metallicRoughnessTexture")),
                     "normal_wrap": gltf_pose.texture_wrap(gltf, first.get("normalTexture")),
+                    "base_color_filter": gltf_pose.texture_filter(gltf, pbr.get("baseColorTexture")),
+                    "emissive_filter": gltf_pose.texture_filter(gltf, first.get("emissiveTexture")),
+                    "metallic_roughness_filter": gltf_pose.texture_filter(gltf, pbr.get("metallicRoughnessTexture")),
+                    "normal_filter": gltf_pose.texture_filter(gltf, first.get("normalTexture")),
                 }
         elif fmt == "obj":
             prims = [mesh_file_read.load_obj(data)]

@@ -940,31 +940,127 @@ def _quad_neighbour_pixels(pixel, H, W):
     return row * W + pair_col, pair_row * W + col
 
 
-def _geometry_roughness(corners, normal_at, normal, neighbour_rays, view_basis):
-    """three.js r186 geometryRoughness (lights_physical_fragment): the largest view-space component of
-    max(abs(dFdx(n)), abs(dFdy(n))) of the non-perturbed normal. A GPU takes each neighbour's value on the same
-    triangle, so the normal is extrapolated to where the neighbour pixel's ray meets the hit triangle's plane."""
+def _neighbour_barycentrics(corners, neighbour_rays):
+    """Barycentrics, on each hit triangle's plane and extrapolated past its edges, of where each quad neighbour's
+    ray meets that plane: the values a GPU evaluates the same triangle at for dFdx / dFdy."""
     face_normal = torch.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0], dim=-1)
-    variation = torch.zeros_like(normal)
+    barycentrics = []
     for origin, direction in neighbour_rays:
         denom = (direction * face_normal).sum(-1)
         denom = torch.where(denom.abs() < 1e-12, torch.full_like(denom, 1e-12), denom)
         t = ((corners[:, 0] - origin) * face_normal).sum(-1) / denom
-        neighbour = normal_at(_barycentric(origin + t[:, None] * direction, corners))
-        variation = torch.maximum(variation, ((neighbour - normal) @ view_basis.T).abs())
+        barycentrics.append(_barycentric(origin + t[:, None] * direction, corners))
+    return barycentrics
+
+
+def _geometry_roughness(corners, normal_at, normal, neighbour_rays, view_basis):
+    """three.js r186 geometryRoughness (lights_physical_fragment): the largest view-space component of
+    max(abs(dFdx(n)), abs(dFdy(n))) of the non-perturbed normal, with the neighbours on the hit triangle."""
+    variation = torch.zeros_like(normal)
+    for bary in _neighbour_barycentrics(corners, neighbour_rays):
+        variation = torch.maximum(variation, ((normal_at(bary) - normal) @ view_basis.T).abs())
     return variation.amax(-1)
 
 
+def _sample_level(level, uv01, mode="bilinear"):
+    """Bilinear or nearest sample of one NCHW mip level at uv01 [K,2], [K,C]."""
+    grid = (uv01 * 2.0 - 1.0).view(1, 1, -1, 2)
+    return torch.nn.functional.grid_sample(level, grid, mode=mode, align_corners=False,
+                                           padding_mode="border")[0, :, 0, :].t()
+
+
+GLTF_NEAREST, GLTF_LINEAR = 9728, 9729
+GLTF_NEAREST_MIPMAP_NEAREST, GLTF_LINEAR_MIPMAP_NEAREST = 9984, 9985
+GLTF_NEAREST_MIPMAP_LINEAR, GLTF_LINEAR_MIPMAP_LINEAR = 9986, 9987
+SAVE_GLB_FILTER = (GLTF_LINEAR, GLTF_LINEAR)
+
+
+class _MipTextures:
+    """Textures sampled as WebGL samples them with a glTF sampler's (minFilter, magFilter): a generateMipmap
+    chain (each level the 2x2 average of the one above, down to 1 x 1), a level of detail log2 of the larger UV
+    footprint of a pixel step in texels (GL spec 3.8.11), the magnification filter at or below level 0, and for
+    the mipmap minification filters the nearest level or a blend of the two nearest. Without a filter, Save GLB's
+    LINEAR / LINEAR. sRGB colour textures are decoded before mipmapping and filtering and sampled as linear, as
+    WebGL does for three.js's SRGB8_ALPHA8 uploads. Chains are kept for one render."""
+
+    def __init__(self, dev):
+        self.dev = dev
+        self.chains = {}
+
+    def levels(self, texture, srgb=False):
+        key = (id(texture), srgb)
+        if key not in self.chains:
+            level = texture.to(self.dev).float()[..., :3]
+            level = (srgb_to_linear(level.clamp(0.0, 1.0)) if srgb else level).permute(2, 0, 1)[None]
+            levels = [level]
+            while max(level.shape[-2:]) > 1:
+                size = (max(level.shape[-2] // 2, 1), max(level.shape[-1] // 2, 1))
+                level = torch.nn.functional.interpolate(level, size=size, mode="area")
+                levels.append(level)
+            self.chains[key] = (texture, levels)
+        return self.chains[key][1]
+
+    def sample(self, texture, uv, wrap=None, uv_grad=None, texture_filter=None, srgb=False):
+        min_filter, mag_filter = texture_filter or SAVE_GLB_FILTER
+        levels = self.levels(texture, srgb)
+        coords = _wrap_uv(uv, wrap) if wrap else uv
+        mag_mode = "nearest" if mag_filter == GLTF_NEAREST else "bilinear"
+        if uv_grad is None:
+            return _sample_level(levels[0], coords, mag_mode)
+        height, width = levels[0].shape[-2:]
+        texels = uv.new_tensor([width, height])
+        footprint = torch.maximum((uv_grad[0] * texels).norm(dim=-1), (uv_grad[1] * texels).norm(dim=-1))
+        lod = torch.log2(footprint.clamp_min(1e-12))
+        out = torch.empty((uv.shape[0], levels[0].shape[1]), device=uv.device)
+        magnified = lod <= 0.0
+        if bool(magnified.any()):
+            out[magnified] = _sample_level(levels[0], coords[magnified], mag_mode)
+        minified = ~magnified
+        if not bool(minified.any()):
+            return out
+        min_mode = "nearest" if min_filter in (GLTF_NEAREST, GLTF_NEAREST_MIPMAP_NEAREST,
+                                               GLTF_NEAREST_MIPMAP_LINEAR) else "bilinear"
+        if min_filter in (GLTF_NEAREST, GLTF_LINEAR):
+            out[minified] = _sample_level(levels[0], coords[minified], min_mode)
+            return out
+        lod = lod[minified].clamp(0.0, len(levels) - 1.0)
+        if min_filter in (GLTF_NEAREST_MIPMAP_NEAREST, GLTF_LINEAR_MIPMAP_NEAREST):
+            lod = (lod + 0.5).floor().clamp(max=len(levels) - 1.0)
+        base = lod.floor().long()
+        blend = (lod - base)[:, None]
+        values = torch.empty((base.shape[0], levels[0].shape[1]), device=uv.device)
+        minified_coords = coords[minified]
+        for level in base.unique().tolist():
+            sel = base == level
+            near = _sample_level(levels[level], minified_coords[sel], min_mode)
+            far = _sample_level(levels[min(level + 1, len(levels) - 1)], minified_coords[sel], min_mode)
+            values[sel] = near + (far - near) * blend[sel]
+        out[minified] = values
+        return out
+
+
+def _sample_texture(texture, uv, dev, wrap=None, sampler=None, uv_grad=None, texture_filter=None, srgb=False):
+    """texture [H,W,C] at uv, decoded to linear first when `srgb`: through `sampler` (_MipTextures) with the UV
+    derivatives and glTF filters when given, else bilinear from the full-size image."""
+    if sampler is not None:
+        return sampler.sample(texture, uv, wrap, uv_grad, texture_filter, srgb)
+    texel = _sample_image01(texture.to(dev).float()[..., :3], _wrap_uv(uv, wrap) if wrap else uv)
+    return srgb_to_linear(texel) if srgb else texel
+
+
 def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_chunk=1 << 22,
-                 vertex_colors=None, vertex_normals=None, render_normal=None, ortho_half=None, surface=None):
+                 vertex_colors=None, vertex_normals=None, render_normal=None, ortho_half=None, surface=None,
+                 texture_filter=None):
     """Ray-cast render: each pixel shows its nearest-hit triangle. With `render_normal` [3,3], the normal in that
     basis (rows = output x, y, z) encoded n * 0.5 + 0.5: smooth `vertex_normals` if given, else the face normal
     facing the camera. Otherwise `texture_hwc` via interpolated UVs, else `vertex_colors`, else clay shaded by
-    facing angle. A `surface(face, bary, ray_dir, footprint)` callable, when given, colours the hits instead;
+    facing angle; `texture_filter` is the texture's glTF (minFilter, magFilter). A
+    `surface(face, bary, ray_dir, footprint)` callable, when given, colours the hits instead;
     footprint is (the rays of each hit's dFdx / dFdy quad neighbours, the view basis rows r, u, f).
     Returns (img, hit_mask, depth)."""
     dev = tri.device
     o, d = _view_rays(eye, f, r, u, fov, H, W, ortho_half)
+    mip_textures = _MipTextures(dev)
     img = torch.zeros((H * W, 3), device=dev)
     depth = torch.full((H * W,), float("inf"), device=dev)
     hit_all = torch.zeros(H * W, dtype=torch.bool, device=dev)
@@ -992,7 +1088,12 @@ def _render_view(tri, bvh, uv, faces, texture_hwc, eye, f, r, u, fov, H, W, ray_
                 local[hit] = (nrm @ render_normal.T * 0.5 + 0.5).clamp(0.0, 1.0)
             elif texture_hwc is not None and uv is not None:
                 uvh = (bary[:, :, None] * uv[faces[fh]]).sum(1)
-                local[hit] = _sample_image01(texture_hwc, uvh)
+                pixel = torch.arange(s, e, device=dev)[hit]
+                neighbours = [(o[i], d[i]) for i in _quad_neighbour_pixels(pixel, H, W)]
+                uv_grad = [(b[:, :, None] * uv[faces[fh]]).sum(1) - uvh
+                           for b in _neighbour_barycentrics(tri[fh], neighbours)]
+                local[hit] = linear_to_srgb(mip_textures.sample(texture_hwc, uvh, uv_grad=uv_grad,
+                                                                texture_filter=texture_filter, srgb=True))
             elif vertex_colors is not None:
                 local[hit] = (bary[:, :, None] * vertex_colors[faces[fh]]).sum(1)
             else:
@@ -1867,51 +1968,48 @@ def _wrap_uv(uv, wrap):
     return torch.stack(axes, dim=-1)
 
 
-def _factor_times_texture(factor, texture, uv, count, dev, wrap=None):
+def _factor_times_texture(factor, texture, uv, count, dev, wrap=None, sampler=None, uv_grad=None,
+                          texture_filter=None):
     """Linear factor times an sRGB texture sampled at uv, addressed by the sampler `wrap` modes when given,
     [count, 3]."""
     color = torch.as_tensor(factor, dtype=torch.float32, device=dev)[:3].expand(count, 3)
     if texture is not None and uv is not None:
-        texel = _sample_image01(texture.to(dev).float()[..., :3], _wrap_uv(uv, wrap) if wrap else uv)
-        color = color * srgb_to_linear(texel)
+        color = color * _sample_texture(texture, uv, dev, wrap, sampler, uv_grad, texture_filter, srgb=True)
     return color
 
 
 GLTF_REPEAT = (10497, 10497)
+GLTF_MIPMAPPED = (GLTF_LINEAR_MIPMAP_LINEAR, GLTF_LINEAR)
 VIEWER_CLAY_METALNESS, VIEWER_CLAY_ROUGHNESS = 0.0, 0.9
 
 
-def _sample_data_texture(texture, uv, dev, wrap):
-    """A linear (non-colour) texture such as metallicRoughness or a normal map sampled at uv, [count, 3]."""
-    return _sample_image01(texture.to(dev).float()[..., :3], _wrap_uv(uv, wrap))
-
-
-def _metalness_roughness(metallic_factor, roughness_factor, texture, uv, count, dev, wrap):
+def _metalness_roughness(metallic_factor, roughness_factor, texture, uv, count, dev, wrap, sampler=None,
+                         uv_grad=None, texture_filter=None):
     """Metalness and roughness per hit: the factors times the metallicRoughness texture's B and G channels, as
     three.js metalnessmap_fragment / roughnessmap_fragment."""
     metalness = torch.full((count,), float(metallic_factor), device=dev)
     roughness = torch.full((count,), float(roughness_factor), device=dev)
     if texture is not None and uv is not None:
-        texel = _sample_data_texture(texture, uv, dev, wrap)
+        texel = _sample_texture(texture, uv, dev, wrap, sampler, uv_grad, texture_filter)
         metalness = metalness * texel[:, 2]
         roughness = roughness * texel[:, 1]
     return metalness, roughness
 
 
-def _tangent_space_normal(texture, scale, uv, count, dev, wrap):
+def _tangent_space_normal(texture, scale, uv, count, dev, wrap, sampler=None, uv_grad=None, texture_filter=None):
     """The normal map's tangent-space normal texel * 2 - 1 with xy times the normal scale, as three.js
     normal_fragment_maps; +Z, which leaves the surface normal unchanged, without a map."""
     if texture is None or uv is None:
         return torch.tensor([0.0, 0.0, 1.0], device=dev).expand(count, 3)
-    texel = _sample_data_texture(texture, uv, dev, wrap) * 2.0 - 1.0
+    texel = _sample_texture(texture, uv, dev, wrap, sampler, uv_grad, texture_filter) * 2.0 - 1.0
     return torch.cat([texel[:, :2] * float(scale), texel[:, 2:]], dim=-1)
 
 
-def _occlusion(texture, strength, uv, count, dev, wrap):
+def _occlusion(texture, strength, uv, count, dev, wrap, sampler=None, uv_grad=None, texture_filter=None):
     """three.js aomap_fragment's ambient occlusion factor (R - 1) x strength + 1; 1 without a map."""
     if texture is None or uv is None:
         return torch.ones(count, device=dev)
-    return (_sample_data_texture(texture, uv, dev, wrap)[:, 0] - 1.0) * float(strength) + 1.0
+    return (_sample_texture(texture, uv, dev, wrap, sampler, uv_grad, texture_filter)[:, 0] - 1.0) * float(strength) + 1.0
 
 
 def _auto_pbr_factor(material, key, auto):
@@ -1920,7 +2018,7 @@ def _auto_pbr_factor(material, key, auto):
     return float(value) if value is not None and float(value) >= 0.0 else auto
 
 
-def _material_slot_surface(slots, slot_ids, uv, dev):
+def _material_slot_surface(slots, slot_ids, uv, dev, sampler=None, uv_grad=None):
     """Per hit, from each hit face's material slot: linear base colour, unlit flag, emitted radiance (emissive
     factor x emissive strength x emissive texture, as three.js totalEmissiveRadiance), metalness, roughness,
     tangent-space normal and ambient occlusion."""
@@ -1938,21 +2036,27 @@ def _material_slot_surface(slots, slot_ids, uv, dev):
             continue
         hits = int(sel.sum())
         slot_uv = uv[sel] if uv is not None else None
+        sampling = {"sampler": sampler, "uv_grad": [g[sel] for g in uv_grad] if uv_grad is not None else None}
         albedo[sel] = _factor_times_texture(slot["factor"], slot["texture"], slot_uv, hits, dev,
-                                            slot.get("wrap", GLTF_REPEAT))
+                                            slot.get("wrap", GLTF_REPEAT), **sampling,
+                                            texture_filter=slot.get("filter", GLTF_MIPMAPPED))
         emissive_factor = torch.as_tensor(slot.get("emissive_factor", (0.0, 0.0, 0.0)), dtype=torch.float32)
         if bool(emissive_factor.any()):
             emission[sel] = _factor_times_texture(emissive_factor * float(slot.get("emissive_strength", 1.0)),
                                                   slot.get("emissive"), slot_uv, hits, dev,
-                                                  slot.get("emissive_wrap", GLTF_REPEAT))
+                                                  slot.get("emissive_wrap", GLTF_REPEAT), **sampling,
+                                                  texture_filter=slot.get("emissive_filter", GLTF_MIPMAPPED))
         unlit[sel] = bool(slot["unlit"])
         metalness[sel], roughness[sel] = _metalness_roughness(
             slot.get("metallic_factor", 1.0), slot.get("roughness_factor", 1.0), slot.get("metallic_roughness"),
-            slot_uv, hits, dev, slot.get("metallic_roughness_wrap", GLTF_REPEAT))
+            slot_uv, hits, dev, slot.get("metallic_roughness_wrap", GLTF_REPEAT), **sampling,
+            texture_filter=slot.get("metallic_roughness_filter", GLTF_MIPMAPPED))
         normal[sel] = _tangent_space_normal(slot.get("normal_map"), slot.get("normal_scale", 1.0), slot_uv, hits,
-                                            dev, slot.get("normal_wrap", GLTF_REPEAT))
+                                            dev, slot.get("normal_wrap", GLTF_REPEAT), **sampling,
+                                            texture_filter=slot.get("normal_filter", GLTF_MIPMAPPED))
         occlusion[sel] = _occlusion(slot.get("occlusion"), slot.get("occlusion_strength", 1.0), slot_uv, hits, dev,
-                                    slot.get("occlusion_wrap", GLTF_REPEAT))
+                                    slot.get("occlusion_wrap", GLTF_REPEAT), **sampling,
+                                    texture_filter=slot.get("occlusion_filter", GLTF_MIPMAPPED))
     return albedo, unlit, emission, metalness, roughness, normal, occlusion
 
 
@@ -2054,27 +2158,43 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
             return albedo
         return albedo * (bary[:, :, None] * vertex_rgb[lf[fh]]).sum(1)
 
-    def base_surface(fh, bary):
-        """(albedo, unlit, emission, metalness, roughness, tangent-space normal, ambient occlusion) per hit."""
+    mip_textures = _MipTextures(dev)
+
+    def own_filter(name):
+        """The glTF filter of the mesh's own texture; Save GLB's under a texture override."""
+        return tuple(material.get(f"{name}_filter", SAVE_GLB_FILTER)) if texture is None else SAVE_GLB_FILTER
+
+    def base_surface(fh, bary, neighbour_rays):
+        """(albedo, unlit, emission, metalness, roughness, tangent-space normal, ambient occlusion) per hit,
+        textures sampled with the UV derivatives towards the 2x2-quad neighbours."""
         count = fh.shape[0]
         none = torch.zeros((count, 3), device=dev)
         unlit = torch.full((count,), mesh_unlit, dtype=torch.bool, device=dev)
         uvh = (bary[:, :, None] * uv[lf[fh]]).sum(1) if uv is not None else None
+        uv_grad = ([(b[:, :, None] * uv[lf[fh]]).sum(1) - uvh for b in _neighbour_barycentrics(tri[fh], neighbour_rays)]
+                   if uv is not None else None)
+        sampling = {"sampler": mip_textures, "uv_grad": uv_grad}
         if use_slots:
-            albedo, slot_unlit, emission, *shading = _material_slot_surface(slots, face_slots[fh], uvh, dev)
+            albedo, slot_unlit, emission, *shading = _material_slot_surface(slots, face_slots[fh], uvh, dev,
+                                                                            **sampling)
             return times_vertex_colors(albedo, fh, bary), slot_unlit, emission, *shading
         metalness, roughness = _metalness_roughness(metallic_factor, roughness_factor, mr_map, uvh, count, dev,
-                                                    tuple(material.get("metallic_roughness_wrap", GLTF_REPEAT)))
+                                                    tuple(material.get("metallic_roughness_wrap", GLTF_REPEAT)),
+                                                    **sampling, texture_filter=own_filter("metallic_roughness"))
         normal = _tangent_space_normal(normal_map, material.get("normal_scale", 1.0), uvh, count, dev,
-                                       tuple(material.get("normal_wrap", GLTF_REPEAT)))
+                                       tuple(material.get("normal_wrap", GLTF_REPEAT)), **sampling,
+                                       texture_filter=own_filter("normal"))
         occlusion = _occlusion(occlusion_map, material.get("occlusion_strength", 1.0), uvh, count, dev,
-                               tuple(material.get("metallic_roughness_wrap", GLTF_REPEAT)))
+                               tuple(material.get("metallic_roughness_wrap", GLTF_REPEAT)), **sampling,
+                               texture_filter=own_filter("metallic_roughness"))
         shading = (metalness, roughness, normal, occlusion)
         if resolved == "texture" and (textured or own_material):
-            emission = (_factor_times_texture(emissive_factor, emissive_map, uvh, count, dev, emissive_wrap)
+            emission = (_factor_times_texture(emissive_factor, emissive_map, uvh, count, dev, emissive_wrap,
+                                              **sampling, texture_filter=own_filter("emissive"))
                         if bool(emissive_factor.any()) else none)
             base_map = tex[0] if textured else None
-            albedo = _factor_times_texture(base_factor, base_map, uvh, count, dev, base_wrap)
+            albedo = _factor_times_texture(base_factor, base_map, uvh, count, dev, base_wrap, **sampling,
+                                           texture_filter=own_filter("base_color"))
             albedo = times_vertex_colors(albedo, fh, bary) if own_material else albedo
             return albedo, unlit, emission, *shading
         if resolved == "vertex colors" and vertex_rgb is not None:
@@ -2084,7 +2204,7 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
 
     if light_info is None:
         def surface(fh, bary, ray_dir, footprint):
-            return linear_to_srgb(base_surface(fh, bary)[0])
+            return linear_to_srgb(base_surface(fh, bary, footprint[0])[0])
         return surface
 
     lights = [normalize_light(light) for light in light_info_lights(light_info)]
@@ -2116,14 +2236,15 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
         return torch.nn.functional.normalize(mapped, dim=-1, eps=1e-6)
 
     def surface(fh, bary, ray_dir, footprint):
-        albedo, unlit, emission, metalness, roughness, tangent_normal, occlusion = base_surface(fh, bary)
+        neighbour_rays, view_basis = footprint
+        albedo, unlit, emission, metalness, roughness, tangent_normal, occlusion = base_surface(
+            fh, bary, neighbour_rays)
         point = (bary[:, :, None] * tri[fh]).sum(1)
         geometric = interpolate_unit(vnorms, fh, bary)
         facing = torch.where((geometric * ray_dir).sum(-1, keepdim=True) > 0.0, -1.0, 1.0)
         geometric = geometric * facing
         normal = shading_normal(fh, bary, geometric, facing, tangent_normal)
         view = -torch.nn.functional.normalize(ray_dir, dim=-1, eps=1e-6)
-        neighbour_rays, view_basis = footprint
         geometry_roughness = _geometry_roughness(
             tri[fh], lambda b: interpolate_unit(vnorms, fh, b) * facing, geometric, neighbour_rays, view_basis)
         material_surface = PhysicalSurface(albedo, metalness, roughness, normal, view, geometry_roughness)
@@ -2208,7 +2329,7 @@ class RenderMesh(IO.ComfyNode):
             resolved = ("texture" if have_tex or have_slots or have_lit_material
                         else ("vertex colors" if have_vc else "solid"))
 
-        uv = texture_hwc = vcols = vnorms = None
+        uv = texture_hwc = vcols = vnorms = texture_filter = None
         render_normal = None
         if resolved == "texture" and have_tex:
             uv = uvs[0, :n] if uvs.ndim == 3 else uvs[:n]
@@ -2216,6 +2337,8 @@ class RenderMesh(IO.ComfyNode):
                 uv = torch.from_numpy(_normalize_uvs_to_unit(uv.cpu().numpy()))
             uv = uv.to(dev).float()
             texture_hwc = tex[0].to(dev).float()
+            if texture is None and getattr(mesh, "material", None):
+                texture_filter = tuple(mesh.material.get("base_color_filter", SAVE_GLB_FILTER))
         elif resolved == "vertex colors" and have_vc:
             # glTF COLOR_0 is linear (PaintMesh stores pow(srgb, 2.2)); to sRGB so it isn't dark.
             vcols = _item("vertex_colors")[:, :3].clamp(0.0, 1.0).pow(1.0 / 2.2)
@@ -2250,7 +2373,7 @@ class RenderMesh(IO.ComfyNode):
                 render_normal = torch.stack([r, u, -f])
             img, hit, depth = _render_view(tri, bvh, uv, lf, texture_hwc, eye, f, r, u, fov_rad, H, W,
                                            vertex_colors=vcols, vertex_normals=vnorms, render_normal=render_normal,
-                                           ortho_half=ortho_half, surface=surface)
+                                           ortho_half=ortho_half, surface=surface, texture_filter=texture_filter)
 
             if resolved == "depth":
                 img = torch.zeros_like(img)

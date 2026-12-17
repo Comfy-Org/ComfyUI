@@ -28,8 +28,11 @@ from comfy_extras.nodes_mesh_postprocess import (  # noqa: E402
     ApplyTextureToMesh,
     MeshSmoothNormals,
     RenderMesh,
+    GLTF_LINEAR,
+    GLTF_LINEAR_MIPMAP_LINEAR,
     _geometry_roughness,
     _material_slot_surface,
+    _MipTextures,
     _process_mesh_batch,
     _quad_neighbour_pixels,
     _render_mesh_surface,
@@ -881,3 +884,83 @@ class TestGeometryRoughness:
         curved = _geometry_roughness(corners, curved_at, here, [neighbour], basis)
         assert float(flat) == pytest.approx(0.0, abs=1e-6)
         assert float(curved) > 0.01
+
+
+def checker(size=64):
+    y, x = np.mgrid[0:size, 0:size]
+    return torch.from_numpy(((x + y) % 2).astype(np.float32))[..., None].expand(size, size, 3).contiguous()
+
+
+WHOLE_TEXTURE_STEP = [torch.tensor([[1.0, 0.0]]), torch.tensor([[0.0, 1.0]])]
+HALF_TEXEL_STEP = [torch.tensor([[0.25 / 64, 0.0]]), torch.tensor([[0.0, 0.25 / 64]])]
+TEXEL_CENTRE = torch.tensor([[0.5 / 64, 0.5 / 64]])
+
+
+class TestMipmaps:
+    def test_minified_textures_average_their_mip_levels(self):
+        value = _MipTextures("cpu").sample(checker(), TEXEL_CENTRE, uv_grad=WHOLE_TEXTURE_STEP,
+                                           texture_filter=(GLTF_LINEAR_MIPMAP_LINEAR, GLTF_LINEAR))
+        assert value[0].tolist() == pytest.approx([0.5] * 3, abs=1e-4)
+
+    def test_linear_min_filter_samples_the_full_size_image(self):
+        value = _MipTextures("cpu").sample(checker(), TEXEL_CENTRE, uv_grad=WHOLE_TEXTURE_STEP,
+                                           texture_filter=(GLTF_LINEAR, GLTF_LINEAR))
+        assert value[0].tolist() == pytest.approx([0.0] * 3, abs=1e-4)
+
+    def test_magnified_textures_use_the_mag_filter(self):
+        between = torch.tensor([[1.0 / 64, 0.5 / 64]])
+        linear = _MipTextures("cpu").sample(checker(), between, uv_grad=HALF_TEXEL_STEP,
+                                            texture_filter=(GLTF_LINEAR_MIPMAP_LINEAR, GLTF_LINEAR))
+        nearest = _MipTextures("cpu").sample(checker(), between + 0.1 / 64, uv_grad=HALF_TEXEL_STEP,
+                                             texture_filter=(GLTF_LINEAR_MIPMAP_LINEAR, 9728))
+        assert linear[0, 0] == pytest.approx(0.5, abs=1e-4)
+        assert nearest[0, 0] == pytest.approx(1.0, abs=1e-4)
+
+    def test_mipmap_nearest_takes_one_level(self):
+        texture = torch.zeros((4, 4, 3))
+        texture[:2] = 1.0
+        three_texels = [torch.tensor([[0.75, 0.0]]), torch.tensor([[0.0, 0.75]])]
+        nearest_level = _MipTextures("cpu").sample(texture, torch.tensor([[0.5, 0.25]]), uv_grad=three_texels,
+                                                   texture_filter=(9985, GLTF_LINEAR))
+        blended = _MipTextures("cpu").sample(texture, torch.tensor([[0.5, 0.25]]), uv_grad=three_texels,
+                                             texture_filter=(GLTF_LINEAR_MIPMAP_LINEAR, GLTF_LINEAR))
+        assert nearest_level[0, 0] == pytest.approx(0.5, abs=1e-4)
+        assert 0.5 < float(blended[0, 0]) < 1.0
+
+    def test_srgb_textures_are_averaged_in_linear_light(self):
+        value = _MipTextures("cpu").sample(checker(), TEXEL_CENTRE, uv_grad=WHOLE_TEXTURE_STEP,
+                                           texture_filter=(GLTF_LINEAR_MIPMAP_LINEAR, GLTF_LINEAR), srgb=True)
+        assert value[0].tolist() == pytest.approx([0.5] * 3, abs=1e-4)
+
+    @pytest.mark.parametrize("sampler, expected", [
+        (None, (GLTF_LINEAR_MIPMAP_LINEAR, GLTF_LINEAR)),
+        ({"minFilter": 9729, "magFilter": 9728}, (9729, 9728)),
+    ])
+    def test_get_3d_components_reads_the_sampler_filters(self, sampler, expected):
+        b = GltfBuilder()
+        texture = b.png(np.full((2, 2, 3), 200))
+        if sampler is not None:
+            b.gltf["samplers"] = [sampler]
+            b.gltf["textures"][texture]["sampler"] = 0
+        b.gltf["materials"] = [pbr_material(0.0, 1.0), pbr_material(0.0, 1.0)]
+        b.gltf["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": texture}
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive((-1, 0, 0), material=0),
+                                                  b.quad_primitive((1, 0, 0), material=1)]}]})
+        mesh = get_mesh(b.glb())
+        assert tuple(mesh.material["base_color_filter"]) == expected
+        assert tuple(mesh.material_slots[0]["filter"]) == expected
+
+    @pytest.mark.parametrize("sampler, grey", [(None, True), ({"minFilter": 9729, "magFilter": 9729}, False)])
+    def test_a_distant_checker_follows_the_files_min_filter(self, sampler, grey):
+        b = GltfBuilder()
+        texture = b.png((checker(256).numpy() * 255).astype(np.uint8))
+        if sampler is not None:
+            b.gltf["samplers"] = [sampler]
+            b.gltf["textures"][texture]["sampler"] = 0
+        b.gltf["materials"] = [{"pbrMetallicRoughness": {"baseColorTexture": {"index": texture}}}]
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive(material=0)]}]})
+        image, _ = render(get_mesh(b.glb()))
+        centre = image[24:40, 24:40, 0]
+        assert (float(centre.std()) < 0.05) == grey

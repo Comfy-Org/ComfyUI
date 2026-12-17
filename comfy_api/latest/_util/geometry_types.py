@@ -85,7 +85,8 @@ class MESH:
         # "metallic_roughness": (H, W, 3) linear (G roughness, B metallic) or None, "metallic_factor" /
         # "roughness_factor": float, "normal_map": (H, W, 3) tangent space or None, "normal_scale": float,
         # "occlusion": (H, W, 3) linear (R) or None, "occlusion_strength": float, "wrap" / "emissive_wrap" /
-        # "metallic_roughness_wrap" / "normal_wrap" / "occlusion_wrap": glTF sampler (wrapS, wrapT)}.
+        # "metallic_roughness_wrap" / "normal_wrap" / "occlusion_wrap": glTF sampler (wrapS, wrapT), and the
+        # matching "filter" / "*_filter": glTF sampler (minFilter, magFilter)}.
         # Nodes that rebuild faces or replace the texture set both to None.
         self.face_material_ids = face_material_ids
         self.material_slots = material_slots
