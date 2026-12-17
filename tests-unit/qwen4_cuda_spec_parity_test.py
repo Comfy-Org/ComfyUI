@@ -628,3 +628,78 @@ def test_dflash_widths_reuse_block_and_tail_graphs(monkeypatch):
     assert counters.graph_block_eager_fallbacks == 0
     assert target.invalidate_cuda_graphs() == 9
     assert not target._other_tails
+
+
+@pytest.mark.parametrize("batch", [1, 2, 4, 8, 16])
+@torch.inference_mode()
+def test_slot_graph_body_and_metadata(monkeypatch, batch):
+    model = _model(dtype=torch.bfloat16)
+    target = model.model
+    device = torch.device("cpu")
+    cache, reference = [model.create_cache(batch, 64) for _ in range(2)]
+    for state in (cache, reference):
+        model.forward_logits(torch.tensor([PROMPT] * batch), state)
+    kv, ple = cache["caches"], cache["ple_state"]
+    calls = _simulate_capture(monkeypatch, target, batch, 1)
+    for step in range(3):
+        ids = torch.arange(batch)[:, None] + step + 7
+        lengths = len(PROMPT) + step + 1 - torch.arange(batch) % 4
+        model._stage_slot_inputs(ids, lengths, device)
+        if not step:
+            buffers = target._slot_buffers
+            buffers.update(warmed=False, table=target._get_rope_cos_sin_table(device, 64))
+        assert target._slot_buffers is buffers
+        assert torch.equal(buffers["meta"], torch.stack((ids[:, 0], lengths, lengths - 1, torch.arange(batch))))
+        logits, tokens = model._run_slot_graph(kv, ple, ids.tolist())
+        if step < 2:
+            target.enable_block_cuda_graphs = False
+            expected, _ = model.forward_logits(ids, reference, seq_lens=lengths)
+            target.enable_block_cuda_graphs = True
+            torch.testing.assert_close(logits, expected, rtol=0, atol=0)
+            assert torch.equal(tokens, expected.argmax(-1))
+            assert ple.token_history == reference["ple_state"].token_history
+    assert all(c.index == len(PROMPT) + 3 for c in [*kv, ple])
+    assert len(calls) == 2
+    assert target.execution_counters.whole_graph_captures == target.execution_counters.whole_graph_replays == 1
+    model.invalidate_vbar_cuda_graphs()
+    assert target._slot_buffers is None
+
+
+def test_slot_graph_excludes_dynamic_weights(monkeypatch):
+    model = _model(dtype=torch.bfloat16)
+    cache = model.create_cache(2, 64)
+    model.forward_logits(torch.tensor([PROMPT] * 2), cache)
+    kv, ple = cache["caches"], cache["ple_state"]
+    device = torch.device("cpu")
+    model._stage_slot_inputs(torch.ones(2, 1, dtype=torch.long), torch.tensor([16, 15]), device)
+    monkeypatch.setattr(model.model, "_validate_whole_model_graph_eligibility", lambda *args: (0, 0, 0, 0, 64))
+    monkeypatch.setattr(comfy.memory_management, "aimdo_enabled", False)
+    assert model._resident_slots(device, kv, ple)
+    monkeypatch.setattr(comfy.memory_management, "aimdo_enabled", True)
+    assert not model._resident_slots(device, kv, ple)
+    monkeypatch.setattr(comfy.memory_management, "aimdo_enabled", False)
+    model.model.layers[0]._v_block = object()
+    assert not model._resident_slots(device, kv, ple)
+
+
+@CUDA
+@pytest.mark.parametrize("batch", [2, 4, 8, 16])
+@torch.inference_mode()
+def test_cuda_resident_slot_graph_readback(batch):
+    model = _model("cuda:0")
+    target = model.model
+    cache, reference = [model.create_cache(batch, 64) for _ in range(2)]
+    for state in (cache, reference):
+        model.forward_logits(torch.tensor([PROMPT] * batch, device="cuda:0"), state)
+    for i in range(5):
+        tokens = (torch.arange(batch) + 7 + i)[:, None]
+        lengths = len(PROMPT) + i + 1 - torch.arange(batch) % 4
+        target.enable_block_cuda_graphs = False
+        expected, _ = model.forward_logits(tokens, reference, seq_lens=lengths)
+        target.enable_block_cuda_graphs = True
+        assert model.decode_slots(tokens, cache, lengths) == expected[:, 0].argmax(-1).tolist()
+    assert target.execution_counters.whole_graph_captures == 1
+    assert target.execution_counters.whole_graph_replays == 3
+    assert not target._block_graphs
+    model.invalidate_cuda_graphs()
+    assert target._slot_buffers is None

@@ -3201,6 +3201,7 @@ class Qwen4Transformer(nn.Module):
         self._tail_graph_warmed: Optional[Any] = None
         self._tail_width = 1
         self._other_tails = {}
+        self._slot_buffers = None
         self._whole_graph: Optional[dict[str, Any]] = None
         self._whole_graph_warmed: Optional[dict[str, Any]] = None
         self._whole_verify_graphs: dict[Any, dict[str, Any]] = {}
@@ -3239,10 +3240,18 @@ class Qwen4Transformer(nn.Module):
         self._other_tails.clear()
         return count
 
+    def _clear_slot_buffers(self):
+        buffers = self._slot_buffers
+        self._slot_buffers = None
+        if buffers is None or "graph" not in buffers:
+            return 0
+        _reset_cuda_graph_entry(buffers)
+        return 1
+
     def invalidate_cuda_graphs(self) -> int:
         """Reset and clear all captured CUDA Graphs, pooled decode KV caches, RoPE tables, and capture streams."""
         n = (
-            len(self._block_graphs) + self._clear_other_tails()
+            len(self._block_graphs) + self._clear_other_tails() + self._clear_slot_buffers()
             + (1 if self._tail_graph is not None else 0)
             + (1 if self._whole_graph is not None else 0)
             + len(self._whole_verify_graphs)
@@ -3325,7 +3334,7 @@ class Qwen4Transformer(nn.Module):
 
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
         """Selectively drop CUDA Graphs whose VBAR pages are being or have been evicted."""
-        dropped = self._clear_other_tails()
+        dropped = self._clear_other_tails() + self._clear_slot_buffers()
         if self._whole_graph is not None or self._whole_verify_graphs:
             dropped += (1 if self._whole_graph is not None else 0) + len(self._whole_verify_graphs)
             _reset_cuda_graph_entry(self._whole_graph)
@@ -3512,11 +3521,14 @@ class Qwen4Transformer(nn.Module):
         past_key_values: list[Any],
         ple_state: Optional[PLEState],
         has_padding_mask: bool,
+        batch_size: int = 1,
     ) -> Optional[tuple[Any, ...]]:
         """Validate full GPU residency & graph safety across all layers + lm_head once per generation."""
         if (
             not self.enable_block_cuda_graphs
             or not self.enable_whole_model_cuda_graph
+            or comfy.memory_management.aimdo_enabled
+            or not 1 <= batch_size <= 16
             or comfy.model_management.args.disable_cuda_graphs
             or device.type != "cuda"
             or exec_dtype != torch.bfloat16
@@ -3538,7 +3550,7 @@ class Qwen4Transformer(nn.Module):
                 return None
             if layer.layer_type != "linear_attention":
                 signature = layer.self_attn.graph_cache_signature(pkv, device)
-                if signature is None or pkv.key.shape[0] != 1:
+                if signature is None or pkv.key.shape[0] != batch_size:
                     return None
                 if pkv.k_sink is not None:
                     kv_mode = "int8_sink5"
@@ -3552,6 +3564,7 @@ class Qwen4Transformer(nn.Module):
                     or pkv.recurrent_state.is_meta
                     or pkv.conv_state.device != device
                     or pkv.recurrent_state.device != device
+                    or pkv.conv_state.shape[0] != batch_size or pkv.recurrent_state.shape[0] != batch_size
                     or pkv.recurrent_state.dtype != torch.float32
                 ):
                     return None
@@ -3565,6 +3578,7 @@ class Qwen4Transformer(nn.Module):
                 if (
                     ple_state is None
                     or ple_state.conv_state is None
+                    or ple_state.conv_state.shape[0] != batch_size
                     or ple_state.conv_state.is_meta
                     or ple_state.conv_state.device != device
                 ):
@@ -3613,10 +3627,7 @@ class Qwen4Transformer(nn.Module):
             if getattr(sub, "weight_lowvram_function", None) is not None:
                 return None
             if hasattr(sub, "_v"):
-                if getattr(sub, "comfy_cast_weights", False):
-                    return None
-                if getattr(sub, "_v_signature", None) is None:
-                    return None
+                return None
             if not _packed_graph_safe(sub, device, weight_sig):
                 return None
             for p in sub._parameters.values():
@@ -3662,9 +3673,11 @@ class Qwen4Transformer(nn.Module):
         h_emb = self.embed_tokens(static_tok_id, out_dtype=exec_dtype)
         if h_emb.dtype != exec_dtype:
             h_emb = h_emb.to(exec_dtype)
-        res_hc = h_emb.unsqueeze(2).expand(1, 1, self.config.hc_count, self.config.hidden_size).contiguous()
-        half_rot = int(rope_table.shape[-1])
-        step_rope_cs = rope_table.index_select(0, static_rope_pos[0:1]).view(2, half_rot)
+        batch = h_emb.shape[0]
+        res_hc = h_emb.unsqueeze(2).expand(batch, 1, self.config.hc_count, self.config.hidden_size).contiguous()
+        step_rope_cs = rope_table.index_select(0, static_rope_pos.view(batch, 3)[:, 0])
+        if batch == 1:
+            step_rope_cs = step_rope_cs[0]
 
         for i, layer in enumerate(self.layers):
             res_hc, _ = layer(
@@ -5220,8 +5233,11 @@ class Qwen4Transformer(nn.Module):
                     cache.tracker["step"] = None
                     cache.seqlen.copy_(seq_lens)
                     break
+            slot_positions = kwargs.get("slot_positions")
+            if slot_positions is None:
+                slot_positions = seq_lens - 1
             if position_ids is None:
-                position_ids = (seq_lens - 1)[:, None]
+                position_ids = slot_positions[:, None]
             freqs_cis = precompute_freqs_cis(
                 int(self.config.head_dim * self.config.partial_rotary_factor), position_ids,
                 self.config.rope_theta, device=h_emb.device,
@@ -5245,7 +5261,7 @@ class Qwen4Transformer(nn.Module):
             cos, sin, _ = freqs_cis
             half = sin.shape[-1]
             cs = torch.stack((cos[..., :half], sin), -2).reshape(-1, 2, half)
-            decode = dict(graph_kv_pos=seq_lens - 1, graph_kv_seqlen=seq_lens,
+            decode = dict(graph_kv_pos=slot_positions if independent else seq_lens - 1, graph_kv_seqlen=seq_lens,
                           graph_rope_pos=rope_pos.contiguous(), graph_rope_cs=cs.expand(batch_size * seq_len, -1, -1).contiguous())
 
         has_padding_mask = attention_mask is not None
@@ -6407,17 +6423,158 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             ple_state = PLEState(ple_conv, None, 0, None, None)
         return {"caches": past_key_values, "ple_state": ple_state}
 
-    @staticmethod
-    def _stage_slot_inputs(input_ids, seq_lens, device):
-        if input_ids.shape != (seq_lens.numel(), 1) or seq_lens.shape != (input_ids.shape[0],):
+    def _stage_slot_inputs(self, input_ids, seq_lens, device):
+        batch = seq_lens.numel()
+        if input_ids.shape != (batch, 1) or seq_lens.shape != (batch,) or not 1 <= batch <= 16:
             raise ValueError("Expected one token and one length per slot")
         if input_ids.dtype not in (torch.int32, torch.int64) or seq_lens.dtype not in (torch.int32, torch.int64):
             raise ValueError("Expected integer slot tokens and lengths")
-        meta = torch.stack((input_ids[:, 0], seq_lens)).to(device=device, non_blocking=True)
+        buffers = self.model._slot_buffers
+        if buffers is None or buffers["meta"].device != device or buffers["meta"].shape[1] != batch:
+            self.model._clear_slot_buffers()
+            with torch.inference_mode(False):
+                meta = torch.empty((4, batch), device=device, dtype=torch.int32)
+                host = torch.empty_like(meta, device="cpu", pin_memory=device.type == "cuda")
+                torch.arange(batch, out=host[3])
+                buffers = {"host": host, "meta": meta, "copied": None}
+            self.model._slot_buffers = buffers
+        meta = buffers["meta"]
+        if input_ids.device.type == seq_lens.device.type == "cpu":
+            if buffers["copied"] is not None and not buffers["copied"].query():
+                buffers["copied"].synchronize()
+            host = buffers["host"]
+            host[0].copy_(input_ids[:, 0])
+            host[1].copy_(seq_lens)
+            torch.sub(host[1], 1, out=host[2])
+            meta.copy_(host, non_blocking=True)
+            if device.type == "cuda":
+                if buffers["copied"] is None:
+                    buffers["copied"] = torch.cuda.Event()
+                buffers["copied"].record(torch.cuda.current_stream(device))
+        else:
+            meta[0].copy_(input_ids[:, 0])
+            meta[1].copy_(seq_lens)
+            torch.sub(meta[1], 1, out=meta[2])
+            torch.arange(batch, out=meta[3])
         return meta[0, :, None], meta[1]
+
+    def _resident_slots(self, device, caches, ple):
+        target = self.model
+        if (comfy.memory_management.aimdo_enabled or device in getattr(self, "dynamic_vbars", {})
+                or not target.enable_whole_model_cuda_graph or not target.enable_block_cuda_graphs
+                or comfy.model_management.args.disable_cuda_graphs or self.dtype != torch.bfloat16
+                or target._screened_head is not None or caches[0].index <= 0
+                or hasattr(target.embed_tokens, "_v") or hasattr(getattr(target, "lm_head", None), "_v")
+                or len(caches) != len(target.layers)
+                or any(getattr(layer, "_v_block", None) is not None for layer in target.layers)
+                or any(cache.storage is not None for cache in caches)
+                or (ple is not None and ple.storage is not None)):
+            return False
+        buffers = target._slot_buffers
+        batch = buffers["meta"].shape[1]
+        key = target._group_kv_fast_key(range(len(target.layers)), caches, ple)
+        if key is None or caches[0].index >= key[1]:
+            return False
+        attention = next((kv for kv in caches if isinstance(kv, QSAKVCache)), None)
+        if attention is None:
+            return False
+        key = (key, attention.seqlen.data_ptr())
+        if buffers.get("cache_key") != key:
+            _reset_cuda_graph_entry(buffers)
+            buffers.pop("graph", None)
+            buffers.pop("cache_key", None)
+            sig = target._validate_whole_model_graph_eligibility(device, self.dtype, caches, ple, False, batch)
+            if sig is None or not sig[4]:
+                return False
+            buffers["cache_key"] = key
+            buffers["table"] = target._get_rope_cos_sin_table(device, sig[4])
+            buffers["warmed"] = False
+        return True
+
+    def _run_slot_graph(self, caches, ple, host_ids):
+        target = self.model
+        buffers = target._slot_buffers
+        meta = buffers["meta"]
+        batch, device = meta.shape[1], meta.device
+        layer = target.config.ple_layer_idx
+        if not buffers["warmed"]:
+            with torch.inference_mode(False):
+                buffers["logits"] = torch.empty(batch, target.vocab_size, device=device, dtype=self.dtype)
+                buffers["next"] = torch.empty(batch, 1, device=device, dtype=torch.long)
+                buffers["ple"] = None
+                if layer >= 0:
+                    size = target.config.ple_n_heads * target.config.ple_head_dim
+                    buffers["ple"] = torch.empty(batch, 1, size, device=device, dtype=self.dtype)
+        if layer >= 0:
+            target.layers[layer].ple.prepare_host_embedding(
+                meta[0, :, None], ple, host_token_ids=host_ids, target_device=device,
+                out_dtype=self.dtype, out=buffers["ple"],
+            )
+        attention = next(kv for kv in caches if isinstance(kv, QSAKVCache))
+        attention.tracker["step"] = None
+
+        def run():
+            ids, lengths, positions, slots = meta.unbind()
+            attention.seqlen.index_copy_(0, slots.long(), lengths)
+            target._whole_graph_forward_body(
+                ids[:, None], positions, lengths, positions[:, None].expand(-1, 3).contiguous(),
+                buffers["ple"], None, buffers["table"], caches, ple, self.dtype, buffers["logits"], buffers["next"],
+            )
+
+        counters = getattr(target, "execution_counters", None)
+        if not buffers["warmed"]:
+            run()
+            buffers["warmed"] = True
+        elif "graph" in buffers:
+            buffers["graph"].replay()
+            if counters is not None:
+                counters.whole_graph_replays += 1
+                counters.graph_block_replays += len(target.layers)
+        else:
+            stream = target._get_graph_capture_stream(device)
+            current = torch.cuda.current_stream(device)
+            stream.wait_stream(current)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run()
+            current.wait_stream(stream)
+            graph.replay()
+            buffers["graph"] = graph
+            if counters is not None:
+                counters.whole_graph_captures += 1
+                counters.graph_block_captures += len(target.layers)
+        for kv in caches:
+            kv.advance(1)
+        if ple is not None:
+            ple.advance(1)
+        if counters is not None:
+            counters.forward_calls += 1
+            counters.tokens_processed += batch
+            counters.layers_executed += len(target.layers)
+            counters.dense_lm_head_calls += 1
+        return buffers["logits"][:, None], buffers["next"]
+
+    def decode_slots(self, input_ids, past_key_values, seq_lens):
+        """Return one greedy token per active cache row, in input order."""
+        tokens = self._forward_logits(input_ids, past_key_values, True, seq_lens, greedy=True)
+        if not tokens.is_cuda:
+            return tokens.flatten().tolist()
+        buffers = self.model._slot_buffers
+        if buffers is None:
+            return tokens.flatten().tolist()
+        if "readback" not in buffers:
+            with torch.inference_mode(False):
+                buffers["readback"] = torch.empty_like(tokens, device="cpu", pin_memory=True)
+        host = buffers["readback"]
+        host.copy_(tokens, non_blocking=True)
+        torch.cuda.current_stream(tokens.device).synchronize()
+        return host.flatten().tolist()
 
     def forward_logits(self, input_ids: torch.Tensor, past_key_values=None, *, last_only: bool = False, seq_lens=None):
         """Independent slot lengths include the current token. Supply both inputs on the host or device."""
+        return self._forward_logits(input_ids, past_key_values, last_only, seq_lens, greedy=False), past_key_values
+
+    def _forward_logits(self, input_ids, past_key_values, last_only, seq_lens, *, greedy):
         if isinstance(past_key_values, dict):
             pkv = past_key_values["caches"]
             ple_state = past_key_values.get("ple_state")
@@ -6428,11 +6585,16 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             pkv = past_key_values
             ple_state = None
         host_ids = None
-        if seq_lens is not None and input_ids.device.type == seq_lens.device.type == "cpu" and pkv:
+        slot_positions = None
+        if seq_lens is not None and pkv and pkv[0].key.device.type == "cuda":
             device = pkv[0].key.device
-            if device.type == "cuda":
-                host_ids = input_ids.tolist() if ple_state is not None else None
-                input_ids, seq_lens = self._stage_slot_inputs(input_ids, seq_lens, device)
+            if ple_state is not None and input_ids.device.type == "cpu":
+                host_ids = input_ids.tolist()
+            input_ids, seq_lens = self._stage_slot_inputs(input_ids, seq_lens, device)
+            if self._resident_slots(device, pkv, ple_state):
+                logits, tokens = self._run_slot_graph(pkv, ple_state, host_ids)
+                return tokens if greedy else logits.clone()
+            slot_positions = self.model._slot_buffers["meta"][2]
         out = self.model(
             input_ids,
             host_token_ids=host_ids,
@@ -6441,6 +6603,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             past_key_values=pkv,
             input_ids=input_ids,
             seq_lens=seq_lens,
+            slot_positions=slot_positions,
             ple_state=ple_state,
         )
         hidden = out[0][:, -1:, :] if last_only else out[0]
@@ -6456,7 +6619,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             else:
                 with comfy.ops.CastBiasWeightContext(emb, hidden, offloadable=True) as (weight, _bias):
                     logits = F.linear(hidden, weight, None)
-        return logits, past_key_values
+        return logits.argmax(-1) if greedy else logits
 
     def logits(self, x):
         inp = x[:, -1:]
