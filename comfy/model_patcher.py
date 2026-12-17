@@ -987,9 +987,9 @@ class ModelPatcher:
             adapter = getattr(mod, "_dp4a_adapter", None)
             if adapter is not None and hasattr(adapter, "sync_from_module"):
                 adapter.sync_from_module(mod, lambda t: t.to(device_to))
-            nvfp4_bank = getattr(mod, "nvfp4_bank", None)
-            if nvfp4_bank is not None and hasattr(nvfp4_bank, "sync_from_module"):
-                nvfp4_bank.sync_from_module(mod)
+            bank = getattr(mod, "nvfp4_bank", None) or getattr(mod, "dyn_bank", None)
+            if bank is not None and hasattr(bank, "sync_from_module"):
+                bank.sync_from_module(mod)
 
         _move(self.model)
 
@@ -1008,7 +1008,7 @@ class ModelPatcher:
                 for param_name, param in params.items():
                     param.data = param.data.to(device=default_device, dtype=getattr(m, param_name + "_comfy_model_dtype", None))
             if not default and (hasattr(m, "comfy_cast_weights") or len(params) > 0):
-                module_mem = comfy.model_management.module_size(m)
+                module_mem = comfy.model_management.module_size(m, exclude_host_only=True)
                 module_offload_mem = module_mem
                 if hasattr(m, "comfy_cast_weights"):
                     def check_module_offload_mem(key):
