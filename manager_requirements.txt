@@ -1,1 +1,1 @@
-comfyui_manager==4.5
+comfyui_manager==4.6

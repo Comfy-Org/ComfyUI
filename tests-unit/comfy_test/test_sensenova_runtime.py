@@ -20,6 +20,7 @@ import comfy.model_detection
 import comfy.supported_models
 import comfy.model_management
 import comfy.model_patcher
+import comfy.model_state
 import comfy.quant_ops
 import comfy.model_prefetch
 import comfy.ops
@@ -402,7 +403,8 @@ def test_sensenova_native_sampling_and_generation_node():
     embed = clip.cond_stage_model.language_model.model.embed_tokens.weight.detach()
     embed[271].copy_(embed[1])
     result = TextGenerateV2.execute(clip=clip, prompt="Say hello", max_length=8, sampling_mode={"sampling_mode": "off"})
-    assert result.args == ("KL", "")
+    assert result.args[:2] == ("KL", "")
+    assert isinstance(result.args[2], comfy.model_state.ModelState)
     raw = clip.tokenize("literal <img>", skip_template=True)
     assert clip.decode([pair[0] for pair in raw["sensenova_u15"][0]], skip_special_tokens=False) == "literal <img>"
     custom = clip.tokenize("hello", skip_template=False, system_prompt="Be concise.")
