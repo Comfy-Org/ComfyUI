@@ -2935,6 +2935,8 @@ class Qwen4Transformer(nn.Module):
         self._accepts_host_token_id = True
         self.vocab_size = config.vocab_size
 
+        self._screened_head = None
+        self._screened_signature = None
         self._graph_generation: int = 0
         self._block_graphs: dict[int, dict[str, Any]] = {}
         self._block_graph_warmed: dict[int, Any] = {}
@@ -3000,6 +3002,9 @@ class Qwen4Transformer(nn.Module):
         self._decode_graph_buffers.clear()
         self._fast_token_plan = None
         self._last_decode_tail_ctx = None
+
+        self._screened_head = None
+        self._screened_signature = None
         self._graph_generation += 1
         return n
 
@@ -3081,6 +3086,12 @@ class Qwen4Transformer(nn.Module):
     def _load_from_state_dict(self, state_dict, prefix, *args):
         self.invalidate_cuda_graphs()
         return super()._load_from_state_dict(state_dict, prefix, *args)
+
+    def _select_tokens(self, hidden, *, draft=False):
+        head, target_op, draft_op = self._screened_head
+        if draft:
+            return draft_op(hidden, head)
+        return target_op(hidden, head)[0]
 
     def _get_rope_cos_sin_table(self, device: torch.device, min_len: int) -> torch.Tensor:
         """Return precomputed ``[cap, 2, half_rot]`` float32 ``(cos, sin)`` table for QSA RoPE."""
@@ -3411,6 +3422,9 @@ class Qwen4Transformer(nn.Module):
             )
 
         out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
+        if self._screened_head is not None:
+            static_next_tok.copy_(self._select_tokens(out[:, -1]))
+            return
         if hasattr(self, "lm_head"):
             logits = self.lm_head(out)[:, -1]
         else:
@@ -3483,7 +3497,7 @@ class Qwen4Transformer(nn.Module):
                     counters.whole_graph_replays += 1
                 if hasattr(counters, "graph_block_replays"):
                     counters.graph_block_replays += len(self.layers)
-                if hasattr(self, "lm_head"):
+                if self._screened_head is None and hasattr(self, "lm_head"):
                     counters.dense_lm_head_calls += 1
             return entry["static_logits"], entry["static_next_tok"]
 
@@ -3504,7 +3518,7 @@ class Qwen4Transformer(nn.Module):
                     if pinned_ple is not None
                     else None
                 )
-                static_logits = torch.empty((1, int(self.vocab_size)), dtype=exec_dtype, device=dev)
+                static_logits = torch.empty((1, 0 if self._screened_head else int(self.vocab_size)), dtype=exec_dtype, device=dev)
                 static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev)
                 need_arange = any(
                     layer.layer_type != "linear_attention"
@@ -3550,7 +3564,7 @@ class Qwen4Transformer(nn.Module):
                 counters.forward_calls += 1
                 counters.tokens_processed += 1
                 counters.layers_executed += len(self.layers)
-                if hasattr(self, "lm_head"):
+                if self._screened_head is None and hasattr(self, "lm_head"):
                     counters.dense_lm_head_calls += 1
             return warm["static_logits"], warm["static_next_tok"]
 
@@ -3588,7 +3602,7 @@ class Qwen4Transformer(nn.Module):
                 counters.whole_graph_captures += 1
             if hasattr(counters, "graph_block_captures"):
                 counters.graph_block_captures += len(self.layers)
-            if hasattr(self, "lm_head"):
+            if self._screened_head is None and hasattr(self, "lm_head"):
                 counters.dense_lm_head_calls += 1
         return warm["static_logits"], warm["static_next_tok"]
 
@@ -3656,6 +3670,9 @@ class Qwen4Transformer(nn.Module):
         static_last_hc.copy_(res_hc)
         out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
         static_last_out.copy_(out)
+        if self._screened_head is not None:
+            static_next_tok.copy_(self._select_tokens(out[0]).flatten())
+            return
         if hasattr(self, "lm_head"):
             logits = self.lm_head(out)[0]
         else:
@@ -3671,7 +3688,7 @@ class Qwen4Transformer(nn.Module):
     def _run_whole_verify_graph_step(
         self,
         sig: tuple[Any, ...],
-        cand_tok_ids: list[int],
+        cand_tok_ids: list[int] | torch.Tensor,
         kv_pos_start: int,
         rope_pos_start: int,
         past_key_values: list[Any],
@@ -3708,7 +3725,8 @@ class Qwen4Transformer(nn.Module):
         def _update_static_inputs(entry_dict: dict[str, Any]) -> None:
             hm = entry_dict["host_meta_i32"]
             for s in range(verify_m):
-                hm[s] = int(cand_tok_ids[s])
+                if not isinstance(cand_tok_ids, torch.Tensor):
+                    hm[s] = cand_tok_ids[s]
                 hm[verify_m + s] = int(kv_pos_start + s)
                 hm[2 * verify_m + s] = int(kv_pos_start + s + 1)
                 rp = int(rope_pos_start + s)
@@ -3717,6 +3735,8 @@ class Qwen4Transformer(nn.Module):
                 hm[3 * verify_m + 3 * s + 2] = rp
                 hm[6 * verify_m + s] = max(0, int(kv_pos_start + s + 1) - int(sink_len))
             entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
+            if isinstance(cand_tok_ids, torch.Tensor):
+                entry_dict["static_meta_gpu"][:verify_m].copy_(cand_tok_ids)
             if pinned_ple is not None and entry_dict["static_ple_emb"] is not None:
                 entry_dict["static_ple_emb"].copy_(pinned_ple, non_blocking=True)
 
@@ -3756,7 +3776,7 @@ class Qwen4Transformer(nn.Module):
                     counters.whole_graph_replays += 1
                 if hasattr(counters, "graph_block_replays"):
                     counters.graph_block_replays += len(self.layers)
-                if hasattr(self, "lm_head"):
+                if self._screened_head is None and hasattr(self, "lm_head"):
                     counters.dense_lm_head_calls += 1
             return (
                 entry["static_logits"],
@@ -3818,7 +3838,7 @@ class Qwen4Transformer(nn.Module):
                 else:
                     backup_conv = None
                     backup_rec = None
-                static_logits = torch.empty((verify_m, int(self.vocab_size)), dtype=exec_dtype, device=dev)
+                static_logits = torch.empty((verify_m, 0 if self._screened_head else int(self.vocab_size)), dtype=exec_dtype, device=dev)
                 static_next_tok = torch.empty((verify_m,), dtype=torch.long, device=dev)
                 static_last_hc = torch.empty(
                     (1, verify_m, int(self.config.hc_count), int(self.config.hidden_size)),
@@ -3896,7 +3916,7 @@ class Qwen4Transformer(nn.Module):
                 counters.forward_calls += 1
                 counters.tokens_processed += verify_m
                 counters.layers_executed += len(self.layers)
-                if hasattr(self, "lm_head"):
+                if self._screened_head is None and hasattr(self, "lm_head"):
                     counters.dense_lm_head_calls += 1
             return (
                 warm["static_logits"],
@@ -3966,7 +3986,7 @@ class Qwen4Transformer(nn.Module):
                 counters.whole_graph_captures += 1
             if hasattr(counters, "graph_block_captures"):
                 counters.graph_block_captures += len(self.layers)
-            if hasattr(self, "lm_head"):
+            if self._screened_head is None and hasattr(self, "lm_head"):
                 counters.dense_lm_head_calls += 1
         return (
             captured_entry["static_logits"],
@@ -3979,7 +3999,7 @@ class Qwen4Transformer(nn.Module):
 
     def _run_eager_verify_step(
         self,
-        cand_tok_ids: list[int],
+        cand_tok_ids: list[int] | torch.Tensor,
         past_key_values: list[Any],
         ple_state: Optional[PLEState],
         device: torch.device,
@@ -3991,7 +4011,10 @@ class Qwen4Transformer(nn.Module):
         """Run one M-token eager speculative verify step with exact GDN/PLE rollback support."""
         verify_m = len(cand_tok_ids)
         assert verify_m >= 2
-        tok_ids_t = torch.tensor([cand_tok_ids], dtype=torch.long, device=device)
+        if isinstance(cand_tok_ids, torch.Tensor):
+            tok_ids_t = cand_tok_ids.view(1, -1)
+        else:
+            tok_ids_t = torch.tensor([cand_tok_ids], dtype=torch.long, device=device)
         embed = self.embed_tokens
         if (
             hasattr(embed, "_v")
@@ -4093,7 +4116,10 @@ class Qwen4Transformer(nn.Module):
             ple_state.token_history = orig_ple_hist
 
         out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
-        if hasattr(self, "lm_head"):
+        if self._screened_head is not None:
+            logits = out.new_empty((verify_m, 0))
+            v_argmax = self._select_tokens(out[0]).flatten()
+        elif hasattr(self, "lm_head"):
             logits = self.lm_head(out)[0]
             if counters is not None:
                 counters.dense_lm_head_calls += 1
@@ -4104,7 +4130,8 @@ class Qwen4Transformer(nn.Module):
             else:
                 with comfy.ops.CastBiasWeightContext(emb, out[0], offloadable=True) as (weight, _bias):
                     logits = F.linear(out[0], weight, None)
-        v_argmax = torch.argmax(logits, dim=-1)
+        if self._screened_head is None:
+            v_argmax = torch.argmax(logits, dim=-1)
 
         def _rollback(n_acc: int) -> None:
             if n_acc >= verify_m:
@@ -5011,7 +5038,7 @@ class Qwen4Transformer(nn.Module):
                 if counters is not None:
                     if hasattr(counters, "tail_graph_replays"):
                         counters.tail_graph_replays += 1
-                    if hasattr(self, "lm_head"):
+                    if self._screened_head is None and hasattr(self, "lm_head"):
                         counters.dense_lm_head_calls += 1
                 result[0] = (entry["static_logits"], entry["static_next_tok"])
                 return
@@ -5033,7 +5060,7 @@ class Qwen4Transformer(nn.Module):
                         static_in.copy_(res_hc)
                 else:
                     static_in = res_hc.detach().clone()
-                static_logits = torch.empty((1, int(self.vocab_size)), dtype=res_hc.dtype, device=dev)
+                static_logits = torch.empty((1, 0 if self._screened_head else int(self.vocab_size)), dtype=res_hc.dtype, device=dev)
                 static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev) if greedy_only else None
 
             cur_stream = torch.cuda.current_stream(dev)
@@ -5049,18 +5076,21 @@ class Qwen4Transformer(nn.Module):
                     capture_error_mode="thread_local",
                 ):
                     out, _ = self.hyper_connection_mixer.pre_mix(static_in)
-                    if hasattr(self, "lm_head"):
-                        logits = self.lm_head(out)[:, -1]
+                    if self._screened_head is not None:
+                        static_next_tok.copy_(self._select_tokens(out[:, -1]))
                     else:
-                        emb = self.embed_tokens
-                        if not getattr(emb, "comfy_cast_weights", False):
-                            logits = F.linear(out[:, -1], emb.weight.to(out), None)
+                        if self._screened_head is None and hasattr(self, "lm_head"):
+                            logits = self.lm_head(out)[:, -1]
                         else:
-                            with comfy.ops.CastBiasWeightContext(emb, out[:, -1], offloadable=True) as (weight, _bias):
-                                logits = F.linear(out[:, -1], weight, None)
-                    static_logits.copy_(logits)
-                    if static_next_tok is not None:
-                        torch.argmax(logits, dim=-1, keepdim=True, out=static_next_tok)
+                            emb = self.embed_tokens
+                            if not getattr(emb, "comfy_cast_weights", False):
+                                logits = F.linear(out[:, -1], emb.weight.to(out), None)
+                            else:
+                                with comfy.ops.CastBiasWeightContext(emb, out[:, -1], offloadable=True) as (weight, _bias):
+                                    logits = F.linear(out[:, -1], weight, None)
+                        static_logits.copy_(logits)
+                        if static_next_tok is not None:
+                            torch.argmax(logits, dim=-1, keepdim=True, out=static_next_tok)
             except RuntimeError:
                 _reset_cuda_graph_entry(graph)
                 self._tail_graph_warmed = None
@@ -5089,7 +5119,7 @@ class Qwen4Transformer(nn.Module):
             if counters is not None:
                 if hasattr(counters, "tail_graph_captures"):
                     counters.tail_graph_captures += 1
-                if hasattr(self, "lm_head"):
+                if self._screened_head is None and hasattr(self, "lm_head"):
                     counters.dense_lm_head_calls += 1
             result[0] = (static_logits, static_next_tok)
 
@@ -5666,6 +5696,60 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             n += self.model.invalidate_cuda_graphs()
         return n
 
+    def _configure_screening(self, device, dtype, enabled):
+        head = getattr(self.model, "lm_head", None)
+        signature = None
+        if (
+            enabled and head is not None and device.type in ("cpu", "cuda")
+            and dtype == torch.bfloat16 and head.weight.device == device
+            and not isinstance(head.weight, comfy.ops.QuantizedTensor) and head.weight.is_contiguous()
+            and (head.bias is None or head.bias.device == device)
+            and not getattr(head, "weight_function", ()) and not getattr(head, "bias_function", ())
+            and getattr(head, "weight_lowvram_function", None) is None
+            and getattr(head, "bias_lowvram_function", None) is None
+            and getattr(head, "pre_quant_scale", None) is None
+            and not head._forward_hooks and not head._forward_pre_hooks
+            and not (hasattr(head, "_v") and (head.comfy_cast_weights or getattr(head, "_v_signature", None) is None))
+        ):
+            amax = getattr(head, "_dp4a_w_amax", None)
+            # The CPU adapter dequantizes weights but does not quantize activations.
+            g32 = (
+                device.type == "cuda" and head.weight.dtype == torch.int8
+                and amax is not None and amax.device == device and amax.is_contiguous()
+                and comfy.ops.is_g32_prequant_eligible(head, device)
+            )
+            if g32 or (head.weight.dtype == torch.bfloat16 and amax is None):
+                weights = tuple(
+                    (t.data_ptr(), _tensor_version_safe(t))
+                    for t in (head.weight, amax, head.bias) if t is not None
+                )
+                reduced = device.type == "cuda" and torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction
+                signature = (weights, reduced)
+        if signature == self.model._screened_signature and (
+            signature is None or all(version >= 0 for _, version in signature[0])
+        ):
+            return
+        # Drop captured addresses before replacing any proxy storage, including
+        # when switching a persistent graph between greedy and full logits.
+        if (
+            self.model._screened_head is not None or self.model._whole_graph_warmed
+            or self.model._whole_verify_warmed or self._mtp_draft_warmed or self.model._tail_graph_warmed
+        ):
+            self.invalidate_cuda_graphs()
+        if signature is None:
+            return
+        prepare = comfy.ops.resolve_comfy_kitchen_nvrtc_op("prepare_screened_lm_head", device)
+        target = comfy.ops.resolve_comfy_kitchen_nvrtc_op("screened_lm_head_argmax", device)
+        draft = comfy.ops.resolve_comfy_kitchen_nvrtc_op("draft_lm_head_argmax", device)
+        if prepare is None or target is None or draft is None:
+            return
+        try:
+            proxy = prepare(head.weight, amax, head.bias)
+        except torch.OutOfMemoryError:
+            return
+        self.model._screened_head = (proxy, target, draft)
+        self.model._screened_signature = signature
+
     def _resolve_mtp_mode(self, mtp: Any) -> tuple[int, bool]:
         """Resolve ComfyUI ``TextGenerateV2`` / API ``mtp`` option into ``(draft_k, adaptive)``."""
         if self.mtp is None or mtp is False or mtp is None:
@@ -5821,6 +5905,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             graph_kv_arange=static_kv_arange,
         )
         static_out_hc.copy_(out_hc)
+        if self.model._screened_head is not None:
+            static_next_tok.copy_(self.model._select_tokens(out[:, -1], draft=True))
+            return
         if hasattr(self.model, "lm_head"):
             logits = self.model.lm_head(out)[:, -1]
         else:
@@ -5836,7 +5923,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
     def _run_mtp_draft_graph_step(
         self,
         sig: tuple[Any, ...],
-        host_tok_id: int,
+        token: torch.Tensor,
         in_hc: torch.Tensor,
         kv_pos: int,
         rope_pos_int: int,
@@ -5851,14 +5938,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         full_sig = (sig, int(rope_table.data_ptr()), int(rope_table.shape[0]))
 
         def _update(entry_dict: dict[str, Any]) -> None:
-            hm = entry_dict["host_meta_i32"]
-            hm[0] = int(host_tok_id)
-            hm[1] = int(kv_pos)
-            hm[2] = int(kv_pos + 1)
-            hm[3] = int(rope_pos_int)
-            hm[4] = int(rope_pos_int)
-            hm[5] = int(rope_pos_int)
-            entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
+            meta = entry_dict["static_meta_gpu"]
+            meta[:1].copy_(token.view(1))
+            meta[1:2].fill_(kv_pos)
+            meta[2:3].fill_(kv_pos + 1)
+            meta[3:6].fill_(rope_pos_int)
             entry_dict["static_in_hc"].copy_(in_hc)
 
         entry = self._mtp_draft_graph
@@ -5876,11 +5960,10 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         warm = self._mtp_draft_warmed
         if warm is None or warm["sig"] != full_sig:
             with torch.inference_mode(False), torch.no_grad():
-                host_meta_i32 = torch.zeros((8,), dtype=torch.int32, device="cpu", pin_memory=True)
                 static_meta_gpu = torch.zeros((8,), dtype=torch.int32, device=dev)
                 static_in_hc = torch.empty_like(in_hc, device=dev)
                 static_out_hc = torch.empty_like(in_hc, device=dev)
-                static_logits = torch.empty((1, int(self.model.vocab_size)), dtype=exec_dtype, device=dev)
+                static_logits = torch.empty((1, 0 if self.model._screened_head else int(self.model.vocab_size)), dtype=exec_dtype, device=dev)
                 static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev)
                 need_arange = (
                     self.mtp.layers[0].self_attn.head_dim != 256
@@ -5894,7 +5977,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 )
             warm = {
                 "sig": full_sig,
-                "host_meta_i32": host_meta_i32,
                 "static_meta_gpu": static_meta_gpu,
                 "static_in_hc": static_in_hc,
                 "static_out_hc": static_out_hc,
@@ -5925,7 +6007,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         sm = warm["static_meta_gpu"]
         cap_stream = self.model._get_graph_capture_stream(dev)
         cur_stream = torch.cuda.current_stream(dev)
-        torch.cuda.synchronize(dev)
         cap_stream.wait_stream(cur_stream)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=cap_stream):
@@ -6049,7 +6130,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
     def _run_eager_mtp_draft_step(
         self,
-        host_tok_id: int,
+        token: torch.Tensor,
         in_hc: torch.Tensor,
         rope_pos_int: int,
         mtp_kv: QSAKVCache,
@@ -6058,20 +6139,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one eager MTP draft step (advances ``mtp_kv`` by 1)."""
         assert self.mtp is not None
-        tok_t = torch.tensor([[int(host_tok_id)]], dtype=torch.long, device=device)
-        embed = self.model.embed_tokens
-        if (
-            hasattr(embed, "_v")
-            and embed.weight_lowvram_function is None
-            and len(embed.weight_function) == 0
-            and comfy.ops.vbar_above_watermark(embed)
-        ):
-            h_emb = embed.host_rows(tok_t, out_dtype=exec_dtype)
-        else:
-            h_emb = embed(tok_t).to(exec_dtype)
-        pos_t = torch.tensor([[int(rope_pos_int)]], dtype=torch.long, device=device)
+        h_emb = self.model.embed_tokens(token).to(exec_dtype)
+        pos_t = torch.full((1, 1), rope_pos_int, dtype=torch.long, device=device)
         freqs = self.model.compute_freqs_cis(pos_t, device)
         out, out_hc = self.mtp(h_emb, in_hc, freqs, past_key_value=mtp_kv, position_ids=pos_t)
+        if self.model._screened_head is not None:
+            next_tok = self.model._select_tokens(out[:, -1], draft=True)
+            return out.new_empty((1, 0)), next_tok, out_hc
         logits = self.logits(out)[:, -1]
         next_tok = torch.argmax(logits, dim=-1, keepdim=True)
         return logits, next_tok, out_hc
@@ -6437,7 +6511,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         max_length=256,
         temperature=1.0,
         top_k=50,
-        top_p=0.9,
+        top_p=None,
         min_p=0.0,
         repetition_penalty=1.0,
         seed=42,
@@ -6488,7 +6562,17 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             and embeds.shape[0] == 1
             and not bool(state)
         )
+        penalize = penalty_active(repetition_penalty, presence_penalty)
+        screen = (
+            not do_sample and temperature == 0 and (top_p is None or top_p == 1)
+            and min_p == 0 and not penalize and not min_tokens
+            and not kwargs.get("logits_processor") and not kwargs.get("logits_processors")
+            and embeds.shape[0] == 1 and max_length > 1
+        )
+        if top_p is None:
+            top_p = 0.9
         verify_m = draft_k + 1 if mtp_enabled else 1
+        draft_ids_dev = torch.empty(verify_m, device=device, dtype=torch.long) if mtp_enabled else None
         mtp_kv: Optional[QSAKVCache] = (
             self._borrow_mtp_kv_cache(max_cache_len, device, execution_dtype) if mtp_enabled else None
         )
@@ -6535,7 +6619,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         pbar = comfy.utils.ProgressBar(max_length)
         next_pos = int(position_ids[..., -1].max()) + 1 if position_ids is not None else None
         decode_tokens = torch.empty((embeds.shape[0], 1), dtype=torch.long, device=device)
-        penalize = penalty_active(repetition_penalty, presence_penalty)
         is_greedy = (not do_sample) or (float(temperature) == 0.0)
         penalty_mask = None
         last_host_token_id: Optional[int] = None
@@ -6652,6 +6735,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 pbar.update(1)
                 tbar.update(1)
 
+                self._configure_screening(device, execution_dtype, screen and token_id not in stop_tokens_set)
                 # Decode loop (step >= 1)
                 while len(generated_token_ids) < max_length and token_id not in stop_tokens_set:
                     comfy.model_management.throw_exception_if_processing_interrupted()
@@ -6734,14 +6818,14 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
                         mtp_pos_start = int(mtp_kv.index)
                         cur_rope_start = next_pos if next_pos is not None else past_len
-                        draft_tokens: list[int] = []
+                        draft_ids_dev[:1].fill_(last_host_token_id)
                         draft_q_probs: list[torch.Tensor] = []
-                        cur_d_tok = last_host_token_id
                         cur_d_hc = anchor_hc
                         draft_pen_mask = (
                             penalty_mask.clone() if (penalize and penalty_mask is not None) else None
                         )
                         for k_idx in range(draft_k):
+                            cur_d_tok = draft_ids_dev[k_idx : k_idx + 1].view(1, 1)
                             d_kv_pos = int(mtp_kv.index)
                             d_rope_pos = cur_rope_start + k_idx
                             if use_mtp_graph:
@@ -6765,40 +6849,30 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                     device,
                                     execution_dtype,
                                 )
-                            d_lg_1d = d_lg[0]
-                            cur_d_hc = next_hc.clone() if (k_idx + 1 < draft_k) else next_hc
-
+                            # Graph replay copies this state into a distinct input
+                            # buffer before writing the next output.
+                            cur_d_hc = next_hc
+                            dst = draft_ids_dev[k_idx + 1 : k_idx + 2]
                             if is_greedy and not penalize:
-                                d_id = int(d_argmax[0, 0].item())
+                                dst.copy_(d_argmax.view(1))
                             elif is_greedy:
-                                lg_adj = d_lg_1d.clone().unsqueeze(0)
-                                if draft_pen_mask is not None:
-                                    lg_adj = torch.where(
-                                        draft_pen_mask.unsqueeze(0),
-                                        apply_penalty(lg_adj, repetition_penalty, presence_penalty),
-                                        lg_adj,
-                                    )
-                                d_id = int(torch.argmax(lg_adj[0], dim=-1).item())
+                                lg_adj = torch.where(
+                                    draft_pen_mask.unsqueeze(0),
+                                    apply_penalty(d_lg, repetition_penalty, presence_penalty),
+                                    d_lg,
+                                )
+                                torch.argmax(lg_adj, dim=-1, out=dst)
                             else:
                                 q_p = self._filtered_full_probs(
-                                    d_lg_1d,
-                                    temperature,
-                                    top_k,
-                                    top_p,
-                                    min_p,
-                                    repetition_penalty,
-                                    presence_penalty,
-                                    draft_pen_mask,
+                                    d_lg[0], temperature, top_k, top_p, min_p,
+                                    repetition_penalty, presence_penalty, draft_pen_mask,
                                 )
                                 draft_q_probs.append(q_p)
-                                d_id = int(torch.multinomial(q_p, num_samples=1, generator=generator).item())
-
-                            draft_tokens.append(d_id)
-                            cur_d_tok = d_id
+                                dst.copy_(torch.multinomial(q_p, num_samples=1, generator=generator))
                             if draft_pen_mask is not None:
-                                draft_pen_mask[d_id] = True
+                                draft_pen_mask.index_fill_(0, dst, True)
 
-                        cand_tokens = [last_host_token_id] + draft_tokens
+                        cand_tokens = draft_ids_dev.tolist() if ple_state is not None else draft_ids_dev
                         orig_ple_hist = list(ple_state.token_history) if ple_state is not None else []
                         if use_mtp_graph:
                             v_logits, v_argmax, v_hc, _, _, v_rollback_fn = self.model._run_whole_verify_graph_step(
@@ -6823,28 +6897,29 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 counters=counters,
                             )
 
+                        if is_greedy and penalize:
+                            tmp_pen = penalty_mask.clone()
+                            predictions = []
+                            for j in range(verify_m):
+                                if j:
+                                    tmp_pen.index_fill_(0, draft_ids_dev[j : j + 1], True)
+                                lg_j = v_logits[j : j + 1]
+                                adjusted = torch.where(
+                                    tmp_pen.unsqueeze(0),
+                                    apply_penalty(lg_j, repetition_penalty, presence_penalty),
+                                    lg_j,
+                                )
+                                predictions.append(adjusted.argmax(dim=-1))
+                            v_argmax = torch.cat(predictions)
+
                         emitted_this_step: list[int] = []
                         if is_greedy:
-                            if not penalize:
-                                t_preds = [int(v) for v in v_argmax.tolist()]
+                            if isinstance(cand_tokens, torch.Tensor):
+                                combined = torch.cat((cand_tokens, v_argmax)).tolist()
+                                cand_tokens, t_preds = combined[:verify_m], combined[verify_m:]
                             else:
-                                t_preds = []
-                                tmp_pen = (
-                                    penalty_mask.clone()
-                                    if (penalize and penalty_mask is not None)
-                                    else None
-                                )
-                                for j in range(verify_m):
-                                    if j > 0 and tmp_pen is not None:
-                                        tmp_pen[cand_tokens[j]] = True
-                                    lg_j = v_logits[j : j + 1].clone()
-                                    if tmp_pen is not None:
-                                        lg_j = torch.where(
-                                            tmp_pen.unsqueeze(0),
-                                            apply_penalty(lg_j, repetition_penalty, presence_penalty),
-                                            lg_j,
-                                        )
-                                    t_preds.append(int(torch.argmax(lg_j[0], dim=-1).item()))
+                                t_preds = v_argmax.tolist()
+                            draft_tokens = cand_tokens[1:]
                             all_matched = True
                             for j in range(draft_k):
                                 if t_preds[j] == draft_tokens[j]:
@@ -6856,6 +6931,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             if all_matched:
                                 emitted_this_step.append(t_preds[draft_k])
                         else:
+                            if isinstance(cand_tokens, torch.Tensor):
+                                cand_tokens = cand_tokens.tolist()
+                            draft_tokens = cand_tokens[1:]
                             tmp_pen = (
                                 penalty_mask.clone()
                                 if (penalize and penalty_mask is not None)
@@ -6970,7 +7048,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         token_id = kept_emit[-1]
                         last_host_token_id = token_id
                         decode_tokens.fill_(int(token_id))
-                        anchor_hc = v_hc[:, eff_n_acc - 1 : eff_n_acc, :, :].clone()
+                        anchor_hc = v_hc[:, eff_n_acc - 1 : eff_n_acc, :, :]
                         if penalty_mask is not None:
                             for tok in kept_emit:
                                 penalty_mask[tok] = True
@@ -7111,6 +7189,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             and self.model.enable_block_cuda_graphs
                             and not comfy.model_management.args.disable_cuda_graphs
                         )
+                        tail_out = None
                         if use_tail_graph:
                             greedy_only = (not do_sample or temperature == 0.0) and not penalize
                             fwd_tag, res_hc_out, past_key_values = self.model.forward(
@@ -7145,50 +7224,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                     tail_out = self.model._run_tail_step(
                                         res_hc_out, greedy_only=greedy_only, counters=counters
                                     )
-                            if tail_out is not None:
-                                static_logits, static_next_tok = tail_out
-                                if greedy_only and static_next_tok is not None:
-                                    token_id = int(static_next_tok[0, 0].item())
-                                else:
-                                    next_token = self.sample_token(
-                                        static_logits.clone(),
-                                        temperature,
-                                        top_k,
-                                        top_p,
-                                        min_p,
-                                        repetition_penalty,
-                                        [],
-                                        generator,
-                                        do_sample=do_sample,
-                                        presence_penalty=presence_penalty,
-                                        penalty_mask=penalty_mask,
-                                    )
-                                    decode_tokens.copy_(next_token)
-                                    if penalty_mask is not None:
-                                        penalty_mask.index_fill_(0, decode_tokens[0], True)
-                                    token_id = int(decode_tokens[0].item())
-                                del res_hc_out, step_embeds, step_pos_ids
-                            else:
+                            if tail_out is None:
                                 x, _ = self.model.hyper_connection_mixer.pre_mix(res_hc_out)
-                                logits = self.logits(x)[:, -1]
-                                next_token = self.sample_token(
-                                    logits,
-                                    temperature,
-                                    top_k,
-                                    top_p,
-                                    min_p,
-                                    repetition_penalty,
-                                    [],
-                                    generator,
-                                    do_sample=do_sample,
-                                    presence_penalty=presence_penalty,
-                                    penalty_mask=penalty_mask,
-                                )
-                                decode_tokens.copy_(next_token)
-                                if penalty_mask is not None:
-                                    penalty_mask.index_fill_(0, decode_tokens[0], True)
-                                del next_token, logits, x, res_hc_out, step_embeds, step_pos_ids
-                                token_id = int(decode_tokens[0].item())
+                            del res_hc_out
                         else:
                             x, _, past_key_values = self.model.forward(
                                 None,
@@ -7201,7 +7239,12 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 embeds_info=None,
                                 **extra,
                             )
-                            logits = self.logits(x)[:, -1]
+                        if tail_out is not None and tail_out[1] is not None:
+                            decode_tokens.copy_(tail_out[1])
+                        elif self.model._screened_head is not None:
+                            decode_tokens.copy_(self.model._select_tokens(x[:, -1]))
+                        else:
+                            logits = tail_out[0].clone() if tail_out is not None else self.logits(x)[:, -1]
                             next_token = self.sample_token(
                                 logits,
                                 temperature,
@@ -7216,10 +7259,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 penalty_mask=penalty_mask,
                             )
                             decode_tokens.copy_(next_token)
-                            if penalty_mask is not None:
-                                penalty_mask.index_fill_(0, decode_tokens[0], True)
-                            del next_token, logits, x, step_embeds, step_pos_ids
-                            token_id = int(decode_tokens[0].item())
+                            del next_token, logits
+                        if penalty_mask is not None:
+                            penalty_mask.index_fill_(0, decode_tokens[0], True)
+                        if tail_out is None:
+                            del x
+                        del step_embeds, step_pos_ids
+                        token_id = int(decode_tokens[0].item())
 
                     last_host_token_id = token_id
                     generated_token_ids.append(token_id)

@@ -15,6 +15,7 @@ Covers:
 
 from __future__ import annotations
 
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -24,6 +25,7 @@ from comfy.cli_args import args as cli_args
 
 cli_args.cpu = True
 
+import comfy.model_patcher as model_patcher
 import comfy.model_state as model_state_mod
 import comfy.ops as comfy_ops
 from comfy.text_encoders import qwen4 as qwen4_mod
@@ -564,3 +566,142 @@ def test_invalidate_cuda_graphs_clears_mtp_and_verify_graphs():
     assert len(qwen4._mtp_kv_pool) == 1
     qwen4.invalidate_cuda_graphs()
     assert len(qwen4._mtp_kv_pool) == 0
+
+
+@pytest.mark.parametrize("k", range(1, 6))
+@pytest.mark.parametrize("with_ple", [False, True])
+def test_screened_mtp_device_chain(monkeypatch, k, with_ple):
+    model = _make_tiny_mtp_qwen4(seed=101, with_ple=with_ple, stop_tokens=[]).bfloat16()
+    emb, ids = _prompt_embeds_and_ids(model, [10, 21, 32, 43, 54, 65])
+    options = dict(do_sample=False, max_length=14, temperature=0, initial_input_ids=ids,
+                   execution_dtype=torch.bfloat16)
+    with torch.no_grad():
+        ref = model.generate(emb, mtp="off", top_p=0.9, **options)
+
+    draft = model._run_eager_mtp_draft_step
+    verify = model.model._run_eager_verify_step
+    chain = []
+    buffers = set()
+
+    def check_step(token, hc, *args):
+        assert token.shape == (1, 1) and token.dtype == torch.long and token.device == emb.device
+        assert token.storage_offset() == len(chain)
+        buffers.add(token.untyped_storage().data_ptr())
+        if chain:
+            assert torch.equal(token, chain[-1][0])
+            assert hc is chain[-1][1]
+        logits, chosen, state = draft(token, hc, *args)
+        assert logits.numel() == 0
+        chain.append((chosen, state))
+        return logits, chosen, state
+
+    def check_verify(tokens, *args, **kwargs):
+        assert len(chain) == k
+        assert isinstance(tokens, list if with_ple else torch.Tensor)
+        assert torch.equal(torch.as_tensor(tokens)[1:], torch.cat([t for t, _ in chain]).flatten())
+        chain.clear()
+        result = verify(tokens, *args, **kwargs)
+        assert result[0].numel() == 0
+        return result
+
+    monkeypatch.setattr(model, "_run_eager_mtp_draft_step", check_step)
+    monkeypatch.setattr(model.model, "_run_eager_verify_step", check_verify)
+    with torch.no_grad():
+        assert model.generate(emb, mtp=k, **options) == ref
+    assert len(buffers) == 1 and not chain
+    assert model.model._screened_head is None
+
+
+@pytest.mark.parametrize("overrides", [
+    {"do_sample": True, "temperature": 0.7},
+    {"temperature": 1.0},
+    {"top_p": 0.8},
+    {"min_p": 0.05},
+    {"logits_processor": [object()]},
+    {"repetition_penalty": 1.1},
+    {"presence_penalty": 0.25},
+])
+def test_full_logits_bypass(overrides):
+    model = _make_tiny_mtp_qwen4(with_ple=False, stop_tokens=[]).bfloat16()
+    model.persist_cuda_graphs = True
+    emb, ids = _prompt_embeds_and_ids(model, [3, 6, 9])
+    options = dict(do_sample=False, temperature=0, initial_input_ids=ids, max_length=5,
+                   execution_dtype=torch.bfloat16, mtp=2)
+    with torch.no_grad():
+        model.generate(emb, **options)
+        assert model.model._screened_head is not None
+        model.generate(emb, **(options | overrides))
+    assert model.model._screened_head is None
+
+
+def test_screened_proxy_lifetime():
+    model = _make_tiny_mtp_qwen4(with_ple=False).bfloat16()
+    device = torch.device("cpu")
+    patcher = model_patcher.ModelPatcher(model, load_device=device, offload_device=device)
+
+    def prepare():
+        model._configure_screening(device, torch.bfloat16, True)
+        return weakref.ref(model.model._screened_head[0].w_hat)
+
+    old = prepare()
+    reused = prepare()
+    assert old() is reused()
+    with torch.no_grad():
+        model.model.lm_head.weight[0].zero_()
+    current = prepare()
+    assert old() is None
+    model.invalidate_cuda_graphs()
+    assert current() is None
+    current = prepare()
+    patcher.unpatch_model(device, unpatch_weights=True)
+    assert current() is None
+    current = prepare()
+    patcher.partially_unload(device, memory_to_free=1024)
+    assert current() is None
+    model.model.lm_head.weight_function = [lambda w: w]
+    model._configure_screening(device, torch.bfloat16, True)
+    assert model.model._screened_head is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graph replay")
+def test_five_drafts_in_one_graph():
+    device = torch.device("cuda:0")
+    dtype = torch.bfloat16
+    model = _make_tiny_mtp_qwen4(with_ple=False, with_indexer=False).to(device, dtype)
+    with torch.inference_mode():
+        model._configure_screening(device, dtype, True)
+        assert model.model._screened_head is not None
+        kv = model._borrow_mtp_kv_cache(16, device, dtype)
+        table = model.model._get_rope_cos_sin_table(device, 16)
+        positions = torch.arange(16, device=device, dtype=torch.int32)
+        mask_positions = positions.view(1, 1, 1, -1)
+        tokens = torch.zeros(6, device=device, dtype=torch.long)
+        states = torch.zeros((6, 1, 1, 4, 64), device=device, dtype=dtype)
+        logits = torch.empty((1, 0), device=device, dtype=dtype)
+
+        def chain():
+            for j in range(5):
+                pos = positions[j : j + 1]
+                model._mtp_draft_graph_body(
+                    tokens[j : j + 1].view(1, 1), states[j], pos, positions[j + 1 : j + 2],
+                    pos.expand(3), mask_positions, table, kv, dtype, logits,
+                    tokens[j + 1 : j + 2].view(1, 1), states[j + 1],
+                )
+
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            chain()
+        torch.cuda.current_stream().wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            chain()
+        for first in (31, 12, 87):
+            tokens[0] = first
+            chain()
+            expected = tokens.clone()
+            tokens[1:].fill_(-1)
+            graph.replay()
+            assert torch.equal(tokens, expected)
+        graph.reset()
+        model.invalidate_cuda_graphs()
