@@ -7,9 +7,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
-from functools import partial
+from functools import partial, wraps
 from time import perf_counter
 from typing import Any, Optional
 
@@ -27,8 +28,10 @@ except Exception:
     comfy_kitchen = None
 
 try:
+    import comfy_aimdo.control as aimdo_control
     import comfy_aimdo.model_vbar as comfy_aimdo_vbar
 except Exception:
+    aimdo_control = None
     comfy_aimdo_vbar = None
 
 import comfy.ldm.common_dit
@@ -127,6 +130,8 @@ class Qwen4Config:
     moe_intermediate_size: int = 512
     shared_expert_intermediate_size: int = 512
     moe_mma_min_rows: Optional[int] = None
+    expert_slab_budget_bytes: Optional[int] = None
+    expert_slab_max_slots: Optional[int] = None
     # Optional PLE n-gram table (ple_layer_idx < 0 => disabled)
     ple_layer_idx: int = -1
     ngram_size: int = 3
@@ -162,6 +167,10 @@ class Qwen4Config:
     allow_pdl: bool = False
 
     overlap_shared_expert: bool = False
+
+    def __post_init__(self):
+        if (self.expert_slab_budget_bytes or 0) < 0 or (self.expert_slab_max_slots or 0) < 0:
+            raise ValueError("Expert slab budget and slot count must be non-negative")
 
 
 def qwen4_detect(state_dict: dict, prefix: str = "") -> dict:
@@ -317,6 +326,8 @@ def detect_qwen4_config(sd: dict, config_json: Optional[Any] = None) -> dict:
         elif "model.layers.0.mlp.experts.gate_up_proj.w4_qdata" in sd:
             w_gu = sd["model.layers.0.mlp.experts.gate_up_proj.w4_qdata"]
             cfg["moe_intermediate_size"] = int(w_gu.shape[1] // 2)
+        elif "model.layers.0.mlp.experts.gate_up_proj.st16_tiles" in sd:
+            cfg["moe_intermediate_size"] = sd["model.layers.0.mlp.experts.gate_up_proj.st16_tiles"].shape[1] * 8
         if "model.layers.0.mlp.shared_expert.gate_proj.weight" in sd:
             cfg["shared_expert_intermediate_size"] = int(sd["model.layers.0.mlp.shared_expert.gate_proj.weight"].shape[0])
     elif "model.layers.0.mlp.gate_proj.weight" in sd:
@@ -1980,6 +1991,143 @@ class Qwen4Attention(nn.Module):
 # MoE + Sigmoid-Gated Shared Expert
 # ==============================================================================
 
+def _slab_capacities(specs, budget):
+    """Distribute a byte budget proportionally, reserving a slot per active layer."""
+    total = sum(n * size for n, size in specs)
+    if budget >= total:
+        return [n for n, _ in specs]
+    minimum = sum(size for n, size in specs if n)
+    if budget < minimum:
+        raise ValueError(f"Expert slab needs at least {minimum} bytes for one slot per layer")
+    caps = [1 + (n - 1) * (budget - minimum) // (total - minimum) if n else 0 for n, _ in specs]
+    remaining = budget - sum(c * size for c, (_, size) in zip(caps, specs))
+    for i in sorted(range(len(specs)), key=lambda i: specs[i][0] - caps[i], reverse=True):
+        n, size = specs[i]
+        if caps[i] < n and size <= remaining:
+            caps[i] += 1
+            remaining -= size
+    return caps
+
+
+class PerExpertClockSlabCache:
+    """One layer's paired projections. All copies and consumers use the caller's stream."""
+
+    def __init__(self, host, device, capacity):
+        if capacity < 0:
+            raise ValueError("Expert slab slot count must be non-negative")
+        self.device = device
+        self.capacity = capacity
+        self.host = host
+        self.slabs = tuple(torch.empty((capacity, *t.shape[1:]), device=device, dtype=t.dtype) for t in host)
+        self.slab_bytes = sum(t.nbytes for t in self.slabs)
+        # Compact routing has at most 256 groups, including padding.
+        self.routes = torch.empty(513, dtype=torch.int32, device="cpu", pin_memory=device.type == "cuda")
+        self.slot_ids = torch.empty_like(self.routes[:256], pin_memory=device.type == "cuda")
+        self.route_array = memoryview(self.routes.numpy())
+        self.slot_array = memoryview(self.slot_ids.numpy())
+        num_experts = len(host[0])
+        self._dst_views = [tuple(t[slot] for t in self.slabs) for slot in range(capacity)]
+        self._src_views = [None] * num_experts
+        self._seen = [0] * num_experts
+        self._gen = 0
+        self._required = [0] * capacity
+        self.slots = [-1] * num_experts
+        self.owners = [-1] * capacity
+        self.referenced = [0] * capacity
+        self.hand = 0
+        self.hits = self.misses = self.evictions = 0
+
+    def read_routes(self, ids, offsets, hot):
+        # The blocking offsets copy also fences the previous slot upload on this stream.
+        n = len(ids) - hot
+        self.routes[:n].copy_(ids[hot:], non_blocking=True)
+        self.routes[n:n + len(offsets)].copy_(offsets)
+        data = self.route_array
+        bounds = data[n:n + len(offsets)]
+        # Compact routing pads each tier with empty groups at the end.
+        count = bisect.bisect_left(bounds, bounds[-1], hot) - hot
+        return data[:count], bounds
+
+    def remap(self, ids, routes, first, counters):
+        slots = self.resolve(routes, counters)
+        end = first + len(routes)
+        for i, eid in enumerate(routes, first):
+            self.slot_array[i] = slots[eid]
+        ids[first:end].copy_(self.slot_ids[first:end], non_blocking=True)
+
+    def resolve(self, ids, counters=None):
+        # Protect all current routes before advancing the eviction hand.
+        self._gen += 1
+        seen, gen, required = self._seen, self._gen, self._required
+        count = 0
+        for eid in ids:
+            if seen[eid] == gen:
+                continue
+            if count == self.capacity:
+                raise ValueError("Active experts exceed slab capacity")
+            seen[eid] = gen
+            required[count] = eid
+            count += 1
+
+        slots, owners, referenced = self.slots, self.owners, self.referenced
+        misses = evictions = 0
+        for i in range(count):
+            eid = required[i]
+            slot = slots[eid]
+            if slot >= 0:
+                if referenced[slot] < 3:
+                    referenced[slot] += 1
+                continue
+
+            misses += 1
+            while True:
+                slot = self.hand
+                self.hand = (slot + 1) % self.capacity
+                owner = owners[slot]
+                if owner == -1:
+                    break
+                if seen[owner] == gen:
+                    continue
+                referenced[slot] -= 1
+                if referenced[slot] == 0:
+                    evictions += 1
+                    slots[owner] = -1
+                    break
+            try:
+                sources = self._src_views[eid]
+                if sources is None:
+                    sources = self._src_views[eid] = tuple(t[eid] for t in self.host)
+                for dst, src in zip(self._dst_views[slot], sources):
+                    dst.copy_(src, non_blocking=True)
+            except Exception:
+                slots[:] = [-1] * len(slots)
+                owners[:] = [-1] * self.capacity
+                referenced[:] = [0] * self.capacity
+                self.hand = 0
+                raise
+            owners[slot] = eid
+            slots[eid] = slot
+            referenced[slot] = 1
+
+        self.hits += count - misses
+        self.misses += misses
+        self.evictions += evictions
+        if counters is not None:
+            counters.expert_slab_misses += misses
+            counters.expert_slab_hits += count - misses
+            counters.expert_slab_evictions += evictions
+            counters.expert_slab_bytes_transferred += misses * (self.slab_bytes // self.capacity)
+        return slots
+
+
+def _serialized(method):
+    @wraps(method)
+    def run(self, *args, **kwargs):
+        with self._exec_lock:
+            return method(self, *args, **kwargs)
+    return run
+
+
 class Qwen4Experts(nn.Module):
     def __init__(self, config: Qwen4Config, device=None, dtype=None, ops=None):
         super().__init__()
@@ -2000,6 +2148,136 @@ class Qwen4Experts(nn.Module):
             device=device,
             dtype=dtype,
         )
+
+        self._exec_lock = threading.RLock()
+        self.storage_generation = 0
+        self.slab = None
+        self._tier_slot_cache = None
+        self.capacity = 0
+        self.budget = config.expert_slab_budget_bytes
+        self.max_slots = config.expert_slab_max_slots
+        self.layer_count = config.num_hidden_layers
+        self.tier_slots = None
+        self.register_load_state_dict_post_hook(self._prepare_slab)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args):
+        for name in ("tier_mask", "w4_expert_ids", "st16_expert_ids"):
+            if prefix + name in state_dict:
+                value = state_dict.pop(prefix + name)
+                for proj in ("gate_up_proj.", "down_proj."):
+                    state_dict[prefix + proj + name] = value
+        super()._load_from_state_dict(state_dict, prefix, *args)
+
+    def _prepare_slab(self, module, incompatible_keys):
+        self.invalidate_cuda_graphs()
+        self.tier_slots = None
+        self.capacity = 0
+        gu, dn = self.gate_up_proj, self.down_proj
+        bank = gu.dyn_bank
+        budget = self.budget
+        if bank is not None or dn.dyn_bank is not None:
+            if (bank is None or dn.dyn_bank is None or list(bank.w4_slots) != list(dn.dyn_bank.w4_slots)
+                    or list(bank.st16_slots) != list(dn.dyn_bank.st16_slots)):
+                raise ValueError("Gate and down projections must use the same expert partition")
+            self.tier_slots = list(bank.w4_slots) + list(bank.st16_slots)
+            if budget is None and self.max_slots is None:
+                budget = comfy.ops.resolve_st16_slab_cache_mib() << 20
+        if budget == 0 or self.max_slots == 0 or (budget is None and self.max_slots is None):
+            return
+        if bank is None:
+            for proj in (gu, dn):
+                if proj.quant_format == "nvfp4":
+                    proj.convert_to_nvfp4_linear_bank(device="cpu")
+            if gu.nvfp4_bank is None or dn.nvfp4_bank is None:
+                return
+        elif not bank.st16_slots:
+            return
+        count, size = self.slab_spec()
+        limit = min(count, self.max_slots) if self.max_slots else count
+        if budget:
+            limit = min(limit, budget // (self.layer_count * size))
+        if limit < 1:
+            raise ValueError("Expert slab budget cannot hold one expert per layer")
+        self.enable_slab(limit)
+
+    def enable_slab(self, slots):
+        if slots < 0:
+            raise ValueError("Expert slab slot count must be non-negative")
+        self.capacity = slots
+        for proj in (self.gate_up_proj, self.down_proj):
+            proj.keep_experts_on_host()
+
+    def slab_spec(self):
+        gu, dn = self.gate_up_proj, self.down_proj
+        if gu.dyn_bank is not None:
+            return len(gu.dyn_bank.st16_slots), gu.dyn_bank.st16_tiles[0].nbytes + dn.dyn_bank.st16_tiles[0].nbytes
+        return self.num_experts, sum(t[0].nbytes for p in (gu, dn) for t in (p.weight, p._nvfp4_block_scale, p._nvfp4_global_scale))
+
+    def get_tier_slot(self, device: torch.device) -> torch.Tensor:
+        dev_key = str(device)
+        cached = self._tier_slot_cache
+        if cached is not None and cached[0] == dev_key:
+            return cached[1]
+        if self.tier_slots is None:
+            tier_slot = torch.arange(256, dtype=torch.int32, device=device)
+        else:
+            slots = [0] * 256
+            for slot, eid in enumerate(self.tier_slots):
+                slots[eid] = slot
+            tier_slot = torch.tensor(slots, dtype=torch.int32, device=device)
+        if cached is not None:
+            self.storage_generation += 1
+        self._tier_slot_cache = (dev_key, tier_slot)
+        return tier_slot
+
+    def get_slab(self, device):
+        if self.slab is not None and (self.slab.device != device or self.slab.capacity != self.capacity):
+            self.release_slab_storage()
+        if not self.capacity:
+            return None
+        if self.slab is None:
+            pin = device.type == "cuda"
+            host = self.gate_up_proj.host_expert_tensors(pin) + self.down_proj.host_expert_tensors(pin)
+            self.slab = PerExpertClockSlabCache(host, device, self.capacity)
+            self.storage_generation += 1
+        return self.slab
+
+    def pinned_host_bytes(self):
+        return self.gate_up_proj.pinned_host_bytes() + self.down_proj.pinned_host_bytes()
+
+    @_serialized
+    def release_host_pins(self):
+        if self.slab is not None:
+            self.slab._src_views = [None] * len(self.slab.slots)
+            self.slab.host = self.gate_up_proj.host_expert_tensors(False) + self.down_proj.host_expert_tensors(False)
+        return self.gate_up_proj.release_host_pins() + self.down_proj.release_host_pins()
+
+    @_serialized
+    def release_slab_storage(self, release_pins: bool = False) -> int:
+        released = self.slab is not None
+        if released:
+            self.slab.slabs = self.slab.host = ()
+            self.slab._dst_views.clear()
+            self.slab._src_views.clear()
+            self.slab.slab_bytes = 0
+            self.slab = None
+            self.storage_generation += 1
+        if release_pins:
+            self.release_host_pins()
+        return int(released)
+
+    @_serialized
+    def invalidate_cuda_graphs(self, release_pins: bool = False) -> int:
+        released = self.release_slab_storage(release_pins)
+        if self._tier_slot_cache is not None:
+            self._tier_slot_cache = None
+            self.storage_generation += 1
+            return 1
+        return released
+
+    def _apply(self, fn, recurse=True):
+        self.invalidate_cuda_graphs(release_pins=True)
+        return super()._apply(fn, recurse)
 
     def forward(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weight: torch.Tensor) -> torch.Tensor:
         return moe_experts_forward(
@@ -2022,16 +2300,10 @@ class Qwen4SparseMoe(nn.Module):
         self.shared_expert_gate = ops.Linear(config.hidden_size, 1, bias=False, device=device, dtype=dtype)
         self.overlap_shared_expert = config.overlap_shared_expert
         self._shared_stream = None
-        self._identity_tier_slot_cache: Optional[tuple[str, torch.Tensor]] = None
+        self._exec_counters = None
 
-    def _get_identity_tier_slot(self, device: torch.device) -> torch.Tensor:
-        dev_key = str(device)
-        cached = self._identity_tier_slot_cache
-        if cached is not None and cached[0] == dev_key:
-            return cached[1]
-        tier_slot = torch.arange(256, dtype=torch.int32, device=device)
-        self._identity_tier_slot_cache = (dev_key, tier_slot)
-        return tier_slot
+    def invalidate_cuda_graphs(self) -> int:
+        return self.experts.invalidate_cuda_graphs(release_pins=True)
 
     def _forward_shared_expert(self, x: torch.Tensor, counters: Optional[Any]) -> torch.Tensor:
         sh = self.shared_expert
@@ -2104,6 +2376,113 @@ class Qwen4SparseMoe(nn.Module):
         out_per_slot = down_out.index_select(0, flat_row_idx).view(m, 8, hidden)
         return (out_per_slot.float() * topk_weights.unsqueeze(-1)).sum(dim=1).to(out_dtype), False
 
+    def _expert_batches(self, ids, offsets, hot):
+        """Compact routing already groups every token for each expert into a single row range."""
+        slab = self.experts.get_slab(ids.device)
+        if slab is None:
+            yield 0, None, ids, offsets, hot
+            return
+        routes, bounds = slab.read_routes(ids, offsets, hot)
+        if not routes:
+            yield 0, None, ids[:hot], offsets[:hot + 1], hot
+            return
+        # Keep asynchronous uploads disjoint across chunks.
+        for start in range(0, len(routes), slab.capacity):
+            group = routes[start:start + slab.capacity]
+            try:
+                slab.remap(ids, group, hot + start, self._exec_counters)
+            except Exception:
+                self.experts.release_slab_storage()
+                raise
+            first = hot + start if start else 0
+            last = hot + start + len(group)
+            row = bounds[first]
+            bounds_dev = offsets[first:last + 1]
+            yield row, bounds[last], ids[first:last], bounds_dev - row if row else bounds_dev, 0 if start else hot
+
+    def _two_tier_grouped(self, flat, gather, offsets, ids, hot, grouped, swiglu, resolved=False):
+        x = flat.index_select(0, gather)
+        slab = self.experts.get_slab(flat.device)
+        dtype = torch.bfloat16 if x.dtype == torch.bfloat16 else torch.float32
+
+        def project(proj, side, rows, bounds, slots, n_hot, **kwargs):
+            # The CPU reference decodes the entire supplied bank, including unused slots.
+            tiles = proj._dyn_st16_tiles if slab is None else slab.slabs[side]
+            if slab is not None and not rows.is_cuda:
+                tiles = tiles[:slab.capacity - slab.owners.count(-1)]
+            cast = (comfy.ops.CastBiasWeightContext(proj, input=None, dtype=proj.weight.dtype, device=x.device, offloadable=True)
+                    if proj.comfy_cast_weights and (n_hot or tiles is None) else contextlib.nullcontext((proj.weight, None)))
+            with cast as (weight, _):
+                if not n_hot:
+                    empty = rows.new_empty(0, dtype=torch.uint8)
+                    return grouped(rows, bounds, empty, empty.view(torch.float8_e4m3fn), empty.float(),
+                                   tiles if tiles is not None else weight, n_hot, expert_ids=slots, out_dtype=dtype, **kwargs)
+                if tiles is None:
+                    tiles = rows.new_empty(0, dtype=torch.int32)
+                return grouped(rows, bounds, weight, proj._nvfp4_block_scale, proj._nvfp4_global_scale, tiles,
+                               n_hot, expert_ids=slots, out_dtype=dtype, **kwargs)
+
+        outputs = []
+        batches = [(0, None, ids, offsets, hot)] if resolved else self._expert_batches(ids, offsets, hot)
+        for start, end, slots, bounds, n_hot in batches:
+            rows = x[start:end]
+            gu = project(self.experts.gate_up_proj, 0, rows, bounds, slots, n_hot)
+            mid, scales = swiglu(gu, bounds, k_w4=n_hot)
+            outputs.append(project(self.experts.down_proj, 1, rows, bounds, slots, n_hot, x_i8x4=mid, x_sc=scales))
+        return outputs[0] if len(outputs) == 1 else torch.cat(outputs)
+
+    def _eager_slab(self, flat, indices, weights):
+        slab = self.experts.get_slab(flat.device)
+        gu, dn = self.experts.gate_up_proj, self.experts.down_proj
+        order = torch.argsort(indices.flatten())
+        counts = torch.bincount(indices.flatten(), minlength=self.num_experts).tolist()
+        rows = flat[order // self.top_k]
+        sorted_weights = weights.flatten()[order, None]
+        out = torch.empty_like(rows)
+        cold = {}
+        start = 0
+        for eid, count in enumerate(counts):
+            if not count:
+                continue
+            span = slice(start, start + count)
+            start += count
+            if gu.dyn_bank is None:
+                cold[eid] = span
+            elif eid in gu.dyn_bank.st16_slots:
+                cold[gu.dyn_bank.st16_slots[eid]] = span
+            else:
+                mid = comfy.ops._swiglu_eager(gu.expert_linear(rows[span], eid))
+                out[span] = dn.expert_linear(mid, eid) * sorted_weights[span]
+
+        if gu.dyn_bank is None:
+            banks = [comfy.ops.Nvfp4ExpertBank(num_experts=slab.capacity, out_features=p.out_features, in_features=p.in_features,
+                                               w4_qdata=q, w4_block_scale=bs, w4_global_scale=gs)
+                     for p, (q, bs, gs) in zip((gu, dn), (slab.slabs[:3], slab.slabs[3:]))]
+
+        def linear(x, side, slot):
+            if gu.dyn_bank is None:
+                weight = banks[side].dequantize_expert(slot, dtype=x.dtype)
+            else:
+                weight = comfy.ops.dequantize_st16_tiles(slab.slabs[side][slot:slot + 1])[0].to(x.dtype)
+            return F.linear(x, weight)
+
+        ids = list(cold)
+        for i in range(0, len(ids), slab.capacity):
+            try:
+                group = ids[i:i + slab.capacity]
+                slots = slab.resolve(group, self._exec_counters)
+            except Exception:
+                self.experts.release_slab_storage()
+                raise
+            for eid in group:
+                slot = slots[eid]
+                span = cold[eid]
+                mid = comfy.ops._swiglu_eager(linear(rows[span], 0, slot))
+                out[span] = linear(mid, 1, slot) * sorted_weights[span]
+        result = torch.empty_like(out)
+        result[order] = out
+        return result.view(len(flat), self.top_k, -1).sum(1)
+
     def _forward_routed_device_compact(
         self,
         flat: torch.Tensor,
@@ -2112,18 +2491,58 @@ class Qwen4SparseMoe(nn.Module):
         counters: Optional[Any],
         route_topk8_op: Optional[Any] = None,
     ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], str]:
-        m, hidden = int(flat.shape[0]), int(flat.shape[1])
-        if m == 0:
+        if flat.shape[0] == 0:
             return torch.empty_like(flat), None, None, "empty"
 
-        tier_slot = self._get_identity_tier_slot(flat.device)
-        cap_w4 = min(256, m * 8)
+        route = self._compact_route(flat, router_logits, route_op, route_topk8_op, counters)
+        return self._run_compact(flat, router_logits, route)
 
+    def _compact_route(self, flat, router_logits, route_op, route_topk8_op, counters):
+        m = flat.shape[0]
+        tier_slot = self.experts.get_tier_slot(flat.device)
+        dyn = self.experts.gate_up_proj.dyn_bank
+        n_w4 = len(dyn.w4_slots) if dyn is not None else 256
+        cap_w4 = min(n_w4, m * 8)
+        cap_st = min(256 - n_w4, m * 8)
+
+        topk_idx: Optional[torch.Tensor] = None
+        if route_topk8_op is not None:
+            topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_topk8_op(
+                router_logits.contiguous(),
+                tier_slot,
+                n_w4,
+                cap_w4,
+                cap_st,
+            )
+        else:
+            rl_f32 = router_logits if router_logits.dtype == torch.float32 else router_logits.float()
+            topk_vals, topk_idx = torch.topk(rl_f32, k=8, dim=-1)
+            topk_idx_i32 = topk_idx.to(torch.int32)
+            topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_op(
+                topk_vals.contiguous(),
+                topk_idx_i32.contiguous(),
+                tier_slot,
+                n_w4,
+                cap_w4,
+                cap_st,
+            )
+        if counters is not None:
+            if flat.is_cuda:
+                if hasattr(counters, "device_route_compact_calls"):
+                    counters.device_route_compact_calls += 1
+                if hasattr(counters, "device_route_cuda_calls"):
+                    counters.device_route_cuda_calls += 1
+            elif hasattr(counters, "device_route_cpu_calls"):
+                counters.device_route_cpu_calls += 1
+
+        return topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx, topk_idx, cap_w4
+
+    def _nvfp4_grouped_op(self, flat):
+        m, hidden = flat.shape
         gu_proj = self.experts.gate_up_proj
         dn_proj = self.experts.down_proj
-        gu_nvfp4 = getattr(gu_proj, "nvfp4_bank", None)
-        dn_nvfp4 = getattr(dn_proj, "nvfp4_bank", None)
-
+        gu_nvfp4 = gu_proj.nvfp4_bank
+        dn_nvfp4 = dn_proj.nvfp4_bank
         # Fast path 1: Zero-sync grouped single-tier NVFP4 CUDA MoE (CUDA Graph safe).
         grouped_op = None
         if (
@@ -2143,39 +2562,31 @@ class Qwen4SparseMoe(nn.Module):
                     grouped_op = occupancy_op if self.moe_mma_min_rows is None else partial(occupancy_op, mma_min_rows=self.moe_mma_min_rows)
             if grouped_op is None:
                 grouped_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_dp4a_ws", flat.device)
+        return grouped_op
+
+    def _run_compact(self, flat, router_logits, route, resolved=False):
+        m, hidden = flat.shape
+        topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx, topk_idx, cap_w4 = route
+        dyn = self.experts.gate_up_proj.dyn_bank
+        gu_proj = self.experts.gate_up_proj
+        dn_proj = self.experts.down_proj
+        gu_nvfp4 = getattr(gu_proj, "nvfp4_bank", None)
+        dn_nvfp4 = getattr(dn_proj, "nvfp4_bank", None)
+
+        grouped_op = self._nvfp4_grouped_op(flat) if dyn is None else None
         dev = flat.device
         qact_k128_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("quant_act_k128_i8", dev) if grouped_op is not None else None
         packed = qact_k128_op(flat) if qact_k128_op is not None else None
 
-        topk_idx: Optional[torch.Tensor] = None
-        if route_topk8_op is not None and gu_nvfp4 is not None and dn_nvfp4 is not None:
-            topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_topk8_op(
-                router_logits.contiguous(),
-                tier_slot,
-                256,
-                cap_w4,
-                0,
-            )
-        else:
-            rl_f32 = router_logits if router_logits.dtype == torch.float32 else router_logits.float()
-            topk_vals, topk_idx = torch.topk(rl_f32, k=8, dim=-1)
-            topk_idx_i32 = topk_idx.to(torch.int32)
-            topk_weights, expert_offsets, expert_ids, gather_tok_idx, tok_row_idx = route_op(
-                topk_vals.contiguous(),
-                topk_idx_i32.contiguous(),
-                tier_slot,
-                256,
-                cap_w4,
-                0,
-            )
-        if counters is not None:
-            if flat.is_cuda:
-                if hasattr(counters, "device_route_compact_calls"):
-                    counters.device_route_compact_calls += 1
-                if hasattr(counters, "device_route_cuda_calls"):
-                    counters.device_route_cuda_calls += 1
-            elif hasattr(counters, "device_route_cpu_calls"):
-                counters.device_route_cpu_calls += 1
+        if dyn is not None:
+            grouped = comfy.ops.resolve_comfy_kitchen_nvrtc_op("dyn2tier_moe_grouped_dp4a_ws", dev)
+            swiglu = comfy.ops.resolve_comfy_kitchen_nvrtc_op("dyn2tier_swiglu_quant_k128_grouped_i8", dev)
+            if grouped is not None and swiglu is not None:
+                out = self._two_tier_grouped(flat, gather_tok_idx, expert_offsets, expert_ids, cap_w4, grouped, swiglu, resolved)
+                return out, tok_row_idx, topk_weights, "two_tier_grouped"
+            return self._eager_routed(flat, router_logits)
+        if self.experts.capacity and grouped_op is None:
+            return self._eager_routed(flat, router_logits)
 
         if grouped_op is not None:
             swiglu_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("swiglu_quant_k128_grouped_i8", dev)
@@ -2191,7 +2602,11 @@ class Qwen4SparseMoe(nn.Module):
                 q = torch.round(torch.clamp(xf * inv.unsqueeze(-1), -127.0, 127.0)).to(torch.int8).reshape(rows, cols).contiguous()
                 return q.view(torch.int32), sc.contiguous()
 
+            slab = self.experts.get_slab(dev)
+
             def _resolve_nvfp4_tensors(proj, bank, primary_weight: Optional[torch.Tensor]):
+                if slab is not None:
+                    return slab.slabs[:3] if proj is gu_proj else slab.slabs[3:]
                 raw_q = primary_weight if primary_weight is not None else bank.w4_qdata
                 raw_bs = getattr(proj, "_nvfp4_block_scale", None)
                 if raw_bs is None:
@@ -2205,6 +2620,8 @@ class Qwen4SparseMoe(nn.Module):
                 return w4_q, w4_bs, w4_gs
 
             def _cast_primary(proj):
+                if slab is not None:
+                    return contextlib.nullcontext((None, None))
                 if getattr(proj, "comfy_cast_weights", False) and proj.weight is not None:
                     return comfy.ops.CastBiasWeightContext(
                         proj,
@@ -2216,7 +2633,7 @@ class Qwen4SparseMoe(nn.Module):
                 return contextlib.nullcontext((proj.weight, None))
 
             out_dt = torch.bfloat16 if flat.dtype == torch.bfloat16 else torch.float32
-            use_m1_bcast = m == 1 and cap_w4 == 8
+            use_m1_bcast = m == 1 and cap_w4 == 8 and (slab is None or slab.capacity >= 8)
             x_i8x4, x_sc = packed if packed is not None else _quant_k128_i8(flat)
             if use_m1_bcast:
                 gu_out_buf: Optional[torch.Tensor] = torch.empty(
@@ -2234,44 +2651,54 @@ class Qwen4SparseMoe(nn.Module):
                 gu_out_buf = None
                 dn_out_buf = None
                 eff_offsets = expert_offsets
-            with _cast_primary(gu_proj) as (gu_primary, _):
-                gu_w4_q, gu_w4_bs, gu_w4_gs = _resolve_nvfp4_tensors(gu_proj, gu_nvfp4, gu_primary)
-                gu_out = grouped_op(
-                    x_i8x4,
-                    x_sc,
-                    gu_w4_q,
-                    gu_w4_bs,
-                    gu_w4_gs,
-                    expert_ids,
-                    out=gu_out_buf,
-                    expert_offsets=eff_offsets,
-                    out_dtype=out_dt,
-                )
-            quant_g32 = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_moe_swiglu_quant_g32", dev)
-            if quant_g32 is not None:
-                mid, mid_sc = quant_g32(gu_out)
-                mid_i8 = mid.view(torch.int32)
-            else:
-                if swiglu_op is not None:
-                    try:
-                        mid_i8, mid_sc = swiglu_op(gu_out)
-                    except TypeError:
-                        mid_i8, mid_sc = swiglu_op(gu_out, expert_offsets, k_w4=cap_w4)
+
+            def run_group(x_i8x4, x_sc, expert_ids, eff_offsets):
+                with _cast_primary(gu_proj) as (gu_primary, _):
+                    gu_w4_q, gu_w4_bs, gu_w4_gs = _resolve_nvfp4_tensors(gu_proj, gu_nvfp4, gu_primary)
+                    gu_out = grouped_op(
+                        x_i8x4,
+                        x_sc,
+                        gu_w4_q,
+                        gu_w4_bs,
+                        gu_w4_gs,
+                        expert_ids,
+                        out=gu_out_buf,
+                        expert_offsets=eff_offsets,
+                        out_dtype=out_dt,
+                    )
+                quant_g32 = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_moe_swiglu_quant_g32", dev)
+                if quant_g32 is not None:
+                    mid, mid_sc = quant_g32(gu_out)
+                    mid_i8 = mid.view(torch.int32)
                 else:
-                    mid_i8, mid_sc = _quant_k128_i8(comfy.ops._swiglu_eager(gu_out))
-            with _cast_primary(dn_proj) as (dn_primary, _):
-                dn_w4_q, dn_w4_bs, dn_w4_gs = _resolve_nvfp4_tensors(dn_proj, dn_nvfp4, dn_primary)
-                dn_out = grouped_op(
-                    mid_i8,
-                    mid_sc,
-                    dn_w4_q,
-                    dn_w4_bs,
-                    dn_w4_gs,
-                    expert_ids,
-                    out=dn_out_buf,
-                    expert_offsets=eff_offsets,
-                    out_dtype=out_dt,
-                )
+                    if swiglu_op is not None:
+                        try:
+                            mid_i8, mid_sc = swiglu_op(gu_out)
+                        except TypeError:
+                            mid_i8, mid_sc = swiglu_op(gu_out, eff_offsets, k_w4=len(expert_ids))
+                    else:
+                        mid_i8, mid_sc = _quant_k128_i8(comfy.ops._swiglu_eager(gu_out))
+                with _cast_primary(dn_proj) as (dn_primary, _):
+                    dn_w4_q, dn_w4_bs, dn_w4_gs = _resolve_nvfp4_tensors(dn_proj, dn_nvfp4, dn_primary)
+                    dn_out = grouped_op(
+                        mid_i8,
+                        mid_sc,
+                        dn_w4_q,
+                        dn_w4_bs,
+                        dn_w4_gs,
+                        expert_ids,
+                        out=dn_out_buf,
+                        expert_offsets=eff_offsets,
+                        out_dtype=out_dt,
+                    )
+                return dn_out
+
+            if slab is None or resolved:
+                dn_out = run_group(x_i8x4, x_sc, expert_ids, eff_offsets)
+            else:
+                outputs = [run_group(x_i8x4[a:b], x_sc[a:b], slots, None if use_m1_bcast else bounds)
+                           for a, b, slots, bounds, _ in self._expert_batches(expert_ids, expert_offsets, 0)]
+                dn_out = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
             return dn_out, tok_row_idx, topk_weights, "nvfp4_grouped_cuda"
 
         with gu_proj.bank_resident(flat) as gu_bank, dn_proj.bank_resident(flat) as dn_bank:
@@ -2317,15 +2744,51 @@ class Qwen4SparseMoe(nn.Module):
             path_tag = "nvfp4_eager_fallback" if gu_nvfp4 is not None else "eager"
             return out_rows, tok_row_idx, topk_weights, path_tag
 
-    def _forward_routed(self, flat, bf16_sm_op, counters):
+    def _small_linear(self, flat):
+        hidden = flat.shape[-1]
+        return (
+            comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", flat.device)
+            if (1 <= int(flat.shape[0]) <= 16 and flat.is_cuda and flat.dtype == torch.bfloat16 and (hidden % 8) == 0)
+            else None
+        )
+
+    def _slab_graph_inputs(self, x):
+        flat = x.flatten(0, 1)
+        if self.num_experts != 256 or self.top_k != 8 or len(flat) > 8:
+            return None
+        resolve = comfy.ops.resolve_comfy_kitchen_nvrtc_op
+        route = resolve("device_route_compact_256", x.device)
+        topk = None
+        if self.experts.tier_slots is not None:
+            if (route is None or resolve("dyn2tier_moe_grouped_dp4a_ws", x.device) is None
+                    or resolve("dyn2tier_swiglu_quant_k128_grouped_i8", x.device) is None):
+                return None
+        else:
+            topk = resolve("device_route_topk8_compact_256", x.device)
+            if (route is None and topk is None) or self._nvfp4_grouped_op(flat) is None:
+                return None
+        linear = self._small_linear(flat)
+        shared = self._forward_shared(x, linear, self._exec_counters)
+        logits = self._router_logits(flat, linear)
+        return self._compact_route(flat, logits, route, topk, self._exec_counters), shared
+
+    def _slab_graph_output(self, x, route, shared, hc, resolved):
+        rows, slots, weights, _ = self._run_compact(x.flatten(0, 1), None, route, resolved)
+        output = self._combine(x, rows, slots, weights, *shared, hc)
+        if output is not hc[1]:
+            hc[1].copy_(output)
+
+    def _router_logits(self, flat, bf16_sm_op):
         if (
             bf16_sm_op is not None
             and (weight := HyperConnection._resolve_plain_resident_linear_weight(self.gate, flat.device)) is not None
             and weight.dtype == torch.bfloat16
         ):
-            router_logits_raw = bf16_sm_op(flat, weight)
-        else:
-            router_logits_raw = self.gate(flat)
+            return bf16_sm_op(flat, weight)
+        return self.gate(flat)
+
+    def _forward_routed(self, flat, bf16_sm_op, counters):
+        router_logits_raw = self._router_logits(flat, bf16_sm_op)
         has_quant_moe = (
             getattr(self.experts.gate_up_proj, "nvfp4_bank", None) is not None
             and getattr(self.experts.down_proj, "nvfp4_bank", None) is not None
@@ -2338,10 +2801,16 @@ class Qwen4SparseMoe(nn.Module):
             route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
         if route_op is not None or (route_topk8_op is not None and has_quant_moe):
             return self._forward_routed_device_compact(flat, router_logits_raw, route_op, counters, route_topk8_op)
+        return self._eager_routed(flat, router_logits_raw)
+
+    def _eager_routed(self, flat, router_logits_raw):
         probs = F.softmax(router_logits_raw.float(), dim=-1)
         topk_weight, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
         topk_weight = (topk_weight / topk_weight.sum(dim=-1, keepdim=True)).to(flat.dtype)
-        routed = self.experts(flat, topk_idx, topk_weight)
+        if self.experts.capacity:
+            routed = self._eager_slab(flat, topk_idx, topk_weight)
+        else:
+            routed = self.experts(flat, topk_idx, topk_weight)
         path = "nvfp4_eager_fallback" if getattr(self.experts.gate_up_proj, "nvfp4_bank", None) is not None else "eager"
         return routed, None, None, path
 
@@ -2380,13 +2849,8 @@ class Qwen4SparseMoe(nn.Module):
         self, x: torch.Tensor, norm=None, *, hc: Optional[tuple[HyperConnection, torch.Tensor, torch.Tensor]] = None
     ) -> torch.Tensor:
         """Return the MoE output or update the supplied HC residual with the combined output."""
-        batch, seq_len, hidden = x.shape
-        flat = x.reshape(-1, hidden)
-        bf16_sm_op = (
-            comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", flat.device)
-            if (1 <= int(flat.shape[0]) <= 16 and flat.is_cuda and flat.dtype == torch.bfloat16 and (hidden % 8) == 0)
-            else None
-        )
+        flat = x.flatten(0, 1)
+        bf16_sm_op = self._small_linear(flat)
         counters = getattr(self, "_exec_counters", None)
         aux = self._get_shared_stream(flat)
         if aux is None:
@@ -2409,6 +2873,8 @@ class Qwen4SparseMoe(nn.Module):
             if dispatch_path == "nvfp4_grouped_cuda":
                 counters.nvfp4_moe_dispatches += 1
                 counters.nvfp4_moe_grouped_cuda_calls += 1
+            elif dispatch_path == "two_tier_grouped":
+                counters.two_tier_grouped_calls += 1
             elif dispatch_path == "nvfp4_eager_fallback":
                 counters.nvfp4_moe_eager_fallback_calls += 1
                 counters.eager_moe_dispatches += 1
@@ -2417,6 +2883,11 @@ class Qwen4SparseMoe(nn.Module):
                 counters.eager_moe_dispatches += 1
             else:
                 counters.eager_moe_dispatches += 1
+        return self._combine(x, rows, slots, weights, shared_out, shared_gate, hc)
+
+    def _combine(self, x, rows, slots, weights, shared_out, shared_gate, hc):
+        batch, seq_len, hidden = x.shape
+        flat = x.flatten(0, 1)
         shared_fused = False
         if slots is not None:
             shared_flat = shared_out.reshape(-1, hidden)
@@ -3074,6 +3545,7 @@ class Qwen4TransformerBlock(nn.Module):
         gdn_commits: Optional[list] = None,
         spec_ple_padded_out: Optional[torch.Tensor] = None,
         attention_input_out: Optional[torch.Tensor] = None,
+        deferred_moe=None,
     ):
         if self.ple is not None:
             if pregathered_ple_emb is not None:
@@ -3118,7 +3590,9 @@ class Qwen4TransformerBlock(nn.Module):
             mlp_in, mlp_inject = self.mlp_hyper_connection.pre_mix(x)
         else:
             x, mlp_in, mlp_inject = fused
-        if isinstance(self.mlp, Qwen4SparseMoe):
+        if deferred_moe is not None:
+            deferred_moe.extend((mlp_in, mlp_inject))
+        elif isinstance(self.mlp, Qwen4SparseMoe):
             x = self.mlp(mlp_in, hc=(self.mlp_hyper_connection, x, mlp_inject))
         else:
             ffn_out = self.mlp(mlp_in, norm=None)
@@ -3126,10 +3600,27 @@ class Qwen4TransformerBlock(nn.Module):
         return x, present_key_value
 
 
+_graph_reset = threading.local()
+
+
+@contextlib.contextmanager
+def _retire_graphs():
+    # Wait for outstanding launches once, including nested block and prefix resets.
+    previous = getattr(_graph_reset, "synchronized", None)
+    if previous is None:
+        _graph_reset.synchronized = False
+    try:
+        yield
+    finally:
+        if previous is None:
+            del _graph_reset.synchronized
+
+
 def _reset_cuda_graph_entry(entry: Any) -> None:
     if isinstance(entry, dict):
         for graph in entry.get("commit_graphs") or ():
             _reset_cuda_graph_entry(graph)
+        _reset_cuda_graph_entry(entry.get("post_graph"))
         _reset_cuda_graph_entry(entry.get("graph"))
         # Commit callbacks can still reference the entry and its tensors.
         entry.clear()
@@ -3137,8 +3628,15 @@ def _reset_cuda_graph_entry(entry: Any) -> None:
     graph = entry
     if hasattr(graph, "reset"):
         if torch.cuda.is_available() and isinstance(graph, torch.cuda.CUDAGraph):
-            torch.cuda.synchronize()
-        graph.reset()
+            if not getattr(_graph_reset, "synchronized", False):
+                torch.cuda.synchronize()
+                if hasattr(_graph_reset, "synchronized"):
+                    _graph_reset.synchronized = True
+        try:
+            graph.reset()
+        except RuntimeError as exc:
+            # Continue releasing other graphs and weights if the driver rejected a reset.
+            logging.warning("CUDA graph reset failed: %s", exc)
 
 
 _VBAR_PAGE_SIZE = 32 << 20
@@ -3407,10 +3905,6 @@ def _ensure_aimdo_capture_headroom(device: torch.device, needed_bytes: int = 128
         or torch.cuda.is_current_stream_capturing()
     ):
         return True, False
-    try:
-        import comfy_aimdo.control as aimdo_control
-    except Exception:
-        return True, False
     if getattr(aimdo_control, "lib", None) is None:
         return True, False
 
@@ -3449,6 +3943,7 @@ def _ensure_aimdo_capture_headroom(device: torch.device, needed_bytes: int = 128
 class Qwen4Transformer(nn.Module):
     def __init__(self, config: Qwen4Config, device=None, dtype=None, ops=None):
         super().__init__()
+        self._exec_lock = threading.RLock()
         self.config = config
         self.prefetch_dynamic_vbars = True
         self.graph_dynamic_vbar_blocks = False  # MoE host sync + eager sigmoid-GDN decode
@@ -3481,14 +3976,31 @@ class Qwen4Transformer(nn.Module):
         self._fast_token_plan: Optional[dict[str, Any]] = None
         self._last_decode_tail_ctx: Optional[tuple[int, tuple[Any, ...], dict[str, Any]]] = None
 
+        if config.num_experts:
+            self.register_load_state_dict_post_hook(self._size_expert_slabs)
         self.embed_tokens = ops.Embedding(config.vocab_size, config.hidden_size, device=device, dtype=dtype)
         self.layers = nn.ModuleList([
             Qwen4TransformerBlock(config, index=i, device=device, dtype=dtype, ops=ops)
             for i in range(config.num_hidden_layers)
         ])
+        for layer in self.layers:
+            if isinstance(layer.mlp, Qwen4SparseMoe):
+                layer.mlp.experts._exec_lock = self._exec_lock
         self.hyper_connection_mixer = HyperConnection(config, has_inject=False, device=device, dtype=dtype, ops=ops)
         if config.lm_head:
             self.lm_head = ops.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
+
+    def _size_expert_slabs(self, module, incompatible_keys):
+        banks = [layer.mlp.experts for layer in self.layers if layer.mlp.experts.capacity]
+        budget = self.config.expert_slab_budget_bytes
+        if not banks:
+            return
+        if budget is None and self.config.expert_slab_max_slots is None:
+            budget = comfy.ops.resolve_st16_slab_cache_mib() << 20
+        if budget:
+            specs = [bank.slab_spec() for bank in banks]
+            for bank, count in zip(banks, _slab_capacities(specs, budget)):
+                bank.capacity = min(count, bank.max_slots) if bank.max_slots else count
 
     def _clear_fast_token_plan(self):
         if self._fast_token_plan is not None:
@@ -3503,8 +4015,12 @@ class Qwen4Transformer(nn.Module):
         self._tail_graph, self._tail_graph_warmed = self._other_tails.pop(width, (None, None))
         self._clear_fast_token_plan()
 
-    def _clear_other_tails(self):
-        count = 0
+    @_retire_graphs()
+    def _clear_tail_graphs(self):
+        self._clear_fast_token_plan()
+        count = int(self._tail_graph is not None)
+        _reset_cuda_graph_entry(self._tail_graph)
+        self._tail_graph = self._tail_graph_warmed = None
         for entry, _ in self._other_tails.values():
             if entry is not None:
                 _reset_cuda_graph_entry(entry)
@@ -3520,11 +4036,12 @@ class Qwen4Transformer(nn.Module):
         _reset_cuda_graph_entry(buffers)
         return 1
 
+    @_serialized
+    @_retire_graphs()
     def invalidate_cuda_graphs(self) -> int:
         """Reset and clear all captured CUDA Graphs, pooled decode KV caches, RoPE tables, and capture streams."""
         n = (
-            len(self._block_graphs) + self._clear_other_tails() + self._clear_slot_buffers()
-            + (1 if self._tail_graph is not None else 0)
+            len(self._block_graphs) + self._clear_tail_graphs() + self._clear_slot_buffers()
             + (1 if self._whole_graph is not None else 0)
             + len(self._whole_verify_graphs)
         )
@@ -3532,14 +4049,11 @@ class Qwen4Transformer(nn.Module):
             self._clear_prefix_graphs(shared, collect=False)
         for entry in self._block_graphs.values():
             _reset_cuda_graph_entry(entry)
-        _reset_cuda_graph_entry(self._tail_graph)
         _reset_cuda_graph_entry(self._whole_graph)
         for entry in self._whole_verify_graphs.values():
             _reset_cuda_graph_entry(entry)
         self._block_graphs.clear()
         self._block_graph_warmed.clear()
-        self._tail_graph = None
-        self._tail_graph_warmed = None
         self._whole_graph = None
         self._whole_graph_warmed = None
         self._whole_verify_graphs.clear()
@@ -3554,11 +4068,10 @@ class Qwen4Transformer(nn.Module):
             if layer.layer_type != "linear_attention":
                 layer.self_attn._rope_inv_freq_cache.clear()
             if isinstance(layer.mlp, Qwen4SparseMoe):
-                layer.mlp._identity_tier_slot_cache = None
+                n += layer.mlp.invalidate_cuda_graphs()
         self._graph_capture_streams.clear()
         self._graph_pools.clear()
         self._decode_graph_buffers.clear()
-        self._clear_fast_token_plan()
         self._last_decode_tail_ctx = None
 
         self._screened_head = None
@@ -3589,6 +4102,7 @@ class Qwen4Transformer(nn.Module):
                 torch.addmm(one[0], one, one)
 
     @staticmethod
+    @_retire_graphs()
     def _clear_prefix_graphs(shared, *, collect=True):
         # Prefix graphs read intermediate tensors owned by the verify blocks.
         graphs = shared.pop("commit_graphs", None)
@@ -3598,6 +4112,7 @@ class Qwen4Transformer(nn.Module):
             if collect:
                 gc.collect()
 
+    @_retire_graphs()
     def _invalidate_block_graph(self, group_key: Any, *, _rewarm: bool = True) -> int:
         """Reset and drop a single block or block-group CUDA Graph entry."""
         self._clear_fast_token_plan()
@@ -3613,6 +4128,8 @@ class Qwen4Transformer(nn.Module):
             self._finish_graph_eviction()
         return 1
 
+    @_serialized
+    @_retire_graphs()
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
         """Selectively drop CUDA Graphs whose VBAR pages are being or have been evicted."""
         if self.config.ple_layer_idx >= 0:
@@ -3629,11 +4146,15 @@ class Qwen4Transformer(nn.Module):
             self._whole_verify_warmed.clear()
             self._graph_generation += 1
 
-        dropped = self._drop_page_graphs(_vbar_eviction_check(vbar, bytes_to_free), dropped)
-        if dropped > 0:
-            gc.collect()
+        affected = _vbar_eviction_check(vbar, bytes_to_free)
+        dropped = self._drop_page_graphs(lambda entry: entry.get("post_graph") is not None
+                                         or entry.get("deferred_moe") or not self._storage_current(entry) or affected(entry), dropped)
+        for layer in self.layers:
+            if isinstance(layer.mlp, Qwen4SparseMoe):
+                dropped += layer.mlp.experts.release_slab_storage()
         return dropped
 
+    @_retire_graphs()
     def _drop_page_graphs(self, affected, dropped=0):
         for group_key, entry in list(self._block_graphs.items()):
             if affected(entry):
@@ -3650,6 +4171,8 @@ class Qwen4Transformer(nn.Module):
             dropped += 1
         if dropped > 0:
             self._clear_fast_token_plan()
+            # Collect graph reference cycles once for the entire eviction.
+            gc.collect()
             self._finish_graph_eviction()
         return dropped
 
@@ -3844,7 +4367,7 @@ class Qwen4Transformer(nn.Module):
 
             mlp = layer.mlp
             if isinstance(mlp, Qwen4SparseMoe):
-                if mlp.num_experts != 256 or mlp.top_k != 8:
+                if mlp.experts.capacity or mlp.experts.tier_slots is not None or mlp.num_experts != 256 or mlp.top_k != 8:
                     return None
                 if comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", device) is None:
                     return None
@@ -3972,6 +4495,7 @@ class Qwen4Transformer(nn.Module):
         torch.argmax(logits, dim=-1, keepdim=True, out=static_next_tok)
         return res_hc
 
+    @_serialized
     def _run_whole_model_graph_step(
         self,
         sig: tuple[Any, ...],
@@ -4213,6 +4737,7 @@ class Qwen4Transformer(nn.Module):
         if draft_tail is not None:
             draft_tail(static_tok_ids, static_next_tok, static_tap_outs, static_kv_pos[:1])
 
+    @_serialized
     def _run_whole_verify_graph_step(
         self,
         sig: tuple[Any, ...],
@@ -4275,7 +4800,7 @@ class Qwen4Transformer(nn.Module):
                     graphs[n_acc - 1].replay()
                 _advance_verified_prefix(past_key_values, ple_state, cand_tok_ids, n_acc, self.config.ngram_size, dev)
 
-            return _commit
+            return self._locked_commit(_commit)
 
         entry = self._whole_verify_graphs.get(cache_key)
         if entry is not None and entry["sig"] == full_sig:
@@ -4477,6 +5002,17 @@ class Qwen4Transformer(nn.Module):
             _make_commit_fn(captured_entry),
         )
 
+    def _locked_commit(self, commit):
+        generation = self._graph_generation
+
+        def run(n_acc):
+            with self._exec_lock:
+                if generation != self._graph_generation:
+                    raise RuntimeError("Verification state was invalidated before commit")
+                commit(n_acc)
+        return run
+
+    @_serialized
     def _commit_block_prefix(self, shared, commits, ple, count, device):
         padded = shared["padded"]
         with contextlib.ExitStack() as stack:
@@ -4528,6 +5064,7 @@ class Qwen4Transformer(nn.Module):
                 shared["commit_graphs"] = graphs
             shared["commit_graphs"][count - 1].replay()
 
+    @_serialized
     def _run_eager_verify_step(
         self,
         cand_tok_ids: list[int] | torch.Tensor,
@@ -4625,7 +5162,7 @@ class Qwen4Transformer(nn.Module):
                     _commit_prefix(gdn_commits, ple_state, ple_padded, n_acc, device)
                 _advance_verified_prefix(past_key_values, ple_state, cand_tok_ids, n_acc, self.config.ngram_size, device)
 
-        return logits, v_argmax, res_hc, _commit
+        return logits, v_argmax, res_hc, self._locked_commit(_commit)
 
     def _get_graph_capture_stream(self, device: torch.device):
         key = str(device)
@@ -4831,7 +5368,8 @@ class Qwen4Transformer(nn.Module):
         self._clear_fast_token_plan()
         self._fast_token_plan = {
             "key": plan_key, "spans": spans,
-            "replays": tuple(e["graph"].replay for e in all_entries),
+            "replays": tuple(partial(self._replay_slab, e) if e.get("post_graph") is not None else e["graph"].replay
+                             for e in all_entries),
             "updates": tuple(update for e in fast_entries for update in e["updates"]),
         }
         return spans
@@ -4852,6 +5390,7 @@ class Qwen4Transformer(nn.Module):
         group_size = min(8, max(1, int(self.graph_block_group_size)))
         can_group = (
             1 < group_size < len(self.layers)
+            and not any(isinstance(layer.mlp, Qwen4SparseMoe) and layer.mlp.experts.capacity for layer in self.layers)
             and fixed_kv
             and batch_size == 1
             and (seq_len == 1 or verifying)
@@ -4981,8 +5520,8 @@ class Qwen4Transformer(nn.Module):
 
             # Verify MoE path is zero-sync CUDA Graph safe (Fast Path 1 grouped NVFP4 OR Fast Path 2 dense BMM).
             mlp = layer.mlp
-            if isinstance(mlp, Qwen4SparseMoe):
-                if mlp.num_experts != 256 or mlp.top_k != 8:
+            if isinstance(mlp, Qwen4SparseMoe) and not mlp.experts.capacity:
+                if mlp.experts.tier_slots is not None or mlp.num_experts != 256 or mlp.top_k != 8:
                     return None, {}
                 if comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", dev) is None:
                     return None, {}
@@ -5094,8 +5633,63 @@ class Qwen4Transformer(nn.Module):
         }
 
     @staticmethod
-    def _replay_block(entry, past_key_values, gdn_commits):
+    def _storage_current(entry):
+        for bank, generation, capacity in entry.get("storage_generation", ()):
+            if bank.storage_generation != generation or bank.capacity != capacity:
+                return False
+        return True
+
+    def _current_block(self, group_key):
+        entry = self._block_graphs.get(group_key)
+        if entry is not None and not self._storage_current(entry):
+            self._invalidate_block_graph(group_key)
+            return None
+        return entry
+
+    def _replay_slab(self, entry):
+        if not self._storage_current(entry):
+            self._invalidate_block_graph(entry["group_key"])
+            return False
         entry["graph"].replay()
+        layer = self.layers[entry["layer_idx"]]
+        mlp = layer.mlp
+        route, shared = entry["slab_inputs"]
+        _, offsets, ids, _, _, _, cap_w4 = route
+        hot = cap_w4 if mlp.experts.tier_slots is not None else 0
+        slab = mlp.experts.slab
+        routes, _ = slab.read_routes(ids, offsets, hot)
+        try:
+            if len(routes) > slab.capacity:
+                # A wider verify window can require multiple passes through a small slab.
+                x, inject = entry["deferred_moe"]
+                hc = (layer.mlp_hyper_connection, entry["buf_out"], inject)
+                mlp._slab_graph_output(x, route, shared, hc, resolved=False)
+                return
+            slab.remap(ids, routes, hot, mlp._exec_counters)
+        except Exception:
+            idx = entry["layer_idx"]
+            self._drop_page_graphs(lambda graph: graph.get("layer_idx") == idx)
+            mlp.experts.release_slab_storage()
+            raise
+        entry["post_graph"].replay()
+
+    def _replay_block(self, entry, past_key_values, gdn_commits):
+        if entry.get("post_graph") is not None:
+            if self._replay_slab(entry) is False:
+                return False
+        elif not self._storage_current(entry):
+            self._invalidate_block_graph(entry["group_key"])
+            return False
+        elif entry.get("deferred_moe"):
+            entry["graph"].replay()
+            layer = self.layers[entry["layer_idx"]]
+            mlp_in, inject = entry["deferred_moe"]
+            residual = entry["buf_out"]
+            output = layer.mlp(mlp_in, hc=(layer.mlp_hyper_connection, residual, inject))
+            if output is not residual:
+                residual.copy_(output)
+        else:
+            entry["graph"].replay()
         for idx, commit, inputs in entry["updates"]:
             gdn_commits.append((past_key_values[idx], commit, inputs))
 
@@ -5108,7 +5702,13 @@ class Qwen4Transformer(nn.Module):
         in_slot = g_idx & 1
         buf_in = shared["static_hc"][in_slot]
         buf_out = shared["static_hc"][1 - in_slot]
-        full_sig = (sig, in_slot, shared_key)
+        banks = [self.layers[idx].mlp.experts for idx in layer_indices if isinstance(self.layers[idx].mlp, Qwen4SparseMoe)]
+        routing_refs = tuple(bank.get_tier_slot(dev) for bank in banks)
+        for bank in banks:
+            if bank.capacity:
+                bank.get_slab(dev)
+        storage_generation = tuple((bank, bank.storage_generation, bank.capacity) for bank in banks)
+        full_sig = (sig, in_slot, shared_key, storage_generation)
         entry = self._block_graphs.get(group_key)
         if entry is not None and entry["sig"] != full_sig:
             self._invalidate_block_graph(group_key)
@@ -5124,6 +5724,9 @@ class Qwen4Transformer(nn.Module):
                 counters.graph_block_replays += 1
             return buf_out
 
+        # Slab blocks split capture at the host lookup between routing and projection.
+        mlp = self.layers[layer_indices[0]].mlp
+        deferred_moe = [] if isinstance(mlp, Qwen4SparseMoe) and mlp.experts.capacity else None
         layer_inputs = {}
         for idx in layer_indices:
             layer = self.layers[idx]
@@ -5169,6 +5772,7 @@ class Qwen4Transformer(nn.Module):
         # so all verify blocks share one scratch pool instead of one PrivatePool per block.
         pool = self._get_graph_pool(dev) if can_share_pool else None
         graph = torch.cuda.CUDAGraph()
+        post_graph = slab_inputs = None
         updates = []
         try:
             with torch.cuda.graph(graph, pool=pool, stream=cap_stream, capture_error_mode="thread_local"):
@@ -5178,7 +5782,7 @@ class Qwen4Transformer(nn.Module):
                     cur_hc, _ = self.layers[idx](
                         cur_hc, freqs_cis=shared["static_freqs"], past_key_value=past_key_values[idx],
                         attention_input_out=shared["taps"].get(idx - 1), gdn_commits=commits,
-                        **layer_inputs[idx],
+                        deferred_moe=deferred_moe, **layer_inputs[idx],
                     )
                     if commits:
                         for _, commit, inputs in commits:
@@ -5192,8 +5796,16 @@ class Qwen4Transformer(nn.Module):
                     commits = None
                 buf_out.copy_(cur_hc)
                 cur_hc = None
+                if deferred_moe:
+                    slab_inputs = mlp._slab_graph_inputs(deferred_moe[0])
+            if slab_inputs is not None:
+                post_graph = torch.cuda.CUDAGraph()
+                x, inject = deferred_moe
+                hc = (self.layers[layer_indices[0]].mlp_hyper_connection, buf_out, inject)
+                with torch.cuda.graph(post_graph, pool=pool, stream=cap_stream, capture_error_mode="thread_local"):
+                    mlp._slab_graph_output(x, *slab_inputs, hc, resolved=True)
         except RuntimeError:
-            _reset_cuda_graph_entry(graph)
+            _reset_cuda_graph_entry({"post_graph": post_graph, "graph": graph})
             self._block_graph_warmed.pop(group_key, None)
             self._finish_graph_eviction()
             if counters is not None:
@@ -5203,6 +5815,9 @@ class Qwen4Transformer(nn.Module):
         kv_fast = self._group_kv_fast_key(layer_indices, past_key_values, ple_state)
         entry = {
             **vbar_meta, "sig": full_sig, "graph": graph, "updates": updates,
+            "post_graph": post_graph, "slab_inputs": slab_inputs,
+            "group_key": group_key, "routing_refs": routing_refs, "storage_generation": storage_generation,
+            "deferred_moe": deferred_moe, "layer_idx": layer_indices[0],
             "graph_gen": self._graph_generation, "shared_key": shared_key,
             "in_slot": in_slot, "buf_in": buf_in, "buf_out": buf_out,
             "kv_ptrs": kv_fast[0] if kv_fast is not None else None,
@@ -5516,6 +6131,7 @@ class Qwen4Transformer(nn.Module):
             device=device,
         )
 
+    @_serialized
     def forward(
         self,
         x,
@@ -5695,9 +6311,10 @@ class Qwen4Transformer(nn.Module):
             if len(self._block_graphs) >= len(layer_groups):
                 for g_idx, grp in enumerate(layer_groups):
                     group_key = ("verify", seq_len, grp) if verifying else grp[0] if len(grp) == 1 else grp
-                    entry = self._block_graphs.get(group_key)
+                    entry = self._current_block(group_key)
                     if (
                         entry is None
+                        or (entry.get("deferred_moe") and entry.get("post_graph") is None)
                         or entry.get("graph_gen") != self._graph_generation
                         or entry.get("shared_key") != shared_key
                         or entry.get("in_slot") != (g_idx & 1)
@@ -5834,7 +6451,7 @@ class Qwen4Transformer(nn.Module):
 
                         graph_out = None
                         if graph_step:
-                            entry = self._block_graphs.get(group_key)
+                            entry = self._current_block(group_key)
                             if (
                                 entry is not None
                                 and entry.get("graph_gen") == self._graph_generation
@@ -6075,31 +6692,45 @@ class _nullcontext:
 # Top-Level Qwen4 Model Wrapper
 # ==============================================================================
 
-class _MTPCostPolicy:
-    """Per-generation throughput estimates. Depth zero is ordinary target decode."""
+class _SpeculativeWidthPolicy:
+    """Compare emitted tokens per millisecond within one generation."""
 
-    def __init__(self, candidates=(3, 1, 2)):
+    def __init__(self, candidates):
         self.candidates = candidates
-        self.rates = {}
-        self.samples = dict.fromkeys((0, *candidates), 0)
-        self.since_baseline = 0
+        self.width = candidates[0]
+        self.tokens = {}
+        self.step_ms = {}
+        self.dwell = 0
 
-    def record(self, depth, emitted, step_ms):
+    def record(self, width, emitted, step_ms):
         if step_ms <= 0 or emitted <= 0:
             return
-        rate = emitted / step_ms
-        self.rates[depth] = 0.85 * self.rates.get(depth, rate) + 0.15 * rate
-        self.samples[depth] += 1
-        self.since_baseline = self.since_baseline + 1 if depth else 0
+        self.dwell += 1
+        # Keep warmup and graph capture out of the first estimate for each width.
+        if self.dwell <= 2 and width not in self.tokens:
+            return
+        self.tokens[width] = 0.85 * self.tokens.get(width, emitted) + 0.15 * emitted
+        self.step_ms[width] = 0.85 * self.step_ms.get(width, step_ms) + 0.15 * step_ms
 
-    def choose(self):
-        if self.samples[0] < 3 or self.since_baseline >= 32:
-            return 0
-        for depth in self.candidates:
-            if self.samples[depth] < 3:
-                return depth
-        best = max(self.candidates, key=self.rates.get)
-        return best if self.rates[best] >= self.rates[0] else None
+    def tokens_per_ms(self, width):
+        return self.tokens[width] / self.step_ms[width]
+
+    def choose(self, max_width=None):
+        if self.dwell < 8:
+            return self.width
+        # Sample each width for a full window before comparing throughput.
+        if len(self.tokens) < len(self.candidates):
+            best = self.candidates[len(self.tokens)]
+        else:
+            eligible = (w for w in self.candidates if max_width is None or w <= max_width)
+            best = max(eligible, key=self.tokens_per_ms)
+            if self.tokens_per_ms(best) < 1.05 * self.tokens_per_ms(self.width):
+                return self.width
+            if best == 0:
+                return None  # Ordinary decode won. Stop maintaining the draft cache.
+        self.width = best
+        self.dwell = 0
+        return best
 
 
 class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
@@ -6111,6 +6742,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         self._mtp_sync_graph: Optional[dict[str, Any]] = None
         self._mtp_sync_warmed: Optional[dict[str, Any]] = None
         self._mtp_kv_pool: dict[Any, Any] = {}
+        self._auto_slab = False
         if operations is None:
             operations = ops
         valid_fields = {f.name for f in Qwen4Config.__dataclass_fields__.values()}
@@ -6119,7 +6751,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         self.num_layers = config.num_hidden_layers
         self.dflash2: Optional[Qwen4DFlash2Drafter] = None
         self.model = Qwen4Transformer(config, device=device, dtype=dtype, ops=operations)
+        self._exec_lock = self.model._exec_lock
         self.mtp = Qwen4MTPHead(config, device=device, dtype=dtype, ops=operations) if config.mtp else None
+        if self.mtp is not None and config.num_experts:
+            # Draft weights stay eligible for the separate MTP graph.
+            self.mtp.layers[0].mlp.experts._exec_lock = self._exec_lock
+            self.mtp.layers[0].mlp.experts.budget = 0
+            self.mtp.layers[0].mlp.experts.max_slots = None
 
         decode_units = [self.model.layers] + ([self.mtp] if self.mtp is not None else []) + ([self.model.lm_head] if config.lm_head else [])
         for unit in decode_units:
@@ -6136,6 +6774,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             self.visual = None
         self.dtype = dtype
 
+    @_serialized
+    @_retire_graphs()
     def invalidate_cuda_graphs(self) -> int:
         """Reset and clear all MTP and transformer CUDA Graphs, KV pools, and helper buffers."""
         n = self._clear_mtp_graphs()
@@ -6144,7 +6784,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             layer = self.mtp.layers[0]
             layer.self_attn._rope_inv_freq_cache.clear()
             if isinstance(layer.mlp, Qwen4SparseMoe):
-                layer.mlp._identity_tier_slot_cache = None
+                n += layer.mlp.invalidate_cuda_graphs()
         if hasattr(self, "model") and self.model is not None:
             n += self.model.invalidate_cuda_graphs()
         return n
@@ -6287,7 +6927,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             cache_sig = layer.self_attn.graph_cache_signature(kv, device)
             mlp = layer.mlp
             if isinstance(mlp, Qwen4SparseMoe) and (
-                mlp.num_experts != 256 or mlp.top_k != 8
+                mlp.experts.tier_slots is not None or mlp.num_experts != 256 or mlp.top_k != 8
                 or comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", device) is None
             ):
                 sig = None
@@ -6527,6 +7167,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         full.scatter_(0, top_indices[0], probs[0].float())
         return full
 
+    @_retire_graphs()
     def _clear_mtp_graphs(self):
         dropped = (1 if self._mtp_draft_graph is not None else 0) + (
             1 if self._mtp_sync_graph is not None else 0
@@ -6541,6 +7182,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             gc.collect()
         return dropped
 
+    @_serialized
+    @_retire_graphs()
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
         affected = _vbar_eviction_check(vbar, bytes_to_free)
         entries = (self._mtp_draft_warmed, self._mtp_sync_warmed)
@@ -6559,6 +7202,62 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         self.invalidate_cuda_graphs()
         return super()._load_from_state_dict(state_dict, prefix, *args)
 
+    def _slab_banks(self):
+        return [layer.mlp.experts for layer in self.model.layers
+                if isinstance(layer.mlp, Qwen4SparseMoe) and layer.mlp.experts.capacity]
+
+    @contextlib.contextmanager
+    def _reserve_slab_weights(self, banks, device):
+        with self._exec_lock:
+            # Decoder units are consecutive in VBAR, ahead of optional vision weights.
+            units, _ = self.get_dynamic_vram__units()
+            blocks = [getattr(unit[0] if isinstance(unit, tuple) else unit, "_v_block", None) for unit in units]
+            blocks = [block for block in blocks if block is not None]
+            if blocks:
+                vbar = blocks[0][0]
+                end = max(addr + size for _, addr, size in blocks) - vbar.base_addr
+                pages = (end + _VBAR_PAGE_SIZE - 1) // _VBAR_PAGE_SIZE
+
+            def available():
+                missing = sum(not (flags & 1) for flags in vbar.get_residency()[:pages]) if blocks else 0
+                budget = _slab_available_memory(device) - missing * _VBAR_PAGE_SIZE
+                return _cap_slab_budget(banks, device, budget) if self._auto_slab else budget
+
+            specs = [bank.slab_spec() for bank in banks]
+            minimum = sum(size for _, size in specs)
+            requested = sum(bank.capacity * size for bank, (_, size) in zip(banks, specs))
+            needed = sum(bank.capacity * size for bank, (_, size) in zip(banks, specs)
+                         if bank.slab is None or bank.slab.device != device or bank.slab.capacity != bank.capacity)
+            budget = available()
+            if needed > 0 and needed > budget:
+                self.invalidate_cuda_graphs()
+                comfy.model_management.soft_empty_cache()
+                budget = available()
+                needed = requested
+            if (needed > 0 and needed > budget) or (self._auto_slab and all(bank.slab is None for bank in banks)):
+                if budget < minimum:
+                    raise RuntimeError(f"Insufficient expert slab memory after KV allocation (bytes): requested={requested}, "
+                                       f"minimum_required={minimum}, available={budget}")
+                # Quantize downward to 64 MiB so small allocator jitter never churns slab capacity across cycles.
+                step = 64 << 20
+                if budget >= minimum + step:
+                    budget = budget // step * step
+                if not self._auto_slab:
+                    logging.warning("Reducing expert slab budget from %.2f GiB to %.2f GiB after KV allocation",
+                                    requested / (1 << 30), budget / (1 << 30))
+                for bank, slots in zip(banks, _slab_capacities(specs, budget)):
+                    bank.capacity = slots
+
+            if not blocks:
+                yield
+                return
+            vbar.set_watermark(vbar.max_size)
+            vbar.set_watermark_limit(end)
+            try:
+                yield
+            finally:
+                vbar.set_watermark_limit(0)
+
     def get_dynamic_vram__units(self):
         units, last_units = self.model.get_dynamic_vram__units()
         head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
@@ -6567,10 +7266,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             hot_mods.append(self.mtp)
         hot = tuple(hot_mods)
         extra_last = list(last_units)
-        if hasattr(self.model, "lm_head"):
-            extra_last.append(self.model.embed_tokens)
         if self.dflash2 is not None:
             units = [*units, self.dflash2.fc, *self.dflash2.layers, self.dflash2.candidate_selector]
+        if hasattr(self.model, "lm_head"):
+            if self._slab_banks():
+                units.append(self.model.embed_tokens)
+            else:
+                extra_last.append(self.model.embed_tokens)
         return [hot, *units], extra_last
 
     def preprocess_embed(self, embed, device):
@@ -6594,6 +7296,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             return self.visual(video.to(device, dtype=torch.float32), grid), grid
         raise ValueError(f"Unsupported Qwen4 media embed type: {emb_type!r}")
 
+    @_serialized
     def forward(
         self,
         x,
@@ -6935,6 +7638,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             counters.dense_lm_head_calls += 1
         return buffers["logits"][:, None], buffers["next"]
 
+    @_serialized
     def decode_slots(self, input_ids, past_key_values, seq_lens):
         """Return one greedy token per active cache row, in input order."""
         tokens = self._forward_logits(input_ids, past_key_values, True, seq_lens, greedy=True)
@@ -6951,6 +7655,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         torch.cuda.current_stream(tokens.device).synchronize()
         return host.flatten().tolist()
 
+    @_serialized
     def forward_logits(self, input_ids: torch.Tensor, past_key_values=None, *, last_only: bool = False, seq_lens=None):
         """Independent slot lengths include the current token. Supply both inputs on the host or device."""
         return self._forward_logits(input_ids, past_key_values, last_only, seq_lens, greedy=False), past_key_values
@@ -7012,6 +7717,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             return out
         return super().logits(x)
 
+    @_serialized
     def generate(
         self,
         embeds=None,
@@ -7090,11 +7796,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         if draft is None and (spec_mode == "dflash2" or mtp_opt == "dflash2") and is_greedy and embeds.shape[0] == 1 and not state:
             draft = self.dflash2
         adaptive_width = dflash2_block_size is None and kwargs.get("dflash2_adaptive", device.type != "cuda")
+        adaptive_width = kwargs.get("dflash2_adaptive_width", adaptive_width)
         if dflash2_block_size is None:
             dflash2_block_size = 8
         if draft is not None and dflash2_block_size not in (4, 6, 8):
             raise ValueError("dflash2_block_size must be 4, 6 or 8")
         mtp_k, mtp_adaptive = self._resolve_mtp_mode(mtp_opt)
+        mtp_adaptive = kwargs.get("mtp_adaptive_depth", mtp_adaptive)
         draft_k = mtp_k
         mtp_enabled = bool(
             draft is None
@@ -7123,8 +7831,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             model_state is None
             or (model_state in comfy.model_management.EPHEMERAL_MODELS and not bool(state))
         )
+        persist = self.persist_cuda_graphs or self.model.persist_cuda_graphs
+        banks = self._slab_banks() if dynamic_vram else []
+        reuse_blocks = bool(banks and persist and self.model.enable_block_cuda_graphs
+                            and not comfy.model_management.args.disable_cuda_graphs
+                            and max_cache_len <= self.model.config.indexer_budget)
         use_pooled_kv = (
-            not dynamic_vram
+            (not dynamic_vram or reuse_blocks)
             and device.type == "cuda"
             and embeds.shape[0] == 1
             and is_ephemeral_state
@@ -7181,7 +7894,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         if draft is not None or mtp_enabled or suffix:
             readback = torch.empty(16, dtype=torch.long, device="cpu", pin_memory=device.type == "cuda")
         mtp_active = mtp_enabled
-        policy = _MTPCostPolicy() if mtp_enabled and mtp_adaptive else None
+        policy = width_policy = None
+        if mtp_enabled and mtp_adaptive:
+            policy = _SpeculativeWidthPolicy((0, *range(mtp_k, 0, -1)))
+        if draft is not None and adaptive_width:
+            # Finish calibration at six so either adjacent width can reuse the draft.
+            widths = (8, 4, 6) if draft_width == 8 else tuple(range(draft_width, 3, -2))
+            width_policy = _SpeculativeWidthPolicy(widths)
 
         pipeline = (device.type == "cuda" and ple_state is not None and is_greedy
                     and not penalize and not suffix and policy is None and readback is not None)
@@ -7197,7 +7916,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             whole_graph_sig = None
 
         try:
-            with tqdm(total=max_length, desc="Generating tokens") as tbar:
+            reserve = self._reserve_slab_weights(banks, device) if banks else contextlib.nullcontext()
+            with reserve, tqdm(total=max_length, desc="Generating tokens") as tbar:
                 # Step 0: Prefill
                 if mtp_enabled:
                     x, res_hc_prefill, past_key_values = self.prefill(
@@ -7368,8 +8088,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 and (whole_graph_sig is None or draft.graph_safe(device))):
                             # A causal proposal also supplies every shorter prefix. Allow one width
                             # increase without a second draft pass after the acceptance decision.
-                            for width in ((4, 6, 8) if adaptive_width else (draft_width,)):
-                                proposal_width = min(8, width + 2) if adaptive_width else width
+                            for width in (width_policy.candidates if width_policy else (draft_width,)):
+                                proposal_width = min(dflash2_block_size, width + 2) if adaptive_width else width
                                 proposals = decode_tokens.new_empty((1, proposal_width - 1))
                                 draft_tails[width] = _DFlash2Tail(
                                     draft, draft_cache, self.model, proposals, tuple(stop_tokens_set),
@@ -7419,6 +8139,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         verify_m = draft_width if past_len + draft_width <= max_cache_len and draft_tails else min(
                             draft_width, 2 * (rem_tokens // 2)
                         )
+                        if width_policy is not None:
+                            step_start = time.perf_counter()
                         draft_tail = draft_tails.get(verify_m)
                         draft_k = verify_m - 1
                         use_verify_graph = whole_graph_sig is not None and past_len + verify_m <= max_graph_past
@@ -7658,10 +8380,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             else:
                                 committed = {i: rows[:, :eff_n_acc] for i, rows in taps.items()}
                                 draft.append_context(draft_cache, committed, past_len)
-                            if adaptive_width and eff_n_acc <= 2:
-                                draft_width = max(4, verify_m - 2)
-                            elif adaptive_width and eff_n_acc == verify_m:
-                                draft_width = min(dflash2_block_size, verify_m + 2)
+                            if width_policy is not None and not from_suffix and verify_m == draft_width:
+                                width_policy.record(verify_m, eff_n_acc, (time.perf_counter() - step_start) * 1000)
+                                draft_width = width_policy.choose(verify_m + 2 if draft_tail is not None else None)
                         elif mtp_active and from_suffix:
                             # Keep the head ready for the first miss, without running its LM head.
                             ids = window[:eff_n_acc].view(1, -1)
@@ -7968,8 +8689,10 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             if self.model.config.ple_layer_idx >= 0:
                 self.model.layers[self.model.config.ple_layer_idx].ple.gpu_cache = None
             # The captured draft tail references a request-local context ring.
-            if (draft is not None or (device.type == "cuda" and not use_pooled_kv and not dynamic_vram)
-                    or not (self.persist_cuda_graphs or self.model.persist_cuda_graphs)):
+            if draft is not None and reuse_blocks and use_pooled_kv:
+                if self.model._clear_tail_graphs():
+                    self.model._finish_graph_eviction()
+            elif draft is not None or (device.type == "cuda" and not use_pooled_kv and not dynamic_vram) or not persist:
                 self.invalidate_cuda_graphs()
 
         if isinstance(cache, KVCacheModel) and model_state is not None and not use_pooled_kv:
@@ -8252,6 +8975,47 @@ def _attach_dflash2(transformer, incompatible_keys, *, path, quant):
     transformer.load_dflash2_weights(path, dflash2_quant=quant)
 
 
+def _cap_slab_budget(banks, device, budget):
+    if any(bank.tier_slots is not None for bank in banks):
+        ceiling = comfy.ops.resolve_st16_slab_cache_mib(device)
+        if ceiling:
+            return min(budget, ceiling << 20)
+    return budget
+
+
+def _slab_available_memory(device):
+    mm = comfy.model_management
+    free = mm.get_free_memory(device)
+    reserve = mm.minimum_inference_memory()
+    if comfy.memory_management.aimdo_enabled and aimdo_control is not None and aimdo_control.lib is not None:
+        # Leave space for graph capture, allocator rounding and inference workspaces.
+        extra = int((mm.args.vram_headroom or 0) * (1 << 30))
+        reserve = max(reserve, 1792 << 20, aimdo_control.get_simple_vram_headroom() + (512 << 20)) + extra
+    return int(free - reserve)
+
+
+def _auto_expert_slabs(transformer, incompatible_keys, *, device):
+    """Size CPU-loaded expert banks before DynamicVRAM assigns any pages."""
+    banks = [layer.mlp.experts for layer in transformer.model.layers]
+    if not all((bank.tier_slots is not None and bank.gate_up_proj.dyn_bank.st16_slots)
+               or (bank.gate_up_proj.nvfp4_bank is not None and bank.down_proj.nvfp4_bank is not None) for bank in banks):
+        return
+    if any(bank.capacity or bank.gate_up_proj.weight.device.type != "cpu" for bank in banks):
+        return
+    mm = comfy.model_management
+    available = _slab_available_memory(device)
+    model_bytes = mm.module_size(transformer, exclude_host_only=True)
+    if model_bytes <= available:
+        return
+    specs = [bank.slab_spec() for bank in banks]
+    expert_bytes = sum(n * size for n, size in specs)
+    budget = _cap_slab_budget(banks, device, available - (model_bytes - expert_bytes))
+    if budget >= sum(size for _, size in specs):
+        transformer._auto_slab = True
+        for bank, slots in zip(banks, _slab_capacities(specs, budget)):
+            bank.enable_slab(slots)
+
+
 class Qwen4ClipModel(sd1_clip.SDClipModel):
     def __init__(self, device="cpu", layer="hidden", layer_idx=-2, dtype=None, attention_mask=True, model_options={}, config_dict={}):
         super().__init__(
@@ -8272,11 +9036,18 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
             self.transformer.register_load_state_dict_post_hook(
                 partial(_attach_dflash2, path=model_options["dflash2_path"], quant=model_options.get("dflash2_quant", "auto"))
             )
+        cfg = self.transformer.model.config
+        if (cfg.num_experts and cfg.expert_slab_budget_bytes is None and cfg.expert_slab_max_slots is None
+                and "COMFY_QWEN4_ST16_CACHE_MIB" not in os.environ):
+            load_device = torch.device(model_options.get("load_device") or comfy.model_management.text_encoder_device())
+            if load_device.type == "cuda" and not torch.version.hip:
+                self.transformer.register_load_state_dict_post_hook(partial(_auto_expert_slabs, device=load_device))
         if "gpu_ple_cache_tokens" in model_options:
             self.transformer.model.config.gpu_ple_cache_tokens = model_options["gpu_ple_cache_tokens"]
         self.transformer.model.graph_block_group_size = model_options.get("graph_block_group_size", 1)
         self.spec_mode = model_options.get("spec_mode")
         self.dflash2_block_size = model_options.get("dflash2_block_size", 8)
+        self.adaptive_options = {k: model_options[k] for k in ("dflash2_adaptive_width", "mtp_adaptive_depth") if k in model_options}
         self.screen_quantized_lm_head = model_options.get("screen_quantized_lm_head", False)
 
     def _expand_token_ids(self, tokens_only, embeds_info, seq_len: int, device) -> torch.Tensor:
@@ -8377,6 +9148,7 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
             suffix=suffix,
             dflash2=dflash2,
             model_state=self.model_state,
+            **self.adaptive_options,
         )
 
 
@@ -8426,6 +9198,9 @@ def te(
                 dtype = dtype_llama
             mo = model_options.copy()
             eff_cfg = {**cfg, **mo.get("qwen4_model_config", {})}
+            for key in ("expert_slab_budget_bytes", "expert_slab_max_slots"):
+                if key in mo:
+                    eff_cfg[key] = mo[key]
             mo["qwen4_model_config"] = eff_cfg
             if llama_quantization_metadata is not None:
                 mo["quantization_metadata"] = llama_quantization_metadata
@@ -8454,6 +9229,11 @@ class Qwen4ExecutionCounters:
     gdn_layers_executed: int = 0
     qsa_layers_executed: int = 0
     moe_layers_executed: int = 0
+    expert_slab_hits: int = 0
+    expert_slab_misses: int = 0
+    expert_slab_evictions: int = 0
+    expert_slab_bytes_transferred: int = 0
+    two_tier_grouped_calls: int = 0
     nvfp4_moe_dispatches: int = 0
     nvfp4_moe_grouped_cuda_calls: int = 0
     nvfp4_moe_eager_fallback_calls: int = 0
@@ -8569,7 +9349,10 @@ def validate_qwen4_moe_banks(model: Any, *, require_all_populated: bool = True) 
                 empty_banks.append(f"layers.{li}.mlp.experts.{proj_name}")
             else:
                 populated_banks += 1
-                if nvfp4_bank is not None:
+                if getattr(proj, "dyn_bank", None) is not None:
+                    if proj_name == "gate_up_proj":
+                        w4_expert_total += len(proj.dyn_bank.w4_slots)
+                elif nvfp4_bank is not None:
                     nvfp4_linear_banks += 1
                     if proj_name == "gate_up_proj":
                         w4_expert_total += nvfp4_bank.num_experts

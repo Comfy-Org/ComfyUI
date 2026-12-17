@@ -756,36 +756,29 @@ def test_verify_cache_parity_at_every_prefix(m, past):
 
 
 def test_mtp_measured_rates_and_pause():
-    policy = qwen4_mod._MTPCostPolicy()
-    for _ in range(3):
-        assert policy.choose() == 0
-        policy.record(0, 1, 2)
+    policy = qwen4_mod._SpeculativeWidthPolicy((0, 3, 2, 1))
     # A long, fully accepted window loses to a fast short one.
-    for k, emitted, elapsed in [(3, 4, 10), (1, 1, 1), (2, 3, 5)]:
-        for _ in range(3):
+    for k, emitted, elapsed in [(0, 1, 2), (3, 4, 10), (2, 3, 5), (1, 1, 1)]:
+        for _ in range(8):
             assert policy.choose() == k
             policy.record(k, emitted, elapsed)
     assert policy.choose() == 1
     policy.record(1, 1, 10)
-    assert policy.rates[1] == pytest.approx(0.865)
-    for _ in range(6):
-        policy.record(1, 1, 10)
+    assert policy.tokens_per_ms(1) == pytest.approx(1 / 2.35)
     assert policy.choose() == 2
-    policy.record(2, 1, 10)
-    policy.record(2, 1, 10)
+    for _ in range(8):
+        policy.record(2, 1, 10)
     assert policy.choose() is None
 
 
-def test_mtp_tied_baseline_and_refresh():
-    policy = qwen4_mod._MTPCostPolicy(candidates=(3,))
-    for _ in range(3):
+def test_mtp_tied_baseline():
+    policy = qwen4_mod._SpeculativeWidthPolicy((0, 3))
+    for _ in range(8):
         policy.record(0, 1, 1)
     for _ in range(32):
         assert policy.choose() == 3
         policy.record(3, 2, 2)
-    assert policy.choose() == 0
-    policy.record(0, 1, 0.5)
-    assert policy.choose() is None
+    assert policy.choose() == 3
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
