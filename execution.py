@@ -10,6 +10,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Union
 import asyncio
 import contextlib
+import contextvars
 
 import torch
 
@@ -741,12 +742,16 @@ class PromptExecutor:
             targets = [run for run in self.runs if prompt_id is None or run.prompt_id == prompt_id]
             for run in targets:
                 run.cancel_requested = True
-                if run is self.turn_holder:
-                    comfy.model_management.interrupt_processing = True
-                else:
+                if run is not self.turn_holder:
                     run.interrupted.set()
-            if targets and self.turn_holder is None and len(targets) == len(self.runs):
+            notify = self.turn_holder in targets or (bool(targets) and self.turn_holder is None and len(targets) == len(self.runs))
+            if notify:
                 comfy.model_management.interrupt_processing = True
+        if notify:
+            # Wrappers of interrupt_current_processing run outside the lock, on a throwaway event instead of the real flags.
+            context = contextvars.copy_context()
+            context.run(comfy.model_management.interrupt_processing_event.set, threading.Event())
+            context.run(nodes.interrupt_processing)
 
     def can_start(self):
         """A new prompt may start only while every in-flight prompt is blocked on async work."""

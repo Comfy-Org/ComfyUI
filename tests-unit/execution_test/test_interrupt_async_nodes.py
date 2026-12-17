@@ -145,6 +145,7 @@ def test_nodes(monkeypatch):
     Wait.waiting, Wait.finish, Wait.cancelled = set(), set(), set()
     ThreadWait.started.clear()
     InterruptThenThreadWait.release.clear()
+    monkeypatch.setattr(comfy.model_management, "interrupt_processing_holder", None)
     comfy.model_management.interrupt_current_processing(False)
 
 
@@ -180,6 +181,73 @@ def test_interrupt_stops_a_run_waiting_on_an_async_node(prompt_id):
     run = asyncio.run(test())
     assert not run.success
     assert ended(run) == "execution_interrupted"
+
+
+def interrupt_lock_is_free():
+    mutex = comfy.model_management.interrupt_processing_mutex
+    free = []
+
+    def probe():
+        if mutex.acquire(timeout=1):
+            mutex.release()
+            free.append(True)
+    thread = threading.Thread(target=probe)
+    thread.start()
+    thread.join()
+    return bool(free)
+
+
+@pytest.mark.parametrize("holder", [False, True])
+def test_interrupt_calls_wrappers_of_interrupt_current_processing(monkeypatch, holder):
+    calls = []
+    original = comfy.model_management.interrupt_current_processing
+
+    def wrapper(value=True):
+        calls.append((value, interrupt_lock_is_free()))
+        original(value)
+
+    monkeypatch.setattr(comfy.model_management, "interrupt_current_processing", wrapper)
+
+    async def test():
+        executor = InterruptDuringNode.executor = new_executor()
+        if holder:
+            prompt = {"last": {"class_type": "TestInterruptDuringNode", "inputs": {"prompt_id": "b"}}}
+            return await asyncio.wait_for(executor.execute_async(prompt, "b", execute_outputs=["last"]), 5)
+        task = start_waiting(executor, "a")
+        await until(lambda: "a" in Wait.waiting)
+        executor.interrupt("a")
+        return await asyncio.wait_for(task, 5)
+
+    run = asyncio.run(test())
+    assert calls == [(True, True)]
+    if not holder:
+        assert ended(run) == "execution_interrupted"
+
+
+def test_late_interrupt_wrapper_does_not_set_the_interrupt_flag(monkeypatch):
+    executor = new_executor()
+    original = comfy.model_management.interrupt_current_processing
+
+    def wrapper(value=True):
+        deadline = time.monotonic() + 5
+        while executor.runs and time.monotonic() < deadline:
+            time.sleep(0.005)
+        original(value)
+
+    monkeypatch.setattr(comfy.model_management, "interrupt_current_processing", wrapper)
+
+    async def test():
+        task = start_waiting(executor, "a")
+        await until(lambda: "a" in Wait.waiting)
+        thread = threading.Thread(target=executor.interrupt, args=("a",))
+        thread.start()
+        run = await asyncio.wait_for(task, 5)
+        await asyncio.to_thread(thread.join)
+        return run
+
+    run = asyncio.run(test())
+    assert ended(run) == "execution_interrupted"
+    assert not comfy.model_management.processing_interrupted()
 
 
 @pytest.mark.parametrize("interrupted,other", [("a", "b"), ("b", "a")])
