@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ctypes
 import importlib
+import weakref
 from typing import Any
 
 import pytest
@@ -263,6 +264,36 @@ def test_model_patcher_dynamic_residency_and_partial_unload_cpu() -> None:
     assert vbar.loaded_size() == 0
     assert len(model.model._block_graphs) == 0
     assert graphs[0].reset_calls == 1 and graphs[1].reset_calls == 1
+
+
+@pytest.mark.parametrize("partial", [True, False])
+def test_eviction_releases_bound_replays_and_updates(partial):
+    cfg = _make_qwen4_cycle_config(num_hidden_layers=4, hidden_size=64, intermediate_size=128)
+    target = qwen4_mod.Qwen4(cfg, torch.float32, "cpu", ops=comfy_ops.manual_cast).model
+    vbar = _FakeVBAR(num_pages=2)
+    graph = _FakeGraph()
+    graph.cycle = graph.replay
+    tensor = torch.empty(1)
+    graph_ref, tensor_ref = weakref.ref(graph), weakref.ref(tensor)
+    resets = []
+
+    def reset():
+        resets.append(True)
+
+    graph.reset = reset
+    entry = {"graph": graph, "updates": ((0, graph.replay, tensor),), "vbar_pages": {id(vbar): (vbar, {1})}}
+    target._block_graphs[(0, 1)] = entry
+    target._get_fast_token_plan([entry], None)
+    plan = target._fast_token_plan
+    del graph, tensor
+    if partial:
+        assert target.invalidate_vbar_cuda_graphs(vbar, bytes_to_free=_VBAR_PAGE_SIZE) == 1
+    else:
+        assert target.invalidate_cuda_graphs() == 1
+    assert resets == [True]
+    assert target._fast_token_plan is None
+    assert not plan
+    assert graph_ref() is tensor_ref() is None
 
 
 def test_token_plan_checks_overlapping_block_and_tail_pages():

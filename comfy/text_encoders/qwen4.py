@@ -1,6 +1,7 @@
 import bisect
 import contextlib
 import copy
+import gc
 import hashlib
 import json
 import logging
@@ -3126,18 +3127,18 @@ class Qwen4TransformerBlock(nn.Module):
 
 
 def _reset_cuda_graph_entry(entry: Any) -> None:
-    """Explicitly reset a captured ``torch.cuda.CUDAGraph`` so its private memory pool is released immediately."""
-    if entry is None:
+    if isinstance(entry, dict):
+        for graph in entry.get("commit_graphs") or ():
+            _reset_cuda_graph_entry(graph)
+        _reset_cuda_graph_entry(entry.get("graph"))
+        # Commit callbacks can still reference the entry and its tensors.
+        entry.clear()
         return
-    graph = entry.get("graph") if isinstance(entry, dict) else entry
-    reset_fn = getattr(graph, "reset", None)
-    if callable(reset_fn):
-        try:
-            if torch.cuda.is_available() and isinstance(graph, torch.cuda.CUDAGraph):
-                torch.cuda.synchronize()
-            reset_fn()
-        except Exception:
-            pass
+    graph = entry
+    if hasattr(graph, "reset"):
+        if torch.cuda.is_available() and isinstance(graph, torch.cuda.CUDAGraph):
+            torch.cuda.synchronize()
+        graph.reset()
 
 
 _VBAR_PAGE_SIZE = 32 << 20
@@ -3408,13 +3409,18 @@ class Qwen4Transformer(nn.Module):
         if config.lm_head:
             self.lm_head = ops.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
 
+    def _clear_fast_token_plan(self):
+        if self._fast_token_plan is not None:
+            self._fast_token_plan.clear()
+            self._fast_token_plan = None
+
     def _select_tail_width(self, width):
         if width == self._tail_width:
             return
         self._other_tails[self._tail_width] = self._tail_graph, self._tail_graph_warmed
         self._tail_width = width
         self._tail_graph, self._tail_graph_warmed = self._other_tails.pop(width, (None, None))
-        self._fast_token_plan = None
+        self._clear_fast_token_plan()
 
     def _clear_other_tails(self):
         count = 0
@@ -3442,15 +3448,13 @@ class Qwen4Transformer(nn.Module):
             + len(self._whole_verify_graphs)
         )
         for shared in self._decode_graph_buffers.values():
-            self._clear_prefix_graphs(shared)
+            self._clear_prefix_graphs(shared, collect=False)
         for entry in self._block_graphs.values():
             _reset_cuda_graph_entry(entry)
         _reset_cuda_graph_entry(self._tail_graph)
         _reset_cuda_graph_entry(self._whole_graph)
         for entry in self._whole_verify_graphs.values():
             _reset_cuda_graph_entry(entry)
-            for commit_graph in (entry.get("commit_graphs") or ()):
-                _reset_cuda_graph_entry(commit_graph)
         self._block_graphs.clear()
         self._block_graph_warmed.clear()
         self._tail_graph = None
@@ -3473,21 +3477,25 @@ class Qwen4Transformer(nn.Module):
         self._graph_capture_streams.clear()
         self._graph_pools.clear()
         self._decode_graph_buffers.clear()
-        self._fast_token_plan = None
+        self._clear_fast_token_plan()
         self._last_decode_tail_ctx = None
 
         self._screened_head = None
         self._screened_signature = None
         self._graph_generation += 1
+        if n:
+            gc.collect()
         return n
 
-    def _rewarm_graph_capture_streams(self) -> None:
+    def _finish_graph_eviction(self) -> None:
         """Re-pin cuBLAS workspaces on live capture streams after a partial CUDAGraph.reset()."""
+        gc.collect()
         if not self._graph_capture_streams or not torch.cuda.is_available():
             return
         has_live = (
             bool(self._block_graphs)
             or self._tail_graph is not None
+            or any(entry is not None for entry, _ in self._other_tails.values())
             or self._whole_graph is not None
             or bool(self._whole_verify_graphs)
         )
@@ -3501,24 +3509,28 @@ class Qwen4Transformer(nn.Module):
                 torch.addmm(one[0], one, one)
 
     @staticmethod
-    def _clear_prefix_graphs(shared):
+    def _clear_prefix_graphs(shared, *, collect=True):
         # Prefix graphs read intermediate tensors owned by the verify blocks.
-        for graph in shared.pop("commit_graphs", ()):
-            _reset_cuda_graph_entry(graph)
+        graphs = shared.pop("commit_graphs", None)
+        if graphs:
+            while graphs:
+                _reset_cuda_graph_entry(graphs.pop())
+            if collect:
+                gc.collect()
 
     def _invalidate_block_graph(self, group_key: Any, *, _rewarm: bool = True) -> int:
         """Reset and drop a single block or block-group CUDA Graph entry."""
-        self._fast_token_plan = None
+        self._clear_fast_token_plan()
         entry = self._block_graphs.pop(group_key, None)
         self._block_graph_warmed.pop(group_key, None)
         if entry is None:
             return 0
         shared = self._decode_graph_buffers.get(entry.get("shared_key"))
         if shared is not None:
-            self._clear_prefix_graphs(shared)
+            self._clear_prefix_graphs(shared, collect=False)
         _reset_cuda_graph_entry(entry)
         if _rewarm:
-            self._rewarm_graph_capture_streams()
+            self._finish_graph_eviction()
         return 1
 
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
@@ -3531,8 +3543,6 @@ class Qwen4Transformer(nn.Module):
             _reset_cuda_graph_entry(self._whole_graph)
             for entry in self._whole_verify_graphs.values():
                 _reset_cuda_graph_entry(entry)
-                for commit_graph in entry.get("commit_graphs") or ():
-                    _reset_cuda_graph_entry(commit_graph)
             self._whole_graph = None
             self._whole_graph_warmed = None
             self._whole_verify_graphs.clear()
@@ -3556,8 +3566,8 @@ class Qwen4Transformer(nn.Module):
             self._tail_graph_warmed = None
             dropped += 1
         if dropped > 0:
-            self._fast_token_plan = None
-            self._rewarm_graph_capture_streams()
+            self._clear_fast_token_plan()
+            self._finish_graph_eviction()
         return dropped
 
     def _apply(self, fn, recurse=True):
@@ -3943,6 +3953,8 @@ class Qwen4Transformer(nn.Module):
         if entry is not None:
             _reset_cuda_graph_entry(entry)
             self._whole_graph = None
+            self._whole_graph_warmed = None
+            gc.collect()
 
         # Step 1 (Cold warmup): allocate static buffers & run the EXACT graph body eagerly once
         # to compile all NVRTC kernels and warm cuBLAS handles safely outside stream capture.
@@ -4212,9 +4224,9 @@ class Qwen4Transformer(nn.Module):
 
         if entry is not None:
             _reset_cuda_graph_entry(entry)
-            for commit_graph in (entry.get("commit_graphs") or ()):
-                _reset_cuda_graph_entry(commit_graph)
             self._whole_verify_graphs.pop(cache_key, None)
+            self._whole_verify_warmed.pop(cache_key, None)
+            gc.collect()
 
         warm = self._whole_verify_warmed.get(cache_key)
         if warm is None or warm["sig"] != full_sig:
@@ -4353,10 +4365,11 @@ class Qwen4Transformer(nn.Module):
                 warm["static_tap_outs"],
                 draft_tail,
             )
+        # Commit graphs only write to existing state. Verify intermediates stay in their own pool.
         commit_graphs = []
         for n_acc in range(1, verify_m + 1):
             commit_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(commit_graph, stream=cap_stream):
+            with torch.cuda.graph(commit_graph, pool=self._get_graph_pool(dev), stream=cap_stream):
                 _commit_prefix(gdn_commits, ple_state, warm["static_ple_padded"], n_acc, dev)
             commit_graphs.append(commit_graph)
         cur_stream.wait_stream(cap_stream)
@@ -4412,7 +4425,7 @@ class Qwen4Transformer(nn.Module):
                 graphs = []
                 for accepted in range(1, shared["positions"].numel() + 1):
                     graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                    with torch.cuda.graph(graph, pool=self._get_graph_pool(device), stream=stream, capture_error_mode="thread_local"):
                         for kv, commit, inputs in commits:
                             commit(kv.conv_state, kv.recurrent_state, inputs, accepted)
                         if padded is not None:
@@ -4715,6 +4728,7 @@ class Qwen4Transformer(nn.Module):
                 size = (p1 - p0) * _VBAR_PAGE_SIZE
                 expected = tuple((p - p0, serial) for p in range(p0, p1) for serial in serials[p])
                 spans.append((vb, p0, p1, alloc, size, expected))
+        self._clear_fast_token_plan()
         self._fast_token_plan = {
             "key": plan_key, "spans": spans,
             "replays": tuple(e["graph"].replay for e in all_entries),
@@ -5053,7 +5067,7 @@ class Qwen4Transformer(nn.Module):
         except RuntimeError:
             _reset_cuda_graph_entry(graph)
             self._block_graph_warmed.pop(group_key, None)
-            self._rewarm_graph_capture_streams()
+            self._finish_graph_eviction()
             if counters is not None:
                 counters.graph_block_eager_fallbacks += 1
             return None
@@ -5067,7 +5081,7 @@ class Qwen4Transformer(nn.Module):
             "kv_limit": kv_fast[1] if kv_fast is not None else 0,
         }
         self._block_graphs[group_key] = entry
-        self._fast_token_plan = None
+        self._clear_fast_token_plan()
         self._replay_block(entry, past_key_values, gdn_commits)
         if counters is not None:
             counters.graph_block_captures += 1
@@ -5242,8 +5256,8 @@ class Qwen4Transformer(nn.Module):
                         _reset_cuda_graph_entry(self._tail_graph)
                         self._tail_graph = None
                         self._tail_graph_warmed = None
-                        self._fast_token_plan = None
-                        self._rewarm_graph_capture_streams()
+                        self._clear_fast_token_plan()
+                        self._finish_graph_eviction()
                 return
 
             full_sig = (
@@ -5267,8 +5281,8 @@ class Qwen4Transformer(nn.Module):
             if entry is not None:
                 _reset_cuda_graph_entry(entry)
                 self._tail_graph = None
-                self._fast_token_plan = None
-                self._rewarm_graph_capture_streams()
+                self._clear_fast_token_plan()
+                self._finish_graph_eviction()
 
             if self._tail_graph_warmed != full_sig:
                 self._tail_graph_warmed = full_sig
@@ -5300,7 +5314,7 @@ class Qwen4Transformer(nn.Module):
                         draft_tail(shared["ids"], static_next_tok.flatten(), shared["taps"], shared["positions"][:1])
             except RuntimeError:
                 _reset_cuda_graph_entry(graph)
-                self._rewarm_graph_capture_streams()
+                self._finish_graph_eviction()
                 self._tail_graph_warmed = None
                 return
 
@@ -5324,7 +5338,7 @@ class Qwen4Transformer(nn.Module):
                 "vbar_modules": vbar_meta.get("vbar_modules", ()),
                 "patch_modules": vbar_meta.get("patch_modules", ()),
             }
-            self._fast_token_plan = None
+            self._clear_fast_token_plan()
             if counters is not None:
                 if hasattr(counters, "tail_graph_captures"):
                     counters.tail_graph_captures += 1
@@ -6191,7 +6205,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         entry = self._mtp_draft_warmed if depth else self._mtp_sync_warmed
         cold = entry is None or entry["sig"] != sig
         if cold:
-            _reset_cuda_graph_entry(entry)
+            if entry is not None and "graph" in entry:
+                _reset_cuda_graph_entry(entry)
+                gc.collect()
             with torch.inference_mode(False):
                 entry = {
                     **pages, "key": key, "sig": sig, "table": table,
@@ -6238,7 +6254,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             current = torch.cuda.current_stream(dev)
             stream.wait_stream(current)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with torch.cuda.graph(graph, pool=self.model._get_graph_pool(dev), stream=stream):
                 run()
             current.wait_stream(stream)
             graph.replay()
@@ -6349,6 +6365,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         self._mtp_draft_warmed = None
         self._mtp_sync_graph = None
         self._mtp_sync_warmed = None
+        if dropped:
+            gc.collect()
         return dropped
 
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
@@ -6620,7 +6638,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             raise ValueError("Expected integer slot tokens and lengths")
         buffers = self.model._slot_buffers
         if buffers is None or buffers["meta"].device != device or buffers["meta"].shape[1] != batch:
-            self.model._clear_slot_buffers()
+            if self.model._clear_slot_buffers():
+                gc.collect()
             with torch.inference_mode(False):
                 meta = torch.empty((4, batch), device=device, dtype=torch.int32)
                 host = torch.empty_like(meta, device="cpu", pin_memory=device.type == "cuda")
@@ -6669,8 +6688,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             return False
         key = (key, attention.seqlen.data_ptr())
         if buffers.get("cache_key") != key:
-            _reset_cuda_graph_entry(buffers)
-            buffers.pop("graph", None)
+            if "graph" in buffers:
+                _reset_cuda_graph_entry(buffers.pop("graph"))
+                gc.collect()
             buffers.pop("cache_key", None)
             sig = target._validate_whole_model_graph_eligibility(device, self.dtype, caches, ple, False, batch)
             if sig is None or not sig[4]:

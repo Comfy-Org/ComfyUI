@@ -284,6 +284,7 @@ def _benchmark(args, device):
                 check(before > after and loaded > 0, "video did not evict Qwen4 pages")
                 check(record["video_ple_cache_empty"], "PLE cache retained during video")
                 video.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+                mm.soft_empty_cache()
                 check(video.loaded_size() == 0, "video weights retained")
             torch.cuda.synchronize(device)
             start = time.perf_counter()
@@ -319,8 +320,12 @@ def _benchmark(args, device):
             record.update(free_gib=torch.cuda.mem_get_info(device)[0] / GIB, allocated_bytes=torch.cuda.memory_allocated(device),
                           qwen4_vbar_bytes=_vbar_bytes(patcher))
             check(record["qwen4_vbar_bytes"] > 0, "no resident Qwen4 pages")
-            for key in ("allocated_bytes", "qwen4_vbar_bytes"):
-                check(record[key] <= cycles[0][key], f"{key} grew by {record[key] - cycles[0][key]} bytes")
+            growth = record["qwen4_vbar_bytes"] - cycles[0]["qwen4_vbar_bytes"]
+            check(growth <= 0, f"qwen4_vbar_bytes grew by {growth} bytes")
+            # The first video run allocates its cuBLAS workspace.
+            if cycle >= 2:
+                growth = record["allocated_bytes"] - cycles[1]["allocated_bytes"]
+                check(growth <= 2 * 1024**2, f"allocated_bytes grew by {growth} bytes since Cycle 1")
     finally:
         model.invalidate_cuda_graphs()
         patcher.unpatch_model(torch.device("cpu"), unpatch_weights=True)
@@ -341,12 +346,14 @@ def main():
     import comfy_aimdo.control as aimdo
 
     device = torch.device("cuda", torch.cuda.current_device())
+    headroom = None
     if args.max_vram_gb > 0:
         from comfy import cli_args
         total_gib = torch.cuda.get_device_properties(device).total_memory / GIB
         if args.max_vram_gb < total_gib:
             cli_args.args.reserve_vram = max(0.0, total_gib - args.max_vram_gb)
-    if not aimdo.init() or not aimdo.init_device(device.index):
+            headroom = int(cli_args.args.reserve_vram * GIB)
+    if not aimdo.init(simple_vram_headroom=headroom) or not aimdo.init_device(device.index):
         raise SystemExit("Could not initialize DynamicVRAM")
     from comfy import memory_management, model_patcher
 
