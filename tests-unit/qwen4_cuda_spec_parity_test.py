@@ -603,3 +603,28 @@ def test_mtp_chain_uses_one_graph_and_device_tokens(monkeypatch, depth):
     assert kv.index == 3 * depth + 1
     model.invalidate_vbar_cuda_graphs()
     assert model._mtp_draft_graph is model._mtp_sync_warmed is None
+
+
+def test_dflash_widths_reuse_block_and_tail_graphs(monkeypatch):
+    model = _model(dtype=torch.bfloat16)
+    target = model.model
+    cache = model.create_cache(max_seq_len=128)
+    model.forward_logits(torch.tensor([PROMPT]), cache)
+    draft = torch.nn.Module()
+    draft.verify_tail = lambda *args, **kwargs: None
+    tails = {w: qwen4._DFlash2Tail(draft, torch.empty(0), target, torch.empty(1, w - 1), ()) for w in (4, 6, 8)}
+    for width in (8, 6, 4, 6, 8, 4, 8, 6, 4):
+        _simulate_capture(monkeypatch, target, 1, width)
+        tokens = torch.arange(width)
+        _, _, _, commit = target._run_eager_verify_step(
+            tokens.tolist(), cache["caches"], cache["ple_state"], tokens.device, model.dtype,
+            tap_outs={0: torch.empty(1, width, 128, dtype=model.dtype)}, draft_tail=tails[width],
+            device_tokens=tokens, counters=target.execution_counters,
+        )
+        commit(1)
+    counters = target.execution_counters
+    assert counters.tail_graph_captures == counters.tail_graph_replays == 3
+    assert counters.graph_block_captures == counters.graph_block_replays == 6
+    assert counters.graph_block_eager_fallbacks == 0
+    assert target.invalidate_cuda_graphs() == 9
+    assert not target._other_tails

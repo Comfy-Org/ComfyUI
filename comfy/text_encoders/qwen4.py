@@ -3199,6 +3199,8 @@ class Qwen4Transformer(nn.Module):
         self._block_graph_warmed: dict[int | tuple, Any] = {}
         self._tail_graph: Optional[dict[str, Any]] = None
         self._tail_graph_warmed: Optional[Any] = None
+        self._tail_width = 1
+        self._other_tails = {}
         self._whole_graph: Optional[dict[str, Any]] = None
         self._whole_graph_warmed: Optional[dict[str, Any]] = None
         self._whole_verify_graphs: dict[Any, dict[str, Any]] = {}
@@ -3220,10 +3222,27 @@ class Qwen4Transformer(nn.Module):
         if config.lm_head:
             self.lm_head = ops.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
 
+    def _select_tail_width(self, width):
+        if width == self._tail_width:
+            return
+        self._other_tails[self._tail_width] = self._tail_graph, self._tail_graph_warmed
+        self._tail_width = width
+        self._tail_graph, self._tail_graph_warmed = self._other_tails.pop(width, (None, None))
+        self._fast_token_plan = None
+
+    def _clear_other_tails(self):
+        count = 0
+        for entry, _ in self._other_tails.values():
+            if entry is not None:
+                _reset_cuda_graph_entry(entry)
+                count += 1
+        self._other_tails.clear()
+        return count
+
     def invalidate_cuda_graphs(self) -> int:
         """Reset and clear all captured CUDA Graphs, pooled decode KV caches, RoPE tables, and capture streams."""
         n = (
-            len(self._block_graphs)
+            len(self._block_graphs) + self._clear_other_tails()
             + (1 if self._tail_graph is not None else 0)
             + (1 if self._whole_graph is not None else 0)
             + len(self._whole_verify_graphs)
@@ -3306,7 +3325,7 @@ class Qwen4Transformer(nn.Module):
 
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
         """Selectively drop CUDA Graphs whose VBAR pages are being or have been evicted."""
-        dropped = 0
+        dropped = self._clear_other_tails()
         if self._whole_graph is not None or self._whole_verify_graphs:
             dropped += (1 if self._whole_graph is not None else 0) + len(self._whole_verify_graphs)
             _reset_cuda_graph_entry(self._whole_graph)
@@ -4235,11 +4254,14 @@ class Qwen4Transformer(nn.Module):
         counters: Optional[Any] = None,
         tap_outs=None,
         draft_tail=None,
+        device_tokens=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any]:
         """Run verification through the normal block prefetch and cache cast contexts."""
         verify_m = len(cand_tok_ids)
         assert 2 <= verify_m <= 8
-        if isinstance(cand_tok_ids, torch.Tensor):
+        if device_tokens is not None:
+            tok_ids_t = device_tokens.view(1, -1)
+        elif isinstance(cand_tok_ids, torch.Tensor):
             tok_ids_t = cand_tok_ids.view(1, -1)
         else:
             tok_ids_t = torch.tensor([cand_tok_ids], dtype=torch.long, device=device)
@@ -5313,6 +5335,7 @@ class Qwen4Transformer(nn.Module):
                 shared["positions"].copy_(decode["graph_kv_pos"])
             elif not independent:
                 torch.arange(past_len, past_len + seq_len, out=shared["positions"])
+            self._select_tail_width(seq_len)
             vbar_snap = self._snapshot_vbar_residency()
 
             # Token-scoped fast path: when all block groups (and optional tail) are captured & resident,
@@ -5410,6 +5433,7 @@ class Qwen4Transformer(nn.Module):
                         return None, res_hc, next_key_values
                 else:
                     # Drop stale entries referencing any VBAR whose page serials changed during pin.
+                    self._clear_other_tails()
                     for bad_vb in bad_vbars:
                         bad_vid = id(bad_vb)
                         for gk, ent in list(self._block_graphs.items()):
@@ -5813,6 +5837,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         if (
             self.model._screened_head is not None or self.model._whole_graph_warmed
             or self.model._whole_verify_warmed or self._mtp_draft_warmed or self.model._tail_graph_warmed
+            or self.model._other_tails
         ):
             self.invalidate_cuda_graphs()
         if signature is None:
@@ -6520,7 +6545,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         draft = dflash2
         if draft is None and (spec_mode == "dflash2" or mtp_opt == "dflash2") and is_greedy and embeds.shape[0] == 1 and not state:
             draft = self.dflash2
-        adaptive_width = dflash2_block_size is None and device.type != "cuda"
+        adaptive_width = dflash2_block_size is None and kwargs.get("dflash2_adaptive", device.type != "cuda")
         if dflash2_block_size is None:
             dflash2_block_size = 8
         if draft is not None and dflash2_block_size not in (4, 6, 8):
@@ -6604,6 +6629,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
         draft_width = dflash2_block_size
         draft_tail = None
+        draft_tails = {}
+        pending_host_draft = None
         pending_draft = None
         mtp_active = mtp_enabled
         policy = _MTPCostPolicy() if mtp_enabled and mtp_adaptive else None
@@ -6763,8 +6790,14 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 and device.type == "cuda" and self.model.enable_block_cuda_graphs
                                 and not comfy.model_management.args.disable_cuda_graphs
                                 and (whole_graph_sig is None or draft.graph_safe(device))):
-                            proposals = decode_tokens.new_empty((1, draft_width - 1))
-                            draft_tail = _DFlash2Tail(draft, draft_cache, self.model, proposals, tuple(stop_tokens_set))
+                            # A causal proposal also supplies every shorter prefix. Allow one width
+                            # increase without a second draft pass after the acceptance decision.
+                            for width in ((4, 6, 8) if adaptive_width else (draft_width,)):
+                                proposal_width = min(8, width + 2) if adaptive_width else width
+                                proposals = decode_tokens.new_empty((1, proposal_width - 1))
+                                draft_tails[width] = _DFlash2Tail(
+                                    draft, draft_cache, self.model, proposals, tuple(stop_tokens_set),
+                                )
 
                     max_graph_past = whole_graph_kv_cap
                     rem_tokens = max_length - len(generated_token_ids)
@@ -6801,8 +6834,16 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                     _exit_whole_graph_stack()
                     if from_suffix:
                         pending_draft = None
-                    elif draft is not None and rem_tokens >= (4 if adaptive_width else draft_width) and past_len > 0:
-                        verify_m = min(draft_width, 2 * (rem_tokens // 2))
+                    elif draft is not None and past_len > 0 and (
+                        rem_tokens >= (4 if adaptive_width else draft_width)
+                        or (draft_tails and past_len + draft_width <= max_cache_len)
+                    ):
+                        # Clip emitted tokens at the request limit, keeping the captured width
+                        # whenever the cache can hold the entire speculative window.
+                        verify_m = draft_width if past_len + draft_width <= max_cache_len and draft_tails else min(
+                            draft_width, 2 * (rem_tokens // 2)
+                        )
+                        draft_tail = draft_tails.get(verify_m)
                         draft_k = verify_m - 1
                         use_verify_graph = whole_graph_sig is not None and past_len + verify_m <= max_graph_past
                         if not use_verify_graph:
@@ -6810,7 +6851,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         if pending_draft is None:
                             pending_draft = draft.draft(decode_tokens, verify_m, draft_cache, past_len, self.model)
                         window = torch.cat((decode_tokens[0], pending_draft[0, :draft_k]))
-                        cand_tokens = window.tolist() if ple_state is not None else window
+                        if pending_host_draft is not None:
+                            cand_tokens = [last_host_token_id, *pending_host_draft[:draft_k]]
+                            pending_host_draft = None
+                        else:
+                            cand_tokens = window.tolist() if ple_state is not None else window
                         pending_draft = None
                     elif (
                         mtp_active
@@ -6911,7 +6956,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 execution_dtype,
                                 next_pos=cur_rope_start,
                                 counters=counters,
-                                tap_outs=taps, draft_tail=draft_tail,
+                                tap_outs=taps, draft_tail=draft_tail, device_tokens=window,
                             )
 
                         if is_greedy and penalize:
@@ -6934,6 +6979,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             if isinstance(cand_tokens, torch.Tensor):
                                 combined = torch.cat((cand_tokens, v_argmax)).tolist()
                                 cand_tokens, t_preds = combined[:verify_m], combined[verify_m:]
+                            elif draft_tail is not None:
+                                # The next host PLE lookup needs the proposals. Read them with
+                                # this step's predictions instead of waiting again next step.
+                                combined = torch.cat((v_argmax, draft_tail.proposals[0])).tolist()
+                                t_preds, pending_host_draft = combined[:verify_m], combined[verify_m:]
                             else:
                                 t_preds = v_argmax.tolist()
                             draft_tokens = cand_tokens[1:]
@@ -7026,7 +7076,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
                         if draft is not None:
                             if draft_tail is not None:
-                                pending_draft = proposals
+                                pending_draft = draft_tail.proposals
                             else:
                                 committed = {i: rows[:, :eff_n_acc] for i, rows in taps.items()}
                                 draft.append_context(draft_cache, committed, past_len)
