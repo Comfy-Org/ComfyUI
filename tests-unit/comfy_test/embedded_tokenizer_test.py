@@ -12,7 +12,8 @@ if not torch.cuda.is_available():
 
 import comfy.sd
 from comfy import sd1_clip
-from comfy.text_encoders import qwen35
+from comfy.supported_models_base import ClipTarget
+from comfy.text_encoders import qwen35, yue2
 from comfy_extras.nodes_model_merging import CLIPSave
 
 
@@ -30,7 +31,25 @@ def tokenizer_json(first="alpha", second="beta", padded=False):
     if padded:
         data["padding"] = {"strategy": {"Fixed": 8}, "direction": "Right", "pad_token": "[PAD]", "pad_id": 5, "pad_type_id": 0}
         data["truncation"] = {"max_length": 3, "strategy": "LongestFirst", "direction": "Right", "stride": 0}
-    return json.dumps(data)
+    return json.dumps(data, ensure_ascii=False)
+
+
+def test_yue2_tokenizer_metadata_round_trip(tmp_path):
+    data = tokenizer_json("café", "猫")
+    target = ClipTarget(yue2.YuE2Tokenizer, yue2.YuE2TEModel)
+    target.params["config"] = {"vocab_size": 5, "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 1,
+                               "num_attention_heads": 1, "num_key_value_heads": 1}
+    options = {"load_device": torch.device("cpu"), "offload_device": torch.device("cpu"), "dtype": torch.float32}
+    clip = comfy.sd.CLIP(target, tokenizer_data={"yue2_tokenizer_json": data}, model_options=options)
+    saver = CLIPSave()
+    saver.output_dir = str(tmp_path)
+    saver.save(clip, "yue2")
+    with safetensors.safe_open(next(tmp_path.glob("*.safetensors")), framework="pt") as f:
+        assert f.metadata()["yue2_tokenizer_json"] == data
+        saved = f.get_tensor("yue2_tokenizer_json")
+    assert saved.numpy().tobytes() == data.encode("utf-8")
+    loaded = yue2.YuE2Tokenizer(tokenizer_data={"yue2_tokenizer_json": saved})
+    assert loaded.tokenize_with_weights("", abc="café 猫")["abc_ids"] == [1, 3, 4, 2]
 
 
 def test_embedded_tokenizers_are_scoped_and_invalid_json_is_not_ignored():

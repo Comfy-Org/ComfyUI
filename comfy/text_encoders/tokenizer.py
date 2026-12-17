@@ -225,7 +225,8 @@ class Qwen2Tokenizer(FastTokenizer):
         added = config["added_tokens_decoder"]
         tokenizer.add_tokens([AddedToken(**added[i]) for i in sorted(added, key=int)])
         result = cls(tokenizer)
-        result.all_special_tokens = [config["eos_token"], config["pad_token"], *config["extra_special_tokens"].values()]
+        special_tokens = [config["eos_token"], config["pad_token"], *config["extra_special_tokens"].values()]
+        result.all_special_tokens = list(dict.fromkeys(special_tokens + config.get("additional_special_tokens", [])))
         return result
 
 

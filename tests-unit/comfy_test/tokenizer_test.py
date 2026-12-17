@@ -49,12 +49,15 @@ def test_t5_whitespace_around_sentinels():
     assert t5.decode(t5("I 'm  sure !")["input_ids"], skip_special_tokens=True) == "I'm sure!"
 
 
-@pytest.mark.parametrize("name,ids", [
-    ("qwen25", [151644, 34, 2577, 963, 220, 16, 17, 18, 198, 151667, 151655, 151645]),
-    ("qwen35", [248045, 34, 2492, 933, 220, 16, 17, 18, 198, 248068, 248056, 248046]),
+@pytest.mark.parametrize("name,ids,special_ids", [
+    ("qwen25", [151644, 34, 2577, 963, 220, 16, 17, 18, 198, 151667, 151655, 151645],
+     [151645, 151643, 151644, *range(151646, 151657)]),
+    ("qwen35", [248045, 34, 2492, 933, 220, 16, 17, 18, 198, 248068, 248056, 248046],
+     [248046, 248044, 248070, 248071, 248076, 248056, 248057, 248053, 248054, 248045, *range(248047, 248053), 248055]),
 ])
-def test_qwen_tokenizer(name, ids):
+def test_qwen_tokenizer(name, ids, special_ids):
     qwen = tokenizer.Qwen2Tokenizer.from_pretrained(ENCODERS / (name + "_tokenizer"))
+    assert qwen.all_special_ids == special_ids
     assert qwen("")["input_ids"] == []
     text = "<|im_start|>Cafe\u0301 123\n<think><|image_pad|><|im_end|>"
     assert qwen(text)["input_ids"] == ids

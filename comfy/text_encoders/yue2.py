@@ -70,7 +70,7 @@ class YuE2Tokenizer:
         data = tokenizer_data["yue2_tokenizer_json"]
         if torch.is_tensor(data):
             data = data.numpy().tobytes()
-        self.tokenizer_json = data
+        self.tokenizer_json = data.encode("utf-8") if isinstance(data, str) else data
         self.tokenizer = tokenizer_from_json(data)
 
     def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
@@ -127,6 +127,8 @@ class YuE2TEModel(torch.nn.Module):
         return self.load_state_dict(state_dict, strict=False, assign=getattr(self, "can_assign_sd", False))
 
     def memory_estimation_function(self, tokens, device=None):
+        if not tokens:  # Loading for export without a prompt.
+            return 0
         config = self.config
         abc_length = 0 if tokens["cot"] == "off" else len(tokens["abc_ids"])
         length = min(config.max_position_embeddings, len(tokens["prefix"]) + abc_length + tokens["max_tokens"] + 2)
