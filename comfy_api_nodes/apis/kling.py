@@ -174,9 +174,11 @@ class Kling3TurboImage2VideoRequest(BaseModel):
 
 
 class Kling4Settings(BaseModel):
-    resolution: str = Field(..., description="'720p', '1080p' or '4k'; Flash is 720p only")
+    resolution: str = Field(..., description="'720p', '1080p' or '4k'; Flash is 720p only; 4.5 is '480p' or '1080p'")
     aspect_ratio: str | None = Field(None, description="'16:9', '9:16', '1:1', '21:9', '4:3', '3:4'; omni also 'adaptive'")
-    duration: int | None = Field(None, description="3-30 seconds, 3-20 on Flash; omitted for edits to keep the input length")
+    duration: int | None = Field(
+        None, description="3-30 seconds, 3-20 on Flash, 3-45 on 4.5; omitted for edits to keep the input length"
+    )
     audio: str | None = Field(None, description="'original' keeps the input video's audio; omitted generates new audio")
     dynamic_range: str | None = Field(None, description="'sdr' or 'hdr'; hdr is 1080p and 4k only")
 
@@ -199,6 +201,11 @@ class Kling4Text2VideoRequest(BaseModel):
 
 class Kling4ContentsRequest(BaseModel):
     contents: list[Kling4Content] = Field(...)
+    settings: Kling4Settings = Field(...)
+
+
+class KlingDraftToVideoRequest(BaseModel):
+    draft_id: str = Field(..., description="outputs[].id of a succeeded 480p Kling 4.5 task")
     settings: Kling4Settings = Field(...)
 
 
