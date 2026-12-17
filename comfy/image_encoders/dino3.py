@@ -266,6 +266,17 @@ class DINOv3ViTModel(nn.Module):
         pooled_output = sequence_output[:, 0, :]
         return sequence_output, None, pooled_output, None
 
+    def get_intermediate_sequences(self, pixel_values, indices):
+        """Full token sequences (cls, registers, patches) after the given layers, each through the final norm."""
+        hidden_states = self.embeddings(pixel_values)
+        position_embeddings = self.rope_embeddings(pixel_values)
+        out = []
+        for i, layer_module in enumerate(self.layer[:max(indices) + 1]):
+            hidden_states = layer_module(hidden_states, position_embeddings=position_embeddings)
+            if i in indices:
+                out.append(self.norm(hidden_states))
+        return out
+
     def forward_features(self, pixel_values, **kwargs):
         sequence_output = self.forward(pixel_values, **kwargs)[0]
         b = pixel_values.shape[0]

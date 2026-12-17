@@ -38,6 +38,7 @@ class GeminiMimeType(str, Enum):
     image_png = "image/png"
     image_jpeg = "image/jpeg"
     image_webp = "image/webp"
+    image_svg = "image/svg+xml"
     text_plain = "text/plain"
     video_mov = "video/mov"
     video_mpeg = "video/mpeg"
@@ -63,12 +64,29 @@ class GeminiFileData(BaseModel):
     mimeType: GeminiMimeType | None = Field(None)
 
 
+class GeminiToolCall(BaseModel):
+    id: str | None = Field(None)
+    toolType: str | None = Field(None)
+    args: dict[str, Any] | None = Field(None)
+
+
+class GeminiImageMetadata(BaseModel):
+    referenceType: str = Field(...)
+
+
+class GeminiMediaResolution(BaseModel):
+    level: str = Field(...)
+
+
 class GeminiPart(BaseModel):
     inlineData: GeminiInlineData | None = Field(None)
     fileData: GeminiFileData | None = Field(None)
     text: str | None = Field(None)
     thought: bool | None = Field(None)
     mediaProcessing: str | None = Field(None)
+    toolCall: GeminiToolCall | None = Field(None)
+    imageMetadata: GeminiImageMetadata | None = Field(None)
+    mediaResolution: GeminiMediaResolution | None = Field(None)
 
 
 class GeminiTextPart(BaseModel):
@@ -133,6 +151,8 @@ class GeminiImageOutputOptions(BaseModel):
 class GeminiImageConfig(BaseModel):
     aspectRatio: str | None = Field(None)
     imageSize: str | None = Field(None)
+    background: str | None = Field(None)
+    task: str | None = Field(None)
     imageOutputOptions: GeminiImageOutputOptions = Field(default_factory=GeminiImageOutputOptions)
 
 
@@ -252,6 +272,7 @@ class GeminiCandidate(BaseModel):
     citationMetadata: GeminiCitationMetadata | None = None
     content: GeminiContent | None = None
     finishReason: str | None = None
+    finishMessage: str | None = None
     safetyRatings: list[GeminiSafetyRating] | None = None
 
 

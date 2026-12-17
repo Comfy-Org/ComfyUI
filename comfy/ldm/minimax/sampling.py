@@ -4,7 +4,7 @@ import comfy.model_sampling
 
 
 class MiniMaxH3ImageModelSampling(comfy.model_sampling.ModelSamplingDiscreteFlow, comfy.model_sampling.CONST):
-    """Flow sampling on the PDD sigma grid of a MiniMax-H3-Image checkpoint.
+    """Flow sampling on the PDD sigma grid of a MiniMax-H3-Image checkpoint or a PAN2 PDD student.
 
     sigma() is linear in the grid index, so the stock schedulers at pdd_steps steps land on the grid the
     heads were distilled for; the flow shift is unused.
@@ -15,7 +15,7 @@ class MiniMaxH3ImageModelSampling(comfy.model_sampling.ModelSamplingDiscreteFlow
         # the grid decreases from 1 to 0; stored ascending so index 0 is sigma 0
         self.register_buffer("grid", torch.tensor(model_config.unet_config["pdd_sigmas"], dtype=torch.float32).flip(0))
         self.set_noise_scale(model_config.sampling_settings.get("noise_scale", 1.0))
-        self.set_parameters()
+        self.set_parameters(multiplier=model_config.sampling_settings.get("multiplier", 1000))
 
     def sigma(self, timestep):
         grid = self.grid.to(timestep.device)
