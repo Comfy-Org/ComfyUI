@@ -1,8 +1,8 @@
 """Unit tests for native Qwen4 Multi-Token Prediction (MTP) speculative decoding.
 
 Covers:
-1. ComfyUI TextGenerateV2 ``mtp`` option resolution (auto, off, 1..5, tree* modes, no-MTP checkpoint).
-2. Qwen4MTPHead K=1, K=2, K=3 exact greedy parity vs ``mtp="off"`` on a hybrid GDN + QSA + PLE model.
+1. ComfyUI TextGenerateV2 ``mtp`` option resolution (auto, off, 1..7, tree* modes, no-MTP checkpoint).
+2. Qwen4MTPHead K=1..7 exact greedy parity vs ``mtp="off"`` on a hybrid GDN + QSA + PLE model.
 3. Forced full-accept (bonus + MTP KV sync), partial-accept, and full-reject GDN/PLE rollback parity.
 4. Repetition penalty and presence penalty exact greedy parity (with and without initial_tokens).
 5. Mid-verify stop-token truncation and clean KV/GDN/PLE rollback parity.
@@ -10,7 +10,7 @@ Covers:
 7. Stochastic speculative rejection sampling stability and bounds.
 8. TextGenerateV2 end-to-end ``mtp`` option wiring.
 9. ``invalidate_cuda_graphs()`` cleanup of ``_mtp_draft_graph``, ``_mtp_sync_graph``,
-   ``_mtp_kv_pool``, and ``_whole_verify_graphs`` (including ``rollback_graphs``).
+   ``_mtp_kv_pool``, and ``_whole_verify_graphs`` (including ``commit_graphs``).
 """
 
 from __future__ import annotations
@@ -39,8 +39,9 @@ def _make_tiny_mtp_qwen4(
     with_indexer: bool = True,
     with_mtp: bool = True,
     stop_tokens: list[int] | None = None,
+    device: str = "cpu",
 ) -> qwen4_mod.Qwen4:
-    """Build a deterministic tiny hybrid Qwen4 (GDN + QSA + optional PLE + optional MTP) on CPU."""
+    """Build a deterministic tiny hybrid Qwen4 (GDN + QSA + optional PLE + optional MTP)."""
     torch.manual_seed(seed)
     cfg = {
         "vocab_size": 128,
@@ -66,8 +67,9 @@ def _make_tiny_mtp_qwen4(
         "num_experts": 0,
         "intermediate_size": 128,
         "ple_layer_idx": 1 if with_ple else -1,
-        "ple_vocab_size": 256,
-        "ple_embedding_dim": 16,
+        "ple_shard_sizes": [256],
+        "ple_n_heads": 2,
+        "ple_head_dim": 8,
         "ple_conv_kernel_size": 3,
         "ngram_size": 3,
         "lm_head": True,
@@ -75,8 +77,12 @@ def _make_tiny_mtp_qwen4(
         "has_vision": False,
         "stop_tokens": [0, 1] if stop_tokens is None else list(stop_tokens),
     }
-    ops = comfy_ops.manual_cast
-    qwen4 = qwen4_mod.Qwen4(cfg, dtype=torch.float32, device="cpu", ops=ops)
+    dtype = torch.float32
+    if device != "cpu":
+        dtype = torch.bfloat16
+        cfg.update(head_dim=256, linear_key_head_dim=128, linear_value_head_dim=128,
+                   mrope_section=[11, 11, 10], indexer_head_dim=64, indexer_budget=128)
+    qwen4 = qwen4_mod.Qwen4(cfg, dtype=dtype, device=device, ops=comfy_ops.manual_cast)
     with torch.no_grad():
         for name, p in qwen4.named_parameters():
             if "A_log" in name:
@@ -85,6 +91,11 @@ def _make_tiny_mtp_qwen4(
                 p.uniform_(-0.05, 0.05)
             else:
                 p.normal_(mean=0.0, std=0.08)
+    if with_ple:
+        table = qwen4.model.layers[1].ple.ple_embedding
+        table.layer_multipliers.copy_(torch.tensor([3, 5, 11]))
+        table.ngram_heads_offsets.copy_(torch.tensor([0, 128]))
+        table.ngram_heads_vocab_sizes.fill_(128)
     qwen4.eval()
     return qwen4
 
@@ -113,6 +124,8 @@ def test_resolve_mtp_mode_options():
     assert q_with._resolve_mtp_mode("3") == (3, False)
     assert q_with._resolve_mtp_mode("4") == (4, False)
     assert q_with._resolve_mtp_mode("5") == (5, False)
+    for option in (7, 8, "7", "k7", "tree7s1", "99"):
+        assert q_with._resolve_mtp_mode(option) == (7, False)
     assert q_with._resolve_mtp_mode("k2") == (2, False)
     assert q_with._resolve_mtp_mode(3) == (3, False)
     assert q_with._resolve_mtp_mode("tree2s1") == (2, False)
@@ -126,10 +139,10 @@ def test_resolve_mtp_mode_options():
 
 
 # ---------------------------------------------------------------------------
-# 2. Qwen4MTPHead K=1, 2, 3 Exact Greedy Parity vs mtp="off"
+# 2. Qwen4MTPHead K=1..7 Exact Greedy Parity vs mtp="off"
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("mtp_mode", ["1", "2", "3", "auto"])
-def test_mtp_k1_k2_k3_exact_greedy_parity_vs_off(mtp_mode: str):
+@pytest.mark.parametrize("mtp_mode", ["1", "2", "3", "4", "5", "6", "7", "auto"])
+def test_mtp_exact_greedy_parity_vs_off(mtp_mode: str):
     qwen4 = _make_tiny_mtp_qwen4(seed=101, with_ple=True, with_indexer=True, with_mtp=True)
     counters = qwen4_mod.attach_qwen4_execution_counters(qwen4)
     prompt_ids = [10, 21, 32, 43, 54, 65]
@@ -263,7 +276,7 @@ def test_mtp_forced_accept_partial_reject_rollback_parity(monkeypatch, scenario:
         for key in ref_c:
             val_r, val_m = ref_c[key], mtp_c[key]
             if torch.is_tensor(val_r):
-                torch.testing.assert_close(val_m, val_r, atol=1e-4, rtol=1e-4)
+                torch.testing.assert_close(val_m, val_r, atol=1e-5, rtol=0)
             else:
                 assert val_m == val_r
 
@@ -537,13 +550,13 @@ def test_invalidate_cuda_graphs_clears_mtp_and_verify_graphs():
     qwen4._mtp_kv_pool[("cpu", torch.float32)] = (64, SimpleNamespace(index=3))
     qwen4.model._whole_verify_graphs[(4, ())] = {
         "graph": _FakeGraph("whole_verify_4"),
-        "rollback_graphs": [_FakeGraph("rb_0"), _FakeGraph("rb_1"), _FakeGraph("rb_2")],
+        "commit_graphs": [_FakeGraph(f"commit_{n}") for n in range(1, 5)],
     }
     qwen4.model._whole_verify_warmed[(4, ())] = {"sig": ("warm",)}
 
     n_inv = qwen4.invalidate_cuda_graphs()
     assert n_inv == 3
-    assert set(reset_log) == {"mtp_draft", "mtp_sync", "whole_verify_4", "rb_0", "rb_1", "rb_2"}
+    assert set(reset_log) == {"mtp_draft", "mtp_sync", "whole_verify_4", "commit_1", "commit_2", "commit_3", "commit_4"}
     assert qwen4._mtp_draft_graph is None
     assert qwen4._mtp_draft_warmed is None
     assert qwen4._mtp_sync_graph is None
@@ -705,3 +718,94 @@ def test_five_drafts_in_one_graph():
             assert torch.equal(tokens, expected)
         graph.reset()
         model.invalidate_cuda_graphs()
+
+@pytest.mark.parametrize("m", [2, 4, 5, 8])
+@pytest.mark.parametrize("past", [7, 18])
+def test_verify_cache_parity_at_every_prefix(m, past):
+    model = _make_tiny_mtp_qwen4(seed=902)
+    prompt = torch.arange(3, past + 3).unsqueeze(0)
+    tokens = [4, 2, 5, 7, 22, 9, 11, 64][:m]
+    with torch.no_grad():
+        ref = model.create_cache(max_seq_len=32)
+        model.forward_logits(prompt, ref)
+        for n in range(1, m + 1):
+            expected, _ = model.forward_logits(torch.tensor([[tokens[n - 1]]]), ref)
+            cache = model.create_cache(max_seq_len=32)
+            model.forward_logits(prompt, cache)
+            layers, ple = cache["caches"], cache["ple_state"]
+            pristine = [(kv.key.clone(), kv.value.clone()) for kv in (layers[0], layers[2])]
+            ple_history = ple.conv_state.clone()
+            assert torch.count_nonzero(ple_history) > 0
+            _, argmax, _, commit = model.model._run_eager_verify_step(
+                tokens, layers, ple, torch.device("cpu"), torch.float32
+            )
+            for kv, (conv, rec) in zip((layers[0], layers[2]), pristine):
+                assert torch.equal(kv.key, conv)
+                assert torch.equal(kv.value, rec)
+            assert torch.equal(ple.conv_state, ple_history)
+            assert argmax[n - 1] == expected[0, 0].argmax()
+            commit(n)
+            for kv, baseline in zip(layers + [ple], ref["caches"] + [ref["ple_state"]]):
+                assert kv.index == baseline.index
+                for name, (owner, attr) in kv.state_tensors().items():
+                    other, other_attr = baseline.state_tensors()[name]
+                    torch.testing.assert_close(getattr(owner, attr), getattr(other, other_attr), atol=1e-5, rtol=0)
+            assert ple.token_history == ref["ple_state"].token_history
+            assert torch.equal(layers[1].position, ref["caches"][1].position)
+            assert torch.equal(layers[1].seqlen, ref["caches"][1].seqlen)
+
+
+def test_mtp_measured_rates_and_pause():
+    policy = qwen4_mod._MTPCostPolicy()
+    for _ in range(3):
+        assert policy.choose() == 0
+        policy.record(0, 1, 2)
+    # A long, fully accepted window loses to a fast short one.
+    for k, emitted, elapsed in [(3, 4, 10), (1, 1, 1), (2, 3, 5)]:
+        for _ in range(3):
+            assert policy.choose() == k
+            policy.record(k, emitted, elapsed)
+    assert policy.choose() == 1
+    policy.record(1, 1, 10)
+    assert policy.rates[1] == pytest.approx(0.865)
+    for _ in range(6):
+        policy.record(1, 1, 10)
+    assert policy.choose() == 2
+    policy.record(2, 1, 10)
+    policy.record(2, 1, 10)
+    assert policy.choose() is None
+
+
+def test_mtp_tied_baseline_and_refresh():
+    policy = qwen4_mod._MTPCostPolicy(candidates=(3,))
+    for _ in range(3):
+        policy.record(0, 1, 1)
+    for _ in range(32):
+        assert policy.choose() == 3
+        policy.record(3, 2, 2)
+    assert policy.choose() == 0
+    policy.record(0, 1, 0.5)
+    assert policy.choose() is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("whole_graph", [False, True])
+def test_mtp_width_eight_graph_greedy_parity(whole_graph):
+    model = _make_tiny_mtp_qwen4(seed=913, stop_tokens=[], device="cuda:0")
+    model.model.enable_block_cuda_graphs = True
+    model.model.enable_whole_model_cuda_graph = whole_graph
+    counters = qwen4_mod.attach_qwen4_execution_counters(model)
+    ids = torch.tensor([[1, 5, 11, 15]], device="cuda:0")
+    with torch.no_grad():
+        emb = model.model.embed_tokens(ids)
+        options = dict(initial_input_ids=ids, execution_dtype=torch.bfloat16, max_length=32,
+                       do_sample=False, temperature=0.0, stop_tokens=[])
+        expected = model.generate(emb.clone(), mtp="off", **options)
+        counters.reset()
+        actual = model.generate(emb.clone(), mtp=7, **options)
+    assert actual == expected
+    assert counters.mtp_steps >= 3
+    if whole_graph:
+        assert counters.whole_graph_replays > 0
+    else:
+        assert counters.graph_block_replays > 0
