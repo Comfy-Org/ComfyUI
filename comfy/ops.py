@@ -73,6 +73,16 @@ try:
                 SDPBackend.EFFICIENT_ATTENTION,
                 SDPBackend.MATH,
             ]
+            SDPA_PRIORITY_OVERRIDES = {}
+            if comfy.model_management.WINDOWS and comfy.model_management.is_nvidia():
+                for device in comfy.model_management.get_all_torch_devices():
+                    capability = torch.cuda.get_device_capability(device)
+                    if capability == (9, 0) or capability[0] == 10:
+                        SDPA_PRIORITY_OVERRIDES[device] = [
+                            SDPBackend.CUDNN_ATTENTION,
+                            SDPBackend.FLASH_ATTENTION,
+                            *SDPA_BACKEND_PRIORITY[2:],
+                        ]
 
             SDPA_CONTIGUOUS_KV_L2_SIZE = 0
             if comfy.model_management.is_amd():
@@ -89,7 +99,10 @@ try:
                     kwargs["enable_gqa"] = False
                 if SDPA_CONTIGUOUS_KV_L2_SIZE and sum(t.shape[-2] * t.shape[-1] for t in (k, v) if not t.is_contiguous()) * k.element_size() > SDPA_CONTIGUOUS_KV_L2_SIZE:
                     k, v = k.contiguous(), v.contiguous()
-                with sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True):
+                priority = SDPA_BACKEND_PRIORITY
+                if SDPA_PRIORITY_OVERRIDES:
+                    priority = SDPA_PRIORITY_OVERRIDES.get(q.device, priority)
+                with sdpa_kernel(priority, set_priority=True):
                     if kwargs.get("enable_gqa", False) and attn_mask is not None and q.shape[-3] != k.shape[-3]:
                         dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
                         is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
