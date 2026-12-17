@@ -22,6 +22,12 @@ import pytest
 import torch
 import torch.nn as nn
 
+from comfy.cli_args import args
+from script_examples import bench_qwen4_interleaved_eviction as bench
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
 import comfy.memory_management as memory_mgmt
 import comfy.model_management as mm
 import comfy.model_patcher as mp
@@ -126,8 +132,11 @@ class _FakeVBAR:
         self.nr_pages = num_pages
         self.max_size = num_pages * _VBAR_PAGE_SIZE
         self.offset = num_pages * _VBAR_PAGE_SIZE
-        self._watermark = num_pages
-        self._residency = [1] * num_pages  # bit 0 = resident, bit 1 = pinned
+        self.reload()
+
+    def reload(self) -> None:
+        self._watermark = self.nr_pages
+        self._residency = [1] * self.nr_pages  # bit 0 = resident, bit 1 = pinned
 
     def get_watermark(self) -> int:
         return self._watermark
@@ -615,3 +624,96 @@ def test_eight_layer_groups_drop_only_evicted_pages(monkeypatch):
     assert list(model._block_graphs) == groups[:1]
     assert [graph.reset_calls for graph in graphs] == [0, 1]
     assert model._whole_graph is None and not model._whole_verify_graphs
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["cpu", "cuda"])
+def test_interleaved_video_competitor_multi_cycle_eviction(monkeypatch, live):
+    previous = _ensure_real_aimdo_cuda() if live else memory_mgmt.aimdo_enabled
+    try:
+        with torch.set_grad_enabled(False):
+            _interleaved_video_cycles(monkeypatch, live)
+    finally:
+        mm.unload_all_models()
+        memory_mgmt.aimdo_enabled = previous
+
+
+def _interleaved_video_cycles(monkeypatch, live):
+    cpu = torch.device("cpu")
+    cuda = torch.device("cuda:0")
+    device = cuda if live else cpu
+    dtype = torch.bfloat16 if live else torch.float32
+    cfg = _make_qwen4_cycle_config(num_hidden_layers=8, hidden_size=1024 if live else 64,
+                                   intermediate_size=3072 if live else 128, head_dim=128 if live else 32,
+                                   num_attention_heads=8 if live else 2)
+    cfg.update(mtp=True, ple_layer_idx=0, ngram_size=3, ple_n_heads=4, ple_head_dim=16,
+               ple_shard_sizes=[64], ple_conv_kernel_size=3)
+    model = qwen4_mod.Qwen4(cfg, dtype=dtype, device=cpu,
+                            ops=comfy_ops.mixed_precision_ops({}, dtype, full_precision_mm=True))
+    _init_weights(model, device=cpu, dtype=dtype)
+    model.model.graph_block_group_size = 4
+    model.persist_cuda_graphs = True
+    ple = model.model.layers[0].ple
+    ple.ple_embedding.ngram_heads_vocab_sizes.fill_(16)
+    ple.ple_embedding.ngram_heads_offsets.copy_(torch.arange(4) * 16)
+    ple.ple_embedding.layer_multipliers.copy_(torch.tensor([1315423911, 2654435761, 40503]))
+    counters = qwen4_mod.attach_qwen4_execution_counters(model)
+    prompt = torch.tensor([[7, 19, 42, 105]], device=device)
+    video = bench._synthetic_video(0.25 if live else 0.01, device)
+    if not live:
+        monkeypatch.setattr(mp.ModelPatcherDynamic, "register_load_device", lambda self, device: None)
+        monkeypatch.setattr(mp.ModelPatcherDynamic, "partially_unload_ram", lambda self, amount: 0)
+    patcher = mp.ModelPatcherDynamic(model, load_device=cuda, offload_device=cpu)
+    if not live:
+        model.dynamic_vbars[cuda] = _FakeVBAR(4)
+    baseline = {}
+    try:
+        for cycle in range(3):
+            if live:
+                mm.load_models_gpu([patcher])
+            vbar = model.dynamic_vbars[cuda]
+            if not live and cycle:
+                vbar.reload()
+            for mode in ("m1", "mtp3"):
+                counters.reset()
+                tokens = bench._generate(model, prompt, mode, 12, dtype)
+                assert len(tokens) == 12
+                assert tokens == baseline.setdefault(mode, tokens)
+                assert counters.whole_graph_captures == counters.whole_graph_replays == 0
+                assert ple.gpu_cache is None
+                if mode == "mtp3":
+                    assert counters.mtp_steps > 0
+                if live and mode == "m1":
+                    assert counters.graph_block_captures > 0
+                    assert counters.graph_block_replays > 0
+            if cycle == 2:
+                break
+            if not live:
+                for start in (0, 4):
+                    group = tuple(range(start, start + 4))
+                    pages = {start // 2, start // 2 + 1}
+                    if group not in model.model._block_graphs:
+                        model.model._block_graphs[group] = {"graph": _FakeGraph(), "vbar_pages": {id(vbar): (vbar, pages)}}
+            before = vbar.loaded_size()
+            assert before >= 2 * _VBAR_PAGE_SIZE
+            result = bench._run_video_model_step(video, steps=1)
+            assert result["video_path"] == "full_apply_model"
+            assert ple.gpu_cache is None
+            if live:
+                assert bench._vbar_bytes(video) > 0
+            # Force the same pressure on cards with enough space for both models.
+            target = before // 2 if cycle == 0 else 0
+            if vbar.loaded_size() > target:
+                patcher.partially_unload(cpu, vbar.loaded_size() - target)
+            if cycle == 0:
+                assert 0 < vbar.loaded_size() < before
+                if not live:
+                    assert list(model.model._block_graphs) == [tuple(range(4))]
+            else:
+                assert vbar.loaded_size() == 0
+                assert not model.model._block_graphs
+            video.unpatch_model(cpu, unpatch_weights=True)
+    finally:
+        model.invalidate_cuda_graphs()
+        patcher.unpatch_model(cpu, unpatch_weights=True)
+    assert patcher.loaded_size() == 0
+    assert ple.gpu_cache is None
