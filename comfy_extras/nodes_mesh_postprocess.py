@@ -962,11 +962,35 @@ def _geometry_roughness(corners, normal_at, normal, neighbour_rays, view_basis):
     return variation.amax(-1)
 
 
-def _sample_level(level, uv01, mode="bilinear"):
-    """Bilinear or nearest sample of one NCHW mip level at uv01 [K,2], [K,C]."""
-    grid = (uv01 * 2.0 - 1.0).view(1, 1, -1, 2)
-    return torch.nn.functional.grid_sample(level, grid, mode=mode, align_corners=False,
-                                           padding_mode="border")[0, :, 0, :].t()
+def _wrap_texel(index, size, mode):
+    """Texel indices addressed as GL does for a glTF wrap mode: REPEAT, CLAMP_TO_EDGE or MIRRORED_REPEAT."""
+    if mode == GLTF_CLAMP_TO_EDGE:
+        return index.clamp(0, size - 1)
+    if mode == GLTF_MIRRORED_REPEAT:
+        period = torch.remainder(index, 2 * size)
+        return torch.where(period < size, period, 2 * size - 1 - period)
+    return torch.remainder(index, size)
+
+
+def _sample_level(level, uv, mode="bilinear", wrap=None):
+    """Bilinear or nearest sample of one NCHW mip level at uv [K,2], [K,C]: every tap's texel index wrapped by the
+    sampler's (wrapS, wrapT), so taps across an edge come from the opposite edge under REPEAT; clamped without
+    a wrap."""
+    image = level[0]
+    _, height, width = image.shape
+    wrap_s, wrap_t = wrap or (GLTF_CLAMP_TO_EDGE, GLTF_CLAMP_TO_EDGE)
+    x, y = uv[:, 0] * width, uv[:, 1] * height
+    if mode == "nearest":
+        return image[:, _wrap_texel(y.floor().long(), height, wrap_t), _wrap_texel(x.floor().long(), width, wrap_s)].t()
+    x, y = x - 0.5, y - 0.5
+    x0, y0 = x.floor(), y.floor()
+    fx, fy = (x - x0)[:, None], (y - y0)[:, None]
+    x0, y0 = x0.long(), y0.long()
+    left, right = _wrap_texel(x0, width, wrap_s), _wrap_texel(x0 + 1, width, wrap_s)
+    top, bottom = _wrap_texel(y0, height, wrap_t), _wrap_texel(y0 + 1, height, wrap_t)
+    upper = image[:, top, left].t() * (1.0 - fx) + image[:, top, right].t() * fx
+    lower = image[:, bottom, left].t() * (1.0 - fx) + image[:, bottom, right].t() * fx
+    return upper * (1.0 - fy) + lower * fy
 
 
 GLTF_NEAREST, GLTF_LINEAR = 9728, 9729
@@ -1003,37 +1027,38 @@ class _MipTextures:
     def sample(self, texture, uv, wrap=None, uv_grad=None, texture_filter=None, srgb=False):
         min_filter, mag_filter = texture_filter or SAVE_GLB_FILTER
         levels = self.levels(texture, srgb)
-        coords = _wrap_uv(uv, wrap) if wrap else uv
+        coords = torch.nan_to_num(uv, nan=0.0, posinf=0.0, neginf=0.0)
         mag_mode = "nearest" if mag_filter == GLTF_NEAREST else "bilinear"
         if uv_grad is None:
-            return _sample_level(levels[0], coords, mag_mode)
+            return _sample_level(levels[0], coords, mag_mode, wrap)
         height, width = levels[0].shape[-2:]
         texels = uv.new_tensor([width, height])
         footprint = torch.maximum((uv_grad[0] * texels).norm(dim=-1), (uv_grad[1] * texels).norm(dim=-1))
-        lod = torch.log2(footprint.clamp_min(1e-12))
+        lod = torch.nan_to_num(torch.log2(footprint.clamp_min(1e-12)), nan=0.0, posinf=len(levels) - 1.0)
         out = torch.empty((uv.shape[0], levels[0].shape[1]), device=uv.device)
-        magnified = lod <= 0.0
+        nearest_mipmaps = (GLTF_NEAREST_MIPMAP_NEAREST, GLTF_NEAREST_MIPMAP_LINEAR)
+        threshold = 0.5 if mag_filter != GLTF_NEAREST and min_filter in nearest_mipmaps else 0.0
+        magnified = lod <= threshold
         if bool(magnified.any()):
-            out[magnified] = _sample_level(levels[0], coords[magnified], mag_mode)
+            out[magnified] = _sample_level(levels[0], coords[magnified], mag_mode, wrap)
         minified = ~magnified
         if not bool(minified.any()):
             return out
-        min_mode = "nearest" if min_filter in (GLTF_NEAREST, GLTF_NEAREST_MIPMAP_NEAREST,
-                                               GLTF_NEAREST_MIPMAP_LINEAR) else "bilinear"
+        min_mode = "nearest" if min_filter in (GLTF_NEAREST, *nearest_mipmaps) else "bilinear"
         if min_filter in (GLTF_NEAREST, GLTF_LINEAR):
-            out[minified] = _sample_level(levels[0], coords[minified], min_mode)
+            out[minified] = _sample_level(levels[0], coords[minified], min_mode, wrap)
             return out
         lod = lod[minified].clamp(0.0, len(levels) - 1.0)
         if min_filter in (GLTF_NEAREST_MIPMAP_NEAREST, GLTF_LINEAR_MIPMAP_NEAREST):
-            lod = (lod + 0.5).floor().clamp(max=len(levels) - 1.0)
+            lod = (torch.ceil(lod + 0.5) - 1.0).clamp(0.0, len(levels) - 1.0)
         base = lod.floor().long()
         blend = (lod - base)[:, None]
         values = torch.empty((base.shape[0], levels[0].shape[1]), device=uv.device)
         minified_coords = coords[minified]
         for level in base.unique().tolist():
             sel = base == level
-            near = _sample_level(levels[level], minified_coords[sel], min_mode)
-            far = _sample_level(levels[min(level + 1, len(levels) - 1)], minified_coords[sel], min_mode)
+            near = _sample_level(levels[level], minified_coords[sel], min_mode, wrap)
+            far = _sample_level(levels[min(level + 1, len(levels) - 1)], minified_coords[sel], min_mode, wrap)
             values[sel] = near + (far - near) * blend[sel]
         out[minified] = values
         return out
@@ -2159,6 +2184,7 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
         return albedo * (bary[:, :, None] * vertex_rgb[lf[fh]]).sum(1)
 
     mip_textures = _MipTextures(dev)
+    base_map = tex[0] if textured else None
 
     def own_filter(name):
         """The glTF filter of the mesh's own texture; Save GLB's under a texture override."""
@@ -2192,7 +2218,6 @@ def _render_mesh_surface(mesh, resolved, n, lv, lf, tri, bvh, model_transform, t
             emission = (_factor_times_texture(emissive_factor, emissive_map, uvh, count, dev, emissive_wrap,
                                               **sampling, texture_filter=own_filter("emissive"))
                         if bool(emissive_factor.any()) else none)
-            base_map = tex[0] if textured else None
             albedo = _factor_times_texture(base_factor, base_map, uvh, count, dev, base_wrap, **sampling,
                                            texture_filter=own_filter("base_color"))
             albedo = times_vertex_colors(albedo, fh, bary) if own_material else albedo
