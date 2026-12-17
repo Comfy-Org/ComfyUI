@@ -79,8 +79,8 @@ def _animation_frame(model_3d_info, clip_count: int) -> tuple[int | None, float]
 
 
 def _material_slots(gltf, buffers, base_dir, prims, warn):
-    """Per-face material slot ids and the slots (base color and emissive, as gltf_pose.surface_material) of every
-    glTF material the primitives use, in first-use order."""
+    """Per-face material slot ids and the slots (as gltf_pose.surface_material) of every glTF material the
+    primitives use, in first-use order."""
     slot_of: dict = {}
     slots, face_ids = [], []
     for prim in prims:
@@ -89,14 +89,12 @@ def _material_slots(gltf, buffers, base_dir, prims, warn):
             slot_of[key] = len(slots)
             material = gltf_pose.surface_material(gltf, buffers, base_dir, key, warn)
             slots.append({
-                "texture": torch.from_numpy(material["texture"]) if material["texture"] is not None else None,
+                **material,
+                **{key: torch.from_numpy(material[key]) if material[key] is not None else None
+                   for key in ("texture", "emissive", "metallic_roughness", "normal_map", "occlusion")},
                 "factor": torch.from_numpy(material["factor"]),
                 "unlit": bool(material["unlit"]),
-                "emissive": torch.from_numpy(material["emissive"]) if material["emissive"] is not None else None,
                 "emissive_factor": torch.from_numpy(material["emissive_factor"]),
-                "emissive_strength": material["emissive_strength"],
-                "wrap": material["wrap"],
-                "emissive_wrap": material["emissive_wrap"],
             })
         face_ids.append(np.full(prim["faces"].shape[0], slot_of[key], np.int64))
     return np.concatenate(face_ids), slots
@@ -171,11 +169,13 @@ class Get3DComponents(IO.ComfyNode):
             material_info = gltf_read.extract_material(gltf, buffers, base_dir, first_material, warn_once)
             if first_material is not None and material_info.get("material") is not None:
                 first = gltf["materials"][first_material]
+                pbr = first.get("pbrMetallicRoughness", {})
                 material_info["material"] = {
                     **material_info["material"],
-                    "base_color_wrap": gltf_pose.texture_wrap(
-                        gltf, first.get("pbrMetallicRoughness", {}).get("baseColorTexture")),
+                    "base_color_wrap": gltf_pose.texture_wrap(gltf, pbr.get("baseColorTexture")),
                     "emissive_wrap": gltf_pose.texture_wrap(gltf, first.get("emissiveTexture")),
+                    "metallic_roughness_wrap": gltf_pose.texture_wrap(gltf, pbr.get("metallicRoughnessTexture")),
+                    "normal_wrap": gltf_pose.texture_wrap(gltf, first.get("normalTexture")),
                 }
         elif fmt == "obj":
             prims = [mesh_file_read.load_obj(data)]

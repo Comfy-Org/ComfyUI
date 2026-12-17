@@ -28,12 +28,15 @@ from comfy_extras.nodes_mesh_postprocess import (  # noqa: E402
     ApplyTextureToMesh,
     MeshSmoothNormals,
     RenderMesh,
+    _geometry_roughness,
     _material_slot_surface,
     _process_mesh_batch,
+    _quad_neighbour_pixels,
     _render_mesh_surface,
     _view_rays,
     _wrap_uv,
 )
+from comfy_extras.mesh3d import lighting  # noqa: E402
 if previous_server is None:
     sys.modules.pop("server")
 else:
@@ -134,7 +137,7 @@ def two_material_glb() -> bytes:
     b = GltfBuilder()
     red = b.png(np.full((2, 2, 3), (255, 0, 0)))
     b.gltf["materials"] = [
-        {"pbrMetallicRoughness": {"baseColorTexture": {"index": red}}},
+        {"pbrMetallicRoughness": {"baseColorTexture": {"index": red}, "metallicFactor": 0}},
         {"pbrMetallicRoughness": {"baseColorFactor": [0, 0, 1, 1]}, "extensions": {"KHR_materials_unlit": {}}},
     ]
     b.gltf.update({
@@ -420,8 +423,8 @@ class TestTextureAddressing:
     def test_slots_sample_with_their_sampler(self, wrap, expected):
         texture = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
         slot = {"texture": texture, "factor": torch.ones(3), "unlit": False, "wrap": wrap}
-        albedo, _, _ = _material_slot_surface([slot], torch.zeros(1, dtype=torch.long),
-                                              torch.tensor([[1.25, 0.5]]), "cpu")
+        albedo = _material_slot_surface([slot], torch.zeros(1, dtype=torch.long),
+                                        torch.tensor([[1.25, 0.5]]), "cpu")[0]
         assert albedo[0].tolist() == pytest.approx(expected, abs=1e-6)
 
     def test_a_lit_texture_override_samples_the_uvs_of_the_unlit_render(self):
@@ -457,7 +460,8 @@ class TestSingleMaterialAddressing:
         if sampler is not None:
             b.gltf["samplers"] = [sampler]
             b.gltf["textures"][texture]["sampler"] = 0
-        b.gltf["materials"] = [{"pbrMetallicRoughness": {"baseColorTexture": {"index": texture}}}]
+        b.gltf["materials"] = [{"pbrMetallicRoughness": {"baseColorTexture": {"index": texture},
+                                                         "metallicFactor": 0}}]
         b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
                        "meshes": [{"primitives": [b.quad_primitive(material=0, uvs=QUAD_UVS * 2.0)]}]})
         light_info = {"lights": [], "environment": {"color": "#ffffff", "intensity": math.pi}}
@@ -546,7 +550,7 @@ class TestEmissive:
         green[..., 1] = 1.0
         light_info = {"lights": [], "environment": {"color": "#ffffff", "intensity": math.pi}}
         image, _ = render(mesh, texture=green, light_info=light_info)
-        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=2e-3)
+        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=1e-2)
 
     def test_without_light_info_emission_is_not_drawn(self):
         mesh = get_mesh(single_material_glb({**BLACK_BASE, "emissiveFactor": [1, 1, 1]}, (255, 0, 0)))
@@ -572,10 +576,11 @@ class TestEmissive:
 
 class TestSingleMaterialLighting:
     def test_the_base_color_factor_is_lit(self):
-        mesh = get_mesh(single_material_glb({"pbrMetallicRoughness": {"baseColorFactor": [0, 1, 0, 1]}}))
+        mesh = get_mesh(single_material_glb({"pbrMetallicRoughness": {"baseColorFactor": [0, 1, 0, 1],
+                                                                      "metallicFactor": 0}}))
         light_info = {"lights": [], "environment": {"color": "#ffffff", "intensity": math.pi}}
         image, _ = render(mesh, mode="auto", light_info=light_info)
-        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=2e-3)
+        assert image[LEFT].tolist() == pytest.approx([0.0, 1.0, 0.0], abs=1e-2)
 
     def test_unlit_materials_ignore_the_lights(self):
         mesh = get_mesh(single_material_glb({"pbrMetallicRoughness": {"baseColorFactor": [0, 0, 1, 1]},
@@ -619,3 +624,260 @@ class TestLoad3DAdvancedLightInfo:
 
     def test_without_viewport_lights_the_output_is_empty(self):
         assert Load3DAdvanced.execute("none", {}, 512, 512).result[5] is None
+
+
+THREE_DFG_TEXELS = [
+    ((0, 0), (0.1471, 0.8521)),
+    ((0, 15), (0.8599, 0.0390)),
+    ((5, 3), (0.8691, 0.1169)),
+    ((8, 8), (0.8218, 0.0165)),
+    ((12, 4), (0.9893, 0.0010)),
+    ((15, 15), (0.3452, 0.0001)),
+]
+FACING_LIGHT = {"type": "directional", "color": "#ffffff", "intensity": 3.0, "castShadow": False,
+                "position": {"x": 0, "y": 1, "z": 5}, "target": {"x": 0, "y": 1, "z": 0}}
+AMBIENT_ONLY = {"lights": [], "environment": {"color": "#ffffff", "intensity": math.pi}}
+CENTRE = (32, 32)
+
+
+def pbr_material(metallic, roughness, **extra):
+    return {"pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1], "metallicFactor": metallic,
+                                     "roughnessFactor": roughness}, **extra}
+
+
+def centred_quad_glb(material, normal_rgb=None, mr_rgb=None, tangents=False) -> bytes:
+    b = GltfBuilder()
+    if normal_rgb is not None:
+        material = {**material, "normalTexture": {"index": b.png(np.full((2, 2, 3), normal_rgb))}}
+    if mr_rgb is not None:
+        mr = {"metallicRoughnessTexture": {"index": b.png(np.full((2, 2, 3), mr_rgb))}}
+        material = {**material, "pbrMetallicRoughness": {**material["pbrMetallicRoughness"], **mr}}
+    b.gltf["materials"] = [material]
+    extra = {}
+    if tangents:
+        extra = {"NORMAL": b.vec3([[0, 0, 1]] * 4),
+                 "TANGENT": b.accessor(np.array([[1, 0, 0, 1]] * 4, np.float32), "VEC4", 5126)}
+    b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                   "meshes": [{"primitives": [b.quad_primitive(material=0, extra_attrs=extra)]}]})
+    return b.glb()
+
+
+def centre_brightness(glb, light_info):
+    image, _ = render(get_mesh(glb), mode="auto", light_info=light_info)
+    return float(image[CENTRE].sum())
+
+
+class TestDfgTable:
+    @pytest.mark.parametrize("texel, expected", THREE_DFG_TEXELS)
+    def test_matches_the_three_js_table(self, texel, expected):
+        assert lighting._dfg_lut()[texel].tolist() == pytest.approx(expected, abs=6e-3)
+
+    def test_lookups_clamp_at_the_edges(self):
+        inside = lighting.sample_dfg(torch.tensor([1 / 32]), torch.tensor([1 / 32]))
+        outside = lighting.sample_dfg(torch.tensor([0.0]), torch.tensor([0.0]))
+        assert outside[0].tolist() == pytest.approx(inside[0].tolist())
+
+
+class TestSpecular:
+    def test_metals_take_no_light_from_the_ambient_environment(self):
+        metal = centre_brightness(centred_quad_glb(pbr_material(1.0, 0.5)), AMBIENT_ONLY)
+        dielectric = centre_brightness(centred_quad_glb(pbr_material(0.0, 0.5)), AMBIENT_ONLY)
+        assert metal == pytest.approx(0.0, abs=1e-3)
+        assert dielectric > 0.5
+
+    def test_a_smooth_surface_reflects_a_light_behind_the_camera_as_a_highlight(self):
+        lights = {"lights": [FACING_LIGHT]}
+        smooth = centre_brightness(centred_quad_glb(pbr_material(0.0, 0.2)), lights)
+        rough = centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0)), lights)
+        assert smooth > rough + 0.3
+
+    def test_a_metal_highlight_takes_the_base_colour_and_a_dielectric_one_stays_white(self):
+        def blue_to_red(metallic):
+            material = pbr_material(metallic, 0.4)
+            material["pbrMetallicRoughness"]["baseColorFactor"] = [1.0, 0.5, 0.1, 1]
+            image, _ = render(get_mesh(centred_quad_glb(material)), mode="auto",
+                              light_info={"lights": [{**FACING_LIGHT, "intensity": 0.3}]})
+            red, _, blue = image[CENTRE].tolist()
+            return blue / red
+
+        assert blue_to_red(1.0) < 0.75 * blue_to_red(0.0)
+
+    @pytest.mark.parametrize("mr_rgb, metal", [((0, 255, 255), True), ((0, 255, 0), False)])
+    def test_the_metallic_roughness_texture_blue_channel_scales_metalness(self, mr_rgb, metal):
+        brightness = centre_brightness(centred_quad_glb(pbr_material(1.0, 1.0), mr_rgb=mr_rgb), AMBIENT_ONLY)
+        assert (brightness < 1e-3) == metal
+
+    def test_the_metallic_roughness_texture_green_channel_scales_roughness(self):
+        lights = {"lights": [FACING_LIGHT]}
+        smooth = centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0), mr_rgb=(0, 25, 0)), lights)
+        rough = centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0), mr_rgb=(0, 255, 0)), lights)
+        assert smooth > rough + 0.3
+
+    def test_vertex_colour_mode_is_not_darkened_by_the_default_metallic_factor(self):
+        b = GltfBuilder()
+        b.gltf["materials"] = [{"pbrMetallicRoughness": {}}]
+        colours = {"COLOR_0": b.vec3([[0, 1, 0]] * 4)}
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive(material=0, extra_attrs=colours)]}]})
+        image, _ = render(get_mesh(b.glb()), mode="vertex colors", light_info=AMBIENT_ONLY)
+        assert image[CENTRE][1] > 0.9
+
+    def test_solid_mode_keeps_the_clay_roughness_with_a_texture_input(self):
+        mesh = get_mesh(centred_quad_glb(pbr_material(0.0, 1.0)))
+        lights = {"lights": [FACING_LIGHT]}
+        plain, _ = render(mesh, mode="solid", light_info=lights)
+        with_texture, _ = render(mesh, mode="solid", texture=torch.full((1, 2, 2, 3), 0.5), light_info=lights)
+        assert with_texture[CENTRE].tolist() == pytest.approx(plain[CENTRE].tolist(), abs=1e-4)
+
+    def test_material_slots_carry_metalness_roughness_and_normal_maps(self):
+        b = GltfBuilder()
+        normal = b.png(np.full((2, 2, 3), (128, 128, 255)))
+        b.gltf["materials"] = [pbr_material(0.25, 0.75, normalTexture={"index": normal, "scale": 0.5}),
+                               pbr_material(1.0, 0.1)]
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive((-1, 0, 0), material=0),
+                                                  b.quad_primitive((1, 0, 0), material=1)]}]})
+        first, second = get_mesh(b.glb()).material_slots
+        assert (first["metallic_factor"], first["roughness_factor"], first["normal_scale"]) == (0.25, 0.75, 0.5)
+        assert first["normal_map"] is not None and second["normal_map"] is None
+        assert second["metallic_factor"] == 1.0
+
+    @pytest.mark.parametrize("with_second_material", [False, True])
+    def test_a_primitive_without_a_material_renders_as_save_glb_exports_it(self, with_second_material):
+        b = GltfBuilder()
+        prims = [b.quad_primitive((-1, 0, 0))]
+        if with_second_material:
+            b.gltf["materials"] = [pbr_material(0.0, 1.0)]
+            prims.append(b.quad_primitive((1, 0, 0), material=0))
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}], "meshes": [{"primitives": prims}]})
+        mesh = get_mesh(b.glb())
+        assert (mesh.material_slots is not None) == with_second_material
+        image, _ = render(mesh, mode="texture", light_info=AMBIENT_ONLY)
+        assert float(image[LEFT].sum()) > 0.5
+
+    def test_material_slots_are_shaded_with_their_own_metalness(self):
+        b = GltfBuilder()
+        b.gltf["materials"] = [pbr_material(1.0, 0.5), pbr_material(0.0, 0.5)]
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive((-1, 0, 0), material=0),
+                                                  b.quad_primitive((1, 0, 0), material=1)]}]})
+        image, _ = render(get_mesh(b.glb()), light_info=AMBIENT_ONLY)
+        assert float(image[LEFT].sum()) == pytest.approx(0.0, abs=1e-3)
+        assert float(image[RIGHT].sum()) > 0.5
+
+
+SIDE_LIGHT = {"type": "directional", "color": "#ffffff", "intensity": 3.0, "castShadow": False,
+              "position": {"x": 10, "y": 1, "z": 3}, "target": {"x": 0, "y": 1, "z": 0}}
+TOP_LIGHT = {**SIDE_LIGHT, "position": {"x": 0, "y": 11, "z": 3}}
+TILT_PLUS_U, FLAT, TILT_MINUS_U = (204, 128, 230), (128, 128, 255), (52, 128, 230)
+TILT_UP = (128, 204, 230)
+
+
+class TestNormalMaps:
+    @pytest.mark.parametrize("tangents", [False, True])
+    def test_a_normal_map_tilts_the_shading_towards_u(self, tangents):
+        lights = {"lights": [SIDE_LIGHT]}
+        plus, flat, minus = (
+            centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0), rgb, tangents=tangents), lights)
+            for rgb in (TILT_PLUS_U, FLAT, TILT_MINUS_U))
+        assert plus > flat > minus
+
+    @pytest.mark.parametrize("tangents", [False, True])
+    def test_green_tilts_the_shading_up(self, tangents):
+        lights = {"lights": [TOP_LIGHT]}
+        up = centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0), TILT_UP, tangents=tangents), lights)
+        flat = centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0), FLAT, tangents=tangents), lights)
+        assert up > flat
+
+    def test_the_normal_scale_scales_the_tilt(self):
+        lights = {"lights": [SIDE_LIGHT]}
+        material = pbr_material(0.0, 1.0)
+        full = centre_brightness(centred_quad_glb(material, TILT_PLUS_U), lights)
+        b = GltfBuilder()
+        half = {**material, "normalTexture": {"index": b.png(np.full((2, 2, 3), TILT_PLUS_U)), "scale": 0.0}}
+        b.gltf["materials"] = [half]
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive(material=0)]}]})
+        unscaled = centre_brightness(b.glb(), lights)
+        flat = centre_brightness(centred_quad_glb(material, FLAT), lights)
+        assert unscaled == pytest.approx(flat, abs=2e-2)
+        assert full > unscaled + 0.05
+
+    def test_material_slots_use_their_normal_maps(self):
+        def slot_brightness(rgb):
+            b = GltfBuilder()
+            b.gltf["materials"] = [{**pbr_material(0.0, 1.0),
+                                    "normalTexture": {"index": b.png(np.full((2, 2, 3), rgb))}},
+                                   pbr_material(0.0, 1.0)]
+            b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                           "meshes": [{"primitives": [b.quad_primitive((-1, 0, 0), material=0),
+                                                      b.quad_primitive((1, 0, 0), material=1)]}]})
+            image, _ = render(get_mesh(b.glb()), light_info={"lights": [SIDE_LIGHT]})
+            return float(image[LEFT].sum())
+
+        assert slot_brightness(TILT_PLUS_U) > slot_brightness(FLAT) > slot_brightness(TILT_MINUS_U)
+
+    @pytest.mark.parametrize("light, rgb", [(SIDE_LIGHT, TILT_PLUS_U), (TOP_LIGHT, TILT_UP)])
+    def test_derivative_and_vertex_tangent_frames_agree(self, light, rgb):
+        lights = {"lights": [light]}
+        derivative = centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0), rgb), lights)
+        tangent = centre_brightness(centred_quad_glb(pbr_material(0.0, 1.0), rgb, tangents=True), lights)
+        assert derivative == pytest.approx(tangent, abs=2e-2)
+
+    def test_the_normal_map_is_ignored_with_a_texture_override(self):
+        lights = {"lights": [SIDE_LIGHT]}
+        override = torch.full((1, 2, 2, 3), 0.5)
+        tilted, _ = render(get_mesh(centred_quad_glb(pbr_material(0.0, 1.0), TILT_PLUS_U)), texture=override,
+                           light_info=lights)
+        flat, _ = render(get_mesh(centred_quad_glb(pbr_material(0.0, 1.0), FLAT)), texture=override,
+                         light_info=lights)
+        assert tilted[CENTRE].tolist() == pytest.approx(flat[CENTRE].tolist(), abs=1e-4)
+
+
+class TestOcclusion:
+    def occluded_quad(self, occlusion_rgb, strength):
+        b = GltfBuilder()
+        occlusion = {"index": b.png(np.full((2, 2, 3), occlusion_rgb)), "strength": strength}
+        b.gltf["materials"] = [{**pbr_material(0.0, 1.0), "occlusionTexture": occlusion}, pbr_material(0.0, 1.0)]
+        b.gltf.update({"scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                       "meshes": [{"primitives": [b.quad_primitive((-1, 0, 0), material=0),
+                                                  b.quad_primitive((1, 0, 0), material=1)]}]})
+        return get_mesh(b.glb())
+
+    def test_the_occlusion_map_darkens_only_the_ambient_light(self):
+        mesh = self.occluded_quad((0, 255, 255), 1.0)
+        ambient, _ = render(mesh, light_info=AMBIENT_ONLY)
+        lit, _ = render(mesh, light_info={"lights": [FACING_LIGHT]})
+        assert float(ambient[LEFT].sum()) == pytest.approx(0.0, abs=1e-3)
+        assert float(ambient[RIGHT].sum()) > 0.5
+        assert float(lit[LEFT].sum()) == pytest.approx(float(lit[RIGHT].sum()), abs=2e-2)
+        assert float(lit[LEFT].sum()) > 0.1
+
+    def test_the_occlusion_strength_blends_towards_no_occlusion(self):
+        image, _ = render(self.occluded_quad((0, 255, 255), 0.0), light_info=AMBIENT_ONLY)
+        assert float(image[LEFT].sum()) == pytest.approx(float(image[RIGHT].sum()), abs=2e-2)
+
+
+class TestGeometryRoughness:
+    def test_quad_neighbours_pair_within_the_quad_and_fall_back_at_odd_edges(self):
+        pixel = torch.tensor([0, 1, 4, 6, 14])
+        horizontal, vertical = _quad_neighbour_pixels(pixel, 3, 5)
+        assert horizontal.tolist() == [1, 0, 3, 5, 13]
+        assert vertical.tolist() == [5, 6, 9, 1, 9]
+
+    def test_a_flat_surface_adds_no_roughness_and_a_curved_one_does(self):
+        corners = torch.tensor([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]])
+        neighbour = (torch.tensor([[0.1, 0.1, 5.0]]), torch.tensor([[0.0, 0.0, -1.0]]))
+        basis = torch.eye(3)
+        up = torch.tensor([[0.0, 0.0, 1.0]])
+        flat = _geometry_roughness(corners, lambda b: up.expand(b.shape[0], 3), up, [neighbour], basis)
+        vertex_normals = torch.nn.functional.normalize(
+            torch.tensor([[0.0, 0.0, 1.0], [0.5, 0.0, 1.0], [0.0, 0.5, 1.0]]), dim=-1)
+
+        def curved_at(b):
+            return torch.nn.functional.normalize(b @ vertex_normals, dim=-1)
+
+        here = curved_at(torch.tensor([[0.6, 0.2, 0.2]]))
+        curved = _geometry_roughness(corners, curved_at, here, [neighbour], basis)
+        assert float(flat) == pytest.approx(0.0, abs=1e-6)
+        assert float(curved) > 0.01

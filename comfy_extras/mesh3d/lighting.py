@@ -1,9 +1,12 @@
 """Lighting shared by the 3D render nodes, term by term as the three.js r186 shaders that draw the Load 3D
 viewer: light colors and falloff (WebGLLights, getDistanceAttenuation), spot cones (getSpotAttenuation), the
-ambient / hemisphere environment, and ray-traced shadows over a triangle BVH."""
+ambient / hemisphere environment, MeshStandardMaterial's metal/roughness BRDF (lights_physical_pars_fragment),
+and ray-traced shadows over a triangle BVH."""
 
+import functools
 import math
 
+import numpy as np
 import torch
 
 import comfy.model_management
@@ -163,7 +166,10 @@ def _shadow_fraction(light, P, N, L, dist, tri, bvh, samples):
     return blocked / samples
 
 
-def light_contribution(light, P, N, tri, bvh, dev, shadow_samples):
+def light_contribution(light, P, N, tri, bvh, dev, shadow_samples, geometric_normal=None):
+    """(irradiance, direction to the light) per point: light color x intensity x saturate(N . L) x falloff x
+    unshadowed fraction. Shadow rays leave along geometric_normal (default N), so normal-mapped normals do not
+    move them."""
     color = torch.tensor(light["color"], device=dev) * light["intensity"]
     pos = torch.tensor(light["position"], device=dev)
     if light["type"] == "directional":
@@ -191,8 +197,113 @@ def light_contribution(light, P, N, tri, bvh, dev, shadow_samples):
     lit = (ndl > 0.0) & (atten > 0.0)
     visible = torch.ones(P.shape[0], device=dev)
     if light["cast_shadow"] and bool(lit.any()):
+        offset_normal = N if geometric_normal is None else geometric_normal
         visible[lit] = 1.0 - _shadow_fraction(
-            light, P[lit], N[lit], L[lit], None if dist is None else dist[lit], tri, bvh,
+            light, P[lit], offset_normal[lit], L[lit], None if dist is None else dist[lit], tri, bvh,
             shadow_samples)
     factor = ndl * atten * visible
-    return color[None, :] * factor[:, None]
+    return color[None, :] * factor[:, None], L
+
+
+DIELECTRIC_F0 = 0.04
+MIN_ROUGHNESS = 0.0525
+_DFG_LUT_SIZE = 16
+_DFG_LUT_SAMPLES = 4096
+
+
+def _hammersley(n):
+    bits = np.arange(n, dtype=np.uint32)
+    bits = (bits << 16) | (bits >> 16)
+    bits = ((bits & 0x55555555) << 1) | ((bits & 0xAAAAAAAA) >> 1)
+    bits = ((bits & 0x33333333) << 2) | ((bits & 0xCCCCCCCC) >> 2)
+    bits = ((bits & 0x0F0F0F0F) << 4) | ((bits & 0xF0F0F0F0) >> 4)
+    bits = ((bits & 0x00FF00FF) << 8) | ((bits & 0xFF00FF00) >> 8)
+    return np.arange(n) / n, bits.astype(np.float64) / 2.0 ** 32
+
+
+@functools.lru_cache(maxsize=1)
+def _dfg_lut() -> np.ndarray:
+    """three.js r186's DFGLUTData: the split-sum GGX scale and bias (Karis 2013) at the centres of a 16 x 16 grid,
+    rows dotNV and columns roughness, from 4096 Hammersley importance samples per texel."""
+    u1, u2 = _hammersley(_DFG_LUT_SAMPLES)
+    centres = (np.arange(_DFG_LUT_SIZE) + 0.5) / _DFG_LUT_SIZE
+    rough, nv = np.meshgrid(centres, centres)
+    alpha = (rough * rough)[..., None]
+    a2 = alpha * alpha
+    nv = nv[..., None]
+    phi = 2.0 * np.pi * u1
+    cos_h = np.sqrt((1.0 - u2) / (1.0 + (a2 - 1.0) * u2))
+    sin_h = np.sqrt(1.0 - cos_h * cos_h)
+    sin_v = np.sqrt(1.0 - nv * nv)
+    vh = sin_h * np.cos(phi) * sin_v + cos_h * nv
+    nl = 2.0 * vh * cos_h - nv
+    valid = nl > 0.0
+    nl = np.clip(nl, 0.0, 1.0)
+    vh = np.clip(vh, 0.0, 1.0)
+    vis = 0.5 / np.maximum(nl * np.sqrt(nv * nv * (1.0 - a2) + a2) + nv * np.sqrt(nl * nl * (1.0 - a2) + a2), 1e-12)
+    weight = np.where(valid, vis * 4.0 * nl * vh / np.maximum(cos_h, 1e-12), 0.0)
+    fresnel = (1.0 - vh) ** 5
+    return np.stack([((1.0 - fresnel) * weight).mean(-1), (fresnel * weight).mean(-1)], -1).astype(np.float32)
+
+
+def sample_dfg(roughness, dot_nv):
+    """Bilinear lookup of the DFG table at (roughness, dotNV) with edge clamping, as three.js samples dfgLUT; [K, 2]."""
+    lut = torch.from_numpy(_dfg_lut()).to(roughness.device).permute(2, 0, 1)[None]
+    grid = torch.stack([roughness, dot_nv], -1).view(1, 1, -1, 2) * 2.0 - 1.0
+    return torch.nn.functional.grid_sample(lut, grid, mode="bilinear", padding_mode="border",
+                                           align_corners=False)[0, :, 0, :].t()
+
+
+def _f_schlick(f0, f90, dot_vh):
+    fresnel = torch.exp2((-5.55473 * dot_vh - 6.98316) * dot_vh)[:, None]
+    return f0 * (1.0 - fresnel) + f90 * fresnel
+
+
+def _brdf_ggx(L, V, N, f0, roughness):
+    alpha = roughness * roughness
+    a2 = alpha * alpha
+    H = torch.nn.functional.normalize(L + V, dim=-1, eps=1e-6)
+    dot_nl = (N * L).sum(-1).clamp(0.0, 1.0)
+    dot_nv = (N * V).sum(-1).clamp(0.0, 1.0)
+    dot_nh = (N * H).sum(-1).clamp(0.0, 1.0)
+    dot_vh = (V * H).sum(-1).clamp(0.0, 1.0)
+    gv = dot_nl * torch.sqrt(a2 + (1.0 - a2) * dot_nv * dot_nv)
+    gl = dot_nv * torch.sqrt(a2 + (1.0 - a2) * dot_nl * dot_nl)
+    visibility = 0.5 / (gv + gl).clamp_min(1e-6)
+    denom = dot_nh * dot_nh * (a2 - 1.0) + 1.0
+    distribution = a2 / (math.pi * denom * denom)
+    return _f_schlick(f0, 1.0, dot_vh) * (visibility * distribution)[:, None], dot_vh
+
+
+class PhysicalSurface:
+    """MeshStandardMaterial shading at hit points, as three.js r186 builds PhysicalMaterial (lights_physical_fragment)
+    with specular intensity 1 and IOR 1.5: roughness = min(max(roughness, 0.0525) + geometry_roughness, 1),
+    RE_Direct_Physical for each light (GGX specular with multi-scattering compensation, Lambert diffuse times
+    1 - F) and RE_IndirectDiffuse_Physical for the ambient environment."""
+
+    def __init__(self, albedo, metalness, roughness, N, V, geometry_roughness=None):
+        self.N, self.V = N, V
+        metalness = metalness.clamp(0.0, 1.0)[:, None]
+        roughness = roughness.clamp_min(MIN_ROUGHNESS)
+        if geometry_roughness is not None:
+            roughness = roughness + geometry_roughness
+        self.roughness = roughness.clamp(MIN_ROUGHNESS, 1.0)
+        self.diffuse = albedo * (1.0 - metalness) / math.pi
+        self.f0 = DIELECTRIC_F0 + (albedo - DIELECTRIC_F0) * metalness
+        dfg = sample_dfg(self.roughness, (N * V).sum(-1).clamp(0.0, 1.0))
+        ess = dfg.sum(-1, keepdim=True)
+        self.multi_scattering = 1.0 + self.f0 * (1.0 / ess.clamp_min(1e-4) - 1.0)
+        single = DIELECTRIC_F0 * dfg[:, 0:1] + dfg[:, 1:2]
+        f_avg = DIELECTRIC_F0 + (1.0 - DIELECTRIC_F0) / 21.0
+        multi = single * f_avg / (1.0 - (1.0 - ess) * f_avg) * (1.0 - ess)
+        self.ambient_diffuse = self.diffuse * (1.0 - single - multi)
+
+    def direct(self, irradiance, L):
+        specular, dot_vh = _brdf_ggx(L, self.V, self.N, self.f0, self.roughness)
+        fresnel = _f_schlick(torch.full_like(self.f0, DIELECTRIC_F0), 1.0, dot_vh)
+        return irradiance * (specular * self.multi_scattering + self.diffuse * (1.0 - fresnel))
+
+    def ambient(self, irradiance, occlusion=None):
+        """Ambient diffuse, times the aoMap factor (R - 1) x strength + 1 when given, as aomap_fragment."""
+        light = irradiance * self.ambient_diffuse
+        return light if occlusion is None else light * occlusion[:, None]

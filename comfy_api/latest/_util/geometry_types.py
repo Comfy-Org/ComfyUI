@@ -82,7 +82,10 @@ class MESH:
         # Every material of a multi-material model, for renderers: face_material_ids (B, M) indexes
         # material_slots, each {"texture": (H, W, 3) sRGB or None, "factor": (3,) linear, "unlit": bool,
         # "emissive": (H, W, 3) sRGB or None, "emissive_factor": (3,) linear, "emissive_strength": float,
-        # "wrap" / "emissive_wrap": glTF sampler (wrapS, wrapT)}.
+        # "metallic_roughness": (H, W, 3) linear (G roughness, B metallic) or None, "metallic_factor" /
+        # "roughness_factor": float, "normal_map": (H, W, 3) tangent space or None, "normal_scale": float,
+        # "occlusion": (H, W, 3) linear (R) or None, "occlusion_strength": float, "wrap" / "emissive_wrap" /
+        # "metallic_roughness_wrap" / "normal_wrap" / "occlusion_wrap": glTF sampler (wrapS, wrapT)}.
         # Nodes that rebuild faces or replace the texture set both to None.
         self.face_material_ids = face_material_ids
         self.material_slots = material_slots
@@ -103,7 +106,7 @@ class MESH:
             self.material,
             self.emissive,
             self.face_material_ids,
-            [slot[key] for slot in self.material_slots or [] for key in ("texture", "emissive")
+            [slot[key] for slot in self.material_slots or [] for key in ("texture", "emissive", "metallic_roughness", "normal_map", "occlusion")
              if slot.get(key) is not None],
         )
 
