@@ -351,17 +351,29 @@ def _run_live_dynamic_vram_test_body() -> None:
         assert patcher.is_vbar_fully_resident() is True
 
         # 2. Default per-block CUDA Graphs (group_size=1, persist_cuda_graphs=False) under DynamicVRAM.
+        # Verify steady-state token-scoped fast path skips per-block module walks (only warm + capture = 16 calls).
         model.model.enable_block_cuda_graphs = True
         model.model.graph_block_group_size = 1
         model.persist_cuda_graphs = False
-        counters.reset()
-        toks_g1 = model.generate(
-            embeds=prompt_emb,
-            do_sample=False,
-            max_length=8,
-            stop_tokens=[],
-            execution_dtype=torch.bfloat16,
-        )
+        orig_build_sig = model.model._build_block_group_graph_signature_with_pages
+        sig_calls = [0]
+
+        def _counting_build_sig(*args, **kwargs):
+            sig_calls[0] += 1
+            return orig_build_sig(*args, **kwargs)
+
+        model.model._build_block_group_graph_signature_with_pages = _counting_build_sig
+        try:
+            counters.reset()
+            toks_g1 = model.generate(
+                embeds=prompt_emb,
+                do_sample=False,
+                max_length=8,
+                stop_tokens=[],
+                execution_dtype=torch.bfloat16,
+            )
+        finally:
+            model.model._build_block_group_graph_signature_with_pages = orig_build_sig
         assert toks_g1 == toks_eager, f"group_size=1 parity mismatch: {toks_g1} != {toks_eager}"
         assert counters.whole_graph_captures == 0
         assert counters.whole_graph_replays == 0
@@ -369,9 +381,31 @@ def _run_live_dynamic_vram_test_body() -> None:
         assert counters.graph_block_replays == 8 * 5  # steps 3..7 = 5 replay steps * 8 blocks
         assert counters.tail_graph_captures == 1
         assert counters.tail_graph_replays == 5
+        assert sig_calls[0] == 8 * 2, f"Expected full signature build only on warm+capture (16), got {sig_calls[0]}"
         # Scoped release: persist_cuda_graphs=False drops all block & tail graphs on exit.
         assert len(model.model._block_graphs) == 0
         assert model.model._tail_graph is None
+        assert model.model._fast_token_plan is None
+
+        # 2b. Mixed graphed -> eager -> graphed ping-pong handoff (middle layer 3 forced eager via weight_function).
+        model.model.layers[3].self_attn.q_proj.weight_function = [lambda w: w]
+        try:
+            counters.reset()
+            toks_handoff = model.generate(
+                embeds=prompt_emb,
+                do_sample=False,
+                max_length=8,
+                stop_tokens=[],
+                execution_dtype=torch.bfloat16,
+            )
+        finally:
+            model.model.layers[3].self_attn.q_proj.weight_function = []
+        assert toks_handoff == toks_eager, f"Mixed graphed->eager->graphed parity mismatch: {toks_handoff} != {toks_eager}"
+        assert counters.graph_block_captures == 7
+        assert counters.graph_block_replays == 7 * 5
+        assert counters.graph_block_eager_fallbacks == 7  # 7 decode steps on eager layer 3
+        assert counters.tail_graph_captures == 1
+        assert counters.tail_graph_replays == 5
 
         # 3. 4-block group CUDA Graph (group_size=4, 1 graph per 3 GDN + 1 GQA cycle => 2 groups) + monolithic tail.
         model.model.graph_block_group_size = 4
@@ -418,6 +452,7 @@ def _run_live_dynamic_vram_test_body() -> None:
         surviving_keys = set(model.model._block_graphs.keys())
         assert 0 < len(surviving_keys) < 8, f"Expected partial survival, got {surviving_keys}"
         assert model.model._tail_graph is not None, "Hot LM-head tail graph on page 0 should survive upper-page eviction"
+        assert model.model._fast_token_plan is None, "Selective partially_unload must invalidate cached fast token plan"
 
         # 5. Constrained VRAM mixed-residency decode:
         # Budget enough VRAM for ~half the VBAR pages + runtime/cast buffers, strictly below full VBAR.
