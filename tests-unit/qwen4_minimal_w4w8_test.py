@@ -437,6 +437,7 @@ def test_inference_mode_and_resident_block_cuda_graphs_parity_and_invalidation(b
     model_graph = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
     model_graph.load_state_dict(model_eager.state_dict(), strict=True)
     model_graph.model.enable_block_cuda_graphs = True
+    model_graph.model.enable_whole_model_cuda_graph = False
     counters = qwen4_mod.attach_qwen4_execution_counters(model_graph)
 
     # Verify _tensor_version_safe never raises inside torch.inference_mode().

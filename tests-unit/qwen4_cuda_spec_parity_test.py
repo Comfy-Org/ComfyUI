@@ -357,7 +357,12 @@ def test_cuda_dynamic_vram_reload(monkeypatch):
             expected = (LINE * 4)[shift:shift + len(ref)]
             assert _generate(model, prompt, device=device) == expected
             assert _generate(model, prompt, device=device, suffix=_measured()) == expected
+            counters = model.model.execution_counters
+            counters.reset()
             assert _generate(model, prompt, device=device, mtp=K) == expected
+            assert counters.mtp_draft_graph_captures and counters.mtp_draft_graph_replays
+            assert counters.graph_block_replays and not counters.whole_graph_captures
+            assert not model.model._whole_verify_graphs and model.model._whole_graph is None
             assert not model.model._resident_kv_pool
             comfy.model_management.reset_cast_buffers()
             patcher.partially_unload(cpu, memory_to_free=1 << 40)
@@ -701,7 +706,7 @@ def test_cuda_resident_slot_graph_readback(batch):
     assert target.execution_counters.whole_graph_captures == 1
     assert target.execution_counters.whole_graph_replays == 3
     assert not target._block_graphs
-    model.invalidate_cuda_graphs()
+    assert model.invalidate_cuda_graphs() == 1
     assert target._slot_buffers is None
 
 
