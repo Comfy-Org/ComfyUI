@@ -329,7 +329,7 @@ def test_dynamic_unload_and_invalidation(monkeypatch):
     del taps
     # Run the real unload path with a stand-in for the device allocator.
     patcher = SimpleNamespace(model=model, load_device=torch.device("meta"),
-                              _vbar_get=lambda: SimpleNamespace(free_memory=lambda amount: amount))
+                              _vbar_get=lambda: SimpleNamespace(loaded_size=lambda: 100, free_memory=lambda amount: amount))
     assert comfy.model_patcher.ModelPatcherDynamic.partially_unload(patcher, torch.device("cpu"), 100) == 100
     assert calls == ["reset", "reset"] and tap() is None
     assert not model.model._whole_verify_graphs and not model.model._whole_verify_warmed

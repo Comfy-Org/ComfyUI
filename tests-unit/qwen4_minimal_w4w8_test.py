@@ -1212,7 +1212,8 @@ def test_nvfp4_grouped_dispatch(monkeypatch, m, threshold, available, expected):
     flat = torch.randn(m, 128)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is flat))
     monkeypatch.setattr(comfy_ops, "resolve_comfy_kitchen_nvrtc_op", resolve)
-    out, path, _ = block._forward_routed_device_compact(flat, torch.randn(m, 256), route, None)
+    routed, slots, weights, path = block._forward_routed_device_compact(flat, torch.randn(m, 256), route, None)
+    out, _ = block._scatter_weighted_out(routed, slots, weights, m, 128, flat.dtype, None, None)
     assert path == "nvfp4_grouped_cuda" and out.shape == flat.shape
     assert calls == [(1 if m == 1 else 8 * m, expected), (8 * m, expected)]
 
@@ -1228,7 +1229,8 @@ def test_nvfp4_occupancy_graph_replay():
     assert comfy_ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_occupancy", flat.device) is not None
 
     def project():
-        out, path, _ = block._forward_routed_device_compact(flat, logits, route, None)
+        routed, slots, weights, path = block._forward_routed_device_compact(flat, logits, route, None)
+        out, _ = block._scatter_weighted_out(routed, slots, weights, 8, 128, flat.dtype, None, None)
         assert path == "nvfp4_grouped_cuda"
         return out
 

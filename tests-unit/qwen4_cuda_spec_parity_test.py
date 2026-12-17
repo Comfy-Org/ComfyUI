@@ -1,0 +1,378 @@
+"""Qwen4 greedy verification on resident CUDA graphs and CPU writable caches."""
+
+import gc
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from comfy.cli_args import args
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
+import comfy.memory_management
+import comfy.model_management
+import comfy.model_patcher as mp
+import comfy.ops as ops
+import comfy_aimdo.control as aimdo
+from comfy.model_state import ModelState
+from comfy.text_encoders import qwen4
+from comfy.text_encoders.qwen4_suffix_draft import Qwen4SuffixDrafter
+
+
+K = 3
+LINE = list(b"x+=1\n")
+PROMPT = LINE * 3
+CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA and Qwen4 Comfy Kitchen kernels")
+
+
+def _quantize(model, device):
+    projection = model.model.layers[0].linear_attn.out_proj
+    adapter = ops.W8A8G32LinearAdapter.from_float_weight(projection.weight.detach().cpu(), group_size=32)
+    config = json.dumps(dict(format="w8a8_g32", group_size=32, scale_is_amax=True))
+    projection.load_state_dict({
+        "weight": adapter.qweight.to(device),
+        "weight_scale": adapter.w_amax_f16.to(device),
+        "comfy_quant": torch.tensor(list(config.encode()), dtype=torch.uint8),
+    })
+    for block in [*model.model.layers, *model.mtp.layers]:
+        experts = block.mlp.experts
+        for proj, n, k in [(experts.gate_up_proj, 256, 128), (experts.down_proj, 128, 128)]:
+            proj.load_state_dict({
+                "w4_qdata": torch.randint(256, (256, n, k // 2), dtype=torch.uint8, device=device),
+                "w4_block_scale": torch.ones((256, n, k // 16), dtype=torch.float8_e4m3fn, device=device),
+                "w4_global_scale": torch.full((256,), 0.007, device=device),
+            })
+
+
+def _model(device="cpu", *, mode="bf16", quantized=False, mtp=True, budget=64, cycle=True, dtype=None):
+    torch.manual_seed(341)
+    device = torch.device(device)
+    if dtype is None:
+        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    cfg = dict(
+        vocab_size=256, hidden_size=128, hc_count=4, hc_lowrank=32, num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"], num_attention_heads=4,
+        num_key_value_heads=2, head_dim=256, partial_rotary_factor=0.25, mrope_section=[11, 11, 10],
+        indexer_n_heads=2, indexer_head_dim=64, indexer_compress_ratio=4, indexer_budget=budget,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32,
+        conv_kernel_size=4, intermediate_size=256, num_experts=256 if quantized else 0,
+        num_experts_per_tok=8, moe_intermediate_size=128, shared_expert_intermediate_size=128,
+        ple_layer_idx=0, ngram_size=3, ple_n_heads=4, ple_head_dim=16, ple_conv_kernel_size=3,
+        ple_shard_sizes=[32, 32], kv_cache_mode=mode, mtp=mtp, stop_tokens=[],
+    )
+    model = qwen4.Qwen4(cfg, dtype=dtype, device=device, ops=ops.mixed_precision_ops({}, dtype, full_precision_mm=True))
+    with torch.no_grad():
+        for mod in model.modules():
+            if hasattr(mod, "in_features") and hasattr(mod, "out_features") and not hasattr(mod, "weight"):
+                mod.weight = torch.nn.Parameter(torch.empty(mod.out_features, mod.in_features, device=device, dtype=dtype))
+        for p in model.parameters():
+            p.normal_(0.0, 0.02)
+        ple = model.model.layers[0].ple.ple_embedding
+        ple.layer_multipliers.copy_(torch.tensor([1315423911, 2654435761, 40503]))
+        ple.ngram_heads_offsets.copy_(torch.arange(4) * 16)
+        ple.ngram_heads_vocab_sizes.fill_(16)
+        if cycle:
+            # Separate greedy maxima for a short repeating code edit. All attention,
+            # recurrent, PLE and MLP weights remain dense and nonzero.
+            for i, token in enumerate(LINE):
+                model.model.embed_tokens.weight[token, i] = 3
+                model.model.lm_head.weight[LINE[(i + 1) % len(LINE)], i] = 2
+        if quantized:
+            _quantize(model, device)
+    model.persist_cuda_graphs = True
+    model.model.enable_block_cuda_graphs = True
+    model.model.enable_whole_model_cuda_graph = True
+    qwen4.attach_qwen4_execution_counters(model)
+    return model
+
+
+def _measured(baseline="decode", **kwargs):
+    # Reproduce an already calibrated controller independently of host timing.
+    suffix = Qwen4SuffixDrafter(k=K, **kwargs)
+    suffix.record(baseline, 1, 3.0)
+    suffix.record("suffix", K + 1, 4.0)
+    return suffix
+
+
+@torch.inference_mode()
+def _generate(model, prompt=PROMPT, length=17, *, mtp=False, state=None, device=None, **kwargs):
+    ids = torch.tensor([prompt], device=device or model.model.embed_tokens.weight.device)
+    embeds = model.model.embed_tokens(ids, out_dtype=model.dtype)
+    return model.generate(embeds, do_sample=False, max_length=length, initial_input_ids=ids,
+                          execution_dtype=model.dtype, mtp=mtp, model_state=state, **kwargs)
+
+
+def _snapshot(model, state):
+    if state is None:
+        _, cache = next(iter(model.model._resident_kv_pool.values()))
+    else:
+        cache = state.patcher.model
+    gdn, qsa = cache.caches
+    ple, = cache.extra_caches
+    n = gdn.index
+    assert n == qsa.index == ple.index
+    device = model.model.embed_tokens.weight.device
+    with gdn.cast(device), qsa.cast(device), ple.cast(device):
+        rows = dict(recurrent=gdn.recurrent_state, conv=gdn.conv_state, ple=ple.conv_state,
+                    key=qsa.key[:, :, :n], value=qsa.value[:, :, :n], raw=qsa.k_raw[:, :n],
+                    positions=qsa.pos_raw[..., :n], pools=qsa.k_pool[:, :n // qsa.compress_ratio])
+        if qsa.k_sink is not None:
+            assert qsa.k_sink.shape[2] == 5 and qsa.key.dtype == torch.int8
+            rows.update(key=qsa.key[:, :, :n - 5], value=qsa.value[:, :, :n - 5],
+                        k_sink=qsa.k_sink, v_sink=qsa.v_sink, k_scale=qsa.k_scale[:, :, :n - 5],
+                        v_scale=qsa.v_scale[:, :, :n - 5])
+        elif model.model.config.kv_cache_mode != "bf16":
+            assert qsa.key.shape[2] == 5 and qsa.tail.dtype == torch.int8
+            rows.update(tail=qsa.tail[..., :n - 5, :], scales=qsa.scales[..., :n - 5, :])
+        result = {key: tensor.detach().to(device="cpu", copy=True) for key, tensor in rows.items()}
+    assert result["recurrent"].count_nonzero() and result["ple"].count_nonzero()
+    return n, list(ple.token_history), result
+
+
+def _equal_state(ref, got):
+    assert got[:2] == ref[:2]
+    assert got[2].keys() == ref[2].keys()
+    for key, expected in ref[2].items():
+        torch.testing.assert_close(got[2][key], expected, rtol=0, atol=1e-4, msg=lambda msg: f"{key} {msg}")
+
+
+def _rollback(model, prefix, cuda):
+    # The most recent matching context ends just before a deliberately wrong token.
+    # Stop on the correction to inspect the committed state before another write.
+    context = LINE[-3:] + LINE[:1]
+    prompt = context + LINE[1:1 + prefix] + [200] + LINE
+    stop = [LINE[1 + prefix]]
+    reference = None if cuda else ModelState()
+    candidate = None if cuda else ModelState()
+    expected = _generate(model, prompt, stop_tokens=stop, state=reference)
+    assert expected == LINE[:prefix + 2]
+    ref = _snapshot(model, reference)
+    counters = model.model.execution_counters
+    counters.reset()
+    got = _generate(model, prompt, stop_tokens=stop, state=candidate,
+                    suffix=_measured(min_match_len=4, max_match_len=4))
+    assert got == expected
+    assert counters.suffix_steps == 1 and counters.suffix_accepted_tokens == prefix
+    assert ref[0] == len(prompt) + prefix + 1
+    assert ref[1] == (prompt + expected[:-1])[-2:]
+    _equal_state(ref, _snapshot(model, candidate))
+    if cuda:
+        assert counters.whole_graph_replays == 1
+        entry = model.model._whole_verify_graphs[K + 1, ()]
+        assert len(entry["commit_graphs"]) == K + 1
+
+
+@pytest.mark.parametrize("mode", ["bf16", "int8_sink5"])
+@pytest.mark.parametrize("prefix", range(K))
+def test_cpu_rollback_prefix(mode, prefix):
+    _rollback(_model(mode=mode), prefix, False)
+
+
+@pytest.mark.parametrize("mode", ["int8_sink5", "int8_sink5_g64"])
+def test_cpu_bf16_sink_accepted_prefix(mode):
+    _rollback(_model(mode=mode, dtype=torch.bfloat16), 1, False)
+
+
+def test_cpu_quantized_greedy_parity():
+    model = _model(quantized=True)
+    ref = _generate(model, length=9)
+    assert _generate(model, length=9, mtp=K) == ref
+    assert _generate(model, length=9, suffix=_measured()) == ref
+    assert model.model.execution_counters.suffix_accepted_tokens == 2 * K
+
+
+def test_cpu_int8_sink_and_graph_row_overwrite():
+    model = _model(mode="int8_sink5")
+    cache = model.create_cache(max_seq_len=12)["caches"][1]
+    rows = torch.randn(2, 1, 2, 9, 256)
+    for start, end in [(0, 3), (3, 7), (7, 9)]:
+        cache.append(*rows[..., start:end, :])
+        cache.advance(end - start)
+    keys, values = cache.materialize(12)
+    torch.testing.assert_close(torch.stack((keys, values))[..., :5, :], rows[..., :5, :], rtol=0, atol=0)
+    expected = cache.tail.clone(), cache.scales.clone()
+    for pos in (5, 8):
+        cache.tail[..., pos - 5, :].zero_()
+        cache.scales[..., pos - 5, :].zero_()
+        keys[:, :, pos], values[:, :, pos] = rows[..., pos, :]
+        cache.quantize_graph_row(keys, values, torch.tensor([pos], dtype=torch.int32))
+    torch.testing.assert_close((cache.tail, cache.scales), expected, rtol=0, atol=0)
+    torch.testing.assert_close((keys, values), cache.materialize(12), rtol=0, atol=0)
+
+
+@CUDA
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "w8a8_g32_nvfp4"])
+def test_cuda_greedy_graph_parity(quantized):
+    model = _model("cuda:0", quantized=quantized)
+    counters = model.model.execution_counters
+    ref = _generate(model)
+    assert ref == (LINE * 4)[:17]
+    assert counters.whole_graph_captures and counters.whole_graph_replays
+    counters.reset()
+    assert _generate(model, mtp=K) == ref
+    assert counters.mtp_steps and counters.mtp_draft_graph_captures and counters.mtp_draft_graph_replays
+    assert (K + 1, ()) in model.model._whole_verify_graphs
+    assert counters.gdn_fused_decode_cuda_calls > 0
+    if quantized:
+        assert counters.w8a8_g32_cuda_calls and counters.nvfp4_moe_grouped_cuda_calls
+        assert counters.nvfp4_moe_eager_fallback_calls == 0
+    counters.reset()
+    assert _generate(model, suffix=_measured()) == ref
+    assert counters.suffix_accepted_tokens == 12
+    assert counters.whole_graph_replays == counters.suffix_steps == 4
+    model.invalidate_cuda_graphs()
+
+
+@CUDA
+@pytest.mark.parametrize("mode", ["bf16", "int8_sink5"])
+@pytest.mark.parametrize("prefix", range(K))
+@pytest.mark.parametrize("quantized", [False, True], ids=["bf16", "w8a8_g32_nvfp4"])
+def test_cuda_rollback_prefix(mode, prefix, quantized):
+    model = _model("cuda:0", mode=mode, quantized=quantized)
+    _generate(model)
+    _generate(model, mtp=K)
+    _rollback(model, prefix, True)
+    model.invalidate_cuda_graphs()
+
+
+def _turns(model):
+    ref, spec = ModelState(), ModelState()
+    for prompt in (LINE * 2, [91, 92] + LINE, LINE * 4):
+        ids = ref.metadata.get("pending", []) + prompt
+        expected = _generate(model, ids, 9, state=ref)
+        assert _generate(model, ids, 9, suffix=_measured(), state=spec) == expected
+        assert ref.metadata["position"] == spec.metadata["position"]
+        assert ref.metadata["pending"] == spec.metadata["pending"]
+        _equal_state(_snapshot(model, ref), _snapshot(model, spec))
+    assert model.model.execution_counters.suffix_steps >= 3
+
+
+def test_cpu_multiturn_sparse_qsa():
+    _turns(_model(budget=16))
+
+
+@CUDA
+def test_cuda_multiturn_sparse_qsa():
+    model = _model("cuda:0", budget=16)
+    _turns(model)
+    model.invalidate_cuda_graphs()
+
+
+@CUDA
+def test_cuda_changing_prompt_dense_to_sparse():
+    model = _model("cuda:0", budget=24, cycle=False)
+    counters = model.model.execution_counters
+    for length in (7, 15, 23, 28, 9):
+        prompt = list(range(2, length + 2))
+        ref = _generate(model, prompt, 24)
+        counters.reset()
+        assert _generate(model, prompt, 24, mtp=K) == ref
+        assert counters.mtp_steps and counters.mtp_rollbacks
+        if length < 15:
+            assert counters.whole_graph_replays
+        assert counters.qsa_layers_executed > 1
+    model.invalidate_cuda_graphs()
+
+
+@CUDA
+def test_cuda_graph_unload_compete_reload():
+    device = torch.device("cuda:0")
+    cpu = torch.device("cpu")
+    model = _model(device)
+    counters = model.model.execution_counters
+    patcher = mp.ModelPatcher(model, load_device=device, offload_device=cpu)
+    ref = _generate(model)
+    assert _generate(model, mtp=K) == ref
+    assert model.invalidate_cuda_graphs() >= 3
+    assert model.invalidate_cuda_graphs() == 0
+    patcher.unpatch_model(cpu)
+    gc.collect()
+    torch.cuda.synchronize()
+    unloaded = torch.cuda.memory_allocated(device)
+    for shift in (1, 2):
+        competitor = torch.full((16 * 1024 * 1024,), 73, dtype=torch.uint8, device=device)
+        patcher.load(device_to=device, full_load=True)
+        counters.reset()
+        prompt = PROMPT[shift:] + LINE[:shift]
+        expected = (LINE * 4)[shift:shift + len(ref)]
+        assert _generate(model, prompt) == expected
+        assert _generate(model, prompt, mtp=K) == expected
+        assert _generate(model, prompt, suffix=_measured()) == expected
+        assert counters.whole_graph_captures >= 2 and counters.whole_graph_replays
+        assert counters.mtp_draft_graph_captures and counters.mtp_draft_graph_replays
+        patcher.partially_unload(cpu, memory_to_free=patcher.model_size())
+        assert not model.model._whole_verify_graphs and not model.model._resident_kv_pool
+        assert model._mtp_draft_graph is None and not model._mtp_kv_pool
+        patcher.unpatch_model(cpu)
+        assert model.model.embed_tokens.weight.device == cpu
+        assert (competitor == 73).all()
+        del competitor
+        gc.collect()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_allocated(device) == unloaded
+
+
+@CUDA
+def test_cuda_dynamic_vram_reload(monkeypatch):
+    device = torch.device("cuda:0")
+    cpu = torch.device("cpu")
+    model = _model(device)
+    ref = _generate(model)
+    assert _generate(model, mtp=K) == ref
+    assert model.model._whole_verify_graphs
+    model.to(cpu)
+    assert not model.model._whole_verify_graphs
+    if not aimdo.devctxs:
+        assert aimdo.init() and aimdo.init_device(device.index)
+    monkeypatch.setattr(comfy.memory_management, "aimdo_enabled", True)
+    patcher = mp.ModelPatcherDynamic(model, load_device=device, offload_device=cpu)
+    try:
+        for shift in (0, 1):
+            competitor = torch.full((16 * 1024 * 1024,), 31, device=device, dtype=torch.uint8)
+            patcher.load(device_to=device)
+            assert hasattr(model.model.embed_tokens, "_v")
+            prompt = PROMPT[shift:] + LINE[:shift]
+            expected = (LINE * 4)[shift:shift + len(ref)]
+            assert _generate(model, prompt, device=device) == expected
+            assert _generate(model, prompt, device=device, suffix=_measured()) == expected
+            assert _generate(model, prompt, device=device, mtp=K) == expected
+            assert not model.model._resident_kv_pool
+            comfy.model_management.reset_cast_buffers()
+            patcher.partially_unload(cpu, memory_to_free=1 << 40)
+            assert patcher.loaded_size() == 0
+            assert not model.model._whole_verify_graphs and not model._mtp_kv_pool
+            assert (competitor == 31).all()
+            del competitor
+    finally:
+        patcher.detach()
+
+
+def test_suffix_precheck_before_dflash2():
+    class Draft:
+        config = SimpleNamespace(target_layer_ids=(0,), sliding_window=64)
+
+        def tap_buffers(self, length, device, dtype):
+            return {0: torch.empty((1, length, 128), device=device, dtype=dtype)}
+
+        def new_cache(self, device, dtype):
+            return []
+
+        def append_context(self, cache, taps, start):
+            assert len(cache) == start and taps[0].isfinite().all()
+            cache.extend(taps[0][0].unbind())
+
+        def draft(self, anchor, width, cache, start, target):
+            assert start == len(cache)
+            calls.append(start)
+            return anchor.expand(1, width - 1)
+
+    calls = []
+    model = _model(mtp=False)
+    prompt = LINE[-3:] + LINE[:1] + [201] + LINE
+    ref = _generate(model, prompt)
+    assert _generate(model, prompt, suffix=_measured("dflash2", max_match_len=4), dflash2=Draft()) == ref
+    assert calls[0] == len(prompt) + 1
+    assert model.model.execution_counters.suffix_steps > 0

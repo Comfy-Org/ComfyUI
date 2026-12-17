@@ -304,9 +304,10 @@ def test_forward_mtp_and_invalidation(monkeypatch):
         prompt, _ = model.forward_logits(ids, kv)
         step, _ = model.forward_logits(torch.tensor([[3]]), kv)
         state = kv["ple_state"]
-        verify, _, _, rollback = model.model._run_eager_verify_step([7, 6, 5, 4], kv["caches"], state, CPU, torch.float32)
-        rollback(2)
+        verify, _, _, commit = model.model._run_eager_verify_step([7, 6, 5, 4], kv["caches"], state, CPU, torch.float32)
         assert state.token_history == [10, 3]
+        commit(2)
+        assert state.token_history == [7, 6]
         tokens = model.generate(model.model.embed_tokens(ids), initial_input_ids=ids, max_length=12,
                                 do_sample=False, temperature=0.0, execution_dtype=torch.float32, mtp="3")
         return tokens, [batch_prompt, batch_step, prompt, step, verify, state.conv_state.clone()]

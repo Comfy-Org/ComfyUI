@@ -581,7 +581,7 @@ def test_invalidate_cuda_graphs_clears_mtp_and_verify_graphs():
     assert len(qwen4._mtp_kv_pool) == 0
 
 
-@pytest.mark.parametrize("k", range(1, 6))
+@pytest.mark.parametrize("k", range(1, 8))
 @pytest.mark.parametrize("with_ple", [False, True])
 def test_screened_mtp_device_chain(monkeypatch, k, with_ple):
     model = _make_tiny_mtp_qwen4(seed=101, with_ple=with_ple, stop_tokens=[]).bfloat16()
