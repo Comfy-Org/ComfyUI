@@ -1569,6 +1569,12 @@ class PromptQueue:
                         heapq.heapify(self.queue)
                     self.server.queue_updated()
                     return True
+            # A started run blocked on partner capacity is reported as pending, so
+            # deleting it must cancel it; a started run can only be interrupted.
+            for item in self.currently_running.values():
+                if item[1] in self.pending_runs and function(item):
+                    self.interrupt_prompt(item[1])
+                    return True
         return False
 
     def get_history(self, prompt_id=None, max_items=None, offset=-1, map_function=None):
