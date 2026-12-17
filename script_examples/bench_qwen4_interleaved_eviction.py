@@ -26,6 +26,10 @@ def _parse_args():
     parser.add_argument("--synthetic-video-gb", type=float, default=0.0, help="Approximate GiB of synthetic Wan weights")
     parser.add_argument("--video-steps", type=int, default=2)
     parser.add_argument("--cycles", type=int, default=2, help="Video runs following the baseline")
+    parser.add_argument("--max-vram-gb", type=float, default=0.0,
+                        help="Simulate a smaller GPU by reserving (total_vram - max_vram_gb) GiB via DynamicVRAM")
+    parser.add_argument("--allow-spilling", action="store_true",
+                        help="Allow expected block-level eager fallbacks on spilled blocks under tight VRAM caps")
     parser.add_argument("--steady-tokens", type=int, default=128)
     parser.add_argument("--warmup-tokens", type=int, default=24)
     parser.add_argument("--json-out", type=Path)
@@ -297,7 +301,8 @@ def _benchmark(args, device):
                               f"{mode} {phase} used whole-model graphs")
                         check(stats["ple_cache_empty"], f"{mode} {phase} retained PLE cache")
                     check(len(warm_tokens) == args.warmup_tokens, f"{mode} short warmup")
-                    check(steady["eager_fb"] == 0, f"{mode} steady eager fallback")
+                    if not args.allow_spilling:
+                        check(steady["eager_fb"] == 0, f"{mode} steady eager fallback")
                     check(steady["block_replays"] > 0, f"{mode} no block replay")
                     if mode == args.modes[0]:
                         check(warm["block_captures"] + steady["block_captures"] > 0, f"{mode} no block capture")
@@ -336,6 +341,11 @@ def main():
     import comfy_aimdo.control as aimdo
 
     device = torch.device("cuda", torch.cuda.current_device())
+    if args.max_vram_gb > 0:
+        from comfy import cli_args
+        total_gib = torch.cuda.get_device_properties(device).total_memory / GIB
+        if args.max_vram_gb < total_gib:
+            cli_args.args.reserve_vram = max(0.0, total_gib - args.max_vram_gb)
     if not aimdo.init() or not aimdo.init_device(device.index):
         raise SystemExit("Could not initialize DynamicVRAM")
     from comfy import memory_management, model_patcher
@@ -344,6 +354,9 @@ def main():
     model_patcher.CoreModelPatcher = model_patcher.ModelPatcherDynamic
     with torch.set_grad_enabled(False):
         result = _benchmark(args, device)
+    total_gib = torch.cuda.get_device_properties(device).total_memory / GIB
+    result["gpu_total_gib"] = total_gib
+    result["max_vram_gb"] = args.max_vram_gb if args.max_vram_gb > 0 else total_gib
     result["options"] = vars(args)
     report = json.dumps(result, indent=2, default=str)
     sys.stdout.write(report + "\n")
