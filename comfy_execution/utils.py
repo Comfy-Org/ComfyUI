@@ -1,6 +1,5 @@
 import asyncio
 import contextvars
-from contextlib import contextmanager
 from typing import Callable, Optional, NamedTuple
 
 class ExecutionContext(NamedTuple):
@@ -28,16 +27,6 @@ def set_async_pending(pending):
     callback = async_pending_callback.get()
     if callback is not None:
         callback(asyncio.current_task(), pending)
-
-
-@contextmanager
-def pending_async_yield():
-    """Mark this task's wait as pending rather than active async work."""
-    set_async_pending(True)
-    try:
-        yield
-    finally:
-        set_async_pending(False)
 
 
 def get_executing_context() -> Optional[ExecutionContext]:
