@@ -301,6 +301,8 @@ def test_cuda_graph_unload_compete_reload():
     patcher.unpatch_model(cpu)
     gc.collect()
     torch.cuda.synchronize()
+    if hasattr(torch._C, "_cuda_clearCublasWorkspaces"):
+        torch._C._cuda_clearCublasWorkspaces()
     unloaded = torch.cuda.memory_allocated(device)
     for shift in (1, 2):
         competitor = torch.full((16 * 1024 * 1024,), 73, dtype=torch.uint8, device=device)
@@ -322,6 +324,8 @@ def test_cuda_graph_unload_compete_reload():
         del competitor
         gc.collect()
         torch.cuda.synchronize()
+        if hasattr(torch._C, "_cuda_clearCublasWorkspaces"):
+            torch._C._cuda_clearCublasWorkspaces()
         assert torch.cuda.memory_allocated(device) == unloaded
 
 
