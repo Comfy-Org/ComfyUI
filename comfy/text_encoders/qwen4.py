@@ -3489,7 +3489,6 @@ class Qwen4Transformer(nn.Module):
 
     def _finish_graph_eviction(self) -> None:
         """Re-pin cuBLAS workspaces on live capture streams after a partial CUDAGraph.reset()."""
-        gc.collect()
         if not self._graph_capture_streams or not torch.cuda.is_available():
             return
         has_live = (
@@ -4365,11 +4364,10 @@ class Qwen4Transformer(nn.Module):
                 warm["static_tap_outs"],
                 draft_tail,
             )
-        # Commit graphs only write to existing state. Verify intermediates stay in their own pool.
         commit_graphs = []
         for n_acc in range(1, verify_m + 1):
             commit_graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(commit_graph, pool=self._get_graph_pool(dev), stream=cap_stream):
+            with torch.cuda.graph(commit_graph, stream=cap_stream):
                 _commit_prefix(gdn_commits, ple_state, warm["static_ple_padded"], n_acc, dev)
             commit_graphs.append(commit_graph)
         cur_stream.wait_stream(cap_stream)
@@ -4425,7 +4423,7 @@ class Qwen4Transformer(nn.Module):
                 graphs = []
                 for accepted in range(1, shared["positions"].numel() + 1):
                     graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, pool=self._get_graph_pool(device), stream=stream, capture_error_mode="thread_local"):
+                    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
                         for kv, commit, inputs in commits:
                             commit(kv.conv_state, kv.recurrent_state, inputs, accepted)
                         if padded is not None:
@@ -6254,7 +6252,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             current = torch.cuda.current_stream(dev)
             stream.wait_stream(current)
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, pool=self.model._get_graph_pool(dev), stream=stream):
+            with torch.cuda.graph(graph, stream=stream):
                 run()
             current.wait_stream(stream)
             graph.replay()
