@@ -18,7 +18,7 @@ import comfy.model_management
 import comfy.model_patcher
 import comfy.model_state
 import comfy.ops
-from comfy.text_encoders.qwen4 import Qwen4, attach_qwen4_execution_counters
+from comfy.text_encoders.qwen4 import Qwen4, _DFlash2Tail, attach_qwen4_execution_counters
 from comfy.text_encoders.qwen4_dflash2 import DFlash2Config, Qwen4DFlash2Drafter, load_dflash2_weights
 
 
@@ -201,6 +201,7 @@ def test_every_acceptance_length(monkeypatch, width, accepted):
         append(cache, taps, start)
 
     def forced(anchor, w, cache, start, target):
+        assert w == width
         offset = start - len(PROMPT) + 1
         assert anchor.item() == ref[offset - 1]
         proposals = ref[offset:offset + w - 1]
@@ -238,7 +239,8 @@ def test_every_acceptance_length(monkeypatch, width, accepted):
     pred = torch.arange(1, width + 1)
     pred[accepted] = 32
     output = torch.empty(1, width - 1, dtype=torch.long)
-    d.verify_tail(cache, model.model, output, ids, pred, taps, torch.tensor([start], dtype=torch.int32))
+    tail = _DFlash2Tail(d, cache, model.model, output, ())
+    tail(ids, pred, taps, torch.tensor([start], dtype=torch.int32))
     append(expected, {i: t[:, :accepted + 1] for i, t in taps.items()}, start)
     torch.testing.assert_close(cache, expected)
     assert torch.equal(output, d.draft(torch.tensor([[32]]), width, expected, start + accepted + 1, model.model))
@@ -265,6 +267,10 @@ def test_adaptation_penalties_and_fallback(monkeypatch):
     monkeypatch.setattr(model.dflash2, "draft", forced)
     assert _generate(model, 24, spec_mode="dflash2", **penalties) == ref
     assert widths[:5] == [8, 6, 4, 6, 8]
+    for width in WIDTHS:
+        widths.clear()
+        assert _generate(model, 24, spec_mode="dflash2", dflash2_block_size=width, **penalties) == ref
+        assert len(widths) > 2 and set(widths) == {width}
     with pytest.raises(ValueError, match="dflash2_block_size"):
         _generate(model, 10, spec_mode="dflash2", dflash2_block_size=5)
     model.load_dflash2_weights(None)

@@ -125,7 +125,7 @@ class Qwen4Config:
     num_experts_per_tok: int = 8
     moe_intermediate_size: int = 512
     shared_expert_intermediate_size: int = 512
-    moe_mma_min_rows: int = 4
+    moe_mma_min_rows: Optional[int] = None
     # Optional PLE n-gram table (ple_layer_idx < 0 => disabled)
     ple_layer_idx: int = -1
     ngram_size: int = 3
@@ -517,25 +517,33 @@ class HyperConnection(nn.Module):
         return super()._load_from_state_dict(state_dict, prefix, *args)
 
     @staticmethod
-    def _is_plain_resident_linear(mod: Optional[nn.Module], device: torch.device) -> bool:
+    def _resolve_plain_resident_linear_weight(mod: Optional[nn.Module], device: torch.device) -> Optional[torch.Tensor]:
+        """Return resident plain weight tensor on ``device`` (including pinned VBAR weights), or None."""
         if mod is None:
-            return False
-        if getattr(mod, "_v", None) is not None:
-            return False
-        w = getattr(mod, "weight", None)
-        if w is None or isinstance(w, comfy.ops.QuantizedTensor):
-            return False
-        if w.device != device:
-            return False
+            return None
         if getattr(mod, "_dp4a_adapter", None) is not None:
-            return False
+            return None
         if getattr(mod, "bias", None) is not None:
-            return False
+            return None
         if len(getattr(mod, "weight_function", ())) > 0 or len(getattr(mod, "bias_function", ())) > 0:
+            return None
+        if getattr(mod, "weight_lowvram_function", None) is not None or getattr(mod, "bias_lowvram_function", None) is not None:
+            return None
+        if getattr(mod, "_v", None) is not None:
+            if not _is_vbar_module_resident(mod, device, require_pinned=True):
+                return None
+            w = _resolve_vbar_module_weight(mod)
+        else:
+            w = getattr(mod, "weight", None)
+        if w is None or isinstance(w, comfy.ops.QuantizedTensor) or w.is_meta or w.device != device:
+            return None
+        return w
+
+    @staticmethod
+    def _is_plain_resident_linear(mod: Optional[nn.Module], device: torch.device) -> bool:
+        if mod is None or getattr(mod, "_v", None) is not None:
             return False
-        if getattr(mod, "weight_lowvram_function", None) is not None:
-            return False
-        return True
+        return HyperConnection._resolve_plain_resident_linear_weight(mod, device) is not None
 
     def pre_mix(self, x: torch.Tensor):
         batch, seq_len, c, d = x.shape
@@ -546,17 +554,16 @@ class HyperConnection(nn.Module):
             and x.is_cuda
             and x.dtype == torch.bfloat16
             and not x.requires_grad
-            and self.hc_norm.weight.device == x.device
-            and self.hc_norm.weight.dtype in (torch.bfloat16, torch.float32)
-            and self._is_plain_resident_linear(self.input_mix_weight_down, x.device)
-            and self._is_plain_resident_linear(self.input_mix_weight_up, x.device)
-            and (not self.has_inject or self._is_plain_resident_linear(self.block_inject_weight, x.device))
         ):
-            w_dn = self.input_mix_weight_down.weight
-            w_up = self.input_mix_weight_up.weight
-            w_inj = self.block_inject_weight.weight if self.has_inject else None
+            hc_norm_w = self._resolve_plain_resident_linear_weight(self.hc_norm, x.device)
+            w_dn = self._resolve_plain_resident_linear_weight(self.input_mix_weight_down, x.device)
+            w_up = self._resolve_plain_resident_linear_weight(self.input_mix_weight_up, x.device)
+            w_inj = self._resolve_plain_resident_linear_weight(self.block_inject_weight, x.device)
             if (
-                w_dn.dtype == torch.bfloat16
+                hc_norm_w is not None and hc_norm_w.dtype in (torch.bfloat16, torch.float32)
+                and w_dn is not None and w_up is not None
+                and (not self.has_inject or w_inj is not None)
+                and w_dn.dtype == torch.bfloat16
                 and w_up.dtype == torch.bfloat16
                 and (w_inj is None or w_inj.dtype == torch.bfloat16)
             ):
@@ -564,7 +571,7 @@ class HyperConnection(nn.Module):
                 if hc_pre_op is not None:
                     return hc_pre_op(
                         x,
-                        self.hc_norm.weight,
+                        hc_norm_w,
                         w_dn,
                         w_up,
                         w_inj,
@@ -919,6 +926,20 @@ class Qwen4GatedDeltaNet(nn.Module):
             if ba is None:
                 ba = F.linear(x, w_ba)
             b, a = ba.split((self.num_value_heads, self.num_value_heads), dim=-1)
+        elif (
+            not x.requires_grad
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and 1 <= int(x.shape[0] * x.shape[1]) <= 16
+            and (int(x.shape[-1]) % 8) == 0
+            and (wb := HyperConnection._resolve_plain_resident_linear_weight(self.in_proj_b, x.device)) is not None
+            and (wa := HyperConnection._resolve_plain_resident_linear_weight(self.in_proj_a, x.device)) is not None
+            and wb.dtype == torch.bfloat16
+            and wa.dtype == torch.bfloat16
+            and (bf16_sm_op := comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", x.device)) is not None
+        ):
+            b = bf16_sm_op(x, wb)
+            a = bf16_sm_op(x, wa)
         else:
             b = self.in_proj_b(x)
             a = self.in_proj_a(x)
@@ -1490,9 +1511,9 @@ class Qwen4Attention(nn.Module):
             proj = self.indexer.index_qk_proj
             linear = None
             if (x.is_cuda and batch * steps <= 16 and x.shape[-1] % 8 == 0
-                    and HyperConnection._is_plain_resident_linear(proj, x.device) and proj.bias is None):
+                    and (weight := HyperConnection._resolve_plain_resident_linear_weight(proj, x.device)) is not None and weight.dtype == torch.bfloat16):
                 linear = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", x.device)
-            qk = linear(x, proj.weight) if linear is not None else proj(x)
+            qk = linear(x, weight) if linear is not None else proj(x)
             width = self.indexer.head_dim
             raw_q, raw_k = qk.split((self.indexer.num_heads * width, width), dim=-1)
             if sparse:
@@ -1639,12 +1660,12 @@ class Qwen4Attention(nn.Module):
                     if (
                         1 <= seq_length <= 8
                         and (int(x.shape[-1]) % 8) == 0
-                        and HyperConnection._is_plain_resident_linear(idx_proj, x.device)
-                        and idx_proj.bias is None
+                        and (weight := HyperConnection._resolve_plain_resident_linear_weight(idx_proj, x.device)) is not None
+                        and weight.dtype == torch.bfloat16
                     ):
                         bf16_sm_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", x.device)
                         if bf16_sm_op is not None:
-                            qk_idx = bf16_sm_op(x, idx_proj.weight)
+                            qk_idx = bf16_sm_op(x, weight)
                     if qk_idx is None:
                         qk_idx = idx_proj(x)
                     _, k_raw_all = qk_idx.split(
@@ -1883,7 +1904,7 @@ class Qwen4SparseMoe(nn.Module):
         super().__init__()
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
-        if not isinstance(config.moe_mma_min_rows, int) or config.moe_mma_min_rows < 2:
+        if config.moe_mma_min_rows is not None and (not isinstance(config.moe_mma_min_rows, int) or config.moe_mma_min_rows < 2):
             raise ValueError("moe_mma_min_rows must be an integer >= 2")
         self.moe_mma_min_rows = config.moe_mma_min_rows
         self.gate = ops.Linear(config.hidden_size, config.num_experts, bias=False, device=device, dtype=dtype)
@@ -2006,11 +2027,11 @@ class Qwen4SparseMoe(nn.Module):
             and ((gu_nvfp4.out_features // 2) % 128) == 0
             and (gu_nvfp4.out_features % 8) == 0
         ):
-            if m >= 4 and m >= self.moe_mma_min_rows:
+            if m >= 4 and (self.moe_mma_min_rows is None or m >= self.moe_mma_min_rows):
                 # CSR counts can change on replay. Only the token bound is static.
                 occupancy_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_occupancy", flat.device)
                 if occupancy_op is not None:
-                    grouped_op = partial(occupancy_op, mma_min_rows=self.moe_mma_min_rows)
+                    grouped_op = occupancy_op if self.moe_mma_min_rows is None else partial(occupancy_op, mma_min_rows=self.moe_mma_min_rows)
             if grouped_op is None:
                 grouped_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_dp4a_ws", flat.device)
         dev = flat.device
@@ -2190,10 +2211,10 @@ class Qwen4SparseMoe(nn.Module):
     def _forward_routed(self, flat, bf16_sm_op, counters):
         if (
             bf16_sm_op is not None
-            and HyperConnection._is_plain_resident_linear(self.gate, flat.device)
-            and self.gate.bias is None
+            and (weight := HyperConnection._resolve_plain_resident_linear_weight(self.gate, flat.device)) is not None
+            and weight.dtype == torch.bfloat16
         ):
-            router_logits_raw = bf16_sm_op(flat, self.gate.weight)
+            router_logits_raw = bf16_sm_op(flat, weight)
         else:
             router_logits_raw = self.gate(flat)
         has_quant_moe = (
@@ -2219,10 +2240,10 @@ class Qwen4SparseMoe(nn.Module):
         shared_out = self._forward_shared_expert(x, counters)
         if (
             bf16_sm_op is not None
-            and HyperConnection._is_plain_resident_linear(self.shared_expert_gate, x.device)
-            and self.shared_expert_gate.bias is None
+            and (weight := HyperConnection._resolve_plain_resident_linear_weight(self.shared_expert_gate, x.device)) is not None
+            and weight.dtype == torch.bfloat16
         ):
-            shared_gate = bf16_sm_op(x, self.shared_expert_gate.weight)
+            shared_gate = bf16_sm_op(x, weight)
         else:
             shared_gate = self.shared_expert_gate(x)
         return shared_out, shared_gate
@@ -2792,20 +2813,20 @@ class Qwen4PLE(nn.Module):
         )
         if (
             bf16_sm_op is not None
-            and HyperConnection._is_plain_resident_linear(self.key_proj, emb.device)
-            and self.key_proj.bias is None
+            and (weight := HyperConnection._resolve_plain_resident_linear_weight(self.key_proj, emb.device)) is not None
+            and weight.dtype == torch.bfloat16
         ):
-            k_proj_out = bf16_sm_op(emb, self.key_proj.weight)
+            k_proj_out = bf16_sm_op(emb, weight)
         else:
             k_proj_out = self.key_proj(emb)
         k = self.norm_key(k_proj_out.view(batch, seq_len, c, d))
         q = self.norm_query(x)
         if (
             bf16_sm_op is not None
-            and HyperConnection._is_plain_resident_linear(self.value_proj, emb.device)
-            and self.value_proj.bias is None
+            and (weight := HyperConnection._resolve_plain_resident_linear_weight(self.value_proj, emb.device)) is not None
+            and weight.dtype == torch.bfloat16
         ):
-            v = bf16_sm_op(emb, self.value_proj.weight)
+            v = bf16_sm_op(emb, weight)
         elif batch == 1 and 1 < seq_len <= 8:
             v = torch.cat([self.value_proj(emb[:, s : s + 1, :]) for s in range(seq_len)], dim=1)
         else:
@@ -3114,7 +3135,9 @@ def _advance_verified_prefix(caches, ple, tokens, n_acc, ngram_size, device):
 def _cast_verify_cache(cache, device):
     """Writable DynamicVRAM storage needs prefetch for both verification and rollback."""
     storage = cache.storage
-    if storage is None or not any(hasattr(weight, "_v") for weight in storage.values()):
+    if storage is None or not any(
+        hasattr(weight, "_v") and getattr(weight, "_prefetch", None) is None for weight in storage.values()
+    ):
         with cache.cast(device):
             yield
         return
@@ -3125,6 +3148,35 @@ def _cast_verify_cache(cache, device):
             yield
     finally:
         comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
+
+
+@contextlib.contextmanager
+def _prefetch_verify_commit(caches, ple, device):
+    """Reacquire writable state together after the speculative token decision."""
+    stores = tuple(cache.storage for cache in (*caches, ple) if cache is not None and cache.storage is not None
+                   and any(hasattr(w, "_v") for w in cache.storage.values()))
+    if not stores:
+        yield
+        return
+    queue = comfy.model_prefetch.make_prefetch_queue([stores], device, {"prefetch_dynamic_vbars": True})
+    comfy.model_prefetch.prefetch_queue_pop(queue, device, stores[0])
+    try:
+        yield
+    finally:
+        comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
+
+
+@dataclass(eq=False)
+class _DFlash2Tail:
+    draft: Qwen4DFlash2Drafter
+    cache: torch.Tensor
+    target: nn.Module
+    proposals: torch.Tensor
+    stop_tokens: tuple[int, ...]
+
+    def __call__(self, ids, predictions, taps, start):
+        self.draft.verify_tail(self.cache, self.target, self.proposals, ids, predictions, taps, start,
+                               stop_tokens=self.stop_tokens)
 
 
 class Qwen4Transformer(nn.Module):
@@ -3164,14 +3216,6 @@ class Qwen4Transformer(nn.Module):
             Qwen4TransformerBlock(config, index=i, device=device, dtype=dtype, ops=ops)
             for i in range(config.num_hidden_layers)
         ])
-        self._first_attn_idx: Optional[int] = next(
-            (i for i, layer in enumerate(self.layers) if layer.layer_type != "linear_attention"),
-            None,
-        )
-        self._has_any_indexer: bool = any(
-            layer.layer_type != "linear_attention" and (layer.self_attn.indexer is not None or layer.self_attn.kv_cache_mode != "bf16")
-            for layer in self.layers
-        )
         self.hyper_connection_mixer = HyperConnection(config, has_inject=False, device=device, dtype=dtype, ops=ops)
         if config.lm_head:
             self.lm_head = ops.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
@@ -3361,7 +3405,8 @@ class Qwen4Transformer(nn.Module):
         """Return a reset resident GPU ``KVCacheModel`` from the pool for zero-recapture ephemeral decode."""
         pool_key = (int(batch), str(device), execution_dtype, str(kv_mode))
         cached = self._resident_kv_pool.get(pool_key)
-        if cached is not None and cached[0] >= int(max_cache_len):
+        budget = self.config.indexer_budget
+        if cached is not None and cached[0] >= int(max_cache_len) and not (max_cache_len <= budget < cached[0]):
             kv_model = cached[1]
             for kv in kv_model.caches:
                 kv.index = 0
@@ -3648,8 +3693,6 @@ class Qwen4Transformer(nn.Module):
         dev = self.embed_tokens.weight.device
         ple_layer_idx = self.config.ple_layer_idx
         ple_mod = self.layers[ple_layer_idx].ple if ple_layer_idx >= 0 and ple_state is not None else None
-        if ple_mod is not None:
-            ple_mod.prefetch_tokens([int(host_tok_id)], ple_state, out_dtype=exec_dtype, pin=True)
         rope_table = self._get_rope_cos_sin_table(dev, max(kv_cap, rope_pos_int + 1))
         full_sig = (sig, int(rope_table.data_ptr()), int(rope_table.shape[0]))
 
@@ -4146,6 +4189,7 @@ class Qwen4Transformer(nn.Module):
         next_pos: Optional[int] = None,
         counters: Optional[Any] = None,
         tap_outs=None,
+        draft_tail=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Any]:
         """Run verification through the normal block prefetch and cache cast contexts."""
         verify_m = len(cand_tok_ids)
@@ -4175,54 +4219,55 @@ class Qwen4Transformer(nn.Module):
         step_pos_ids = torch.arange(
             rope_pos_start, rope_pos_start + verify_m, device=device, dtype=torch.long
         ).unsqueeze(0)
-        fixed_kv = bool(past_key_values) and isinstance(past_key_values[0], FixedKV)
         ple_emb = None
         if ple_mod is not None:
             ple_emb = ple_mod.prepare_host_embedding(
                 None, ple_state, host_token_ids=cand_tok_ids, target_device=device, out_dtype=exec_dtype, update_history=False
             )
-        ple_hist_len = 0
-        ple_padded: Optional[torch.Tensor] = None
-        if ple_layer_idx >= 0 and ple_state is not None:
-            with (_cast_verify_cache(ple_state, device) if fixed_kv else _nullcontext()):
-                if ple_state.conv_state is not None:
-                    ple_hist_len = int(ple_state.conv_state.shape[-1])
-                    if ple_hist_len > 0:
-                        ple_padded = torch.empty(
-                            (1, int(ple_state.conv_state.shape[1]), ple_hist_len + verify_m),
-                            dtype=ple_state.conv_state.dtype,
-                            device=device,
-                        )
+        ple_padded = None
+        if ple_mod is not None and ple_state is not None:
+            # The backing tensor may be meta outside the cast context. Only its geometry is needed.
+            conv = ple_state.conv_state
+            if conv is not None and conv.shape[-1]:
+                ple_padded = torch.empty((*conv.shape[:-1], conv.shape[-1] + verify_m), dtype=conv.dtype, device=device)
 
         gdn_commits = []
-        out, res_hc, _ = self.forward(
+        tag, result, _ = self.forward(
             None, embeds=h_emb, position_ids=step_pos_ids, past_key_values=past_key_values,
-            input_ids=tok_ids_t, ple_state=ple_state, host_token_ids=cand_tok_ids, return_hc_hidden=True,
+            input_ids=tok_ids_t, ple_state=ple_state, host_token_ids=cand_tok_ids,
             gdn_commits=gdn_commits, spec_ple_padded_out=ple_padded, tap_outs=tap_outs, pregathered_ple_emb=ple_emb,
+            skip_final_pre_mix=True, run_fast_tail=True, tail_greedy_only=True, draft_tail=draft_tail,
         )
-
-        if self._screened_head is not None:
-            logits = out.new_empty((verify_m, 0))
-            v_argmax = self._select_tokens(out[0]).flatten()
-        elif hasattr(self, "lm_head"):
-            logits = self.lm_head(out)[0]
-            if counters is not None:
-                counters.dense_lm_head_calls += 1
-        else:
-            emb = self.embed_tokens
-            if not getattr(emb, "comfy_cast_weights", False):
-                logits = F.linear(out[0], emb.weight.to(out), None)
+        tail = None
+        res_hc = result
+        if self._last_decode_tail_ctx is not None:
+            slot, key, shared = self._last_decode_tail_ctx
+            ple_padded = shared["padded"]
+            if tag == "fast_tail":
+                tail = result
+                res_hc = shared["static_hc"][slot]
             else:
-                with comfy.ops.CastBiasWeightContext(emb, out[0], offloadable=True) as (weight, _bias):
-                    logits = F.linear(out[0], weight, None)
-        if self._screened_head is None:
-            v_argmax = torch.argmax(logits, dim=-1)
+                tail = self._run_tail_step(
+                    res_hc, greedy_only=True, counters=counters, tail_slot=slot,
+                    shared_key=key, shared=shared, draft_tail=draft_tail,
+                )
+        if tail is None:
+            logits, v_argmax = self._project_tail(res_hc, True)
+            if self._screened_head is None and hasattr(self, "lm_head") and counters is not None:
+                counters.dense_lm_head_calls += 1
+            if draft_tail is not None:
+                draft_tail(tok_ids_t, v_argmax.flatten(), tap_outs, past_len)
+        else:
+            logits, v_argmax = tail
+        v_argmax = v_argmax.flatten()
 
         def _commit(n_acc: int) -> None:
             if not 1 <= n_acc <= verify_m:
                 raise ValueError("Invalid accepted prefix length")
-            _commit_prefix(gdn_commits, ple_state, ple_padded, n_acc, device)
-            _advance_verified_prefix(past_key_values, ple_state, cand_tok_ids, n_acc, self.config.ngram_size, device)
+            scope = _prefetch_verify_commit(past_key_values, ple_state, device) if tag == "fast_tail" else contextlib.nullcontext()
+            with scope:
+                _commit_prefix(gdn_commits, ple_state, ple_padded, n_acc, device)
+                _advance_verified_prefix(past_key_values, ple_state, cand_tok_ids, n_acc, self.config.ngram_size, device)
 
         return logits, v_argmax, res_hc, _commit
 
@@ -4246,74 +4291,60 @@ class Qwen4Transformer(nn.Module):
             self._graph_pools[key] = pool
         return pool
 
-    def _get_decode_graph_buffers(
-        self,
-        device: torch.device,
-        res_hc: torch.Tensor,
-        freqs_cis: Any,
-    ) -> tuple[tuple[Any, ...], dict[str, Any]]:
-        """Return shared ping-pong HC buffers, freqs buffer, and KV-pos/meta buffers for decode graphs."""
-        freqs_tensors = (freqs_cis,) if torch.is_tensor(freqs_cis) else tuple(freqs_cis)
-        freqs_sig = tuple((tuple(t.shape), str(t.dtype)) for t in freqs_tensors)
-        key = (str(device), tuple(res_hc.shape), str(res_hc.dtype), freqs_sig)
-        bufs = self._decode_graph_buffers.get(key)
-        if bufs is None:
+    def _get_decode_graph_buffers(self, res_hc, freqs_cis, decode, ple_emb, ple_padded, taps, verifying):
+        """Stage one set of device inputs for every block in a decode or verify step."""
+        device = res_hc.device
+        freqs = (freqs_cis,) if torch.is_tensor(freqs_cis) else freqs_cis
+        key = (
+            device, res_hc.shape, res_hc.dtype, verifying,
+            tuple((t.shape, t.dtype) for t in freqs),
+            tuple((name, t.shape, t.dtype) for name, t in decode.items()),
+            tuple((t.shape, t.dtype) if t is not None else None for t in (ple_emb, ple_padded)),
+            tuple((i, t.shape, t.dtype) for i, t in taps.items()),
+        )
+        shared = self._decode_graph_buffers.get(key)
+        if shared is None:
             with torch.inference_mode(False), torch.no_grad():
-                static_hc = (
-                    torch.empty(res_hc.shape, dtype=res_hc.dtype, device=device),
-                    torch.empty(res_hc.shape, dtype=res_hc.dtype, device=device),
-                )
-                static_freqs = (
-                    tuple(torch.empty_like(t) for t in freqs_cis)
-                    if isinstance(freqs_cis, tuple)
-                    else torch.empty_like(freqs_cis)
-                )
-                bufs = {
-                    "static_hc": static_hc,
-                    "static_freqs": static_freqs,
-                    "static_kv_pos_long": torch.zeros((1,), dtype=torch.long, device=device),
-                    "static_kv_arange_long": {},
-                    "host_meta_i32": torch.zeros((6,), dtype=torch.int32, device="cpu", pin_memory=True),
-                    "static_meta_gpu": torch.zeros((6,), dtype=torch.int32, device=device),
-                    "static_kv_arange_i32": {},
+                shared = {
+                    "static_hc": (torch.empty_like(res_hc), torch.empty_like(res_hc)),
+                    "static_freqs": tuple(torch.empty_like(t) for t in freqs),
+                    "decode": {name: torch.empty_like(t) for name, t in decode.items()},
+                    "positions": torch.empty(res_hc.shape[1], dtype=torch.long, device=device),
+                    "arange": {},
+                    "ple": torch.empty_like(ple_emb) if ple_emb is not None else None,
+                    "padded": torch.empty_like(ple_padded) if ple_padded is not None else None,
+                    "taps": {i: torch.empty_like(t) for i, t in taps.items()},
+                    "ids": torch.empty(res_hc.shape[:2], dtype=torch.long, device=device) if taps else None,
                 }
-            self._decode_graph_buffers[key] = bufs
-        return key, bufs
-
-    @staticmethod
-    def _update_shared_decode_buffers(
-        shared: dict[str, Any],
-        freqs_cis: Any,
-        past_len: int,
-        rope_pos_int: Optional[int],
-        *,
-        update_meta: bool,
-    ) -> None:
-        """Update shared freqs and KV-position/metadata buffers once per decode token."""
-        if isinstance(shared["static_freqs"], tuple):
-            for dst_f, src_f in zip(shared["static_freqs"], freqs_cis):
-                dst_f.copy_(src_f)
-        else:
-            shared["static_freqs"].copy_(freqs_cis)
-        shared["static_kv_pos_long"].fill_(int(past_len))
-        if update_meta:
-            hm = shared["host_meta_i32"]
-            rpos_val = int(past_len) if rope_pos_int is None else int(rope_pos_int)
-            hm[0] = int(past_len)
-            hm[1] = int(past_len) + 1
-            hm[2] = rpos_val
-            hm[3] = rpos_val
-            hm[4] = rpos_val
-            shared["static_meta_gpu"].copy_(hm, non_blocking=True)
+            self._decode_graph_buffers[key] = shared
+        for dst, src in zip(shared["static_freqs"], freqs):
+            dst.copy_(src)
+        for name, t in decode.items():
+            shared["decode"][name].copy_(t)
+        if ple_emb is not None:
+            shared["ple"].copy_(ple_emb)
+        return key, shared
 
     def _group_kv_fast_key(
         self,
         layer_indices: tuple[int, ...],
         past_key_values: Any,
+        ple_state: Optional[PLEState] = None,
     ) -> Optional[tuple[tuple[int, ...], int]]:
         """Return ``(kv_ptrs, min_kv_limit)`` for O(1) fast-path validation, or None if unavailable."""
         if past_key_values is None:
             return None
+
+        def _resolve_kv_tensor(storage: Any, storage_key: str, fallback: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if storage is not None and storage_key in storage:
+                ww = storage[storage_key]
+                if getattr(ww, "comfy_cast_weights", False):
+                    if getattr(ww, "_v_signature", None) is None:
+                        return None
+                    return getattr(ww, "_v_weight", None)
+                return getattr(ww, "weight", fallback)
+            return fallback
+
         ptrs: list[int] = []
         kv_limit = 1 << 60
         for idx in layer_indices:
@@ -4321,57 +4352,18 @@ class Qwen4Transformer(nn.Module):
             pkv = past_key_values[idx]
             if pkv is None:
                 return None
-            storage = getattr(pkv, "storage", None)
-            if layer.layer_type != "linear_attention":
-                k_t, v_t = pkv.key, pkv.value
-                if storage is not None and "key" in storage and getattr(storage["key"], "comfy_cast_weights", False):
-                    if getattr(storage["key"], "_v_signature", None) is None or getattr(storage["value"], "_v_signature", None) is None:
+            if layer.has_ple and ple_state is None:
+                return None
+            for cache in ((pkv, ple_state) if layer.has_ple else (pkv,)):
+                for name, (owner, attr) in cache.state_tensors().items():
+                    tensor = _resolve_kv_tensor(cache.storage, name, getattr(owner, attr))
+                    if tensor is None or tensor.is_meta:
                         return None
-                    k_t = getattr(storage["key"], "_v_weight", None)
-                    v_t = getattr(storage["value"], "_v_weight", None)
-                if k_t is None or v_t is None or k_t.is_meta or v_t.is_meta:
+                    ptrs.append(tensor.data_ptr())
+            if layer.layer_type != "linear_attention":
+                if pkv.tail is not None and pkv.index < pkv.key.shape[2]:
                     return None
                 kv_limit = min(kv_limit, pkv.capacity)
-                extra = ()
-                if pkv.tail is not None:
-                    if pkv.index < k_t.shape[2]:
-                        return None
-                    extra = ("tail", "scales")
-                elif pkv.k_sink is not None:
-                    extra = ("k_sink", "v_sink", "k_scale", "v_scale")
-                for name in extra:
-                    t = getattr(pkv, name)
-                    if storage is not None and name in storage and getattr(storage[name], "comfy_cast_weights", False):
-                        if getattr(storage[name], "_v_signature", None) is None:
-                            return None
-                        t = getattr(storage[name], "_v_weight", None)
-                    if t is None or t.is_meta:
-                        return None
-                    ptrs.append(t.data_ptr())
-                ptrs.append(int(k_t.data_ptr()))
-                ptrs.append(int(v_t.data_ptr()))
-                if layer.self_attn.indexer is not None and pkv.k_raw is not None:
-                    kr, kp, pr = pkv.k_raw, pkv.k_pool, pkv.pos_raw
-                    if storage is not None and "k_raw" in storage and getattr(storage["k_raw"], "comfy_cast_weights", False):
-                        kr = getattr(storage["k_raw"], "_v_weight", None)
-                        kp = getattr(storage["k_pool"], "_v_weight", None)
-                        pr = getattr(storage["pos_raw"], "_v_weight", None)
-                    if kr is None or kp is None or pr is None or kr.is_meta or kp.is_meta or pr.is_meta:
-                        return None
-                    ptrs.append(int(kr.data_ptr()))
-                    ptrs.append(int(kp.data_ptr()))
-                    ptrs.append(int(pr.data_ptr()))
-            else:
-                cs_t, rs_t = pkv.conv_state, pkv.recurrent_state
-                if storage is not None and "conv_state" in storage and getattr(storage["conv_state"], "comfy_cast_weights", False):
-                    if getattr(storage["conv_state"], "_v_signature", None) is None or getattr(storage["recurrent_state"], "_v_signature", None) is None:
-                        return None
-                    cs_t = getattr(storage["conv_state"], "_v_weight", None)
-                    rs_t = getattr(storage["recurrent_state"], "_v_weight", None)
-                if cs_t is None or rs_t is None or cs_t.is_meta or rs_t.is_meta:
-                    return None
-                ptrs.append(int(cs_t.data_ptr()))
-                ptrs.append(int(rs_t.data_ptr()))
         return tuple(ptrs), kv_limit
 
     def _snapshot_vbar_residency(self) -> dict[int, tuple[Any, list[int], int]]:
@@ -4450,7 +4442,7 @@ class Qwen4Transformer(nn.Module):
         if cached is not None and cached["key"] == plan_key:
             return cached["spans"]
 
-        by_vbar: dict[int, tuple[Any, set[int], dict[int, int]]] = {}
+        by_vbar: dict[int, tuple[Any, dict[int, set[int]]]] = {}
         all_entries = fast_entries + ([tail_entry] if tail_entry is not None else [])
         for entry in all_entries:
             vp = entry.get("vbar_pages") or {}
@@ -4458,18 +4450,20 @@ class Qwen4Transformer(nn.Module):
             for vid, (vb, pages) in vp.items():
                 if not pages:
                     continue
-                if vid not in by_vbar:
-                    by_vbar[vid] = (vb, set(), {})
-                by_vbar[vid][1].update(pages)
-                by_vbar[vid][2].update(vs.get(vid, {}))
+                # Adjacent blocks can share a page. After a partial reload both
+                # captures must match the pinned serial before either can run.
+                _, serials = by_vbar.setdefault(vid, (vb, {}))
+                captured = vs.get(vid, {})
+                for page in pages:
+                    serials.setdefault(page, set()).add(captured.get(page, -1))
 
         spans: list[tuple[Any, int, int, int, int, tuple[tuple[int, int], ...]]] = []
-        for vb, pages, serials in by_vbar.values():
+        for vb, serials in by_vbar.values():
             base = int(vb.base_addr)
-            for p0, p1 in _contiguous_page_runs(pages):
+            for p0, p1 in _contiguous_page_runs(set(serials)):
                 alloc = base + p0 * _VBAR_PAGE_SIZE
                 size = (p1 - p0) * _VBAR_PAGE_SIZE
-                expected = tuple((p - p0, serials[p]) for p in range(p0, p1) if p in serials)
+                expected = tuple((p - p0, serial) for p in range(p0, p1) for serial in serials[p])
                 spans.append((vb, p0, p1, alloc, size, expected))
         self._fast_token_plan = {"key": plan_key, "spans": spans}
         return spans
@@ -4483,6 +4477,7 @@ class Qwen4Transformer(nn.Module):
         has_padding_mask: bool,
         all_intermediate: Any,
         intermediate_output: Any,
+        allow_ple_in_group: bool = False,
     ) -> list[tuple[int, ...]]:
         """Partition decoder layers into single blocks (default) or contiguous graph groups."""
         group_size = max(1, int(getattr(self, "graph_block_group_size", 1)))
@@ -4502,7 +4497,7 @@ class Qwen4Transformer(nn.Module):
         groups: list[tuple[int, ...]] = []
         cur_grp: list[int] = []
         for i, layer in enumerate(self.layers):
-            if layer.has_ple:
+            if layer.has_ple and not allow_ple_in_group:
                 if cur_grp:
                     groups.append(tuple(cur_grp))
                     cur_grp = []
@@ -4586,8 +4581,8 @@ class Qwen4Transformer(nn.Module):
                     return None, {}
                 if past_kv.index + res_hc.shape[1] > past_kv.capacity or past_kv.key.shape[0] != res_hc.shape[0]:
                     return None, {}
-                if layer.self_attn.indexer is not None or past_kv.k_sink is not None or past_kv.tail is not None:
-                    if res_hc.shape[1] > 1 or res_hc.dtype != torch.bfloat16:
+                if res_hc.shape[0] > 1 or layer.self_attn.indexer is not None or past_kv.k_sink is not None or past_kv.tail is not None:
+                    if res_hc.dtype != torch.bfloat16:
                         return None, {}
                     cache_sig = layer.self_attn.graph_cache_signature(past_kv, dev)
                     if cache_sig is None:
@@ -4729,391 +4724,106 @@ class Qwen4Transformer(nn.Module):
             "patch_modules": tuple(patch_modules),
         }
 
-    def _build_block_graph_signature(
-        self,
-        layer_idx: int,
-        layer: Qwen4TransformerBlock,
-        res_hc: torch.Tensor,
-        past_kv: Any,
-        freqs_cis: Any,
-        has_padding_mask: bool,
-    ) -> Optional[tuple[Any, ...]]:
-        """Validate full GPU/VBAR residency & graph safety for one single-token decode block."""
-        sig, _ = self._build_block_group_graph_signature_with_pages(
-            (layer_idx,), res_hc, {layer_idx: past_kv}, freqs_cis, has_padding_mask
-        )
-        return sig
+    @staticmethod
+    def _replay_block(entry, past_key_values, gdn_commits):
+        entry["graph"].replay()
+        for idx, commit, inputs in entry["updates"]:
+            gdn_commits.append((past_key_values[idx], commit, inputs))
 
     def _run_block_group_with_cuda_graph(
-        self,
-        group_key: Any,
-        layer_indices: tuple[int, ...],
-        res_hc: torch.Tensor,
-        past_key_values: Any,
-        freqs_cis: Any,
-        sig: tuple[Any, ...],
-        vbar_meta: dict[str, Any],
-        counters: Optional[Any],
-        *,
-        rope_pos_int: Optional[int] = None,
-        g_idx: int = 0,
-        shared_key: Optional[tuple[Any, ...]] = None,
-        shared: Optional[dict[str, Any]] = None,
-        shared_updated: bool = False,
-        clone_out: bool = False,
-    ) -> Optional[torch.Tensor]:
-        """Execute a validated resident block or block group via CUDA Graph capture/replay using shared ping-pong buffers."""
+        self, group_key, layer_indices, res_hc, past_key_values, sig, vbar_meta, counters,
+        *, g_idx, shared_key, shared, ple_state, gdn_commits,
+    ):
+        """Capture a block with shared input addresses and deferred speculative state updates."""
         dev = res_hc.device
-        if shared is None or shared_key is None:
-            shared_key, shared = self._get_decode_graph_buffers(dev, res_hc, freqs_cis)
         in_slot = g_idx & 1
-        out_slot = (g_idx + 1) & 1
         buf_in = shared["static_hc"][in_slot]
-        buf_out = shared["static_hc"][out_slot]
-        static_freqs = shared["static_freqs"]
-
-        has_indexer_attn = any(
-            self.layers[idx].layer_type != "linear_attention" and (self.layers[idx].self_attn.indexer is not None or past_key_values[idx].k_sink is not None or past_key_values[idx].tail is not None)
-            for idx in layer_indices
-        )
-        rope_table = None
-        rope_sig: Any = None
-        if has_indexer_attn:
-            first_attn_idx = next(idx for idx in layer_indices if self.layers[idx].layer_type != "linear_attention")
-            cap = past_key_values[first_attn_idx].capacity
-            rpos = int(past_key_values[first_attn_idx].index) if rope_pos_int is None else int(rope_pos_int)
-            rope_table = self._get_rope_cos_sin_table(dev, max(cap, rpos + 1))
-            rope_sig = (int(rope_table.data_ptr()), int(rope_table.shape[0]))
-        full_sig = (sig, in_slot, int(buf_in.data_ptr()), int(buf_out.data_ptr()), rope_sig)
-
+        buf_out = shared["static_hc"][1 - in_slot]
+        full_sig = (sig, in_slot, shared_key)
         entry = self._block_graphs.get(group_key)
-        if entry is not None and entry["sig"] == full_sig:
-            if res_hc.data_ptr() != buf_in.data_ptr():
-                buf_in.copy_(res_hc)
-            if not shared_updated:
-                first_idx = layer_indices[0]
-                self._update_shared_decode_buffers(
-                    shared, freqs_cis, int(past_key_values[first_idx].index), rope_pos_int, update_meta=has_indexer_attn
-                )
-            entry["graph"].replay()
-            if counters is not None and hasattr(counters, "graph_block_replays"):
-                counters.graph_block_replays += 1
-            return buf_out.clone() if clone_out else buf_out
-
-        # Drop any stale graph for this group_key before warming/re-capturing.
-        if entry is not None:
+        if entry is not None and entry["sig"] != full_sig:
             self._invalidate_block_graph(group_key)
-
-        # Warm once eagerly on first encounter of this signature (initializes cuBLAS/NVRTC handles safely).
+            entry = None
         if self._block_graph_warmed.get(group_key) != full_sig:
             self._block_graph_warmed[group_key] = full_sig
             return None
-
-        cap_stream = self._get_graph_capture_stream(dev)
-        static_kv_arange_by_layer: dict[int, Optional[torch.Tensor]] = {}
-        with torch.inference_mode(False), torch.no_grad():
-            for idx in layer_indices:
-                layer = self.layers[idx]
-                if layer.layer_type != "linear_attention":
-                    cap = int(past_key_values[idx].capacity)
-                    if has_indexer_attn:
-                        need_arange = (
-                            layer.self_attn.head_dim != 256
-                            or comfy_kitchen is None
-                            or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, res_hc.dtype)
-                        )
-                        if need_arange and cap > 0:
-                            ar = shared["static_kv_arange_i32"].get(cap)
-                            if ar is None:
-                                ar = torch.arange(cap, dtype=torch.int32, device=dev).view(1, 1, 1, cap)
-                                shared["static_kv_arange_i32"][cap] = ar
-                            static_kv_arange_by_layer[idx] = ar
-                        else:
-                            static_kv_arange_by_layer[idx] = None
-                    else:
-                        ar = shared["static_kv_arange_long"].get(cap)
-                        if ar is None:
-                            ar = torch.arange(cap, dtype=torch.long, device=dev).view(1, 1, 1, cap)
-                            shared["static_kv_arange_long"][cap] = ar
-                        static_kv_arange_by_layer[idx] = ar
-
         if res_hc.data_ptr() != buf_in.data_ptr():
             buf_in.copy_(res_hc)
-        if not shared_updated:
-            first_idx = layer_indices[0]
-            self._update_shared_decode_buffers(
-                shared, freqs_cis, int(past_key_values[first_idx].index), rope_pos_int, update_meta=has_indexer_attn
-            )
+        if entry is not None:
+            self._replay_block(entry, past_key_values, gdn_commits)
+            if counters is not None:
+                counters.graph_block_replays += 1
+            return buf_out
 
-        static_meta_gpu = shared["static_meta_gpu"]
-        static_kv_pos_long = shared["static_kv_pos_long"]
+        layer_inputs = {}
+        for idx in layer_indices:
+            layer = self.layers[idx]
+            kv = past_key_values[idx]
+            inputs = {}
+            if layer.layer_type != "linear_attention":
+                if layer.self_attn.indexer is not None or kv.k_sink is not None or kv.tail is not None or res_hc.shape[0] > 1:
+                    if not shared["decode"]:
+                        return None
+                    inputs.update(shared["decode"])
+                else:
+                    cap = kv.capacity
+                    if cap not in shared["arange"]:
+                        shared["arange"][cap] = torch.arange(cap, device=dev).view(1, 1, 1, cap)
+                    inputs.update(graph_kv_pos=shared["positions"], graph_kv_arange=shared["arange"][cap])
+            if layer.has_ple:
+                inputs.update(ple_state=ple_state, pregathered_ple_emb=shared["ple"],
+                              spec_ple_padded_out=shared["padded"])
+            layer_inputs[idx] = inputs
+
+        cap_stream = self._get_graph_capture_stream(dev)
         cur_stream = torch.cuda.current_stream(dev)
-        torch.cuda.synchronize(dev)
         cap_stream.wait_stream(cur_stream)
-        graph_pool = self._get_graph_pool(dev)
+        # Verify intermediates remain live until the accepted prefix is committed.
+        pool = self._get_graph_pool(dev) if gdn_commits is None else None
         graph = torch.cuda.CUDAGraph()
+        updates = []
         try:
-            with torch.cuda.graph(
-                graph,
-                pool=graph_pool,
-                stream=cap_stream,
-                capture_error_mode="thread_local",
-            ):
+            with torch.cuda.graph(graph, pool=pool, stream=cap_stream, capture_error_mode="thread_local"):
                 cur_hc = buf_in
-                step_rope_cs = None
-                if has_indexer_attn and rope_table is not None:
-                    half_rot = int(rope_table.shape[-1])
-                    step_rope_cs = rope_table.index_select(0, static_meta_gpu[2:3]).view(2, half_rot)
                 for idx in layer_indices:
-                    layer = self.layers[idx]
-                    layer_kwargs: dict[str, Any] = {}
-                    if layer.layer_type != "linear_attention":
-                        if has_indexer_attn:
-                            layer_kwargs = {
-                                "graph_kv_pos": static_meta_gpu[0:1],
-                                "graph_kv_seqlen": static_meta_gpu[1:2],
-                                "graph_rope_pos": static_meta_gpu[2:5],
-                                "graph_rope_cs": step_rope_cs,
-                                "graph_kv_arange": static_kv_arange_by_layer[idx],
-                            }
-                        else:
-                            layer_kwargs = {
-                                "graph_kv_pos": static_kv_pos_long,
-                                "graph_kv_arange": static_kv_arange_by_layer[idx],
-                            }
-                    cur_hc, _ = layer(
-                        cur_hc,
-                        attention_mask=None,
-                        freqs_cis=static_freqs,
-                        optimized_attention=None,
-                        past_key_value=past_key_values[idx],
-                        position_ids=None,
-                        input_ids=None,
-                        ple_state=None,
-                        has_padding_mask=False,
-                        **layer_kwargs,
+                    commits = [] if gdn_commits is not None else None
+                    cur_hc, _ = self.layers[idx](
+                        cur_hc, freqs_cis=shared["static_freqs"], past_key_value=past_key_values[idx],
+                        attention_input_out=shared["taps"].get(idx - 1), gdn_commits=commits,
+                        **layer_inputs[idx],
                     )
+                    if commits:
+                        updates.extend((idx, commit, inputs) for _, commit, inputs in commits)
                 buf_out.copy_(cur_hc)
         except RuntimeError:
             _reset_cuda_graph_entry(graph)
             self._block_graph_warmed.pop(group_key, None)
-            if counters is not None and hasattr(counters, "graph_block_eager_fallbacks"):
+            self._rewarm_graph_capture_streams()
+            if counters is not None:
                 counters.graph_block_eager_fallbacks += 1
             return None
         cur_stream.wait_stream(cap_stream)
-        # PyTorch graph capture records without executing: replay ONCE to perform the current decode step!
-        graph.replay()
-        kv_fast = self._group_kv_fast_key(layer_indices, past_key_values)
-        raw_vp = vbar_meta.get("vbar_pages") or {}
-        raw_vs = vbar_meta.get("vbar_page_serials") or {}
-        self._block_graphs[group_key] = {
-            "sig": full_sig,
-            "graph": graph,
-            "graph_gen": self._graph_generation,
-            "shared_key": shared_key,
-            "in_slot": in_slot,
-            "out_slot": out_slot,
-            "buf_in": buf_in,
-            "buf_out": buf_out,
+        kv_fast = self._group_kv_fast_key(layer_indices, past_key_values, ple_state)
+        entry = {
+            **vbar_meta, "sig": full_sig, "graph": graph, "updates": updates,
+            "graph_gen": self._graph_generation, "shared_key": shared_key,
+            "in_slot": in_slot, "buf_in": buf_in, "buf_out": buf_out,
             "kv_ptrs": kv_fast[0] if kv_fast is not None else None,
             "kv_limit": kv_fast[1] if kv_fast is not None else 0,
-            "has_indexer_attn": has_indexer_attn,
-            "rope_sig": rope_sig,
-            "vbar_pages": {vid: (vb, set(pages)) for vid, (vb, pages) in raw_vp.items()},
-            "vbar_page_serials": {vid: dict(ps) for vid, ps in raw_vs.items()},
-            "vbar_modules": vbar_meta.get("vbar_modules", ()),
-            "patch_modules": vbar_meta.get("patch_modules", ()),
         }
+        self._block_graphs[group_key] = entry
         self._fast_token_plan = None
-        if counters is not None and hasattr(counters, "graph_block_captures"):
+        self._replay_block(entry, past_key_values, gdn_commits)
+        if counters is not None:
             counters.graph_block_captures += 1
-        return buf_out.clone() if clone_out else buf_out
-
-    def _run_block_with_cuda_graph(
-        self,
-        layer_idx: int,
-        layer: Qwen4TransformerBlock,
-        res_hc: torch.Tensor,
-        past_kv: Any,
-        freqs_cis: Any,
-        sig: tuple[Any, ...],
-        counters: Optional[Any],
-    ) -> Optional[torch.Tensor]:
-        """Execute a validated resident single block via CUDA Graph capture/replay."""
-        return self._run_block_group_with_cuda_graph(
-            layer_idx, (layer_idx,), res_hc, {layer_idx: past_kv}, freqs_cis, sig, {}, counters, clone_out=True
-        )
-
-    def _run_verify_block_with_cuda_graph(
-        self,
-        layer_idx: int,
-        layer: Qwen4TransformerBlock,
-        res_hc: torch.Tensor,
-        past_kv: Any,
-        freqs_cis: Any,
-        sig: tuple[Any, ...],
-        counters: Optional[Any],
-        gdn_commits: list,
-        vbar_meta: dict[str, Any],
-    ) -> Optional[torch.Tensor]:
-        """Execute a validated resident block via CUDA Graph capture/replay, or warm on first hit."""
-        rows = res_hc.shape[1]
-        key = ("verify", layer_idx, rows)
-        entry = self._block_graphs.get(key)
-        if entry is not None and entry["sig"] == sig:
-            entry["static_in"].copy_(res_hc)
-            if isinstance(entry["static_freqs"], tuple):
-                for dst_f, src_f in zip(entry["static_freqs"], freqs_cis):
-                    dst_f.copy_(src_f)
-            else:
-                entry["static_freqs"].copy_(freqs_cis)
-            if entry["static_kv_pos"] is not None:
-                torch.arange(past_kv.index, past_kv.index + rows, out=entry["static_kv_pos"])
-            entry["graph"].replay()
-            if entry["gdn_update"] is not None:
-                gdn_commits.append((past_kv, *entry["gdn_update"]))
-            if counters is not None and hasattr(counters, "graph_block_replays"):
-                counters.graph_block_replays += 1
-            return entry["static_out"].clone()
-
-        # A different cache address or weight signature requires a fresh capture.
-        if entry is not None:
-            _reset_cuda_graph_entry(entry)
-            self._block_graphs.pop(key, None)
-
-        # Warm once eagerly on first encounter of this signature (initializes cuBLAS/NVRTC handles safely).
-        if self._block_graph_warmed.get(key) != sig:
-            self._block_graph_warmed[key] = sig
-            return None
-
-        dev = res_hc.device
-        cap_stream = self._get_graph_capture_stream(dev)
-        static_in = res_hc.detach().clone()
-        static_freqs = (
-            tuple(t.detach().clone() for t in freqs_cis)
-            if isinstance(freqs_cis, tuple)
-            else freqs_cis.detach().clone()
-        )
-        static_out = torch.empty_like(static_in)
-        static_kv_pos = None
-        static_kv_arange = None
-        if layer.layer_type != "linear_attention":
-            static_kv_pos = torch.arange(past_kv.index, past_kv.index + rows, dtype=torch.long, device=dev)
-            cap = int(past_kv.capacity)
-            static_kv_arange = torch.arange(cap, dtype=torch.long, device=dev).view(1, 1, 1, cap)
-
-        cur_stream = torch.cuda.current_stream(dev)
-        torch.cuda.synchronize(dev)
-        cap_stream.wait_stream(cur_stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=cap_stream):
-            out_cap, _ = layer(
-                static_in,
-                attention_mask=None,
-                freqs_cis=static_freqs,
-                optimized_attention=None,
-                past_key_value=past_kv,
-                position_ids=None,
-                input_ids=None,
-                ple_state=None,
-                has_padding_mask=False,
-                graph_kv_pos=static_kv_pos,
-                graph_kv_arange=static_kv_arange,
-                gdn_commits=gdn_commits,
-            )
-            static_out.copy_(out_cap)
-        cur_stream.wait_stream(cap_stream)
-        # PyTorch graph capture records without executing: replay ONCE to perform the current decode step!
-        graph.replay()
-        self._block_graphs[key] = {
-            **vbar_meta,
-            "gdn_update": (
-                gdn_commits[-1][1:] if gdn_commits is not None and layer.layer_type == "linear_attention" else None
-            ),
-            "sig": sig,
-            "graph": graph,
-            "static_in": static_in,
-            "static_freqs": static_freqs,
-            "static_out": static_out,
-            "static_kv_pos": static_kv_pos,
-            "static_kv_arange": static_kv_arange,
-        }
-        if counters is not None and hasattr(counters, "graph_block_captures"):
-            counters.graph_block_captures += 1
-        return static_out.clone()
-
-    def _run_slot_block_with_cuda_graph(
-        self,
-        layer_idx: int,
-        layer: Qwen4TransformerBlock,
-        res_hc: torch.Tensor,
-        past_kv: Any,
-        inputs: dict[str, torch.Tensor],
-        ple_state: Optional[PLEState],
-        sig: tuple[Any, ...],
-        counters: Optional[Any],
-        vbar_meta: dict[str, Any],
-    ) -> Optional[torch.Tensor]:
-        """Execute a validated resident block via CUDA Graph capture/replay, or warm on first hit."""
-        key = ("slots", layer_idx)
-        entry = self._block_graphs.get(key)
-        if entry is not None and entry["sig"] == sig:
-            entry["static_in"].copy_(res_hc)
-            for name, tensor in inputs.items():
-                entry["inputs"][name].copy_(tensor)
-            entry["graph"].replay()
-            if counters is not None and hasattr(counters, "graph_block_replays"):
-                counters.graph_block_replays += 1
-            return entry["static_out"].clone()
-
-        # Drop any stale graph for this layer_idx before warming/re-capturing.
-        if entry is not None:
-            _reset_cuda_graph_entry(entry)
-            self._block_graphs.pop(key, None)
-
-        # Warm once eagerly on first encounter of this signature (initializes cuBLAS/NVRTC handles safely).
-        if self._block_graph_warmed.get(key) != sig:
-            self._block_graph_warmed[key] = sig
-            return None
-
-        dev = res_hc.device
-        cap_stream = self._get_graph_capture_stream(dev)
-        static_in = res_hc.detach().clone()
-        static_inputs = {name: t.detach().clone() for name, t in inputs.items()}
-        static_out = torch.empty_like(static_in)
-
-        cur_stream = torch.cuda.current_stream(dev)
-        torch.cuda.synchronize(dev)
-        cap_stream.wait_stream(cur_stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=cap_stream):
-            out_cap, _ = layer(
-                static_in,
-                past_key_value=past_kv,
-                ple_state=ple_state,
-                **static_inputs,
-            )
-            static_out.copy_(out_cap)
-        cur_stream.wait_stream(cap_stream)
-        # PyTorch graph capture records without executing: replay ONCE to perform the current decode step!
-        graph.replay()
-        self._block_graphs[key] = {
-            **vbar_meta,
-            "sig": sig,
-            "graph": graph,
-            "static_in": static_in,
-            "inputs": static_inputs,
-            "static_out": static_out,
-        }
-        if counters is not None and hasattr(counters, "graph_block_captures"):
-            counters.graph_block_captures += 1
-        return static_out.clone()
+        return buf_out
 
     def _build_tail_graph_signature_with_pages(
         self,
         res_hc: torch.Tensor,
         *,
         greedy_only: bool,
+        tail_roots,
     ) -> tuple[Optional[tuple[Any, ...]], dict[str, Any]]:
         """Validate GPU/VBAR residency & graph safety for the monolithic decode tail (HC pre_mix + LM head + argmax)."""
         if (
@@ -5121,13 +4831,11 @@ class Qwen4Transformer(nn.Module):
             or comfy.model_management.args.disable_cuda_graphs
             or not res_hc.is_cuda
             or res_hc.shape[0] != 1
-            or res_hc.shape[1] != 1
+            or not 1 <= res_hc.shape[1] <= 8
         ):
             return None, {}
 
         dev = res_hc.device
-        head = self.lm_head if hasattr(self, "lm_head") else self.embed_tokens
-        tail_roots = (self.hyper_connection_mixer, head)
         vbar_sig: list[Any] = []
         storage_sig: list[Any] = []
         vbar_pages: dict[int, tuple[Any, set[int]]] = {}
@@ -5220,6 +4928,19 @@ class Qwen4Transformer(nn.Module):
             "patch_modules": tuple(patch_modules),
         }
 
+    def _project_tail(self, res_hc, greedy_only):
+        out, _ = self.hyper_connection_mixer.pre_mix(res_hc)
+        if self._screened_head is not None:
+            return out.new_empty((out.shape[1], 0)), self._select_tokens(out[0])
+        if hasattr(self, "lm_head"):
+            logits = self.lm_head(out)[0]
+        elif not getattr(self.embed_tokens, "comfy_cast_weights", False):
+            logits = F.linear(out[0], self.embed_tokens.weight.to(out))
+        else:
+            with comfy.ops.CastBiasWeightContext(self.embed_tokens, out[0], offloadable=True) as (weight, _):
+                logits = F.linear(out[0], weight)
+        return logits, logits.argmax(-1, keepdim=True) if greedy_only else None
+
     def _run_tail_step(
         self,
         res_hc: torch.Tensor,
@@ -5229,6 +4950,7 @@ class Qwen4Transformer(nn.Module):
         tail_slot: Optional[int] = None,
         shared_key: Optional[tuple[Any, ...]] = None,
         shared: Optional[dict[str, Any]] = None,
+        draft_tail=None,
     ) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
         """Run the monolithic decode tail (HC pre_mix + LM head + optional argmax) via CUDA Graph when resident."""
         if (
@@ -5236,13 +4958,15 @@ class Qwen4Transformer(nn.Module):
             or comfy.model_management.args.disable_cuda_graphs
             or not res_hc.is_cuda
             or res_hc.shape[0] != 1
-            or res_hc.shape[1] != 1
+            or not 1 <= res_hc.shape[1] <= 8
         ):
             return None
 
         dev = res_hc.device
         head = self.lm_head if hasattr(self, "lm_head") else self.embed_tokens
         tail_roots = (self.hyper_connection_mixer, head)
+        if draft_tail is not None:
+            tail_roots += (self.embed_tokens, draft_tail.draft)
         tail_queue = comfy.model_prefetch.make_prefetch_queue(
             [tail_roots],
             dev,
@@ -5252,7 +4976,9 @@ class Qwen4Transformer(nn.Module):
         shared_tail_in = shared["static_hc"][tail_slot] if (shared is not None and tail_slot is not None) else None
 
         def tail_core() -> None:
-            sig, vbar_meta = self._build_tail_graph_signature_with_pages(res_hc, greedy_only=greedy_only)
+            sig, vbar_meta = self._build_tail_graph_signature_with_pages(
+                res_hc, greedy_only=greedy_only, tail_roots=tail_roots,
+            )
             if sig is None:
                 if self._tail_graph is not None:
                     tail_vp = self._tail_graph.get("vbar_pages") or {}
@@ -5265,7 +4991,7 @@ class Qwen4Transformer(nn.Module):
                 return
 
             full_sig = (
-                sig,
+                sig, draft_tail, shared_key,
                 tail_slot,
                 int(shared_tail_in.data_ptr()) if shared_tail_in is not None else None,
             )
@@ -5300,8 +5026,6 @@ class Qwen4Transformer(nn.Module):
                         static_in.copy_(res_hc)
                 else:
                     static_in = res_hc.detach().clone()
-                static_logits = torch.empty((1, 0 if self._screened_head else int(self.vocab_size)), dtype=res_hc.dtype, device=dev)
-                static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev) if greedy_only else None
 
             cur_stream = torch.cuda.current_stream(dev)
             torch.cuda.synchronize(dev)
@@ -5315,24 +5039,12 @@ class Qwen4Transformer(nn.Module):
                     stream=cap_stream,
                     capture_error_mode="thread_local",
                 ):
-                    out, _ = self.hyper_connection_mixer.pre_mix(static_in)
-                    if self._screened_head is not None:
-                        static_next_tok.copy_(self._select_tokens(out[:, -1]))
-                    else:
-                        if hasattr(self, "lm_head"):
-                            logits = self.lm_head(out)[:, -1]
-                        else:
-                            emb = self.embed_tokens
-                            if not getattr(emb, "comfy_cast_weights", False):
-                                logits = F.linear(out[:, -1], emb.weight.to(out), None)
-                            else:
-                                with comfy.ops.CastBiasWeightContext(emb, out[:, -1], offloadable=True) as (weight, _bias):
-                                    logits = F.linear(out[:, -1], weight, None)
-                        static_logits.copy_(logits)
-                        if static_next_tok is not None:
-                            torch.argmax(logits, dim=-1, keepdim=True, out=static_next_tok)
+                    static_logits, static_next_tok = self._project_tail(static_in, greedy_only)
+                    if draft_tail is not None:
+                        draft_tail(shared["ids"], static_next_tok.flatten(), shared["taps"], shared["positions"][:1])
             except RuntimeError:
                 _reset_cuda_graph_entry(graph)
+                self._rewarm_graph_capture_streams()
                 self._tail_graph_warmed = None
                 return
 
@@ -5346,6 +5058,7 @@ class Qwen4Transformer(nn.Module):
                 "graph_gen": self._graph_generation,
                 "shared_key": shared_key,
                 "tail_slot": tail_slot,
+                "draft_tail": draft_tail,
                 "greedy_only": bool(greedy_only),
                 "static_in": static_in,
                 "static_logits": static_logits,
@@ -5499,6 +5212,9 @@ class Qwen4Transformer(nn.Module):
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
 
+        gdn_commits = kwargs.get("gdn_commits")
+        verifying = gdn_commits is not None
+        ple_padded = kwargs.get("spec_ple_padded_out")
         self._last_decode_tail_ctx = None
         layer_groups = self._decode_layer_groups(
             fixed_kv=fixed_kv,
@@ -5507,14 +5223,26 @@ class Qwen4Transformer(nn.Module):
             has_padding_mask=has_padding_mask,
             all_intermediate=all_intermediate,
             intermediate_output=intermediate_output,
+            allow_ple_in_group=ple_state is not None and (ple_emb is not None or ple_mod is not None),
         )
 
-        gdn_commits = kwargs.get("gdn_commits")
-        host_rope_pos = kwargs.get("host_rope_pos", None)
-
+        graph_step = (
+            fixed_kv and past_len > 0 and not has_padding_mask and res_hc.is_cuda
+            and self.enable_block_cuda_graphs and not comfy.model_management.args.disable_cuda_graphs
+            and all_intermediate is None and intermediate_output is None
+            and ((seq_len == 1 and 1 <= batch_size <= 16) or (verifying and batch_size == 1 and 2 <= seq_len <= 8))
+            and (not tap_outs or verifying)
+            and (batch_size == 1 or bool(decode))
+        )
+        if graph_step and self.config.ple_layer_idx >= 0:
+            if ple_state is None or (ple_emb is None and input_ids is None and host_token_ids is None):
+                graph_step = False
+            elif ple_emb is None:
+                ple_mod = self.layers[self.config.ple_layer_idx].ple
         if ple_mod is not None:
             ple_emb = ple_mod.prepare_host_embedding(
-                None, ple_state, host_token_ids=host_token_ids, target_device=h_emb.device, out_dtype=h_emb.dtype
+                input_ids, ple_state, host_token_ids=host_token_ids, target_device=h_emb.device,
+                out_dtype=h_emb.dtype, update_history=not verifying,
             )
         next_key_values = list(past_key_values) if past_key_values is not None else []
         counters = getattr(self, "execution_counters", None)
@@ -5522,57 +5250,42 @@ class Qwen4Transformer(nn.Module):
             counters.forward_calls += 1
             counters.tokens_processed += int(batch_size * seq_len)
 
-        is_single_token_decode = (
-            fixed_kv
-            and not independent
-            and not tap_outs
-            and batch_size == 1
-            and seq_len == 1
-            and not has_padding_mask
-            and res_hc.is_cuda
-            and self.enable_block_cuda_graphs
-            and not comfy.model_management.args.disable_cuda_graphs
-            and all_intermediate is None
-            and intermediate_output is None
-            and past_len > 0
-        )
-        shared_key: Optional[tuple[Any, ...]] = None
-        shared: Optional[dict[str, Any]] = None
-        vbar_snap: dict[int, tuple[Any, list[int], int]] = {}
-        step_rope_sig: Any = None
         fast_done = False
-
-        if is_single_token_decode:
-            shared_key, shared = self._get_decode_graph_buffers(res_hc.device, res_hc, freqs_cis)
+        shared = None
+        if graph_step:
+            shared_key, shared = self._get_decode_graph_buffers(
+                res_hc, freqs_cis, decode, ple_emb, ple_padded, tap_outs or {}, verifying,
+            )
             self._last_decode_tail_ctx = (len(layer_groups) & 1, shared_key, shared)
+            ple_padded = shared["padded"]
+            if tap_outs:
+                shared["ids"].copy_(input_ids)
+                tap_outs.update(shared["taps"])
+            if decode and batch_size == 1:
+                shared["positions"].copy_(decode["graph_kv_pos"])
+            elif not independent:
+                torch.arange(past_len, past_len + seq_len, out=shared["positions"])
             vbar_snap = self._snapshot_vbar_residency()
-            if self._has_any_indexer and self._first_attn_idx is not None:
-                pkv0 = past_key_values[self._first_attn_idx]
-                cap0 = pkv0.capacity
-                rpos = int(past_len) if host_rope_pos is None else int(host_rope_pos)
-                rope_tbl = self._get_rope_cos_sin_table(res_hc.device, max(cap0, rpos + 1))
-                step_rope_sig = (int(rope_tbl.data_ptr()), int(rope_tbl.shape[0]))
 
             # Token-scoped fast path: when all block groups (and optional tail) are captured & resident,
             # pin each contiguous VBAR span once, verify page serials, and replay without per-block prefetch overhead.
             fast_entries: list[dict[str, Any]] = []
             if len(self._block_graphs) >= len(layer_groups):
                 for g_idx, grp in enumerate(layer_groups):
-                    group_key: Any = grp[0] if len(grp) == 1 else grp
+                    group_key = ("verify", seq_len, grp) if verifying else grp[0] if len(grp) == 1 else grp
                     entry = self._block_graphs.get(group_key)
                     if (
                         entry is None
                         or entry.get("graph_gen") != self._graph_generation
                         or entry.get("shared_key") != shared_key
                         or entry.get("in_slot") != (g_idx & 1)
-                        or past_len >= entry.get("kv_limit", 0)
-                        or (entry.get("has_indexer_attn", False) and entry.get("rope_sig") != step_rope_sig)
+                        or past_len + seq_len > entry.get("kv_limit", 0)
                         or not self._entry_pages_resident(entry, vbar_snap, 1)
                         or self._entry_has_patches(entry)
                     ):
                         fast_entries = []
                         break
-                    kv_fast = self._group_kv_fast_key(grp, past_key_values)
+                    kv_fast = self._group_kv_fast_key(grp, past_key_values, ple_state=ple_state)
                     if kv_fast is None or kv_fast[0] != entry.get("kv_ptrs"):
                         fast_entries = []
                         break
@@ -5584,6 +5297,7 @@ class Qwen4Transformer(nn.Module):
                 tail_ok = (
                     run_fast_tail
                     and tail_entry is not None
+                    and tail_entry.get("draft_tail") is kwargs.get("draft_tail")
                     and tail_entry.get("graph_gen") == self._graph_generation
                     and tail_entry.get("shared_key") == shared_key
                     and tail_entry.get("tail_slot") == (len(layer_groups) & 1)
@@ -5612,15 +5326,15 @@ class Qwen4Transformer(nn.Module):
                             break
                     if pin_ok:
                         shared["static_hc"][0].copy_(res_hc)
-                        self._update_shared_decode_buffers(
-                            shared, freqs_cis, int(past_len), host_rope_pos, update_meta=self._has_any_indexer
-                        )
                         for entry in fast_entries:
-                            entry["graph"].replay()
-                        if tail_ok and tail_entry is not None:
+                            self._replay_block(entry, past_key_values, gdn_commits)
+                        if tail_ok:
                             tail_entry["graph"].replay()
-                        for idx in range(len(self.layers)):
-                            next_key_values[idx].advance(1)
+                        if not verifying:
+                            for kv in next_key_values:
+                                kv.advance(seq_len)
+                            if ple_state is not None and self.config.ple_layer_idx >= 0:
+                                ple_state.advance(seq_len)
                         if counters is not None:
                             counters.layers_executed += len(self.layers)
                             for lt in self.config.layer_types:
@@ -5678,13 +5392,9 @@ class Qwen4Transformer(nn.Module):
                 res_hc.device,
                 {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and fixed_kv},
             )
-            if is_single_token_decode and shared is not None:
-                self._update_shared_decode_buffers(
-                    shared, freqs_cis, int(past_len), host_rope_pos, update_meta=self._has_any_indexer
-                )
 
             for g_idx, grp in enumerate(layer_groups):
-                group_key = grp[0] if len(grp) == 1 else grp
+                group_key = ("verify", seq_len, grp) if verifying else grp[0] if len(grp) == 1 else grp
                 if counters is not None:
                     for idx in grp:
                         counters.layers_executed += 1
@@ -5710,76 +5420,18 @@ class Qwen4Transformer(nn.Module):
                                     kv_stack.enter_context(ple_state.cast(res_hc.device))
 
                         graph_out = None
-                        inputs = {}
-                        slot_decode = seq_len == 1 and fixed_kv and len(grp) == 1 and (
-                            independent or batch_size > 1 or self.layers[grp[0]].has_ple
-                        )
-                        tapped = tap_outs and any(idx - 1 in tap_outs for idx in grp)
-                        if slot_decode:
-                            idx = grp[0]
-                            layer, past_kv = self.layers[idx], past_key_values[idx]
-                            layer_ple = ple_state if layer.has_ple else None
-                            if layer.layer_type != "linear_attention":
-                                if decode and layer.self_attn.graph_cache_signature(past_kv, res_hc.device) is not None:
-                                    inputs.update(decode)
-                                elif independent:
-                                    raise ValueError("Independent QSA decode requires BF16 with the QSA backend")
-                            if not tapped and self.enable_block_cuda_graphs and res_hc.is_cuda and not has_padding_mask:
-                                if layer.has_ple and ple_emb is not None:
-                                    inputs["pregathered_ple_emb"] = ple_emb
-                                elif layer.has_ple and (input_ids is not None or host_token_ids is not None):
-                                    inputs["pregathered_ple_emb"] = layer.ple.prepare_host_embedding(
-                                        input_ids, layer_ple, host_token_ids=host_token_ids,
-                                        target_device=res_hc.device, out_dtype=res_hc.dtype,
-                                    )
-                                gsig, vbar_meta = self._build_block_group_graph_signature_with_pages(
-                                    grp, res_hc, past_key_values, freqs_cis, has_padding_mask, ple_state=layer_ple
-                                )
-                                if (gsig is not None and (layer.layer_type == "linear_attention" or "graph_kv_pos" in inputs)
-                                        and (not layer.has_ple or "pregathered_ple_emb" in inputs)):
-                                    inputs_sig = tuple((k, t.shape, t.dtype) for k, t in inputs.items())
-                                    graph_out = self._run_slot_block_with_cuda_graph(
-                                        idx, layer, res_hc, past_kv, inputs, layer_ple, (gsig, inputs_sig), counters, vbar_meta
-                                    )
-                                elif counters is not None:
-                                    counters.graph_block_eager_fallbacks += 1
-                        elif not tapped and gdn_commits is not None and len(grp) == 1 and fixed_kv:
-                            idx = grp[0]
-                            gsig, vbar_meta = self._build_block_group_graph_signature_with_pages(
-                                grp, res_hc, past_key_values, freqs_cis, has_padding_mask
-                            )
-                            if gsig is not None:
-                                graph_out = self._run_verify_block_with_cuda_graph(
-                                    idx, self.layers[idx], res_hc, past_key_values[idx], freqs_cis,
-                                    gsig, counters, gdn_commits, vbar_meta,
-                                )
-                            elif counters is not None:
-                                counters.graph_block_eager_fallbacks += 1
-                        elif (
-                            not tapped
-                            and self.enable_block_cuda_graphs
-                            and not comfy.model_management.args.disable_cuda_graphs
-                            and res_hc.is_cuda
-                            and batch_size == 1
-                            and seq_len == 1
-                            and not has_padding_mask
-                            and past_len > 0
-                        ):
-                            entry = self._block_graphs.get(group_key) if is_single_token_decode else None
+                        if graph_step:
+                            entry = self._block_graphs.get(group_key)
                             if (
-                                is_single_token_decode
-                                and shared is not None
-                                and shared_key is not None
-                                and entry is not None
+                                entry is not None
                                 and entry.get("graph_gen") == self._graph_generation
                                 and entry.get("shared_key") == shared_key
                                 and entry.get("in_slot") == (g_idx & 1)
-                                and past_len < entry.get("kv_limit", 0)
-                                and (not entry.get("has_indexer_attn", False) or entry.get("rope_sig") == step_rope_sig)
+                                and past_len + seq_len <= entry.get("kv_limit", 0)
                                 and self._entry_pages_resident(entry, vbar_snap, 1)
                                 and not self._entry_has_patches(entry)
                             ):
-                                kv_fast = self._group_kv_fast_key(grp, past_key_values)
+                                kv_fast = self._group_kv_fast_key(grp, past_key_values, ple_state=ple_state)
                                 if kv_fast is not None and kv_fast[0] == entry.get("kv_ptrs"):
                                     mods_ok = True
                                     page_serials = entry.get("vbar_page_serials") or {}
@@ -5811,14 +5463,19 @@ class Qwen4Transformer(nn.Module):
                                         buf_in = entry["buf_in"]
                                         if res_hc.data_ptr() != buf_in.data_ptr():
                                             buf_in.copy_(res_hc)
-                                        entry["graph"].replay()
+                                        self._replay_block(entry, past_key_values, gdn_commits)
                                         if counters is not None and hasattr(counters, "graph_block_replays"):
                                             counters.graph_block_replays += 1
                                         graph_out = entry["buf_out"]
 
                             if graph_out is None:
                                 gsig, vbar_meta = self._build_block_group_graph_signature_with_pages(
-                                    grp, res_hc, past_key_values, freqs_cis, has_padding_mask
+                                    grp,
+                                    res_hc,
+                                    past_key_values,
+                                    freqs_cis,
+                                    has_padding_mask,
+                                    ple_state=ple_state,
                                 )
                                 if gsig is not None:
                                     graph_out = self._run_block_group_with_cuda_graph(
@@ -5826,15 +5483,9 @@ class Qwen4Transformer(nn.Module):
                                         grp,
                                         res_hc,
                                         past_key_values,
-                                        freqs_cis,
-                                        gsig,
-                                        vbar_meta,
-                                        counters,
-                                        rope_pos_int=host_rope_pos,
-                                        g_idx=g_idx,
-                                        shared_key=shared_key,
-                                        shared=shared,
-                                        shared_updated=is_single_token_decode and shared is not None,
+                                        gsig, vbar_meta, counters, g_idx=g_idx,
+                                        shared_key=shared_key, shared=shared,
+                                        ple_state=ple_state, gdn_commits=gdn_commits,
                                     )
                                 else:
                                     if group_key in self._block_graphs:
@@ -5857,11 +5508,12 @@ class Qwen4Transformer(nn.Module):
                             layer = self.layers[idx]
                             past_kv = past_key_values[idx] if (past_key_values is not None and len(past_key_values) > 0) else None
                             layer_ple = ple_state if layer.has_ple else None
-                            if not slot_decode:
-                                inputs = {}
-                            if (not slot_decode and decode and layer.layer_type != "linear_attention"
-                                    and layer.self_attn.graph_cache_signature(past_kv, res_hc.device) is not None):
-                                inputs.update(decode)
+                            inputs = {}
+                            if decode and layer.layer_type != "linear_attention":
+                                if layer.self_attn.graph_cache_signature(past_kv, res_hc.device) is not None:
+                                    inputs.update(decode)
+                                elif independent:
+                                    raise ValueError("Independent QSA decode requires BF16 with the QSA backend")
                             if layer.has_ple and ple_emb is not None:
                                 inputs["pregathered_ple_emb"] = ple_emb
                             out_hc, current_kv = layer(
@@ -5876,7 +5528,7 @@ class Qwen4Transformer(nn.Module):
                                 has_padding_mask=has_padding_mask,
                                 host_token_ids=host_token_ids if layer.has_ple else None,
                                 gdn_commits=gdn_commits,
-                                spec_ple_padded_out=kwargs.get("spec_ple_padded_out") if layer.has_ple else None,
+                                spec_ple_padded_out=ple_padded if layer.has_ple else None,
                                 attention_input_out=tap_outs.get(idx - 1) if tap_outs else None,
                                 **inputs,
                             )
@@ -6083,7 +5735,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             n += self.model.invalidate_cuda_graphs()
         return n
 
-    def _configure_screening(self, device, dtype, enabled):
+    def _configure_screening(self, device, dtype, enabled, *, allow_quantized=False):
         head = getattr(self.model, "lm_head", None)
         signature = None
         if (
@@ -6101,11 +5753,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             amax = getattr(head, "_dp4a_w_amax", None)
             # The CPU adapter dequantizes weights but does not quantize activations.
             g32 = (
-                device.type == "cuda" and head.weight.dtype == torch.int8
+                allow_quantized and device.type == "cuda" and head.weight.dtype == torch.int8
                 and amax is not None and amax.device == device and amax.is_contiguous()
                 and comfy.ops.is_g32_prequant_eligible(head, device)
             )
-            if g32 or (head.weight.dtype == torch.bfloat16 and amax is None):
+            if g32 or (amax is None and head.weight.dtype in (torch.bfloat16, torch.float16, torch.float32)):
                 weights = tuple(
                     (t.data_ptr(), _tensor_version_safe(t))
                     for t in (head.weight, amax, head.bias) if t is not None
@@ -6131,7 +5783,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         if prepare is None or target is None or draft is None:
             return
         try:
-            proxy = prepare(head.weight, amax, head.bias)
+            # Match the BF16 execution cast before computing bounds and exact rows.
+            weight = head.weight if amax is not None else head.weight.to(dtype)
+            proxy = prepare(weight, amax, head.bias)
         except torch.OutOfMemoryError:
             return
         self.model._screened_head = (proxy, target, draft)
@@ -6859,8 +6513,17 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             ple_state = PLEState(ple_conv, None, 0, None, None)
         return {"caches": past_key_values, "ple_state": ple_state}
 
+    @staticmethod
+    def _stage_slot_inputs(input_ids, seq_lens, device):
+        if input_ids.shape != (seq_lens.numel(), 1) or seq_lens.shape != (input_ids.shape[0],):
+            raise ValueError("Expected one token and one length per slot")
+        if input_ids.dtype not in (torch.int32, torch.int64) or seq_lens.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Expected integer slot tokens and lengths")
+        meta = torch.stack((input_ids[:, 0], seq_lens)).to(device=device, non_blocking=True)
+        return meta[0, :, None], meta[1]
+
     def forward_logits(self, input_ids: torch.Tensor, past_key_values=None, *, last_only: bool = False, seq_lens=None):
-        """Return logits and cache. For independent decode, seq_lens includes the current token in each slot."""
+        """Independent slot lengths include the current token. Supply both inputs on the host or device."""
         if isinstance(past_key_values, dict):
             pkv = past_key_values["caches"]
             ple_state = past_key_values.get("ple_state")
@@ -6870,8 +6533,15 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         else:
             pkv = past_key_values
             ple_state = None
+        host_ids = None
+        if seq_lens is not None and input_ids.device.type == seq_lens.device.type == "cpu" and pkv:
+            device = pkv[0].key.device
+            if device.type == "cuda":
+                host_ids = input_ids.tolist() if ple_state is not None else None
+                input_ids, seq_lens = self._stage_slot_inputs(input_ids, seq_lens, device)
         out = self.model(
             input_ids,
+            host_token_ids=host_ids,
             attention_mask=None,
             dtype=self.dtype,
             past_key_values=pkv,
@@ -6927,7 +6597,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         embeds_info=None,
         model_state=None,
         spec_mode=None,
-        dflash2_block_size=8,
+        dflash2_block_size=None,
+        screen_quantized_lm_head=False,
         suffix=False,
         dflash2=None,
         **kwargs,
@@ -6951,6 +6622,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         if state:
             self.validate_model_state_compatibility(state, execution_dtype=execution_dtype)
         max_cache_len = self.cache_capacity(state.get("length", 0) + embeds.shape[1] + max_length, state)
+        # A rounded 4096-row allocation otherwise selects sparse attention even
+        # when every possible token in a standalone request fits the dense budget.
+        budget = self.model.config.indexer_budget
+        if model_state is None and embeds.shape[1] + max_length <= budget:
+            max_cache_len = min(max_cache_len, budget)
         initial_tokens = state.get("penalty_tokens", initial_tokens)
         if do_sample:
             generator = torch.Generator(device=device)
@@ -6975,6 +6651,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         draft = dflash2
         if draft is None and (spec_mode == "dflash2" or mtp_opt == "dflash2") and is_greedy and embeds.shape[0] == 1 and not state:
             draft = self.dflash2
+        adaptive_width = dflash2_block_size is None and device.type != "cuda"
+        if dflash2_block_size is None:
+            dflash2_block_size = 8
         if draft is not None and dflash2_block_size not in (4, 6, 8):
             raise ValueError("dflash2_block_size must be 4, 6 or 8")
         mtp_k, mtp_adaptive = self._resolve_mtp_mode(mtp_opt)
@@ -7157,7 +6836,10 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 pbar.update(1)
                 tbar.update(1)
 
-                self._configure_screening(device, execution_dtype, screen and token_id not in stop_tokens_set)
+                self._configure_screening(
+                    device, execution_dtype, screen and token_id not in stop_tokens_set,
+                    allow_quantized=screen_quantized_lm_head,
+                )
                 # Decode loop (step >= 1)
                 while len(generated_token_ids) < max_length and token_id not in stop_tokens_set:
                     comfy.model_management.throw_exception_if_processing_interrupted()
@@ -7170,7 +6852,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             or any(getattr(layer, "_v_block", None) is not None for layer in self.model.layers)
                         )
                         # Check that no KV WritableWeight uses DynamicVRAM cast before opening persistent cast context.
-                        kv_all_resident = not is_dynamic_vbar
+                        kv_all_resident = not dynamic_vram and not is_dynamic_vbar
                         if kv_all_resident and isinstance(cache, KVCacheModel):
                             for kv_item in list(past_key_values) + ([ple_state] if ple_state is not None else []):
                                 if kv_item.storage is not None:
@@ -7205,11 +6887,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 whole_graph_stack = stack
                                 whole_graph_sig = sig
                                 whole_graph_kv_cap = int(sig[4]) if int(sig[4]) > 0 else max_cache_len
-                                if (draft is not None and not suffix and not dynamic_vram and not penalize
-                                        and isinstance(draft, Qwen4DFlash2Drafter) and draft.graph_safe(device)):
-                                    proposals = decode_tokens.new_empty((1, dflash2_block_size - 1))
-                                    draft_tail = partial(draft.verify_tail, draft_cache, self.model, proposals,
-                                                         stop_tokens=tuple(stop_tokens_set))
                                 if mtp_active and mtp_kv is not None:
                                     mtp_graph_sig = self._validate_mtp_draft_graph_eligibility(
                                         device, execution_dtype, mtp_kv
@@ -7218,6 +6895,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 stack.close()
                                 if counters is not None and hasattr(counters, "whole_graph_eager_fallbacks"):
                                     counters.whole_graph_eager_fallbacks += 1
+
+                        if (isinstance(draft, Qwen4DFlash2Drafter) and not suffix and not penalize
+                                and device.type == "cuda" and self.model.enable_block_cuda_graphs
+                                and not comfy.model_management.args.disable_cuda_graphs
+                                and (whole_graph_sig is None or draft.graph_safe(device))):
+                            proposals = decode_tokens.new_empty((1, draft_width - 1))
+                            draft_tail = _DFlash2Tail(draft, draft_cache, self.model, proposals, tuple(stop_tokens_set))
 
                     max_graph_past = whole_graph_kv_cap
                     rem_tokens = max_length - len(generated_token_ids)
@@ -7254,7 +6938,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                     _exit_whole_graph_stack()
                     if from_suffix:
                         pending_draft = None
-                    elif draft is not None and rem_tokens >= 4 and past_len > 0:
+                    elif draft is not None and rem_tokens >= (4 if adaptive_width else draft_width) and past_len > 0:
                         verify_m = min(draft_width, 2 * (rem_tokens // 2))
                         draft_k = verify_m - 1
                         use_verify_graph = whole_graph_sig is not None and past_len + verify_m <= max_graph_past
@@ -7376,7 +7060,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 execution_dtype,
                                 next_pos=cur_rope_start,
                                 counters=counters,
-                                tap_outs=taps,
+                                tap_outs=taps, draft_tail=draft_tail,
                             )
 
                         if is_greedy and penalize:
@@ -7490,14 +7174,14 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 counters.mtp_rollbacks += 1
 
                         if draft is not None:
-                            if use_verify_graph and draft_tail is not None:
+                            if draft_tail is not None:
                                 pending_draft = proposals
                             else:
                                 committed = {i: rows[:, :eff_n_acc] for i, rows in taps.items()}
                                 draft.append_context(draft_cache, committed, past_len)
-                            if eff_n_acc <= 2:
+                            if adaptive_width and eff_n_acc <= 2:
                                 draft_width = max(4, verify_m - 2)
-                            elif eff_n_acc == verify_m:
+                            elif adaptive_width and eff_n_acc == verify_m:
                                 draft_width = min(dflash2_block_size, verify_m + 2)
                         elif mtp_active and from_suffix:
                             # Keep the head ready for the first miss, without running its LM head.
@@ -7698,9 +7382,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             step_embeds = embed(decode_tokens).to(execution_dtype)
                         current_input_ids = decode_tokens if initial_input_ids is not None else None
                         step_pos_ids = torch.tensor([[next_pos]], device=device) if next_pos is not None else None
-                        extra: dict[str, Any] = {
-                            "host_rope_pos": next_pos if next_pos is not None else past_len,
-                        }
+                        extra: dict[str, Any] = {}
                         if last_host_token_id is not None:
                             extra["host_token_ids"] = [last_host_token_id]
                         use_tail_graph = (
@@ -8123,6 +7805,7 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
             )
         self.spec_mode = model_options.get("spec_mode")
         self.dflash2_block_size = model_options.get("dflash2_block_size", 8)
+        self.screen_quantized_lm_head = model_options.get("screen_quantized_lm_head", False)
 
     def _expand_token_ids(self, tokens_only, embeds_info, seq_len: int, device) -> torch.Tensor:
         cfg = self.transformer.model.config
@@ -8218,6 +7901,7 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
             mtp=mtp,
             spec_mode=self.spec_mode if mtp else None,
             dflash2_block_size=self.dflash2_block_size,
+            screen_quantized_lm_head=self.screen_quantized_lm_head,
             suffix=suffix,
             dflash2=dflash2,
             model_state=self.model_state,

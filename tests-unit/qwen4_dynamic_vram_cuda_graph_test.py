@@ -249,6 +249,22 @@ def test_model_patcher_dynamic_residency_and_partial_unload_cpu() -> None:
     assert graphs[0].reset_calls == 1 and graphs[1].reset_calls == 1
 
 
+def test_token_plan_checks_overlapping_block_and_tail_pages():
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    cfg = _make_qwen4_cycle_config(num_hidden_layers=4, vocab_size=64, hidden_size=64, intermediate_size=128)
+    model = qwen4_mod.Qwen4(cfg, dtype=torch.float32, device="cpu", ops=ops).model
+    vbar = _FakeVBAR(num_pages=4)
+
+    def entry(serials):
+        return {"vbar_pages": {id(vbar): (vbar, set(serials))}, "vbar_page_serials": {id(vbar): serials}}
+
+    blocks = [entry({1: 5, 2: 6}), entry({2: 6})]
+    tail = entry({2: 7, 3: 8})
+    span, = model._get_fast_token_plan(blocks, tail)
+    assert span[1:3] == (1, 4)
+    assert set(span[-1]) == {(0, 5), (1, 6), (1, 7), (2, 8)}
+
+
 def test_vbar_module_residency_checks_signature_and_pin_bits_cpu() -> None:
     lin = comfy_ops.disable_weight_init.Linear(32, 32, bias=False, device="cpu", dtype=torch.float32)
     lin.weight = nn.Parameter(torch.zeros((32, 32), dtype=torch.float32), requires_grad=False)
@@ -514,3 +530,33 @@ def _run_live_dynamic_vram_test_body() -> None:
     competing_patcher.unpatch_model(cpu, unpatch_weights=True)
     mm.unload_all_models()
     mm.soft_empty_cache()
+
+
+@pytest.mark.parametrize("rows", [1, 4, 8, 16])
+def test_hc_uses_only_pinned_unpatched_vbar_weights(monkeypatch, rows):
+    cfg = qwen4_mod.Qwen4Config(hidden_size=32, hc_lowrank=8)
+    hc = qwen4_mod.HyperConnection(cfg, has_inject=True, device="cpu", dtype=torch.bfloat16,
+                                   ops=comfy_ops.manual_cast)
+    vb = _FakeVBAR(1)
+    modules = [hc.hc_norm, hc.input_mix_weight_down, hc.input_mix_weight_up, hc.block_inject_weight]
+    for module in modules:
+        module._v = (vb, vb.base_addr, 4096)
+        module.comfy_cast_weights = True
+        module._v_signature = (ctypes.c_uint32 * 1)(9)
+        module._prefetch = {"signature": module._v_signature, "resident": True}
+        module._v_weight = torch.randn_like(module.weight)
+    x = torch.randn(1, rows, cfg.hc_count, cfg.hidden_size, dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is x))
+
+    def resolve(name, device):
+        assert name == "qwen4_hc_pre_mix_bf16"
+        return lambda x, *weights, **kwargs: weights
+
+    monkeypatch.setattr(comfy_ops, "resolve_comfy_kitchen_nvrtc_op", resolve)
+    assert all(w is m._v_weight for w, m in zip(hc.pre_mix(x), modules, strict=True))
+    down = hc.input_mix_weight_down
+    down.weight_function = [lambda w: w]
+    assert hc._resolve_plain_resident_linear_weight(down, x.device) is None
+    down.weight_function = []
+    down._prefetch = None
+    assert hc._resolve_plain_resident_linear_weight(down, x.device) is None

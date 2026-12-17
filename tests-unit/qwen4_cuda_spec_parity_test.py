@@ -1,5 +1,6 @@
 """Qwen4 greedy verification on resident CUDA graphs and CPU writable caches."""
 
+import contextlib
 import gc
 import importlib
 import json
@@ -394,3 +395,183 @@ def test_suffix_precheck_before_dflash2():
     assert _generate(model, prompt, suffix=_measured("dflash2", max_match_len=4), dflash2=Draft()) == ref
     assert calls[0] == len(prompt) + 1
     assert model.model.execution_counters.suffix_steps > 0
+
+
+def test_writable_cache_fast_key_uses_materialized_storage_and_ple():
+    model = _model()
+    cache = model.init_kv_cache(1, 64, torch.device("cpu"), torch.bfloat16)
+    cache.to_empty(device="cpu")
+    ple = cache.extra_caches[0]
+    key = model.model._group_kv_fast_key
+    ptrs, limit = key((0, 1), cache.caches, ple)
+    assert limit == 64
+    assert set(ptrs) == {p.data_ptr() for p in cache.parameters()}
+    assert key((0,), cache.caches) is None
+    ww = ple.storage["conv_state"]
+    ww.comfy_cast_weights = True
+    ww._v_weight = torch.empty_like(ww.weight)
+    assert key((0,), cache.caches, ple) is None
+    ww._v_signature = (1,)
+    assert ww._v_weight.data_ptr() in key((0,), cache.caches, ple)[0]
+
+
+def test_short_decode_uses_dense_cache_after_long_request(monkeypatch):
+    model = _model(budget=64)
+    capacities = []
+    init = model.init_kv_cache
+
+    def record(batch, cap, *args):
+        capacities.append(cap)
+        return init(batch, cap, *args)
+
+    monkeypatch.setattr(model, "init_kv_cache", record)
+    _generate(model, prompt=LINE * 14, length=3)
+    _generate(model, length=3)
+    assert capacities == [4096, 64]
+    assert model.cache_capacity(32, {"capacity": 4096}) == 4096
+    borrow = model.model._borrow_resident_kv_cache
+    long = borrow(1, 4096, torch.device("cpu"), torch.bfloat16)
+    short = borrow(1, 64, torch.device("cpu"), torch.bfloat16)
+    assert short is not long and short.caches[1].capacity == 64
+
+
+@pytest.mark.parametrize("batch", [4, 8, 16])
+def test_slot_metadata_staged_once_with_independent_lengths(batch):
+    model = _model()
+    target = model.model
+    x = torch.zeros(batch, 1, 4, 128)
+    freqs = (torch.ones(batch, 1, 32),)
+    lengths = torch.arange(batch, dtype=torch.int32) + 1
+    ple = torch.randn(batch, 1, 64)
+    ids = torch.arange(batch, dtype=torch.long).view(-1, 1)
+    tokens, staged_lengths = model._stage_slot_inputs(ids, lengths, x.device)
+    assert torch.equal(tokens, ids) and torch.equal(staged_lengths, lengths)
+    assert tokens.untyped_storage().data_ptr() == staged_lengths.untyped_storage().data_ptr()
+
+    def stage():
+        decode = dict(graph_kv_pos=lengths - 1, graph_kv_seqlen=lengths,
+                      graph_rope_pos=(lengths - 1)[:, None].expand(-1, 3).contiguous())
+        return target._get_decode_graph_buffers(x, freqs, decode, ple, None, {}, False)[1]
+
+    shared = stage()
+    lengths.add_(2)
+    ple.add_(1)
+    assert stage() is shared
+    assert torch.equal(shared["decode"]["graph_kv_pos"], lengths - 1)
+    assert torch.equal(shared["decode"]["graph_kv_seqlen"], lengths)
+    assert torch.equal(shared["decode"]["graph_rope_pos"][:, 2], lengths - 1)
+    assert torch.equal(shared["ple"], ple)
+
+
+def test_g32_head_requires_explicit_screening(monkeypatch):
+    model = _model(dtype=torch.bfloat16)
+    head = model.model.lm_head
+    adapter = ops.W8A8G32LinearAdapter.from_float_weight(head.weight.detach(), group_size=32)
+    config = json.dumps(dict(format="w8a8_g32", group_size=32, scale_is_amax=True))
+    head.load_state_dict({
+        "weight": adapter.qweight, "weight_scale": adapter.w_amax_f16,
+        "comfy_quant": torch.tensor(list(config.encode()), dtype=torch.uint8),
+    })
+    assert head.weight.dtype == torch.int8
+    expected = _generate(model, temperature=0)
+    assert _generate(model, mtp=3, temperature=0) == expected
+    assert model.model._screened_head is None
+
+    # Only the policy sees simulated CUDA metadata. No backend is initialized.
+    device = SimpleNamespace(type="cuda")
+    weight = SimpleNamespace(device=device, dtype=torch.int8, is_contiguous=lambda: True,
+                             is_inference=lambda: False, _version=0, data_ptr=lambda: 1)
+    fake = torch.nn.Module()
+    fake.weight, fake.bias, fake._dp4a_w_amax = weight, None, weight
+    model.model.lm_head = fake
+    monkeypatch.setattr(ops, "resolve_comfy_kitchen_nvrtc_op", lambda name, dev: lambda *args: args)
+    monkeypatch.setattr(ops, "is_g32_prequant_eligible", lambda mod, dev: mod is fake)
+    monkeypatch.setattr(torch.backends.cuda, "matmul", SimpleNamespace(allow_bf16_reduced_precision_reduction=False))
+    model._configure_screening(device, torch.bfloat16, True)
+    assert model.model._screened_head is None
+    model._configure_screening(device, torch.bfloat16, True, allow_quantized=True)
+    assert model.model._screened_head is not None
+
+
+def _simulate_capture(monkeypatch, target, batch, width):
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    calls = []
+    monkeypatch.setattr(target, "_get_graph_capture_stream", lambda dev: stream)
+    monkeypatch.setattr(target, "_get_graph_pool", lambda dev: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: stream)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: calls.append(1)))
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t.shape == (batch, width, 4, 128)))
+    return calls
+
+
+@pytest.mark.parametrize("width", range(2, 9))
+def test_verify_block_plan_with_ple_qsa_and_next_block_tap(monkeypatch, width):
+    # Execute capture bodies on CPU. Replay records launches only.
+    model = _model(dtype=torch.bfloat16)
+    target = model.model
+    cache = model.create_cache(max_seq_len=64)
+    kv, ple = cache["caches"], cache["ple_state"]
+    model.forward_logits(torch.tensor([PROMPT]), cache)
+    calls = _simulate_capture(monkeypatch, target, 1, width)
+    seen = []
+    draft_tail = None
+    if width in (4, 6, 8):
+        def record(cache, model, proposals, ids, predictions, taps, start, **kwargs):
+            seen.append((ids, predictions, taps[0], start))
+
+        draft = torch.nn.Module()
+        draft.verify_tail = record
+        draft_tail = qwen4._DFlash2Tail(draft, torch.empty(0), target, torch.empty(1, width - 1), ())
+    tokens = list(range(1, width + 1))
+    taps = {0: torch.empty(1, width, 128, dtype=torch.bfloat16)}
+    counters = target.execution_counters
+    for step in range(3):
+        before = ple.index
+        logits, ids, _, commit = target._run_eager_verify_step(
+            tokens, kv, ple, torch.device("cpu"), torch.bfloat16, tap_outs=taps, counters=counters,
+            draft_tail=draft_tail,
+        )
+        assert ids.shape == (width,) and torch.equal(ids, logits.argmax(-1))
+        assert ple.index == before and all(c.index == before for c in kv)
+        if step < 2:
+            commit(1)
+            assert ple.index == before + 1 and ple.token_history[-1] == tokens[0]
+        else:
+            assert target._fast_token_plan is not None
+            assert target._last_decode_tail_ctx[2]["taps"][0] is taps[0]
+    assert len(calls) == 6
+    assert counters.graph_block_captures == counters.graph_block_replays == 2
+    assert counters.tail_graph_captures == counters.tail_graph_replays == 1
+    assert counters.graph_block_eager_fallbacks == 0
+    assert not target._whole_verify_graphs
+
+    if draft_tail is not None:
+        assert len(seen) == 2  # Warmup and capture, no Python call during replay.
+        ids, predictions, tap, start = seen[-1]
+        shared = target._last_decode_tail_ctx[2]
+        assert ids is shared["ids"] and tap is shared["taps"][0]
+        assert start.data_ptr() == shared["positions"].data_ptr()
+        assert predictions.data_ptr() == target._tail_graph["static_next_tok"].data_ptr()
+
+
+@pytest.mark.parametrize("batch", [1, 4, 8, 16])
+def test_token_replay_skips_block_prefetch(monkeypatch, batch):
+    model = _model(dtype=torch.bfloat16)
+    target = model.model
+    cache = model.create_cache(batch_size=batch, max_seq_len=64)
+    model.forward_logits(torch.tensor([PROMPT] * batch), cache)
+    calls = _simulate_capture(monkeypatch, target, batch, 1)
+    for step in range(3):
+        if step == 2:
+            def unexpected_queue(*args, **kwargs):
+                pytest.fail("Block replay should reuse the token plan")
+            monkeypatch.setattr(qwen4.comfy.model_prefetch, "prefetch_queue_pop", unexpected_queue)
+        lengths = len(PROMPT) + step + 1 - torch.arange(batch).remainder(2)
+        model.forward_logits(torch.full((batch, 1), step + 1), cache, seq_lens=lengths if batch > 1 else None)
+    assert target._fast_token_plan is not None and len(calls) == 4
+    shared = target._last_decode_tail_ctx[2]
+    assert torch.equal(shared["decode"]["graph_kv_seqlen"], lengths)
+    assert cache["ple_state"].index == len(PROMPT) + 3
+    assert all(c.index == len(PROMPT) + 3 for c in cache["caches"])

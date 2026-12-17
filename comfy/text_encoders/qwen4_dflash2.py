@@ -201,6 +201,12 @@ class Qwen4DFlash2Drafter(nn.Module):
         valid = (keys >= 0) & (distance >= 0) & (distance < window)
         mask = x.new_zeros(valid.shape).masked_fill_(~valid, float("-inf"))
         attention = optimized_attention_for_device(x.device, mask=True, small_input=True)
+        # Tail capture already pins the entire drafter, including the selector.
+        # A second prefetch queue would unpin its layers during capture.
+        if x.is_cuda and torch.cuda.is_current_stream_capturing():
+            for layer, context in zip(self.layers, cache.unbind()):
+                x = layer(x, context, freqs, mask, attention)
+            return self.norm(x)
         queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device,
                                                         {"prefetch_dynamic_vbars": hasattr(self.layers[0], "_v_block")})
         for layer, context in zip(self.layers, cache.unbind()):
