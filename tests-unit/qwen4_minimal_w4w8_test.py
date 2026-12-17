@@ -13,6 +13,7 @@ Covers:
 
 from __future__ import annotations
 
+import contextlib
 import json
 from types import SimpleNamespace
 
@@ -20,9 +21,8 @@ import pytest
 import torch
 
 from comfy.cli_args import args as cli_args
-from comfy.model_management import CPUState
 
-cli_args.cpu = False
+cli_args.cpu = not torch.cuda.is_available()
 import comfy.model_management as mm
 import comfy.model_patcher as mp
 import comfy.model_state as model_state_mod
@@ -207,7 +207,7 @@ def test_host_only_ple_residency_and_model_size_exclusion() -> None:
     assert torch.allclose(rows, expected, atol=1e-5)
 
     # Full-load move to CUDA (if available) must leave host-only PLE strictly on CPU.
-    if torch.cuda.is_available() and mm.cpu_state != CPUState.CPU:
+    if torch.cuda.is_available() and mm.cpu_state != mm.CPUState.CPU:
         gpu_patcher = mp.ModelPatcher(model, load_device=torch.device("cuda:0"), offload_device=torch.device("cpu"))
         gpu_patcher.load(device_to=torch.device("cuda:0"), full_load=True)
         for p in host_table.parameters():
@@ -1027,3 +1027,136 @@ def test_qsa_decode_across_sparse_budget(mode, monkeypatch):
             optimized_attention=qwen4_mod.optimized_attention_for_device(device, mask=False, small_input=True),
         )
         torch.testing.assert_close(actual[slot], expected[0], atol=1e-3, rtol=1e-3)
+
+def _make_sparse_moe(device, dtype, *, quantized=False, dense_gate_up=False):
+    torch.manual_seed(731)
+    cfg = qwen4_mod.Qwen4Config(
+        hidden_size=128, num_experts=256, num_experts_per_tok=8,
+        moe_intermediate_size=128, shared_expert_intermediate_size=128,
+    )
+    ops = comfy_ops.mixed_precision_ops({}, dtype, full_precision_mm=True)
+    moe = qwen4_mod.Qwen4SparseMoe(cfg, device=device, dtype=dtype, ops=ops)
+    _init_missing_linear_weights(moe, device=device, dtype=dtype)
+    for proj in (moe.experts.gate_up_proj, moe.experts.down_proj):
+        n, k = proj.out_features, proj.in_features
+        if quantized:
+            proj.load_state_dict({
+                "w4_qdata": torch.randint(256, (256, n, k // 2), dtype=torch.uint8),
+                "w4_block_scale": torch.ones((256, n, k // 16), dtype=torch.float8_e4m3fn),
+                "w4_global_scale": torch.full((256,), 0.015625),
+            })
+        else:
+            proj.load_state_dict({"weight": torch.randn(256, n, k, dtype=dtype) * 0.05})
+    if quantized:
+        sh = moe.shared_expert
+        conf = json.dumps({"format": "w8a8_g32", "group_size": 32, "scale_is_amax": True})
+        projections = (sh.down_proj,) if dense_gate_up else (sh.gate_proj, sh.up_proj, sh.down_proj)
+        for proj in projections:
+            adp = comfy_ops.W8A8G32LinearAdapter.from_float_weight(torch.randn(128, 128) * 0.05, group_size=32)
+            proj.load_state_dict({
+                "weight": adp.qweight,
+                "weight_scale": adp.w_amax_f16,
+                "comfy_quant": torch.tensor(list(conf.encode()), dtype=torch.uint8),
+            })
+    hc = qwen4_mod.HyperConnection(cfg, device=device, dtype=dtype, ops=ops)
+    return moe, hc
+
+
+@pytest.mark.parametrize("m", (1, 4, 8, 16))
+@pytest.mark.parametrize("quantized", (False, True))
+def test_sparse_moe_cpu_parity(m, quantized):
+    moe, hc = _make_sparse_moe("cpu", torch.float32, quantized=quantized)
+    moe.overlap_shared_expert = True
+    x = torch.randn(1, m, 128)
+    residual = torch.randn(1, m, 4, 128)
+    inject = torch.randn(1, m, 4)
+    logits, ids = (x[0] @ moe.gate.weight.T).topk(8, dim=-1)
+    weights = logits.softmax(-1)
+    expected = torch.zeros_like(x)
+    for t in range(m):
+        for expert, weight in zip(ids[t], weights[t]):
+            gate, up = (moe.experts.gate_up_proj.expert_weight(int(expert)) @ x[0, t]).chunk(2)
+            mid = torch.nn.functional.silu(gate) * up
+            expected[0, t] += weight * (moe.experts.down_proj.expert_weight(int(expert)) @ mid)
+    sh = moe.shared_expert
+    gate, up, down = [
+        proj._dp4a_adapter.dequantize_weight() if quantized else proj.weight
+        for proj in (sh.gate_proj, sh.up_proj, sh.down_proj)
+    ]
+    act = torch.nn.functional.silu(x @ gate.T) * (x @ up.T)
+    expected += (x @ moe.shared_expert_gate.weight.T).sigmoid() * (act @ down.T)
+    assert (moe(x) - expected).abs().max() < 1e-4
+    mixed = residual + expected.unsqueeze(2) * (2 * inject.sigmoid()).unsqueeze(-1)
+    assert (moe(x, hc=(hc, residual, inject)) - mixed).abs().max() < 1e-4
+    assert moe._shared_stream is None
+
+
+@pytest.mark.parametrize("failure", ("_forward_shared", "_forward_routed"))
+def test_sparse_moe_joins_on_error(monkeypatch, failure):
+    moe, _ = _make_sparse_moe("cpu", torch.float32)
+    waits = []
+    main = SimpleNamespace(record_event=lambda: "fork", wait_event=waits.append)
+    aux = SimpleNamespace(record_event=lambda: "join", wait_event=waits.append)
+    monkeypatch.setattr(moe, "_get_shared_stream", lambda flat: aux)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: main)
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
+
+    def fail(*args):
+        raise RuntimeError("projection failed")
+
+    monkeypatch.setattr(moe, failure, fail)
+    with pytest.raises(RuntimeError, match="projection failed"):
+        moe(torch.randn(1, 1, 128))
+    assert waits == ["fork", "join"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for stream capture")
+@pytest.mark.parametrize("m", (1, 4, 8, 16))
+def test_quantized_moe_overlap_graph(m, monkeypatch):
+    device = torch.device("cuda:0")
+    moe, hc = _make_sparse_moe(device, torch.bfloat16, quantized=True, dense_gate_up=m == 8)
+    x = torch.randn(1, m, 128, device=device, dtype=torch.bfloat16)
+    residual = torch.randn(1, m, 4, 128, device=device, dtype=torch.bfloat16)
+    inject = torch.randn(1, m, 4, device=device)
+    resolve = comfy_ops.resolve_comfy_kitchen_nvrtc_op
+    calls = []
+
+    def track(name, dev):
+        op = resolve(name, dev)
+        if name not in ("qwen4_moe_swiglu_quant_g32", "qwen4_moe_shared_hc_postmix"):
+            return op
+
+        def run(*args, **kwargs):
+            calls.append((name, torch.cuda.current_stream(dev)))
+            return op(*args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(comfy_ops, "resolve_comfy_kitchen_nvrtc_op", track)
+    stream = torch.cuda.Stream(device=device)
+    stream.wait_stream(torch.cuda.current_stream(device))
+    with torch.cuda.stream(stream):
+        expected = hc.post_combine(residual, moe(x), inject)
+        moe.overlap_shared_expert = True
+
+        def run_block():
+            return moe(x, hc=(hc, residual.clone(), inject))
+
+        actual = run_block()
+        assert torch.equal(actual, expected)
+        assert moe._shared_stream is not None and moe._shared_stream != stream
+        graph = torch.cuda.CUDAGraph()
+        calls.clear()
+        with torch.cuda.graph(graph, stream=stream):
+            output = run_block()
+        assert calls == [
+            ("qwen4_moe_swiglu_quant_g32", moe._shared_stream),
+            ("qwen4_moe_swiglu_quant_g32", stream),
+            ("qwen4_moe_shared_hc_postmix", stream),
+        ]
+        for _ in range(3):
+            x.normal_()
+            expected = hc.post_combine(residual, moe(x), inject)
+            graph.replay()
+            assert torch.equal(output, expected)
+    torch.cuda.current_stream(device).wait_stream(stream)

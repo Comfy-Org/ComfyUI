@@ -153,6 +153,8 @@ class Qwen4Config:
     rope_scale: float = None
     allow_pdl: bool = False
 
+    overlap_shared_expert: bool = False
+
 
 def qwen4_detect(state_dict: dict, prefix: str = "") -> dict:
     """Detect weight dtype and quantization metadata for Qwen 4 checkpoints.
@@ -1801,6 +1803,8 @@ class Qwen4SparseMoe(nn.Module):
         self.experts = Qwen4Experts(config, device=device, dtype=dtype, ops=ops)
         self.shared_expert = MLP(config, device=device, dtype=dtype, ops=ops, intermediate_size=config.shared_expert_intermediate_size)
         self.shared_expert_gate = ops.Linear(config.hidden_size, 1, bias=False, device=device, dtype=dtype)
+        self.overlap_shared_expert = config.overlap_shared_expert
+        self._shared_stream = None
         self._identity_tier_slot_cache: Optional[tuple[str, torch.Tensor]] = None
 
     def _get_identity_tier_slot(self, device: torch.device) -> torch.Tensor:
@@ -1814,24 +1818,40 @@ class Qwen4SparseMoe(nn.Module):
 
     def _forward_shared_expert(self, x: torch.Tensor, counters: Optional[Any]) -> torch.Tensor:
         sh = self.shared_expert
-        if not sh.merged_mlp and x.is_cuda and not x.requires_grad:
+        if (
+            not x.is_cuda or x.requires_grad or sh.merged_input_act != "swiglu"
+            or sh.down_proj.in_features % 32 or not comfy.ops.is_g32_prequant_eligible(sh.down_proj, x.device)
+        ):
+            return sh(x, norm=None)
+        if sh.merged_mlp:
+            gate, up = sh.gate_up_proj(x), None
+        else:
             shared_gu = comfy.ops.g32_linear_group_forward(x, (sh.gate_proj, sh.up_proj), counters=counters)
             if shared_gu is not None:
-                s_gate, s_up = shared_gu
-                if (
-                    (s_gate.shape[-1] % 32) == 0
-                    and comfy.ops.is_g32_prequant_eligible(sh.down_proj, x.device)
-                ):
-                    swiglu_q_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_swiglu_quant_g32_i8", x.device)
-                    if swiglu_q_op is not None:
-                        mid_i8x4, mid_sc = swiglu_q_op(s_gate, s_up)
-                        out = comfy.ops.g32_linear_prequant_forward(
-                            sh.down_proj, mid_i8x4, mid_sc, tuple(x.shape[:-1]), x.dtype, counters=counters
-                        )
-                        if out is not None:
-                            return out
-                return sh.down_proj(sh.activation(s_gate) * s_up)
-        return sh(x, norm=None)
+                gate, up = shared_gu
+            else:
+                gate = comfy.ops.linear_input_act(sh.combined_gate_up, x, None)
+                if gate is NotImplemented:
+                    gate, up = sh.gate_proj(x), sh.up_proj(x)
+                else:
+                    up = None
+        quant = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_moe_swiglu_quant_g32", x.device)
+        if quant is not None:
+            mid, scales = quant(gate, up, int8_weights=True)
+            packed = mid.view(torch.int32)
+        else:
+            quant = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_swiglu_quant_g32_i8", x.device)
+            if quant is not None:
+                packed, scales = quant(gate, up)
+        if quant is not None:
+            out = comfy.ops.g32_linear_prequant_forward(
+                sh.down_proj, packed, scales, tuple(x.shape[:-1]), x.dtype, counters=counters
+            )
+            if out is not None:
+                return out
+        if up is None:
+            gate, up = gate.chunk(2, dim=-1)
+        return sh.down_proj(sh.activation(gate) * up)
 
     def _scatter_weighted_out(
         self,
@@ -1873,13 +1893,11 @@ class Qwen4SparseMoe(nn.Module):
         router_logits: torch.Tensor,
         route_op: Any,
         counters: Optional[Any],
-        shared_out_flat: Optional[torch.Tensor] = None,
-        shared_gate_flat: Optional[torch.Tensor] = None,
         route_topk8_op: Optional[Any] = None,
-    ) -> tuple[torch.Tensor, str, bool]:
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor], str]:
         m, hidden = int(flat.shape[0]), int(flat.shape[1])
         if m == 0:
-            return torch.empty_like(flat), "empty", False
+            return torch.empty_like(flat), None, None, "empty"
 
         tier_slot = self._get_identity_tier_slot(flat.device)
         cap_w4 = min(256, m * 8)
@@ -2006,13 +2024,18 @@ class Qwen4SparseMoe(nn.Module):
                     expert_offsets=eff_offsets,
                     out_dtype=out_dt,
                 )
-            if swiglu_op is not None:
-                try:
-                    mid_i8, mid_sc = swiglu_op(gu_out)
-                except TypeError:
-                    mid_i8, mid_sc = swiglu_op(gu_out, expert_offsets, k_w4=cap_w4)
+            quant_g32 = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_moe_swiglu_quant_g32", dev)
+            if quant_g32 is not None:
+                mid, mid_sc = quant_g32(gu_out)
+                mid_i8 = mid.view(torch.int32)
             else:
-                mid_i8, mid_sc = _quant_k128_i8(comfy.ops._swiglu_eager(gu_out))
+                if swiglu_op is not None:
+                    try:
+                        mid_i8, mid_sc = swiglu_op(gu_out)
+                    except TypeError:
+                        mid_i8, mid_sc = swiglu_op(gu_out, expert_offsets, k_w4=cap_w4)
+                else:
+                    mid_i8, mid_sc = _quant_k128_i8(comfy.ops._swiglu_eager(gu_out))
             with _cast_primary(dn_proj) as (dn_primary, _):
                 dn_w4_q, dn_w4_bs, dn_w4_gs = _resolve_nvfp4_tensors(dn_proj, dn_nvfp4, dn_primary)
                 dn_out = grouped_op(
@@ -2026,10 +2049,7 @@ class Qwen4SparseMoe(nn.Module):
                     expert_offsets=eff_offsets,
                     out_dtype=out_dt,
                 )
-            out_flat, fused_sh = self._scatter_weighted_out(
-                dn_out, tok_row_idx, topk_weights, m, hidden, flat.dtype, shared_out_flat, shared_gate_flat
-            )
-            return out_flat, "nvfp4_grouped_cuda", fused_sh
+            return dn_out, tok_row_idx, topk_weights, "nvfp4_grouped_cuda"
 
         with gu_proj.bank_resident(flat) as gu_bank, dn_proj.bank_resident(flat) as dn_bank:
             w_gu, b_gu = gu_bank._resident_bank
@@ -2056,10 +2076,7 @@ class Qwen4SparseMoe(nn.Module):
                 act = comfy.ops._swiglu_eager(gu)
                 w_dn_sel = w_dn.index_select(0, row_eid)
                 dn = torch.bmm(w_dn_sel, act.unsqueeze(-1)).squeeze(-1)
-                out_flat, fused_sh = self._scatter_weighted_out(
-                    dn, tok_row_idx, topk_weights, m, hidden, flat.dtype, shared_out_flat, shared_gate_flat
-                )
-                return out_flat, "dense_bmm", fused_sh
+                return dn, tok_row_idx, topk_weights, "dense_bmm"
 
             # General compacted path over active experts using device_route_compact_256 outputs.
             x_gathered = flat.index_select(0, gather_tok_idx.long())
@@ -2074,20 +2091,10 @@ class Qwen4SparseMoe(nn.Module):
                 g_eid = int(eids_list[b])
                 gated = comfy.ops._swiglu_eager(gu_bank.expert_linear(x_gathered[r0:r1], g_eid))
                 out_rows[r0:r1] = dn_bank.expert_linear(gated, g_eid).to(out_rows.dtype)
-            out_flat, fused_sh = self._scatter_weighted_out(
-                out_rows, tok_row_idx, topk_weights, m, hidden, flat.dtype, shared_out_flat, shared_gate_flat
-            )
             path_tag = "nvfp4_eager_fallback" if gu_nvfp4 is not None else "eager"
-            return out_flat, path_tag, fused_sh
+            return out_rows, tok_row_idx, topk_weights, path_tag
 
-    def forward(self, x: torch.Tensor, norm=None) -> torch.Tensor:
-        batch, seq_len, hidden = x.shape
-        flat = x.reshape(-1, hidden)
-        bf16_sm_op = (
-            comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", flat.device)
-            if (1 <= int(flat.shape[0]) <= 16 and flat.is_cuda and flat.dtype == torch.bfloat16 and (hidden % 8) == 0)
-            else None
-        )
+    def _forward_routed(self, flat, bf16_sm_op, counters):
         if (
             bf16_sm_op is not None
             and HyperConnection._is_plain_resident_linear(self.gate, flat.device)
@@ -2096,16 +2103,6 @@ class Qwen4SparseMoe(nn.Module):
             router_logits_raw = bf16_sm_op(flat, self.gate.weight)
         else:
             router_logits_raw = self.gate(flat)
-        counters = getattr(self, "_exec_counters", None)
-        shared_out = self._forward_shared_expert(x, counters)
-        if (
-            bf16_sm_op is not None
-            and HyperConnection._is_plain_resident_linear(self.shared_expert_gate, flat.device)
-            and self.shared_expert_gate.bias is None
-        ):
-            shared_gate = bf16_sm_op(x, self.shared_expert_gate.weight)
-        else:
-            shared_gate = self.shared_expert_gate(x)
         has_quant_moe = (
             getattr(self.experts.gate_up_proj, "nvfp4_bank", None) is not None
             and getattr(self.experts.down_proj, "nvfp4_bank", None) is not None
@@ -2116,28 +2113,74 @@ class Qwen4SparseMoe(nn.Module):
             if has_quant_moe:
                 route_topk8_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_topk8_compact_256", flat.device)
             route_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
-        shared_fused = False
         if route_op is not None or (route_topk8_op is not None and has_quant_moe):
-            routed_flat, dispatch_path, shared_fused = self._forward_routed_device_compact(
-                flat,
-                router_logits_raw,
-                route_op,
-                counters,
-                shared_out_flat=shared_out.reshape(-1, hidden),
-                shared_gate_flat=shared_gate.reshape(-1),
-                route_topk8_op=route_topk8_op,
-            )
-            routed = routed_flat.view(batch, seq_len, hidden)
+            return self._forward_routed_device_compact(flat, router_logits_raw, route_op, counters, route_topk8_op)
+        probs = F.softmax(router_logits_raw.float(), dim=-1)
+        topk_weight, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
+        topk_weight = (topk_weight / topk_weight.sum(dim=-1, keepdim=True)).to(flat.dtype)
+        routed = self.experts(flat, topk_idx, topk_weight)
+        path = "nvfp4_eager_fallback" if getattr(self.experts.gate_up_proj, "nvfp4_bank", None) is not None else "eager"
+        return routed, None, None, path
+
+    def _forward_shared(self, x, bf16_sm_op, counters):
+        shared_out = self._forward_shared_expert(x, counters)
+        if (
+            bf16_sm_op is not None
+            and HyperConnection._is_plain_resident_linear(self.shared_expert_gate, x.device)
+            and self.shared_expert_gate.bias is None
+        ):
+            shared_gate = bf16_sm_op(x, self.shared_expert_gate.weight)
         else:
-            probs = F.softmax(router_logits_raw.float(), dim=-1)
-            topk_weight, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
-            topk_weight = (topk_weight / topk_weight.sum(dim=-1, keepdim=True)).to(flat.dtype)
-            routed = self.experts(flat, topk_idx, topk_weight).view(batch, seq_len, hidden)
-            dispatch_path = (
-                "nvfp4_eager_fallback"
-                if getattr(self.experts.gate_up_proj, "nvfp4_bank", None) is not None
-                else "eager"
-            )
+            shared_gate = self.shared_expert_gate(x)
+        return shared_out, shared_gate
+
+    def _get_shared_stream(self, flat):
+        if not (self.overlap_shared_expert and flat.is_cuda and not torch.version.hip
+                and 1 <= flat.shape[0] <= 16 and not flat.requires_grad):
+            return None
+        # Offload and patch hooks must keep using the caller's stream.
+        for mod in self.modules():
+            if (
+                getattr(mod, "_v", None) is not None or getattr(mod, "weight_lowvram_function", None) is not None
+                or getattr(mod, "weight_function", ()) or getattr(mod, "bias_function", ())
+            ):
+                return None
+            if any(t.device != flat.device for t in (*mod._parameters.values(), *mod._buffers.values()) if t is not None):
+                return None
+        if self._shared_stream is None or self._shared_stream.device != flat.device:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            self._shared_stream = torch.cuda.Stream(device=flat.device)
+        return self._shared_stream
+
+    def forward(
+        self, x: torch.Tensor, norm=None, *, hc: Optional[tuple[HyperConnection, torch.Tensor, torch.Tensor]] = None
+    ) -> torch.Tensor:
+        """Return the MoE output or update the supplied HC residual with the combined output."""
+        batch, seq_len, hidden = x.shape
+        flat = x.reshape(-1, hidden)
+        bf16_sm_op = (
+            comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_bf16_linear_smallm", flat.device)
+            if (1 <= int(flat.shape[0]) <= 16 and flat.is_cuda and flat.dtype == torch.bfloat16 and (hidden % 8) == 0)
+            else None
+        )
+        counters = getattr(self, "_exec_counters", None)
+        aux = self._get_shared_stream(flat)
+        if aux is None:
+            shared_out, shared_gate = self._forward_shared(x, bf16_sm_op, counters)
+            rows, slots, weights, dispatch_path = self._forward_routed(flat, bf16_sm_op, counters)
+        else:
+            main = torch.cuda.current_stream(flat.device)
+            aux.wait_event(main.record_event())
+            try:
+                with torch.cuda.stream(aux):
+                    shared_out, shared_gate = self._forward_shared(x, bf16_sm_op, counters)
+                rows, slots, weights, dispatch_path = self._forward_routed(flat, bf16_sm_op, counters)
+            finally:
+                main.wait_event(aux.record_event())
+            shared_out.record_stream(main)
+            shared_gate.record_stream(main)
+
         if counters is not None:
             counters.moe_layers_executed += 1
             if dispatch_path == "nvfp4_grouped_cuda":
@@ -2151,10 +2194,34 @@ class Qwen4SparseMoe(nn.Module):
                 counters.eager_moe_dispatches += 1
             else:
                 counters.eager_moe_dispatches += 1
-        if shared_fused:
+        shared_fused = False
+        if slots is not None:
+            shared_flat = shared_out.reshape(-1, hidden)
+            gate_flat = shared_gate.reshape(-1)
+            if hc is not None and 1 <= flat.shape[0] <= 16:
+                _, residual, inject = hc
+                if (
+                    residual.is_cuda and residual.dtype == rows.dtype == shared_flat.dtype == torch.bfloat16
+                    and gate_flat.dtype in (torch.bfloat16, torch.float32)
+                    and inject.dtype in (torch.bfloat16, torch.float32)
+                    and not any(t.requires_grad for t in (residual, inject, rows, weights, shared_flat, gate_flat))
+                ):
+                    postmix = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_moe_shared_hc_postmix", x.device)
+                    if postmix is not None:
+                        return postmix(
+                            rows, slots, weights, shared_flat, gate_flat, residual, inject,
+                            out=residual if residual.is_contiguous() else None,
+                        )
+            rows, shared_fused = self._scatter_weighted_out(
+                rows, slots, weights, flat.shape[0], hidden, flat.dtype, shared_flat, gate_flat
+            )
+        routed = rows.view(batch, seq_len, hidden)
+        if not shared_fused:
+            routed = routed + torch.sigmoid(shared_gate.float()).to(x.dtype) * shared_out
+        if hc is None:
             return routed
-        shared = torch.sigmoid(shared_gate.float()).to(x.dtype) * shared_out
-        return routed + shared
+        connection, residual, inject = hc
+        return connection.post_combine(residual, routed, inject, inplace=True)
 
 
 # ==============================================================================
@@ -2909,8 +2976,11 @@ class Qwen4TransformerBlock(nn.Module):
             mlp_in, mlp_inject = self.mlp_hyper_connection.pre_mix(x)
         else:
             x, mlp_in, mlp_inject = fused
-        ffn_out = self.mlp(mlp_in, norm=None)
-        x = self.mlp_hyper_connection.post_combine(x, ffn_out, mlp_inject, inplace=True)
+        if isinstance(self.mlp, Qwen4SparseMoe):
+            x = self.mlp(mlp_in, hc=(self.mlp_hyper_connection, x, mlp_inject))
+        else:
+            ffn_out = self.mlp(mlp_in, norm=None)
+            x = self.mlp_hyper_connection.post_combine(x, ffn_out, mlp_inject, inplace=True)
         return x, present_key_value
 
 
