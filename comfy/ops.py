@@ -1599,8 +1599,13 @@ class MixedPrecisionOp(CastWeightBiasOp):
     # resident layout/kernel path instead of parallel canonical and packed paths.
     comfy_gemv_optimized = False
 
+    def can_run_packed_linear(self):
+        return not (self._full_precision_mm or self._full_precision_mm_config or self.comfy_force_forward
+                    or self.weight_function or self.bias_function or getattr(self, "weight_lowvram_function", None)
+                    or getattr(self, "bias_lowvram_function", None) or getattr(self, "pre_quant_scale", None) is not None)
+
     def can_use_quantized_matmul(self, disabled_formats):
-        return (self.quant_format in QUANT_ALGOS
+        return ((self.quant_format in QUANT_ALGOS or self.quant_format == "w8a8_g32")
                 and not self._full_precision_mm_config
                 and self.quant_format not in self._disabled_formats
                 and self.quant_format not in disabled_formats)
@@ -1636,6 +1641,14 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def reset_parameters(self):
                 return None
+
+            def set_g32_adapter(self, adapter):
+                self.weight = torch.nn.Parameter(adapter.qweight, requires_grad=False)
+                self.register_buffer("_dp4a_w_amax", adapter.w_amax_f16, persistent=False)
+                adapter.sync_from_module(self)
+                self._dp4a_adapter = adapter
+                self.quant_format = "w8a8_g32"
+                self.layout_type = None
 
             def _clear_quant_state(self):
                 self._dp4a_adapter = None
@@ -1712,20 +1725,13 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             group_size=32,
                             g32_scale_is_amax=scale_is_amax,
                         )
-                        # Register the adapter's normalized contiguous FP16 amax as the sole canonical scale buffer.
-                        self.weight = torch.nn.Parameter(adapter.qweight, requires_grad=False)
-                        self.register_buffer("_dp4a_w_amax", adapter.w_amax_f16, persistent=False)
-                        adapter.qweight = self.weight.data
-                        adapter.w_amax_f16 = self._dp4a_w_amax
-                        self.quant_format = "w8a8_g32"
-                        self.layout_type = None
+                        self.set_g32_adapter(adapter)
                         super()._load_from_state_dict(state_dict, prefix, *args)
                         adapter.bias = self.bias
                         if len(args) >= 3 and isinstance(args[2], list):
                             for mk in (w_key, sc_key, cq_key):
                                 if mk in args[2]:
                                     args[2].remove(mk)
-                        self._dp4a_adapter = adapter
                         return
 
                 _load_quantized_module(self, super()._load_from_state_dict, state_dict, prefix, *args, load_extra_params=True)
@@ -1736,7 +1742,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def _forward(self, input, weight, bias):
                 if self.quant_format in ("mxfp6", "fp8_hc") and isinstance(weight, QuantizedTensor):
-                    if (not input.requires_grad and not self._full_precision_mm and not getattr(self, "comfy_force_cast_weights", False)
+                    if (not input.requires_grad and self.can_run_packed_linear()
                             and input.device.type in ("cpu", "cuda") and 1 <= input.numel() // self.in_features <= 16):
                         op = resolve_comfy_kitchen_nvrtc_op(self.quant_format + "_dense", input.device)
                         if op is not None:
@@ -1791,6 +1797,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     w_amax = getattr(self, "_dp4a_w_amax", None) if adapter.is_group32 else None
                     can_fast_adapter = (
                         not input.requires_grad
+                        and not self._full_precision_mm_config
                         and len(self.weight_function) == 0
                         and len(self.bias_function) == 0
                     )
@@ -1859,12 +1866,15 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 #If cast needs to apply lora, it should be done in the compute dtype
                 compute_dtype = input.dtype
 
-                _use_quantized = (
-                    getattr(self, 'layout_type', None) is not None and
-                    not isinstance(input, QuantizedTensor) and not self._full_precision_mm and
-                    not getattr(self, 'comfy_force_cast_weights', False) and
-                    len(self.weight_function) == 0 and len(self.bias_function) == 0
-                )
+                if self.quant_format in ("mxfp6", "fp8_hc"):
+                    _use_quantized = not isinstance(input, QuantizedTensor) and self.can_run_packed_linear()
+                else:
+                    _use_quantized = (
+                        getattr(self, 'layout_type', None) is not None and
+                        not isinstance(input, QuantizedTensor) and not self._full_precision_mm and
+                        not getattr(self, 'comfy_force_cast_weights', False) and
+                        len(self.weight_function) == 0 and len(self.bias_function) == 0
+                    )
                 quantize_input = QUANT_ALGOS.get(getattr(self, 'quant_format', None), {}).get("quantize_input", True)
 
                 # Training path: quantized forward with compute_dtype backward via autograd function

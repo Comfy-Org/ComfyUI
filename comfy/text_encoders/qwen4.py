@@ -547,16 +547,27 @@ class HyperConnection(nn.Module):
             return False
         return HyperConnection._resolve_plain_resident_linear_weight(mod, device) is not None
 
+    def _pre_mix_w8a8_g32(self, x):
+        return self._pre_mix_quantized(x, "w8a8_g32", "qwen4_hc_pre_mix_w8a8_g32")
+
     def _pre_mix_fp8(self, x):
+        return self._pre_mix_quantized(x, "fp8_hc", "qwen4_hc_pre_mix_fp8")
+
+    def _pre_mix_quantized(self, x, fmt, op_name):
         modules = (self.input_mix_weight_down, self.input_mix_weight_up, self.block_inject_weight)
         for module in modules:
-            if module is not None and (
-                not isinstance(module, comfy.ops.MixedPrecisionOp) or module.quant_format != "fp8_hc"
-                or module._full_precision_mm or module.comfy_force_forward or module.weight_function
-                or getattr(module, "comfy_force_cast_weights", False)
-            ):
+            if module is None:
+                continue
+            adapter = getattr(module, "_dp4a_adapter", None)
+            if isinstance(module, comfy.ops.MixedPrecisionOp):
+                if not module.can_run_packed_linear() or (adapter is None and module.quant_format != fmt):
+                    return None
+            elif (adapter is None or module.weight_function or module.bias_function or module.comfy_force_forward
+                  or getattr(module, "weight_lowvram_function", None) or getattr(module, "_full_precision_mm", False)):
                 return None
-        op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_hc_pre_mix_fp8", x.device)
+            if adapter is not None and (fmt != "w8a8_g32" or not adapter.is_group32 or adapter.convrot):
+                return None
+        op = comfy.ops.resolve_comfy_kitchen_nvrtc_op(op_name, x.device)
         if op is None:
             return None
         norm = comfy.model_management.cast_to_device(self.hc_norm.weight, x.device, torch.float32)
@@ -570,16 +581,23 @@ class HyperConnection(nn.Module):
                     module, dtype=module.weight.dtype, device=x.device, compute_dtype=x.dtype,
                     want_requant=True, offloadable=True,
                 ))
-                if not isinstance(weight, comfy.ops.QuantizedTensor):
+                if isinstance(weight, comfy.ops.QuantizedTensor):
+                    q, scales = weight.layout_cls.get_plain_tensors(weight)
+                elif fmt == "w8a8_g32" and weight.dtype == torch.int8:
+                    q = weight
+                    scales = getattr(module, "_dp4a_w_amax", None)
+                    if scales is None:
+                        scales = module._dp4a_adapter.w_amax_f16
+                    scales = comfy.model_management.cast_to_device(scales, x.device, scales.dtype)
+                else:
                     return None
-                q, scales = weight.layout_cls.get_plain_tensors(weight)
                 if scales.shape != (q.shape[0], q.shape[1] // 32):
                     return None
                 args.extend((q, scales))
             try:
                 mixed, inject = op(x, norm, *args, eps=self.hc_norm.eps, hc_count=self.hc_count)
             except ValueError as exc:
-                if "shared BF16 or FP32 norm" not in str(exc):
+                if fmt != "fp8_hc" or "shared BF16 or FP32 norm" not in str(exc):
                     raise
                 self._fp8_shared_norm_only = True
                 return None
@@ -589,11 +607,17 @@ class HyperConnection(nn.Module):
         batch, seq_len, c, d = x.shape
 
         if (1 <= batch * seq_len <= 16 and x.dtype == torch.bfloat16 and c == 4 and not x.requires_grad
-                and x.device.type in ("cpu", "cuda") and not self._fp8_shared_norm_only
+                and x.device.type in ("cpu", "cuda")
                 and self.hc_lowrank % 32 == 0 and c * d % 32 == 0):
-            result = self._pre_mix_fp8(x)
-            if result is not None:
-                return result
+            down = self.input_mix_weight_down
+            if getattr(down, "quant_format", None) == "w8a8_g32" or getattr(down, "_dp4a_adapter", None) is not None:
+                result = self._pre_mix_w8a8_g32(x)
+                if result is not None:
+                    return result
+            elif not self._fp8_shared_norm_only:
+                result = self._pre_mix_fp8(x)
+                if result is not None:
+                    return result
 
         # Fused 2-launch NVRTC Hyper-Connection pre-mix for small-M BF16 CUDA decode/verify (M <= 16).
         if (
@@ -688,8 +712,7 @@ class HyperConnection(nn.Module):
     def pre_mix_after_attention(self, x, h, inject):
         down = self.input_mix_weight_down
         if (not isinstance(down, comfy.ops.MixedPrecisionOp) or down.quant_format != "fp8_hc"
-                or down._full_precision_mm or down.comfy_force_forward or down.weight_function
-                or getattr(down, "comfy_force_cast_weights", False)
+                or not down.can_run_packed_linear()
                 or x.dtype not in (torch.float32, torch.bfloat16) or x.device.type not in ("cpu", "cuda")
                 or x.requires_grad or h.requires_grad or inject.requires_grad or x.shape[-1] % 32
                 or not 1 <= x.shape[0] * x.shape[1] <= 16):
@@ -732,6 +755,44 @@ class HyperConnection(nn.Module):
                 return hc_post_op(x, block_out, inject, out=out_t)
         w = (2.0 * torch.sigmoid(inject)).to(x.dtype).unsqueeze(-1)
         return x + block_out.unsqueeze(2) * w
+
+
+def convert_qwen4_hc_to_w8a8_g32(model):
+    """Convert HC projections in place between requests, keeping existing DynamicVRAM allocations."""
+    comfy.model_management.invalidate_model_cuda_graphs(model)
+    for hc in model.modules():
+        if not isinstance(hc, HyperConnection):
+            continue
+        hc._hc_fused_cache = None
+        for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+            linear = getattr(hc, name)
+            if linear is None or getattr(linear, "quant_format", None) == "w8a8_g32":
+                continue
+            weight = linear.weight.detach()
+            if isinstance(weight, comfy.ops.QuantizedTensor):
+                weight = weight.dequantize()
+            adapter = comfy.ops.W8A8G32LinearAdapter.from_float_weight(weight)
+            if not isinstance(linear, comfy.ops.MixedPrecisionOp):
+                ops = comfy.ops.mixed_precision_ops(compute_dtype=weight.dtype)
+                original = linear
+                linear = ops.Linear(original.in_features, original.out_features, bias=False, device=weight.device)
+                if hasattr(original, "_v"):
+                    linear._v = original._v
+                    linear._pin_state = original._pin_state
+                    linear.comfy_cast_weights = True
+                setattr(hc, name, linear)
+            linear.set_g32_adapter(adapter)
+            if hasattr(linear, "_v"):
+                linear._v_signature = linear._v_weight = None
+                # Existing host pins still contain the previous weight layout.
+                for subset in ("weights", "weights-loaded", "weights-fast"):
+                    pin = getattr(linear, "_pins", {}).get(subset, {}).get("pin")
+                    if pin is not None:
+                        comfy.memory_management.interpret_gathered_like([linear.weight], pin)[0].copy_(linear.weight)
+        if hc.has_inject:
+            pair = (hc.input_mix_weight_down, hc.block_inject_weight)
+            if hc.combined_down_inject.linears != pair or hc.combined_down_inject._v_weight is not None:
+                hc.combined_down_inject = comfy.ops.CombinedLinear(pair)
 
 
 # ==============================================================================
@@ -2818,15 +2879,13 @@ class Qwen4PLE(nn.Module):
             self.gpu_cache = None
 
     def _use_gpu_cache(self, shape):
-        return self.gpu_cache is not None and shape[0] == 1 and 0 < shape[1] <= min(16, len(self.gpu_cache.gpu_ple_values))
+        return self.gpu_cache is not None and shape[0] == 1 and 1 < shape[1] <= min(16, len(self.gpu_cache.gpu_ple_values))
 
     def prefetch_tokens(self, host_token_ids, ple_state=None, *, out_dtype=torch.bfloat16, pin=False):
         """Start a host gather without advancing the live decode or verify state."""
         history = ple_state.token_history if ple_state is not None and ple_state.index > 0 else []
         key, prepare, (batch, length) = self.ple_embedding.lookup_request(None, history, host_token_ids)
         table = self.ple_embedding.ngram_embedding
-        if self._use_gpu_cache((batch, length)):
-            return
         size = batch * length * self.ple_embedding.n_heads * table.head_dim * out_dtype.itemsize
         if not size or size > table.staging.max_bytes:
             table.staging.cancel_prefetch()
@@ -2849,7 +2908,8 @@ class Qwen4PLE(nn.Module):
         table = self.ple_embedding.ngram_embedding
         cache = self.gpu_cache
         if (self._use_gpu_cache(shape) and target_device == cache.gpu_ple_values.device
-                and out_dtype == cache.gpu_ple_values.dtype):
+                and out_dtype == cache.gpu_ple_values.dtype
+                and not table.staging.has_prefetch(key, out_dtype, target_device.type == "cuda")):
             sequences, histories, constants = key
             keep = self.ngram_size - 1
             context = histories[0]

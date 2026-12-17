@@ -1,4 +1,5 @@
 import json
+import runpy
 
 import pytest
 import torch
@@ -8,13 +9,21 @@ from safetensors.torch import save_file
 
 from comfy.cli_args import args
 
-args.cpu = True
+with pytest.MonkeyPatch.context() as patch:
+    patch.setattr(args, "cpu", not torch.cuda.is_available())
+    from qwen4_minimal_w4w8_test import _init_missing_linear_weights, _make_tiny_qwen4_config
 
 import comfy.memory_management as memory
 import comfy.ops as ops
 from comfy.text_encoders import qwen4
 from script_examples.pack_mxfp6_dense_and_fp8_hc import pack_file, pack_mxfp6_dense_and_fp8_hc
-from qwen4_minimal_w4w8_test import _init_missing_linear_weights, _make_tiny_qwen4_config
+
+
+def test_collection_preserves_cpu_mode(monkeypatch):
+    monkeypatch.setattr(args, "cpu", torch.cuda.is_available())
+    before = args.cpu
+    runpy.run_path(__file__)
+    assert args.cpu == before
 
 
 @pytest.mark.parametrize("mode", ["e2m3", "e3m2"])
@@ -74,13 +83,15 @@ def test_packed_hybrid_forward(monkeypatch):
     _init_missing_linear_weights(original, device="cpu", dtype=torch.float32)
     sd = original.state_dict()
     packed, report = pack_mxfp6_dense_and_fp8_hc(sd)
-    assert len(report) == 7 + 10
+    assert len(report) == 7 + 14
     for key in sd:
         if key not in report:
             assert packed[key] is sd[key]
     model = qwen4.Qwen4(config, torch.float32, "cpu", ops=operations)
     model.load_state_dict(packed)
     model.requires_grad_(False)
+    for module in model.modules():
+        module.comfy_force_cast_weights = True
     calls = []
     resolve = ops.resolve_comfy_kitchen_nvrtc_op
 
@@ -96,7 +107,7 @@ def test_packed_hybrid_forward(monkeypatch):
     assert torch.isfinite(logits).all()
     assert calls.count("mxfp6_dense") == 7
     assert calls.count("fp8_hc_down") == 2
-    assert calls.count("fp8_hc_dense") == 8
+    assert calls.count("fp8_hc_dense") == 12
     assert model.model.layers[0].mlp_hyper_connection.input_mix_weight_down._full_precision_mm
 
 
@@ -146,18 +157,20 @@ def test_file_conversion_preserves_metadata(tmp_path):
 
 
 @pytest.mark.parametrize("inject", [True, False])
-def test_fp8_pre_mix_dispatch_and_fallback(monkeypatch, inject):
+@pytest.mark.parametrize("fmt", ["fp8_hc", "w8a8_g32"])
+def test_pre_mix_dispatch_and_fallback(monkeypatch, inject, fmt):
     config = qwen4.Qwen4Config(hidden_size=32, hc_lowrank=32)
     source = qwen4.HyperConnection(config, inject, ops=ops.manual_cast)
     state = {key: torch.randn_like(weight) * 0.01 for key, weight in source.state_dict().items()}
-    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
-        if name + ".weight" in state:
-            prefix = "hyper_connection_mixer.input_mix_weight_down."
-            packed, _ = pack_mxfp6_dense_and_fp8_hc({prefix + "weight": state[name + ".weight"]})
-            state.update({name + "." + key.removeprefix(prefix): value for key, value in packed.items()})
+    prefix = "hyper_connection_mixer."
+    packed, report = pack_mxfp6_dense_and_fp8_hc({prefix + k: v for k, v in state.items()}, hc_quant=fmt)
+    assert len(report) == 2 + inject
+    state = {k.removeprefix(prefix): v for k, v in packed.items()}
     hc = qwen4.HyperConnection(config, inject, ops=ops.mixed_precision_ops(compute_dtype=torch.bfloat16))
     hc.load_state_dict(state)
     hc.requires_grad_(False)
+    for module in hc.modules():
+        module.comfy_force_cast_weights = True
     x = torch.randn(1, 6, 4, 32, dtype=torch.bfloat16)
     resolve = ops.resolve_comfy_kitchen_nvrtc_op
     calls = []
@@ -170,12 +183,53 @@ def test_fp8_pre_mix_dispatch_and_fallback(monkeypatch, inject):
         return rows[:, :, 0].flatten(0, 1), rows[..., 0].float().flatten(0, 1) if inject else None
 
     op = None
+    op_name = "qwen4_hc_pre_mix_fp8" if fmt == "fp8_hc" else "qwen4_hc_pre_mix_w8a8_g32"
     monkeypatch.setattr(ops, "resolve_comfy_kitchen_nvrtc_op",
-                        lambda name, dev: op if name == "qwen4_hc_pre_mix_fp8" else resolve(name, dev))
+                        lambda name, dev: op if name == op_name else resolve(name, dev))
     with ops.use_quantized_matmul(hc, x.device):
         fallback, _ = hc.pre_mix(x)
         assert torch.isfinite(fallback).all()
         op = fused
         mixed, gate = hc.pre_mix(x)
+        hc.input_mix_weight_up.weight_function = [lambda w: w]
+        hc.pre_mix(x)
+        hc.input_mix_weight_up.weight_function = []
+        hc.input_mix_weight_down._full_precision_mm = True
+        hc.pre_mix(x)
     assert len(calls) == 1 and torch.equal(mixed, x[:, :, 0])
     assert torch.equal(gate, x[..., 0].float()) if inject else gate is None
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_convert_hc_to_g32(monkeypatch, dynamic):
+    config = qwen4.Qwen4Config(hidden_size=32, hc_lowrank=32)
+    operations = ops.mixed_precision_ops() if dynamic else ops.manual_cast
+    hc = qwen4.HyperConnection(config, dtype=torch.bfloat16, ops=operations)
+    _init_missing_linear_weights(hc, device="cpu", dtype=torch.bfloat16)
+    hc.requires_grad_(False)
+    x = torch.randn(1, 2, 4, 32, dtype=torch.bfloat16)
+    expected = hc.pre_mix(x)
+    down = hc.input_mix_weight_down
+    if dynamic:
+        down._v = object()
+        down._v_signature = object()
+        down._v_weight = down.weight.detach()
+        pin = torch.zeros(memory.vram_aligned_size(down.weight), dtype=torch.uint8)
+        down._pins = {"weights": {"pin": pin}}
+    qwen4.convert_qwen4_hc_to_w8a8_g32(hc)
+    if dynamic:
+        assert hc.input_mix_weight_down is down and down._v_signature is down._v_weight is None
+        assert torch.equal(memory.interpret_gathered_like([down.weight], pin)[0], down.weight)
+    assert hc._hc_fused_cache is None
+    assert hc.combined_down_inject.linears == (hc.input_mix_weight_down, hc.block_inject_weight)
+    for linear in (hc.input_mix_weight_down, hc.input_mix_weight_up, hc.block_inject_weight):
+        assert linear.quant_format == "w8a8_g32" and linear.weight.dtype == torch.int8
+        assert linear._dp4a_adapter.qweight.data_ptr() == linear.weight.data_ptr()
+        assert linear._dp4a_adapter.w_amax_f16 is linear._dp4a_w_amax
+    weight = hc.input_mix_weight_down.weight
+    qwen4.convert_qwen4_hc_to_w8a8_g32(hc)
+    assert hc.input_mix_weight_down.weight is weight
+    if ops.resolve_comfy_kitchen_nvrtc_op("qwen4_hc_pre_mix_w8a8_g32", x.device) is not None:
+        torch.testing.assert_close(hc._pre_mix_w8a8_g32(x), expected, atol=0.01, rtol=0.02)
+    monkeypatch.setattr(ops, "resolve_comfy_kitchen_nvrtc_op", lambda *args: None)
+    torch.testing.assert_close(hc.pre_mix(x), expected, atol=0.01, rtol=0.02)

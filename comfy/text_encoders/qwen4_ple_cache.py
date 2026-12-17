@@ -118,6 +118,10 @@ class HostPLEStagingCache:
             self._pending = (key, dtype, pin), future
             self._jobs.put((future, lambda: self._prepare(prepare, read_rows, dtype, pin)))
 
+    def has_prefetch(self, key, dtype, pin):
+        with self._lock:
+            return self._pending is not None and self._pending[0] == (key, dtype, pin)
+
     def lookup(self, key, prepare, read_rows, dtype, device, *, out=None, pin=False):
         """Fence a matching gather and copy once, optionally into a graph input."""
         if out is not None:

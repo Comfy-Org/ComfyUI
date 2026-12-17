@@ -1,7 +1,7 @@
 """Convert Qwen4 BF16 or W8A8-G32 projections on CPU.
 
 Run with INPUT.safetensors OUTPUT.safetensors and a matching comfy-kitchen installation.
-The output selects MXFP6 attention and E4M3 HC. Programmatic dependent launch is a
+The output selects MXFP6 attention and E4M3 or W8A8-G32 HC. Programmatic dependent launch is a
 separate runtime option, enabled by setting qwen4_model_config["allow_pdl"] to True.
 """
 
@@ -22,11 +22,12 @@ from comfy_kitchen.backends.nvrtc.mxfp6_dense_kernels import (
     quantize_fp8_hc,
     quantize_mxfp6,
 )
+from comfy_kitchen.backends.nvrtc.w8a8_g32_dense_kernels import quantize_weights_g32_i8
 from comfy_kitchen.tensor.int8_utils import _build_hadamard
 
 
 _ATTN = re.compile(r"(?:^|\.)layers\.\d+\.(?:linear_attn\.(?:in_proj_qkv|in_proj_z|out_proj)|self_attn\.[qkvo]_proj)\.weight$")
-_HC = re.compile(r"(?:^|\.)(?:attn_hyper_connection|mlp_hyper_connection|hyper_connection_mixer)\.input_mix_weight_(?:down|up)\.weight$")
+_HC = re.compile(r"(?:^|\.)(?:attn_hyper_connection|mlp_hyper_connection|hyper_connection_mixer)\.(?:input_mix_weight_(?:down|up)|block_inject_weight)\.weight$")
 
 
 def _source_weight(sd, prefix):
@@ -48,7 +49,7 @@ def _source_weight(sd, prefix):
     return w
 
 
-def pack_mxfp6_dense_and_fp8_hc(state_dict, mode="e2m3", *, hc_per_row=False, fp32_scales=False):
+def pack_mxfp6_dense_and_fp8_hc(state_dict, mode="e2m3", *, hc_quant="fp8_hc", hc_per_row=False, fp32_scales=False):
     """Return a shallow copy with converted projections and per-weight error measurements."""
     result, report = state_dict.copy(), {}
     for key in state_dict:
@@ -57,7 +58,11 @@ def pack_mxfp6_dense_and_fp8_hc(state_dict, mode="e2m3", *, hc_per_row=False, fp
             continue
         prefix = key.removesuffix("weight")
         weight = _source_weight(state_dict, prefix)
-        if hc:
+        if hc and hc_quant == "w8a8_g32":
+            q, scale, _ = quantize_weights_g32_i8(weight)
+            restored = (q.float().unflatten(1, (-1, 32)) * (scale.float() / 127).unsqueeze(-1)).flatten(1)
+            config = {"format": "w8a8_g32", "scale_is_amax": True}
+        elif hc:
             q, scale = quantize_fp8_hc(weight, group_size=weight.shape[1] if hc_per_row else 32)
             restored = dequantize_fp8_hc(q, scale)
             config = {"format": "fp8_hc"}
@@ -106,11 +111,12 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--mode", choices=("e2m3", "e3m2"), default="e2m3")
+    parser.add_argument("--hc-quant", choices=("fp8_hc", "w8a8_g32"), default="fp8_hc")
     parser.add_argument("--hc-per-row", action="store_true")
     parser.add_argument("--fp32-scales", action="store_true")
     args = parser.parse_args()
     metrics = pack_file(args.source, args.destination, mode=args.mode,
-                        hc_per_row=args.hc_per_row, fp32_scales=args.fp32_scales)
+                        hc_quant=args.hc_quant, hc_per_row=args.hc_per_row, fp32_scales=args.fp32_scales)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     for key, row in metrics.items():
         logging.info("%s  %.2f dB  cosine=%.7f  %d B", key, row["snr_db"], row["cosine"], row["packed_bytes"])

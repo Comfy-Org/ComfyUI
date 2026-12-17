@@ -191,6 +191,7 @@ def test_prefetch_fence_cancel_and_rollback(monkeypatch):
     ple, weights = _make_ple()
     emb = ple.ple_embedding
     cache = emb.ngram_embedding.staging
+    ple.gpu_cache = qwen4.GPUPLECache(8, 128, 4, 8, CPU, torch.bfloat16)
     entered, resume = threading.Event(), threading.Event()
     original = emb._hash_window
     workers = []
@@ -352,6 +353,26 @@ def test_pinned_transfer_reuse_across_streams():
         assert torch.equal(actual.cpu(), expected)
 
 
+def test_decode_prefetch_bypasses_device_cache(monkeypatch):
+    ple, weights = _make_ple()
+    ple.gpu_cache = qwen4.GPUPLECache(8, 128, 4, 8, CPU, torch.bfloat16)
+    table = ple.ple_embedding.ngram_embedding
+    read = table._read_rows
+    workers = []
+
+    def record(*args):
+        workers.append(threading.current_thread())
+        return read(*args)
+
+    monkeypatch.setattr(table, "_read_rows", record)
+    ple.prefetch_tokens([5])
+    actual = ple.prepare_host_embedding(None, host_token_ids=[5], target_device=CPU)
+    expected, _ = _sequential(weights, [[5]], [[]], torch.bfloat16)
+    assert torch.equal(actual, expected)
+    assert len(workers) == 1 and workers[0] is not threading.current_thread()
+    assert not ple.gpu_cache.slots
+
+
 def test_device_rows_match_host_with_repeated_tokens_and_eviction(monkeypatch):
     model, ple, weights = _tiny_model()
     calls = []
@@ -372,12 +393,12 @@ def test_device_rows_match_host_with_repeated_tokens_and_eviction(monkeypatch):
 
     check([5, 5])
     check([5, 5])
-    check([6])
-    check([5])
-    check([5, 7])
-    assert list(map(len, calls)) == [8, 4, 4]
+    check([6, 7])
     check([5, 5])
-    assert list(map(len, calls)) == [8, 4, 4, 4]
+    check([5, 7])
+    assert list(map(len, calls)) == [8, 8, 4, 4]
+    check([5])
+    assert list(map(len, calls)) == [8, 8, 4, 4, 4]
     assert ple.gpu_cache.vocab_to_slot[6] == -1
     patcher = comfy.model_patcher.ModelPatcher(model, CPU, CPU)
     for invalidate in (model.invalidate_vbar_cuda_graphs, model.invalidate_cuda_graphs, patcher.unpatch_model):
