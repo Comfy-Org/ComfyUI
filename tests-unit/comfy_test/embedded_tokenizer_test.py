@@ -100,6 +100,23 @@ def test_qwen_video_frames_survive_tokenization(embedded):
         torch.testing.assert_close(embed["data"], frames[2 * i:2 * i + 2])
 
 
+@pytest.mark.parametrize("explicit_image", [False, True])
+def test_qwen_raw_prompt_keeps_images_and_video(explicit_image):
+    tokenizer = qwen35.Qwen35ImageTokenizer()
+    images = [torch.zeros(28, 28, 3), torch.ones(28, 28, 3)]
+    video = torch.rand(4, 28, 28, 3)
+    image_slots = "<|vision_start|><|image_pad|><|vision_end|>" * len(images)
+    prompt = "Describe " + (image_slots if explicit_image else "") + "these frames"
+    tokens = tokenizer.tokenize_with_weights(prompt, images=images, video=video, fps=2, skip_template=True)["qwen35_2b"][0]
+    embeds = [t for t, _ in tokens if isinstance(t, dict)]
+    image_embeds = [e["data"] for e in embeds if e["type"] == "image"]
+    assert all(actual is expected for actual, expected in zip(image_embeds, images, strict=True))
+    torch.testing.assert_close(torch.cat([e["data"] for e in embeds if e["type"] == "video"]), video)
+    ids = [t for t, _ in tokens if isinstance(t, int)]
+    assert tokenizer.image_token_id not in ids
+    assert tokenizer.qwen35_2b.tokenizer.get_vocab()["<|im_start|>"] not in ids
+
+
 def test_bundled_qwen_tokenizer_stays_unchanged():
     tokenizer = qwen35.Qwen35Tokenizer()
     assert tokenizer.tokenize_with_weights("Hello world") == [[(9419, 1.0), (1814, 1.0)]]

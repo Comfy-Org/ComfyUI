@@ -9,8 +9,8 @@ class FishAudioProsody(BaseModel):
 class FishAudioTTSRequest(BaseModel):
     text: str = Field(..., description="Text to synthesize")
     reference_id: str | list[str] | None = Field(None, description="Voice model ID or list of IDs")
-    temperature: float = Field(0.7, description="Expressiveness, 0-1")
-    top_p: float = Field(0.7, description="Nucleus sampling diversity, (0, 1]")
+    temperature: float | None = Field(None, description="Expressiveness, 0-1")
+    top_p: float | None = Field(None, description="Nucleus sampling diversity, (0, 1]")
     prosody: FishAudioProsody = Field(..., description="Speed and volume adjustments")
     normalize: bool = Field(True, description="Normalize numbers and text for English and Chinese")
     format: str = Field("wav", description="Output audio format")

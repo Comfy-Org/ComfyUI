@@ -60,12 +60,6 @@ class PrunaUpscaleRequest(BaseModel):
     input: PrunaUpscaleInput = Field(...)
 
 
-class PrunaPredictionResponse(BaseModel):
-    id: str = Field(...)
-    model: str | None = Field(None)
-    get_url: str | None = Field(None)
-
-
 class PrunaPredictionStatusResponse(BaseModel):
     status: str | None = Field(None)
     message: str | None = Field(None)
