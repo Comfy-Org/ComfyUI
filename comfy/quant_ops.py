@@ -235,6 +235,17 @@ if _CK_MXFP8_AVAILABLE:
         "group_size": 32,
     }
 
+for _fmt, _storage, _layout in (
+    ("mxfp6", torch.uint8, "MXFP6Linear"),
+    ("fp8_hc", torch.float8_e4m3fn, "FP8HCLinear"),
+):
+    QUANT_ALGOS[_fmt] = {
+        "storage_t": _storage,
+        "parameters": {"weight_scale"},
+        "comfy_tensor_layout": _layout,
+        "quantize_input": False,
+    }
+
 QUANT_ALGOS["int8_tensorwise"] = {
     "storage_t": torch.int8,
     "parameters": {"weight_scale"},

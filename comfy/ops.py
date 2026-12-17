@@ -1401,6 +1401,23 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
         # Per-format scales; fp8 dtype views handle both legacy uint8-on-disk and native fp8.
         if module.quant_format in ("float8_e4m3fn", "float8_e5m2"):
             scales = {"scale": pop_scale("weight_scale")}
+        elif module.quant_format in ("mxfp6", "fp8_hc"):
+            n, k = module._orig_shape
+            fp6 = module.quant_format == "mxfp6"
+            scale = pop_scale("weight_scale")
+            if not fp6 and scale is not None and scale.shape == (n,):
+                scale = scale.reshape(n, 1)
+            valid_scales = ((n, k // 32),) if fp6 else ((n, k // 32), (n, 1))
+            if (k % 32 or weight.shape != (n, k * 3 // 4 if fp6 else k) or weight.dtype != qconfig["storage_t"]
+                    or scale is None or scale.shape not in valid_scales
+                    or not (scale.dtype == torch.float32 or (fp6 and scale.dtype == torch.uint8))):
+                raise ValueError(f"Invalid {module.quant_format} weight or scale for {layer_name}")
+            scales = {"scale": scale}
+            if fp6:
+                mode = layer_conf.get("mode", "e2m3")
+                if mode not in ("e2m3", "e3m2"):
+                    raise ValueError(f"Invalid MXFP6 mode for {layer_name}")
+                scales["mode"] = mode
         elif module.quant_format == "mxfp8":
             bs = pop_scale("weight_scale", torch.float8_e8m0fnu)
             if bs is None:
@@ -1550,7 +1567,9 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
         if getattr(module, '_full_precision_mm_config', False):
             quant_conf["full_precision_matrix_mult"] = True
         params = getattr(module.weight, "_params", None)
-        if module.quant_format == "int8_tensorwise" and getattr(params, "convrot", False):
+        if module.quant_format == "mxfp6":
+            quant_conf["mode"] = params.mode
+        elif module.quant_format == "int8_tensorwise" and getattr(params, "convrot", False):
             quant_conf["convrot"] = True
             quant_conf["convrot_groupsize"] = getattr(params, "convrot_groupsize", 256)
         elif module.quant_format == "convrot_w4a4":
@@ -1580,8 +1599,13 @@ class MixedPrecisionOp(CastWeightBiasOp):
     # resident layout/kernel path instead of parallel canonical and packed paths.
     comfy_gemv_optimized = False
 
+    def can_run_packed_linear(self):
+        return not (self._full_precision_mm or self._full_precision_mm_config or self.comfy_force_forward
+                    or self.weight_function or self.bias_function or getattr(self, "weight_lowvram_function", None)
+                    or getattr(self, "bias_lowvram_function", None) or getattr(self, "pre_quant_scale", None) is not None)
+
     def can_use_quantized_matmul(self, disabled_formats):
-        return (self.quant_format in QUANT_ALGOS
+        return ((self.quant_format in QUANT_ALGOS or self.quant_format == "w8a8_g32")
                 and not self._full_precision_mm_config
                 and self.quant_format not in self._disabled_formats
                 and self.quant_format not in disabled_formats)
@@ -1617,6 +1641,14 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def reset_parameters(self):
                 return None
+
+            def set_g32_adapter(self, adapter):
+                self.weight = torch.nn.Parameter(adapter.qweight, requires_grad=False)
+                self.register_buffer("_dp4a_w_amax", adapter.w_amax_f16, persistent=False)
+                adapter.sync_from_module(self)
+                self._dp4a_adapter = adapter
+                self.quant_format = "w8a8_g32"
+                self.layout_type = None
 
             def _clear_quant_state(self):
                 self._dp4a_adapter = None
@@ -1693,20 +1725,13 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                             group_size=32,
                             g32_scale_is_amax=scale_is_amax,
                         )
-                        # Register the adapter's normalized contiguous FP16 amax as the sole canonical scale buffer.
-                        self.weight = torch.nn.Parameter(adapter.qweight, requires_grad=False)
-                        self.register_buffer("_dp4a_w_amax", adapter.w_amax_f16, persistent=False)
-                        adapter.qweight = self.weight.data
-                        adapter.w_amax_f16 = self._dp4a_w_amax
-                        self.quant_format = "w8a8_g32"
-                        self.layout_type = None
+                        self.set_g32_adapter(adapter)
                         super()._load_from_state_dict(state_dict, prefix, *args)
                         adapter.bias = self.bias
                         if len(args) >= 3 and isinstance(args[2], list):
                             for mk in (w_key, sc_key, cq_key):
                                 if mk in args[2]:
                                     args[2].remove(mk)
-                        self._dp4a_adapter = adapter
                         return
 
                 _load_quantized_module(self, super()._load_from_state_dict, state_dict, prefix, *args, load_extra_params=True)
@@ -1716,6 +1741,15 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return _quantized_weight_state_dict(self, sd, prefix, extra_quant_params=("input_scale", "pre_quant_scale"))
 
             def _forward(self, input, weight, bias):
+                if self.quant_format in ("mxfp6", "fp8_hc") and isinstance(weight, QuantizedTensor):
+                    if (not input.requires_grad and self.can_run_packed_linear()
+                            and input.device.type in ("cpu", "cuda") and 1 <= input.numel() // self.in_features <= 16):
+                        op = resolve_comfy_kitchen_nvrtc_op(self.quant_format + "_dense", input.device)
+                        if op is not None:
+                            options = {"mode": weight.params.mode} if self.quant_format == "mxfp6" else {}
+                            out = op(input, *weight.layout_cls.get_plain_tensors(weight), **options)
+                            return out if bias is None else out + bias
+                    weight = weight.dequantize()
                 return torch.nn.functional.linear(input, weight, bias)
 
             def forward_comfy_cast_weights(
@@ -1763,6 +1797,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     w_amax = getattr(self, "_dp4a_w_amax", None) if adapter.is_group32 else None
                     can_fast_adapter = (
                         not input.requires_grad
+                        and not self._full_precision_mm_config
                         and len(self.weight_function) == 0
                         and len(self.bias_function) == 0
                     )
@@ -1831,12 +1866,15 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 #If cast needs to apply lora, it should be done in the compute dtype
                 compute_dtype = input.dtype
 
-                _use_quantized = (
-                    getattr(self, 'layout_type', None) is not None and
-                    not isinstance(input, QuantizedTensor) and not self._full_precision_mm and
-                    not getattr(self, 'comfy_force_cast_weights', False) and
-                    len(self.weight_function) == 0 and len(self.bias_function) == 0
-                )
+                if self.quant_format in ("mxfp6", "fp8_hc"):
+                    _use_quantized = not isinstance(input, QuantizedTensor) and self.can_run_packed_linear()
+                else:
+                    _use_quantized = (
+                        getattr(self, 'layout_type', None) is not None and
+                        not isinstance(input, QuantizedTensor) and not self._full_precision_mm and
+                        not getattr(self, 'comfy_force_cast_weights', False) and
+                        len(self.weight_function) == 0 and len(self.bias_function) == 0
+                    )
                 quantize_input = QUANT_ALGOS.get(getattr(self, 'quant_format', None), {}).get("quantize_input", True)
 
                 # Training path: quantized forward with compute_dtype backward via autograd function
@@ -3162,8 +3200,8 @@ def g32_linear_group_forward(
     if eff_counters is not None and hasattr(eff_counters, "g32_shared_act_quant_saves"):
         eff_counters.g32_shared_act_quant_saves += len(modules) - 1
 
-    # Single-launch small-M (1..5) multi-projection fast path (2 or 3 sibling projections sharing one x_i8x4).
-    if 1 <= int(x_2d.shape[0]) <= 5 and len(modules) in (2, 3):
+    # Single-launch small-M (1..16) multi-projection fast path (2 or 3 sibling projections sharing one x_i8x4).
+    if 1 <= int(x_2d.shape[0]) <= 16 and len(modules) in (2, 3):
         multi_op = _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense_prequant_multi", x.device)
         if multi_op is not None:
             lead_shape = tuple(x.shape[:-1])
