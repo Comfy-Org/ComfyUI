@@ -3008,6 +3008,7 @@ class GeminiVideoOmniV2(IO.ComfyNode):
         )
 
 
+GEMINI_DECISION_MODELS = ["gemini-decision-2", "gemini-decision-1"]
 GEMINI_DECISION_PRICE_BADGE = IO.PriceBadge(
     expr="""{"type":"usd","usd":0.143,"format":{"approximate":true,"suffix":" per 1M tokens"}}""",
 )
@@ -3107,7 +3108,7 @@ class GeminiDecisionYesNo(IO.ComfyNode):
             "Connect `result` to an If/Else Switch node to choose between two paths.",
             search_aliases=["if", "condition", "check", "filter", "classify", "verify", "yes no", "boolean"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3123,7 +3124,8 @@ class GeminiDecisionYesNo(IO.ComfyNode):
                     max=0.99,
                     step=0.01,
                     tooltip="The answer is yes when the probability of yes is at least this value. "
-                    "Clear yes answers score about 0.85 to 0.92, so 0.9 or more rejects many of them.",
+                    "Clear yes answers score about 0.97 to 0.99 with gemini-decision-2 "
+                    "and about 0.85 to 0.92 with gemini-decision-1.",
                 ),
                 *_decision_inputs(),
             ],
@@ -3174,7 +3176,7 @@ class GeminiDecisionChoice(IO.ComfyNode):
             "Connect `choice` to a Branch node whose inputs carry the option names, or use `option_index`.",
             search_aliases=["classify", "category", "route", "select", "label", "choose"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3244,7 +3246,7 @@ class GeminiDecisionPickImage(IO.ComfyNode):
             description="Pick one image from a batch. Connect `index` to Get Image from Batch to keep the picked image.",
             search_aliases=["pick best", "best image", "select image", "best of", "rank images"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3314,7 +3316,7 @@ class GeminiDecisionScore(IO.ComfyNode):
             "Connect `result` to an If/Else Switch node to act on the score.",
             search_aliases=["rate", "rating", "quality", "grade", "judge", "evaluate"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3328,7 +3330,7 @@ class GeminiDecisionScore(IO.ComfyNode):
                     max=10.0,
                     step=0.1,
                     tooltip="`result` is true when the score is at least this value. "
-                    "Clean, sharp images score about 7 to 8, badly damaged ones about 3 to 5.",
+                    "Clean, sharp images score about 7 to 8.5, badly damaged ones about 2 to 5.",
                 ),
                 *_decision_inputs(),
             ],
