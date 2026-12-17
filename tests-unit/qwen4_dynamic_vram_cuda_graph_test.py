@@ -748,3 +748,37 @@ def _interleaved_video_cycles(monkeypatch, live):
         patcher.unpatch_model(cpu, unpatch_weights=True)
     assert patcher.loaded_size() == 0
     assert ple.gpu_cache is None
+
+
+def test_commit_buffer_tree_alloc_and_copy():
+    src = (
+        torch.arange(6, dtype=torch.float32).view(2, 3),
+        torch.ones(2, 2, dtype=torch.float32),
+        [torch.full((3,), 1.5), torch.full((3,), -2.0)],
+        torch.tensor([0.25, 0.75]),
+    )
+    dst = qwen4_mod._alloc_commit_buffers(src)
+    assert dst[0].data_ptr() != src[0].data_ptr()
+    assert dst[2][0].data_ptr() != src[2][0].data_ptr()
+    qwen4_mod._copy_commit_buffers(dst, src)
+    assert torch.equal(dst[0], src[0])
+    assert torch.equal(dst[1], src[1])
+    assert all(torch.equal(a, b) for a, b in zip(dst[2], src[2], strict=True))
+    assert torch.equal(dst[3], src[3])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for capture stream reuse check")
+def test_capture_stream_reused_across_graph_invalidation():
+    cfg = _make_qwen4_cycle_config(num_hidden_layers=2, hidden_size=64, intermediate_size=128)
+    target = qwen4_mod.Qwen4(cfg, torch.bfloat16, "cpu", ops=comfy_ops.manual_cast).model
+    dev = torch.device("cuda:0")
+    s1 = target._get_graph_capture_stream(dev)
+    target.invalidate_cuda_graphs()
+    assert len(target._graph_capture_streams) == 0
+    alloc_before = torch.cuda.memory_allocated(dev)
+    s2 = target._get_graph_capture_stream(dev)
+    alloc_after = torch.cuda.memory_allocated(dev)
+    assert s2 is s1
+    assert alloc_after == alloc_before
+    target.invalidate_cuda_graphs()
+    assert len(target._graph_capture_streams) == 0

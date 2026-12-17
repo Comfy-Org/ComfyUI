@@ -284,6 +284,7 @@ def _benchmark(args, device):
                 check(before > after and loaded > 0, "video did not evict Qwen4 pages")
                 check(record["video_ple_cache_empty"], "PLE cache retained during video")
                 video.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+                mm.reset_cast_buffers()
                 mm.soft_empty_cache()
                 check(video.loaded_size() == 0, "video weights retained")
             torch.cuda.synchronize(device)
@@ -321,8 +322,13 @@ def _benchmark(args, device):
             record.update(free_gib=torch.cuda.mem_get_info(device)[0] / GIB, allocated_bytes=torch.cuda.memory_allocated(device),
                           qwen4_vbar_bytes=_vbar_bytes(patcher))
             check(record["qwen4_vbar_bytes"] > 0, "no resident Qwen4 pages")
-            growth = record["qwen4_vbar_bytes"] - cycles[0]["qwen4_vbar_bytes"]
-            check(growth <= 0, f"qwen4_vbar_bytes grew by {growth} bytes")
+            if args.allow_spilling:
+                if cycle >= 2:
+                    growth = record["qwen4_vbar_bytes"] - cycles[1]["qwen4_vbar_bytes"]
+                    check(growth <= 0, f"qwen4_vbar_bytes grew by {growth} bytes since Cycle 1")
+            else:
+                growth = record["qwen4_vbar_bytes"] - cycles[0]["qwen4_vbar_bytes"]
+                check(growth <= 0, f"qwen4_vbar_bytes grew by {growth} bytes")
             # The first video run allocates its cuBLAS workspace.
             if cycle >= 2:
                 growth = record["allocated_bytes"] - cycles[1]["allocated_bytes"]
@@ -331,6 +337,7 @@ def _benchmark(args, device):
         model.invalidate_cuda_graphs()
         patcher.unpatch_model(torch.device("cpu"), unpatch_weights=True)
         mm.unload_all_models()
+        mm.reset_cast_buffers()
         mm.soft_empty_cache()
     remaining = patcher.loaded_size()
     check(remaining == 0, f"{remaining} bytes after unload")

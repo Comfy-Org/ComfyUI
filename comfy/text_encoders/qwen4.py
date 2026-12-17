@@ -3365,6 +3365,87 @@ class _DFlash2Tail:
                                stop_tokens=self.stop_tokens, accepted_out=self.accepted)
 
 
+_GRAPH_CAPTURE_STREAMS: dict[str, Any] = {}
+
+
+def _alloc_commit_buffers(tree: Any) -> Any:
+    """Allocate static device buffers mirroring a GDN verify commit payload."""
+    if torch.is_tensor(tree):
+        return torch.empty_like(tree)
+    if isinstance(tree, tuple):
+        return tuple(_alloc_commit_buffers(x) for x in tree)
+    if isinstance(tree, list):
+        return [_alloc_commit_buffers(x) for x in tree]
+    return tree
+
+
+def _copy_commit_buffers(dst: Any, src: Any) -> None:
+    """Copy GDN verify commit tensors into static buffers inside CUDA Graph capture."""
+    if torch.is_tensor(dst):
+        dst.copy_(src)
+    elif isinstance(dst, (tuple, list)):
+        for d, s in zip(dst, src):
+            _copy_commit_buffers(d, s)
+
+
+def _ensure_aimdo_capture_headroom(device: torch.device, needed_bytes: int = 128 << 20) -> tuple[bool, bool]:
+    """Ensure comfy-aimdo has VRAM headroom before entering CUDA Graph capture.
+
+    When a PyTorch graph PrivatePool allocates a new segment under tight VRAM
+    headroom, comfy-aimdo's ``vbars_free()`` runs ``cuCtxSynchronize()`` during
+    stream capture, triggering ``CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`` and
+    leaving PyTorch's caching allocator unable to release default-pool segments.
+    Reclaiming cached segments and, if necessary, performing a scratch probe
+    outside stream capture ensures any VBAR eviction completes safely first.
+
+    Returns ``(has_headroom, evicted)``.
+    """
+    if (
+        not comfy.memory_management.aimdo_enabled
+        or device.type != "cuda"
+        or not torch.cuda.is_available()
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return True, False
+    try:
+        import comfy_aimdo.control as aimdo_control
+    except Exception:
+        return True, False
+    if getattr(aimdo_control, "lib", None) is None:
+        return True, False
+
+    extra_gb = getattr(comfy.model_management.args, "vram_headroom", None)
+    extra_headroom = int(float(extra_gb) * (1 << 30)) if extra_gb else 0
+    measured_floor = (256 << 20) + extra_headroom
+    simple_headroom = int(aimdo_control.get_simple_vram_headroom()) + extra_headroom
+
+    def _available_bytes() -> int:
+        free_vram, total_vram = torch.cuda.mem_get_info(device)
+        aimdo_used = int(aimdo_control.get_total_vram_usage())
+        return min(
+            int(total_vram) - simple_headroom - aimdo_used,
+            int(free_vram) - measured_floor,
+        )
+
+    if _available_bytes() >= needed_bytes:
+        return True, False
+
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    if _available_bytes() >= needed_bytes:
+        return True, False
+
+    probe_bytes = ((needed_bytes + (32 << 20) - 1) // (32 << 20)) * (32 << 20)
+    try:
+        probe = torch.empty(probe_bytes, dtype=torch.uint8, device=device)
+        del probe
+    except RuntimeError:
+        pass
+    torch.cuda.synchronize(device)
+    torch.cuda.empty_cache()
+    return _available_bytes() >= min(needed_bytes, 128 << 20), True
+
+
 class Qwen4Transformer(nn.Module):
     def __init__(self, config: Qwen4Config, device=None, dtype=None, ops=None):
         super().__init__()
@@ -3548,7 +3629,10 @@ class Qwen4Transformer(nn.Module):
             self._whole_verify_warmed.clear()
             self._graph_generation += 1
 
-        return self._drop_page_graphs(_vbar_eviction_check(vbar, bytes_to_free), dropped)
+        dropped = self._drop_page_graphs(_vbar_eviction_check(vbar, bytes_to_free), dropped)
+        if dropped > 0:
+            gc.collect()
+        return dropped
 
     def _drop_page_graphs(self, affected, dropped=0):
         for group_key, entry in list(self._block_graphs.items()):
@@ -4417,18 +4501,29 @@ class Qwen4Transformer(nn.Module):
                 self._clear_prefix_graphs(shared)
                 shared["commit_addresses"] = addresses
             if "commit_graphs" not in shared:
+                has_headroom, _ = _ensure_aimdo_capture_headroom(device, 128 << 20)
+                if not has_headroom:
+                    stack.close()
+                    return _commit_prefix(commits, ple, padded, count, device)
                 stream = self._get_graph_capture_stream(device)
                 current = torch.cuda.current_stream(device)
                 stream.wait_stream(current)
                 graphs = []
-                for accepted in range(1, shared["positions"].numel() + 1):
-                    graph = torch.cuda.CUDAGraph()
-                    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
-                        for kv, commit, inputs in commits:
-                            commit(kv.conv_state, kv.recurrent_state, inputs, accepted)
-                        if padded is not None:
-                            ple.conv_state.copy_(padded[..., accepted:accepted + ple.conv_state.shape[-1]])
-                    graphs.append(graph)
+                try:
+                    for accepted in range(1, shared["positions"].numel() + 1):
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                            for kv, commit, inputs in commits:
+                                commit(kv.conv_state, kv.recurrent_state, inputs, accepted)
+                            if padded is not None:
+                                ple.conv_state.copy_(padded[..., accepted:accepted + ple.conv_state.shape[-1]])
+                        graphs.append(graph)
+                except RuntimeError:
+                    for graph in graphs:
+                        _reset_cuda_graph_entry(graph)
+                    self._finish_graph_eviction()
+                    stack.close()
+                    return _commit_prefix(commits, ple, padded, count, device)
                 current.wait_stream(stream)
                 shared["commit_graphs"] = graphs
             shared["commit_graphs"][count - 1].replay()
@@ -4536,8 +4631,14 @@ class Qwen4Transformer(nn.Module):
         key = str(device)
         stream = self._graph_capture_streams.get(key)
         if stream is None:
-            stream = torch.cuda.Stream(device=device)
-            with torch.cuda.stream(stream):
+            # Reuse one capture stream per device across graph invalidations so
+            # PyTorch does not round-robin across its 32-stream pool and retain
+            # a separate cuBLAS/cuBLASLt workspace on every cycle.
+            stream = _GRAPH_CAPTURE_STREAMS.get(key)
+            if stream is None:
+                stream = torch.cuda.Stream(device=device)
+                _GRAPH_CAPTURE_STREAMS[key] = stream
+            with torch.cuda.device(device), torch.cuda.stream(stream):
                 torch.cuda.current_blas_handle()
                 one = torch.empty((2, 2), device=device, dtype=torch.float32)
                 torch.addmm(one[0], one, one)
@@ -4576,6 +4677,7 @@ class Qwen4Transformer(nn.Module):
                     "padded": torch.empty_like(ple_padded) if ple_padded is not None else None,
                     "taps": {i: torch.empty_like(t) for i, t in taps.items()},
                     "ids": torch.empty(res_hc.shape[:2], dtype=torch.long, device=device) if taps else None,
+                    "commit_buffers": {},
                 }
             self._decode_graph_buffers[key] = shared
         for dst, src in zip(shared["static_freqs"], freqs):
@@ -5042,11 +5144,30 @@ class Qwen4Transformer(nn.Module):
                               spec_ple_padded_out=shared["padded"])
             layer_inputs[idx] = inputs
 
+        can_share_pool = gdn_commits is None or all(
+            idx in shared["commit_buffers"]
+            for idx in layer_indices
+            if self.layers[idx].layer_type == "linear_attention"
+        )
+        pool_is_new = (not can_share_pool) or (str(dev) not in self._graph_pools)
+        has_headroom, evicted = _ensure_aimdo_capture_headroom(dev, (384 << 20) if pool_is_new else (256 << 20))
+        if not has_headroom or (
+            evicted
+            and any(
+                not _vbar_pages_have_flags(vb, pages, 3)
+                for vb, pages in (vbar_meta.get("vbar_pages") or {}).values()
+            )
+        ):
+            if counters is not None:
+                counters.graph_block_eager_fallbacks += 1
+            return None
+
         cap_stream = self._get_graph_capture_stream(dev)
         cur_stream = torch.cuda.current_stream(dev)
         cap_stream.wait_stream(cur_stream)
-        # Verify intermediates remain live until the accepted prefix is committed.
-        pool = self._get_graph_pool(dev) if gdn_commits is None else None
+        # Copy verify commit payloads into static buffers outside the graph pool
+        # so all verify blocks share one scratch pool instead of one PrivatePool per block.
+        pool = self._get_graph_pool(dev) if can_share_pool else None
         graph = torch.cuda.CUDAGraph()
         updates = []
         try:
@@ -5060,8 +5181,17 @@ class Qwen4Transformer(nn.Module):
                         **layer_inputs[idx],
                     )
                     if commits:
-                        updates.extend((idx, commit, inputs) for _, commit, inputs in commits)
+                        for _, commit, inputs in commits:
+                            if can_share_pool:
+                                dst = shared["commit_buffers"][idx]
+                                _copy_commit_buffers(dst, inputs)
+                                updates.append((idx, commit, dst))
+                            else:
+                                updates.append((idx, commit, inputs))
+                        del inputs
+                    commits = None
                 buf_out.copy_(cur_hc)
+                cur_hc = None
         except RuntimeError:
             _reset_cuda_graph_entry(graph)
             self._block_graph_warmed.pop(group_key, None)
@@ -5284,6 +5414,17 @@ class Qwen4Transformer(nn.Module):
 
             if self._tail_graph_warmed != full_sig:
                 self._tail_graph_warmed = full_sig
+                return
+
+            need_bytes = 384 << 20
+            has_headroom, evicted = _ensure_aimdo_capture_headroom(dev, need_bytes)
+            if not has_headroom or (
+                evicted
+                and any(
+                    not _vbar_pages_have_flags(vb, pages, 3)
+                    for vb, pages in (vbar_meta.get("vbar_pages") or {}).values()
+                )
+            ):
                 return
 
             cap_stream = self._get_graph_capture_stream(dev)
@@ -5788,6 +5929,7 @@ class Qwen4Transformer(nn.Module):
                                     raise ValueError("Independent QSA decode requires BF16 with the QSA backend")
                             if layer.has_ple and ple_emb is not None:
                                 inputs["pregathered_ple_emb"] = ple_emb
+                            commits_before = len(gdn_commits) if gdn_commits is not None else 0
                             out_hc, current_kv = layer(
                                 res_hc,
                                 attention_mask=mask,
@@ -5804,6 +5946,14 @@ class Qwen4Transformer(nn.Module):
                                 attention_input_out=tap_outs.get(idx - 1) if tap_outs else None,
                                 **inputs,
                             )
+                            if (
+                                shared is not None
+                                and gdn_commits is not None
+                                and len(gdn_commits) > commits_before
+                                and idx not in shared["commit_buffers"]
+                            ):
+                                with torch.inference_mode(False), torch.no_grad():
+                                    shared["commit_buffers"][idx] = _alloc_commit_buffers(gdn_commits[-1][2])
                             res_hc = out_hc
                             if next_key_values:
                                 next_key_values[idx] = current_kv
@@ -6256,21 +6406,37 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             if depth and counters is not None:
                 counters.mtp_draft_graph_replays += 1
         else:
-            stream = self.model._get_graph_capture_stream(dev)
-            current = torch.cuda.current_stream(dev)
-            stream.wait_stream(current)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            has_headroom, evicted = _ensure_aimdo_capture_headroom(dev, 384 << 20)
+            if not has_headroom or (
+                evicted
+                and any(
+                    not _vbar_pages_have_flags(vb, p, 3)
+                    for vb, p in (pages.get("vbar_pages") or {}).values()
+                )
+            ):
                 run()
-            current.wait_stream(stream)
-            graph.replay()
-            entry["graph"] = graph
-            if depth:
-                self._mtp_draft_graph = entry
-                if counters is not None:
-                    counters.mtp_draft_graph_captures += 1
             else:
-                self._mtp_sync_graph = entry
+                stream = self.model._get_graph_capture_stream(dev)
+                current = torch.cuda.current_stream(dev)
+                stream.wait_stream(current)
+                graph = torch.cuda.CUDAGraph()
+                try:
+                    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                        run()
+                except RuntimeError:
+                    _reset_cuda_graph_entry(graph)
+                    self.model._finish_graph_eviction()
+                    run()
+                else:
+                    current.wait_stream(stream)
+                    graph.replay()
+                    entry["graph"] = graph
+                    if depth:
+                        self._mtp_draft_graph = entry
+                        if counters is not None:
+                            counters.mtp_draft_graph_captures += 1
+                    else:
+                        self._mtp_sync_graph = entry
         kv.advance(max(depth, 1))
         return entry["logits"], ids, entry["out"]
 
