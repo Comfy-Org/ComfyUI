@@ -44,6 +44,7 @@ STARTING_POINT_ID_PATTERN = r"<starting_point_id:(.*)>"
 
 
 class SupportedOpenAIModel(str, Enum):
+    gpt_6_3_astra = "gpt-6.3-astra"
     gpt_6_2_astra = "gpt-6.2-astra"
     gpt_6_2_sol = "gpt-6.2-sol"
     gpt_6_astra = "gpt-6-astra"
@@ -69,6 +70,7 @@ _O_SERIES_EFFORTS = ("low", "medium", "high")
 _GPT_5_EFFORTS = ("minimal", "low", "medium", "high")
 _GPT_5_6_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 SUPPORTED_REASONING_EFFORTS: dict[str, tuple[str, ...]] = {
+    SupportedOpenAIModel.gpt_6_3_astra: ("low", "medium", "high", "xhigh", "max"),
     SupportedOpenAIModel.gpt_6_2_astra: ("low", "medium", "high", "xhigh", "max"),
     SupportedOpenAIModel.gpt_6_2_sol: ("low", "medium", "high", "xhigh", "max"),
     SupportedOpenAIModel.gpt_6_astra: ("low", "medium", "high", "xhigh", "max"),
@@ -1371,7 +1373,12 @@ class OpenAIChatNode(IO.ComfyNode):
                 expr="""
                 (
                   $m := widgets.model;
-                  $contains($m, "gpt-6.2-astra") ? {
+                  $contains($m, "gpt-6.3-astra") ? {
+                    "type": "list_usd",
+                    "usd": [0.01144, 0.0572],
+                    "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
+                  }
+                  : $contains($m, "gpt-6.2-astra") ? {
                     "type": "list_usd",
                     "usd": [0.01144, 0.0572],
                     "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
@@ -1572,6 +1579,7 @@ class OpenAIChatNode(IO.ComfyNode):
 
 OPENAI_CHAT_V2_DEFAULT_EFFORT: dict[str, str] = {
     "gpt-6.2-sol": "medium",
+    "gpt-6.3-astra": "medium",
     "gpt-6.2-astra": "medium",
     "gpt-6-astra": "medium",
     "gpt-6.1-sol": "medium",
@@ -1677,6 +1685,7 @@ class OpenAIChatNodeV2(IO.ComfyNode):
                 expr="""
                 (
                   $rates := {
+                    "gpt-6.3-astra": [0.01144, 0.0572],
                     "gpt-6.2-astra": [0.01144, 0.0572],
                     "gpt-6.2-sol": [0.00286, 0.0143],
                     "gpt-6-astra": [0.0143, 0.0715],

@@ -544,6 +544,30 @@ class SeedTTS3Event(BaseModel):
     error: SeedTTS3Error | None = Field(None)
 
 
+class Seed3DImageContent(BaseModel):
+    type: str = Field("image_url")
+    image_url: TaskImageContentUrl = Field(...)
+    role: str = Field(...)
+
+
+class Seed3DRequest(BaseModel):
+    content: list[Seed3DImageContent] = Field(...)
+    geometry_quality: str = Field(...)
+    face: int = Field(...)
+    geometry_detail: str | None = Field(None)
+    texture: bool = Field(...)
+    texture_resolution: str | None = Field(None)
+    file_format: str = Field(...)
+
+
+class Seed3DResultContent(BaseModel):
+    file_url: str = Field(...)
+
+
+class Seed3DResponse(BaseModel):
+    content: Seed3DResultContent = Field(...)
+
+
 class MediaKitVideoEnhanceRequest(BaseModel):
     video_url: str = Field(...)
     tool_version: str = Field(...)
