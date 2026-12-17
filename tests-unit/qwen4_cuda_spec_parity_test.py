@@ -575,3 +575,31 @@ def test_token_replay_skips_block_prefetch(monkeypatch, batch):
     assert torch.equal(shared["decode"]["graph_kv_seqlen"], lengths)
     assert cache["ple_state"].index == len(PROMPT) + 3
     assert all(c.index == len(PROMPT) + 3 for c in cache["caches"])
+
+
+@pytest.mark.parametrize("depth", [1, 3, 7])
+def test_mtp_chain_uses_one_graph_and_device_tokens(monkeypatch, depth):
+    model = _model(dtype=torch.bfloat16)
+    dev = torch.device("cpu")
+    kv = model._borrow_mtp_kv_cache(64, dev, model.dtype)
+    hidden = torch.zeros(1, 1, 4, 128, dtype=model.dtype)
+    calls = _simulate_capture(monkeypatch, model.model, 1, 1)
+    positions = []
+
+    def step(token, state, pos, length, rope, arange, table, kv, dtype, logits, output, next_state):
+        positions.append((int(pos), int(length), int(rope[0])))
+        if output is not None:
+            output.copy_(token + 1)
+            next_state.copy_(state + 1)
+
+    monkeypatch.setattr(model, "_mtp_draft_graph_body", step)
+    for i in range(3):
+        _, ids, out = model._run_mtp_graph(((), {}), torch.tensor([5]), hidden, 9, kv, depth, None)
+        assert ids.tolist() == list(range(5, 6 + depth))
+        assert torch.equal(out, hidden + depth)
+    assert positions == [(i, i + 1, 9 + i % depth) for i in range(2 * depth)]
+    assert len(calls) == 2 and kv.index == 3 * depth
+    model._run_mtp_graph(((), {}), ids[-1:], hidden, 12, kv, 0, None)
+    assert kv.index == 3 * depth + 1
+    model.invalidate_vbar_cuda_graphs()
+    assert model._mtp_draft_graph is model._mtp_sync_warmed is None

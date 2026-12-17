@@ -3256,6 +3256,7 @@ class Qwen4Transformer(nn.Module):
                 layer.mlp._identity_tier_slot_cache = None
         self._graph_capture_streams.clear()
         self._graph_pools.clear()
+        self._clear_prefix_graphs()
         self._decode_graph_buffers.clear()
         self._fast_token_plan = None
         self._last_decode_tail_ctx = None
@@ -3284,6 +3285,12 @@ class Qwen4Transformer(nn.Module):
                 one = torch.empty((2, 2), device=dev, dtype=torch.float32)
                 torch.addmm(one[0], one, one)
 
+    def _clear_prefix_graphs(self):
+        # Prefix graphs read intermediate tensors owned by the verify blocks.
+        for shared in self._decode_graph_buffers.values():
+            for graph in shared.pop("commit_graphs", {}).values():
+                _reset_cuda_graph_entry(graph)
+
     def _invalidate_block_graph(self, group_key: Any, *, _rewarm: bool = True) -> int:
         """Reset and drop a single block or block-group CUDA Graph entry."""
         self._fast_token_plan = None
@@ -3291,6 +3298,7 @@ class Qwen4Transformer(nn.Module):
         self._block_graph_warmed.pop(group_key, None)
         if entry is None:
             return 0
+        self._clear_prefix_graphs()
         _reset_cuda_graph_entry(entry)
         if _rewarm:
             self._rewarm_graph_capture_streams()
@@ -4178,6 +4186,43 @@ class Qwen4Transformer(nn.Module):
             _make_commit_fn(captured_entry),
         )
 
+    def _commit_block_prefix(self, shared, commits, ple, count, device):
+        padded = shared["padded"]
+        with contextlib.ExitStack() as stack:
+            states = [kv for kv, _, _ in commits]
+            if padded is not None:
+                states.append(ple)
+            addresses = []
+            for state in states:
+                stack.enter_context(_cast_verify_cache(state, device))
+                addresses.append(state.conv_state.data_ptr())
+                if state is not ple:
+                    addresses.append(state.recurrent_state.data_ptr())
+                if state.storage is not None:
+                    for weight in state.storage.values():
+                        if hasattr(weight, "_v"):
+                            if not _is_vbar_module_resident(weight, device, require_pinned=True):
+                                self._clear_prefix_graphs()
+                                return _commit_prefix(commits, ple, padded, count, device)
+                            addresses.append(tuple(weight._v_signature))
+            if addresses != shared.get("commit_addresses"):
+                self._clear_prefix_graphs()
+                shared["commit_addresses"] = addresses
+            graphs = shared.setdefault("commit_graphs", {})
+            if count not in graphs:
+                stream = self._get_graph_capture_stream(device)
+                current = torch.cuda.current_stream(device)
+                stream.wait_stream(current)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                    for kv, commit, inputs in commits:
+                        commit(kv.conv_state, kv.recurrent_state, inputs, count)
+                    if padded is not None:
+                        ple.conv_state.copy_(padded[..., count:count + ple.conv_state.shape[-1]])
+                current.wait_stream(stream)
+                graphs[count] = graph
+            graphs[count].replay()
+
     def _run_eager_verify_step(
         self,
         cand_tok_ids: list[int] | torch.Tensor,
@@ -4266,7 +4311,10 @@ class Qwen4Transformer(nn.Module):
                 raise ValueError("Invalid accepted prefix length")
             scope = _prefetch_verify_commit(past_key_values, ple_state, device) if tag == "fast_tail" else contextlib.nullcontext()
             with scope:
-                _commit_prefix(gdn_commits, ple_state, ple_padded, n_acc, device)
+                if tag == "fast_tail" and device.type == "cuda":
+                    self._commit_block_prefix(shared, gdn_commits, ple_state, n_acc, device)
+                else:
+                    _commit_prefix(gdn_commits, ple_state, ple_padded, n_acc, device)
                 _advance_verified_prefix(past_key_values, ple_state, cand_tok_ids, n_acc, self.config.ngram_size, device)
 
         return logits, v_argmax, res_hc, _commit
@@ -5716,15 +5764,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
     def invalidate_cuda_graphs(self) -> int:
         """Reset and clear all MTP and transformer CUDA Graphs, KV pools, and helper buffers."""
-        n = (1 if self._mtp_draft_graph is not None else 0) + (
-            1 if self._mtp_sync_graph is not None else 0
-        )
-        _reset_cuda_graph_entry(self._mtp_draft_graph)
-        _reset_cuda_graph_entry(self._mtp_sync_graph)
-        self._mtp_draft_graph = None
-        self._mtp_draft_warmed = None
-        self._mtp_sync_graph = None
-        self._mtp_sync_warmed = None
+        n = self._clear_mtp_graphs()
         self._mtp_kv_pool.clear()
         if self.mtp is not None:
             layer = self.mtp.layers[0]
@@ -5851,75 +5891,39 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         self._mtp_kv_pool[pool_key] = (int(max_cache_len), kv)
         return kv
 
-    def _validate_mtp_draft_graph_eligibility(
-        self,
-        device: torch.device,
-        exec_dtype: torch.dtype,
-        mtp_kv: QSAKVCache,
-    ) -> Optional[tuple[Any, ...]]:
-        if (
-            self.mtp is None
-            or not self.model.enable_block_cuda_graphs
-            or not self.model.enable_whole_model_cuda_graph
-            or comfy.model_management.args.disable_cuda_graphs
-            or device.type != "cuda"
-            or exec_dtype != torch.bfloat16
-            or mtp_kv.key is None
-            or mtp_kv.value is None
-            or mtp_kv.key.is_meta
-            or mtp_kv.key.device != device
-        ):
-            return None
-        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("mt8_butterfly_gqa_verify_m", device) is None:
-            return None
-        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_qsa_qknorm_rope_kv_bf16", device) is None:
-            return None
-        layer0 = self.mtp.layers[0]
-        cache_sig = layer0.self_attn.graph_cache_signature(mtp_kv, device)
-        if cache_sig is None:
-            return None
-        mlp = layer0.mlp
-        if isinstance(mlp, Qwen4SparseMoe):
-            if mlp.num_experts != 256 or mlp.top_k != 8:
-                return None
-            if comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", device) is None:
-                return None
-        weight_sig: list[Any] = []
-        mods_to_check = [self.mtp, self.model.embed_tokens]
+    @contextlib.contextmanager
+    def _mtp_tail(self, hidden, kv):
+        """Keep the embedding, prediction head and output projection pinned through replay."""
+        device = hidden.device
+        if (device.type != "cuda" or hidden.dtype != torch.bfloat16 or not self.model.enable_block_cuda_graphs
+                or comfy.model_management.args.disable_cuda_graphs):
+            yield None
+            return
+        roots = (self.mtp, self.model.embed_tokens)
         if hasattr(self.model, "lm_head"):
-            mods_to_check.append(self.model.lm_head)
-        for root in mods_to_check:
-            for sub in root.modules():
-                if len(getattr(sub, "weight_function", ())) > 0 or len(getattr(sub, "bias_function", ())) > 0:
-                    return None
-                if getattr(sub, "weight_lowvram_function", None) is not None:
-                    return None
-                if hasattr(sub, "_v") and getattr(sub, "comfy_cast_weights", False):
-                    return None
-                if not _packed_graph_safe(sub, device, weight_sig):
-                    return None
-                for p in sub._parameters.values():
-                    if p is None:
-                        continue
-                    raw = p._qdata if isinstance(p, comfy.ops.QuantizedTensor) else p
-                    if raw.is_meta or raw.device != device:
-                        return None
-                    weight_sig.append((int(raw.data_ptr()), _tensor_version_safe(raw)))
-                for b in sub._buffers.values():
-                    if b is None:
-                        continue
-                    if b.is_meta or b.device != device:
-                        return None
-                    weight_sig.append((int(b.data_ptr()), _tensor_version_safe(b)))
-        kv_cap = mtp_kv.capacity
-        return (
-            self.model._graph_generation,
-            str(device),
-            str(exec_dtype),
-            kv_cap,
-            cache_sig,
-            tuple(weight_sig),
+            roots += (self.model.lm_head,)
+        queue = comfy.model_prefetch.make_prefetch_queue(
+            [roots], device, {"prefetch_dynamic_vbars": self.model.prefetch_dynamic_vbars},
         )
+        comfy.model_prefetch.prefetch_queue_pop(queue, device, self.mtp, hidden.dtype, malloc_scope="tail")
+        try:
+            sig, pages = self.model._build_tail_graph_signature_with_pages(hidden, greedy_only=True, tail_roots=roots)
+            layer = self.mtp.layers[0]
+            cache_sig = layer.self_attn.graph_cache_signature(kv, device)
+            mlp = layer.mlp
+            if isinstance(mlp, Qwen4SparseMoe) and (
+                mlp.num_experts != 256 or mlp.top_k != 8
+                or comfy.ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", device) is None
+            ):
+                sig = None
+            key = (sig, cache_sig, id(self.model._screened_head))
+            if sig is None or cache_sig is None or any(
+                entry is not None and entry["key"] != key for entry in (self._mtp_draft_warmed, self._mtp_sync_warmed)
+            ):
+                self._clear_mtp_graphs()
+            yield (key, pages) if sig is not None and cache_sig is not None else None
+        finally:
+            comfy.model_prefetch.prefetch_queue_pop(queue, device, None, malloc_scope="tail")
 
     def _mtp_draft_graph_body(
         self,
@@ -5932,9 +5936,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         rope_table: torch.Tensor,
         mtp_kv: QSAKVCache,
         exec_dtype: torch.dtype,
-        static_logits: torch.Tensor,
-        static_next_tok: torch.Tensor,
-        static_out_hc: torch.Tensor,
+        static_logits: Optional[torch.Tensor],
+        static_next_tok: Optional[torch.Tensor],
+        static_out_hc: Optional[torch.Tensor],
     ) -> None:
         assert self.mtp is not None
         h_emb = self.model.embed_tokens(static_tok_id, out_dtype=exec_dtype)
@@ -5953,6 +5957,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             graph_rope_cs=step_rope_cs,
             graph_kv_arange=static_kv_arange,
         )
+        if static_out_hc is None:
+            return
         static_out_hc.copy_(out_hc)
         if self.model._screened_head is not None:
             static_next_tok.copy_(self.model._select_tokens(out[:, -1], draft=True))
@@ -5969,213 +5975,73 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         static_logits.copy_(logits)
         torch.argmax(logits, dim=-1, keepdim=True, out=static_next_tok)
 
-    def _run_mtp_draft_graph_step(
-        self,
-        sig: tuple[Any, ...],
-        token: torch.Tensor,
-        in_hc: torch.Tensor,
-        kv_pos: int,
-        rope_pos_int: int,
-        mtp_kv: QSAKVCache,
-        exec_dtype: torch.dtype,
-        counters: Optional[Any],
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        assert self.mtp is not None
-        dev = self.model.embed_tokens.weight.device
-        kv_cap = int(sig[3])
-        rope_table = self.model._get_rope_cos_sin_table(dev, max(kv_cap, rope_pos_int + 1))
-        full_sig = (sig, int(rope_table.data_ptr()), int(rope_table.shape[0]))
+    def _run_mtp_graph(self, signature, token, hidden, rope_pos, kv, depth, counters):
+        """Depth zero writes the final accepted KV row without projecting logits."""
+        key, pages = signature
+        dev = hidden.device
+        table = self.model._get_rope_cos_sin_table(dev, max(kv.capacity, rope_pos + max(depth, 1)))
+        sig = (key, depth, table.data_ptr())
+        entry = self._mtp_draft_warmed if depth else self._mtp_sync_warmed
+        cold = entry is None or entry["sig"] != sig
+        if cold:
+            _reset_cuda_graph_entry(entry)
+            with torch.inference_mode(False):
+                entry = {
+                    **pages, "key": key, "sig": sig, "table": table,
+                    "ids": torch.empty(depth + 1, dtype=torch.long, device=dev),
+                    "hidden": torch.empty_like(hidden),
+                    "meta": torch.empty(5, dtype=torch.int32, device=dev),
+                    "out": torch.empty_like(hidden) if depth else None,
+                    "logits": hidden.new_empty((1, 0 if self.model._screened_head else self.model.vocab_size)) if depth else None,
+                }
+            if depth:
+                self._mtp_draft_warmed = entry
+                self._mtp_draft_graph = None
+            else:
+                self._mtp_sync_warmed = entry
+                self._mtp_sync_graph = None
 
-        def _update(entry_dict: dict[str, Any]) -> None:
-            meta = entry_dict["static_meta_gpu"]
-            meta[:1].copy_(token.view(1))
-            meta[1:2].fill_(kv_pos)
-            meta[2:3].fill_(kv_pos + 1)
-            meta[3:6].fill_(rope_pos_int)
-            entry_dict["static_in_hc"].copy_(in_hc)
+        ids, meta = entry["ids"], entry["meta"]
+        ids[:1].copy_(token.reshape(1))
+        entry["hidden"].copy_(hidden)
+        meta[:1].fill_(kv.index)
+        meta[1:2].fill_(kv.index + 1)
+        meta[2:].fill_(rope_pos)
 
-        entry = self._mtp_draft_graph
-        if entry is not None and entry["sig"] == full_sig:
-            _update(entry)
+        def run():
+            state = entry["hidden"]
+            for i in range(max(depth, 1)):
+                pos = meta + i if i else meta
+                self._mtp_draft_graph_body(
+                    ids[i:i+1].view(1, 1), state, pos[:1], pos[1:2], pos[2:], None, table, kv,
+                    hidden.dtype, entry["logits"], ids[i+1:i+2].view(1, 1) if depth else None, entry["out"],
+                )
+                state = entry["out"]
+
+        if cold:
+            run()
+        elif "graph" in entry:
             entry["graph"].replay()
-            if counters is not None and hasattr(counters, "mtp_draft_graph_replays"):
+            if depth and counters is not None:
                 counters.mtp_draft_graph_replays += 1
-            return entry["static_logits"], entry["static_next_tok"], entry["static_out_hc"]
-
-        if entry is not None:
-            _reset_cuda_graph_entry(entry)
-            self._mtp_draft_graph = None
-
-        warm = self._mtp_draft_warmed
-        if warm is None or warm["sig"] != full_sig:
-            with torch.inference_mode(False), torch.no_grad():
-                static_meta_gpu = torch.zeros((8,), dtype=torch.int32, device=dev)
-                static_in_hc = torch.empty_like(in_hc, device=dev)
-                static_out_hc = torch.empty_like(in_hc, device=dev)
-                static_logits = torch.empty((1, 0 if self.model._screened_head else int(self.model.vocab_size)), dtype=exec_dtype, device=dev)
-                static_next_tok = torch.empty((1, 1), dtype=torch.long, device=dev)
-                need_arange = (
-                    self.mtp.layers[0].self_attn.head_dim != 256
-                    or comfy_kitchen is None
-                    or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, exec_dtype)
-                )
-                static_kv_arange = (
-                    torch.arange(kv_cap, dtype=torch.int32, device=dev).view(1, 1, 1, kv_cap)
-                    if (need_arange and kv_cap > 0)
-                    else None
-                )
-            warm = {
-                "sig": full_sig,
-                "static_meta_gpu": static_meta_gpu,
-                "static_in_hc": static_in_hc,
-                "static_out_hc": static_out_hc,
-                "static_logits": static_logits,
-                "static_next_tok": static_next_tok,
-                "static_kv_arange": static_kv_arange,
-            }
-            self._mtp_draft_warmed = warm
-            _update(warm)
-            sm = warm["static_meta_gpu"]
-            self._mtp_draft_graph_body(
-                sm[0:1].view(1, 1),
-                warm["static_in_hc"],
-                sm[1:2],
-                sm[2:3],
-                sm[3:6],
-                warm["static_kv_arange"],
-                rope_table,
-                mtp_kv,
-                exec_dtype,
-                warm["static_logits"],
-                warm["static_next_tok"],
-                warm["static_out_hc"],
-            )
-            return warm["static_logits"], warm["static_next_tok"], warm["static_out_hc"]
-
-        _update(warm)
-        sm = warm["static_meta_gpu"]
-        cap_stream = self.model._get_graph_capture_stream(dev)
-        cur_stream = torch.cuda.current_stream(dev)
-        cap_stream.wait_stream(cur_stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=cap_stream):
-            self._mtp_draft_graph_body(
-                sm[0:1].view(1, 1),
-                warm["static_in_hc"],
-                sm[1:2],
-                sm[2:3],
-                sm[3:6],
-                warm["static_kv_arange"],
-                rope_table,
-                mtp_kv,
-                exec_dtype,
-                warm["static_logits"],
-                warm["static_next_tok"],
-                warm["static_out_hc"],
-            )
-        cur_stream.wait_stream(cap_stream)
-        graph.replay()
-        self._mtp_draft_graph = {**warm, "graph": graph}
-        if counters is not None and hasattr(counters, "mtp_draft_graph_captures"):
-            counters.mtp_draft_graph_captures += 1
-        return warm["static_logits"], warm["static_next_tok"], warm["static_out_hc"]
-
-    def _run_mtp_kv_sync_graph_step(
-        self,
-        sig: tuple[Any, ...],
-        host_tok_id: int,
-        in_hc: torch.Tensor,
-        kv_pos: int,
-        rope_pos_int: int,
-        mtp_kv: QSAKVCache,
-        exec_dtype: torch.dtype,
-    ) -> None:
-        """Populate one MTP KV slot without running lm_head/argmax."""
-        assert self.mtp is not None
-        dev = self.model.embed_tokens.weight.device
-        kv_cap = int(sig[3])
-        rope_table = self.model._get_rope_cos_sin_table(dev, max(kv_cap, rope_pos_int + 1))
-        full_sig = (sig, int(rope_table.data_ptr()), int(rope_table.shape[0]))
-
-        def _update(entry_dict: dict[str, Any]) -> None:
-            hm = entry_dict["host_meta_i32"]
-            hm[0] = int(host_tok_id)
-            hm[1] = int(kv_pos)
-            hm[2] = int(kv_pos + 1)
-            hm[3] = int(rope_pos_int)
-            hm[4] = int(rope_pos_int)
-            hm[5] = int(rope_pos_int)
-            entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
-            entry_dict["static_in_hc"].copy_(in_hc)
-
-        def _body(entry_dict: dict[str, Any]) -> None:
-            sm = entry_dict["static_meta_gpu"]
-            h_emb = self.model.embed_tokens(sm[0:1].view(1, 1), out_dtype=exec_dtype)
-            if h_emb.dtype != exec_dtype:
-                h_emb = h_emb.to(exec_dtype)
-            half_rot = int(rope_table.shape[-1])
-            step_rope_cs = rope_table.index_select(0, sm[3:4]).view(2, half_rot)
-            self.mtp(
-                h_emb,
-                entry_dict["static_in_hc"],
-                None,
-                past_key_value=mtp_kv,
-                graph_kv_pos=sm[1:2],
-                graph_kv_seqlen=sm[2:3],
-                graph_rope_pos=sm[3:6],
-                graph_rope_cs=step_rope_cs,
-                graph_kv_arange=entry_dict["static_kv_arange"],
-            )
-
-        entry = self._mtp_sync_graph
-        if entry is not None and entry["sig"] == full_sig:
-            _update(entry)
-            entry["graph"].replay()
-            return
-
-        if entry is not None:
-            _reset_cuda_graph_entry(entry)
-            self._mtp_sync_graph = None
-
-        warm = self._mtp_sync_warmed
-        if warm is None or warm["sig"] != full_sig:
-            with torch.inference_mode(False), torch.no_grad():
-                host_meta_i32 = torch.zeros((8,), dtype=torch.int32, device="cpu", pin_memory=True)
-                static_meta_gpu = torch.zeros((8,), dtype=torch.int32, device=dev)
-                static_in_hc = torch.empty_like(in_hc, device=dev)
-                need_arange = (
-                    self.mtp.layers[0].self_attn.head_dim != 256
-                    or comfy_kitchen is None
-                    or not comfy_kitchen.flash_attention_decode_gqa_is_available(dev, exec_dtype)
-                )
-                static_kv_arange = (
-                    torch.arange(kv_cap, dtype=torch.int32, device=dev).view(1, 1, 1, kv_cap)
-                    if (need_arange and kv_cap > 0)
-                    else None
-                )
-            warm = {
-                "sig": full_sig,
-                "host_meta_i32": host_meta_i32,
-                "static_meta_gpu": static_meta_gpu,
-                "static_in_hc": static_in_hc,
-                "static_kv_arange": static_kv_arange,
-            }
-            self._mtp_sync_warmed = warm
-            _update(warm)
-            _body(warm)
-            return
-
-        _update(warm)
-        cap_stream = self.model._get_graph_capture_stream(dev)
-        cur_stream = torch.cuda.current_stream(dev)
-        torch.cuda.synchronize(dev)
-        cap_stream.wait_stream(cur_stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=cap_stream):
-            _body(warm)
-        cur_stream.wait_stream(cap_stream)
-        graph.replay()
-        self._mtp_sync_graph = {**warm, "graph": graph}
+        else:
+            stream = self.model._get_graph_capture_stream(dev)
+            current = torch.cuda.current_stream(dev)
+            stream.wait_stream(current)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                run()
+            current.wait_stream(stream)
+            graph.replay()
+            entry["graph"] = graph
+            if depth:
+                self._mtp_draft_graph = entry
+                if counters is not None:
+                    counters.mtp_draft_graph_captures += 1
+            else:
+                self._mtp_sync_graph = entry
+        kv.advance(max(depth, 1))
+        return entry["logits"], ids, entry["out"]
 
     def _run_eager_mtp_draft_step(
         self,
@@ -6247,8 +6113,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         full.scatter_(0, top_indices[0], probs[0].float())
         return full
 
-    def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
-        """Selectively drop CUDA Graphs affected by a VBAR page eviction."""
+    def _clear_mtp_graphs(self):
         dropped = (1 if self._mtp_draft_graph is not None else 0) + (
             1 if self._mtp_sync_graph is not None else 0
         )
@@ -6258,6 +6123,10 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         self._mtp_draft_warmed = None
         self._mtp_sync_graph = None
         self._mtp_sync_warmed = None
+        return dropped
+
+    def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
+        dropped = self._clear_mtp_graphs()
         if hasattr(self, "model") and self.model is not None:
             dropped += self.model.invalidate_vbar_cuda_graphs(vbar, bytes_to_free=bytes_to_free)
         return dropped
@@ -6729,7 +6598,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
         whole_graph_stack: Optional[contextlib.ExitStack] = None
         whole_graph_sig: Optional[tuple[Any, ...]] = None
-        mtp_graph_sig: Optional[tuple[Any, ...]] = None
         whole_graph_kv_cap = max_cache_len
         whole_graph_checked = False
         pending_graph_out: Optional[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None
@@ -6741,7 +6609,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         policy = _MTPCostPolicy() if mtp_enabled and mtp_adaptive else None
 
         def _exit_whole_graph_stack() -> None:
-            nonlocal whole_graph_stack, whole_graph_sig, mtp_graph_sig, pending_graph_out
+            nonlocal whole_graph_stack, whole_graph_sig, pending_graph_out
             if pending_graph_out is not None and device.type == "cuda":
                 torch.cuda.current_stream(device).synchronize()
                 pending_graph_out = None
@@ -6749,7 +6617,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 whole_graph_stack.close()
                 whole_graph_stack = None
             whole_graph_sig = None
-            mtp_graph_sig = None
 
         try:
             with tqdm(total=max_length, desc="Generating tokens") as tbar:
@@ -6887,10 +6754,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 whole_graph_stack = stack
                                 whole_graph_sig = sig
                                 whole_graph_kv_cap = int(sig[4]) if int(sig[4]) > 0 else max_cache_len
-                                if mtp_active and mtp_kv is not None:
-                                    mtp_graph_sig = self._validate_mtp_draft_graph_eligibility(
-                                        device, execution_dtype, mtp_kv
-                                    )
                             else:
                                 stack.close()
                                 if counters is not None and hasattr(counters, "whole_graph_eager_fallbacks"):
@@ -6961,78 +6824,66 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         and (past_len + verify_m) <= max_cache_len
                         and (int(mtp_kv.index) + draft_k + 1) <= mtp_kv.capacity
                     ):
-                        use_mtp_graph = (
-                            whole_graph_sig is not None
-                            and mtp_graph_sig is not None
-                            and (past_len + verify_m) <= max_graph_past
-                            and (int(mtp_kv.index) + draft_k + 1) <= int(mtp_graph_sig[3])
-                        )
-                        # Exclude warmup and capture from steady-state cost estimates.
+                        use_verify_graph = whole_graph_sig is not None and past_len + verify_m <= max_graph_past
                         measure = policy is not None and (
-                            not use_mtp_graph or (verify_m, ()) in self.model._whole_verify_graphs
+                            not use_verify_graph or (verify_m, ()) in self.model._whole_verify_graphs
                         )
-                        if not use_mtp_graph:
+                        if not use_verify_graph:
                             _exit_whole_graph_stack()
-
                         mtp_pos_start = int(mtp_kv.index)
-                        cur_rope_start = next_pos if next_pos is not None else past_len
-                        draft_ids_dev[:1].fill_(last_host_token_id)
-
-                        use_verify_graph = use_mtp_graph
                         draft_q_probs: list[torch.Tensor] = []
                         cur_d_hc = anchor_hc
                         draft_pen_mask = (
                             penalty_mask.clone() if (penalize and penalty_mask is not None) else None
                         )
-                        for k_idx in range(draft_k):
-                            cur_d_tok = draft_ids_dev[k_idx : k_idx + 1].view(1, 1)
-                            d_kv_pos = int(mtp_kv.index)
-                            d_rope_pos = cur_rope_start + k_idx
-                            if use_mtp_graph:
-                                d_lg, d_argmax, next_hc = self._run_mtp_draft_graph_step(
-                                    mtp_graph_sig,
-                                    cur_d_tok,
-                                    cur_d_hc,
-                                    d_kv_pos,
-                                    d_rope_pos,
-                                    mtp_kv,
-                                    execution_dtype,
-                                    counters,
+                        with self._mtp_tail(anchor_hc, mtp_kv) as signature:
+                            if signature is not None and is_greedy and not penalize:
+                                _, window, _ = self._run_mtp_graph(
+                                    signature, decode_tokens, anchor_hc, cur_rope_start, mtp_kv, draft_k, counters,
                                 )
-                                mtp_kv.advance(1)
                             else:
-                                d_lg, d_argmax, next_hc = self._run_eager_mtp_draft_step(
-                                    cur_d_tok,
-                                    cur_d_hc,
-                                    d_rope_pos,
-                                    mtp_kv,
-                                    device,
-                                    execution_dtype,
-                                )
-                            # Graph replay copies this state into a distinct input
-                            # buffer before writing the next output.
-                            cur_d_hc = next_hc
-                            dst = draft_ids_dev[k_idx + 1 : k_idx + 2]
-                            if is_greedy and not penalize:
-                                dst.copy_(d_argmax.view(1))
-                            elif is_greedy:
-                                lg_adj = torch.where(
-                                    draft_pen_mask.unsqueeze(0),
-                                    apply_penalty(d_lg, repetition_penalty, presence_penalty),
-                                    d_lg,
-                                )
-                                torch.argmax(lg_adj, dim=-1, out=dst)
-                            else:
-                                q_p = self._filtered_full_probs(
-                                    d_lg[0], temperature, top_k, top_p, min_p,
-                                    repetition_penalty, presence_penalty, draft_pen_mask,
-                                )
-                                draft_q_probs.append(q_p)
-                                dst.copy_(torch.multinomial(q_p, num_samples=1, generator=generator))
-                            if draft_pen_mask is not None:
-                                draft_pen_mask.index_fill_(0, dst, True)
+                                draft_ids_dev[:1].copy_(decode_tokens.reshape(1))
+                                for k_idx in range(draft_k):
+                                    cur_d_tok = draft_ids_dev[k_idx : k_idx + 1].view(1, 1)
+                                    d_rope_pos = cur_rope_start + k_idx
+                                    if signature is not None:
+                                        d_lg, ids, next_hc = self._run_mtp_graph(
+                                            signature, cur_d_tok, cur_d_hc, d_rope_pos, mtp_kv, 1, counters,
+                                        )
+                                        d_argmax = ids[1:]
+                                    else:
+                                        d_lg, d_argmax, next_hc = self._run_eager_mtp_draft_step(
+                                            cur_d_tok,
+                                            cur_d_hc,
+                                            d_rope_pos,
+                                            mtp_kv,
+                                            device,
+                                            execution_dtype,
+                                        )
+                                    # Graph replay copies this state into a distinct input
+                                    # buffer before writing the next output.
+                                    cur_d_hc = next_hc
+                                    dst = draft_ids_dev[k_idx + 1 : k_idx + 2]
+                                    if is_greedy and not penalize:
+                                        dst.copy_(d_argmax.view(1))
+                                    elif is_greedy:
+                                        lg_adj = torch.where(
+                                            draft_pen_mask.unsqueeze(0),
+                                            apply_penalty(d_lg, repetition_penalty, presence_penalty),
+                                            d_lg,
+                                        )
+                                        torch.argmax(lg_adj, dim=-1, out=dst)
+                                    else:
+                                        q_p = self._filtered_full_probs(
+                                            d_lg[0], temperature, top_k, top_p, min_p,
+                                            repetition_penalty, presence_penalty, draft_pen_mask,
+                                        )
+                                        draft_q_probs.append(q_p)
+                                        dst.copy_(torch.multinomial(q_p, num_samples=1, generator=generator))
+                                    if draft_pen_mask is not None:
+                                        draft_pen_mask.index_fill_(0, dst, True)
 
-                        window = draft_ids_dev[:verify_m]
+                                window = draft_ids_dev[:verify_m]
                         cand_tokens = window.tolist() if ple_state is not None else window
 
                     if cand_tokens is not None:
@@ -7198,26 +7049,16 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             sync_kv_pos = int(mtp_kv.index)
                             sync_rope_pos = cur_rope_start + draft_k
                             sync_hc = v_hc[:, draft_k - 1 : draft_k, :, :].contiguous()
-                            if use_mtp_graph and sync_kv_pos < int(mtp_graph_sig[3]):
-                                self._run_mtp_kv_sync_graph_step(
-                                    mtp_graph_sig,
-                                    cand_tokens[draft_k],
-                                    sync_hc,
-                                    sync_kv_pos,
-                                    sync_rope_pos,
-                                    mtp_kv,
-                                    execution_dtype,
-                                )
-                                mtp_kv.advance(1)
-                            elif (not use_mtp_graph) and sync_kv_pos < mtp_kv.capacity:
-                                self._run_eager_mtp_kv_sync_step(
-                                    cand_tokens[draft_k],
-                                    sync_hc,
-                                    sync_rope_pos,
-                                    mtp_kv,
-                                    device,
-                                    execution_dtype,
-                                )
+                            if sync_kv_pos < mtp_kv.capacity:
+                                with self._mtp_tail(sync_hc, mtp_kv) as signature:
+                                    if signature is not None:
+                                        self._run_mtp_graph(
+                                            signature, window[-1:], sync_hc, sync_rope_pos, mtp_kv, 0, counters,
+                                        )
+                                    else:
+                                        self._run_eager_mtp_kv_sync_step(
+                                            cand_tokens[draft_k], sync_hc, sync_rope_pos, mtp_kv, device, execution_dtype,
+                                        )
                             else:
                                 mtp_active = False
 
