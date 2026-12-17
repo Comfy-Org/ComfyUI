@@ -71,6 +71,30 @@ class ThreadWait:
         raise RuntimeError("Task cancelled")
 
 
+class InterruptThenThreadWait:
+    executor = None
+    release = threading.Event()
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {}}
+
+    RETURN_TYPES = ("STRING",)
+    FUNCTION = "execute"
+    OUTPUT_NODE = True
+
+    async def execute(self):
+        def work():
+            self.release.wait(5)
+            deadline = time.monotonic() + 5
+            while not comfy.model_management.processing_interrupted() and time.monotonic() < deadline:
+                time.sleep(0.005)
+        work_done = asyncio.get_running_loop().run_in_executor(None, work)
+        self.executor.interrupt("t")
+        await work_done
+        raise RuntimeError("Task cancelled")
+
+
 class Fail:
     @classmethod
     def INPUT_TYPES(cls):
@@ -117,8 +141,10 @@ def test_nodes(monkeypatch):
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestInterruptDuringNode", InterruptDuringNode)
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestNames", Names)
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestThreadWait", ThreadWait)
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestInterruptThenThreadWait", InterruptThenThreadWait)
     Wait.waiting, Wait.finish, Wait.cancelled = set(), set(), set()
     ThreadWait.started.clear()
+    InterruptThenThreadWait.release.clear()
     comfy.model_management.interrupt_current_processing(False)
 
 
@@ -228,6 +254,22 @@ def test_interrupt_reaches_a_thread_of_a_waiting_async_node():
         await until(ThreadWait.started.is_set)
         started = time.monotonic()
         executor.interrupt("t")
+        run = await asyncio.wait_for(task, 10)
+        return run, time.monotonic() - started
+
+    run, elapsed = asyncio.run(test())
+    assert ended(run) == "execution_interrupted"
+    assert elapsed < 2
+
+
+def test_interrupt_before_turn_release_reaches_a_thread_of_the_async_node():
+    async def test():
+        executor = InterruptThenThreadWait.executor = new_executor()
+        prompt = {"wait": {"class_type": "TestInterruptThenThreadWait", "inputs": {}}}
+        task = asyncio.create_task(executor.execute_async(prompt, "t", execute_outputs=["wait"]))
+        await until(lambda: executor.runs and executor.runs[0].blocked)
+        started = time.monotonic()
+        InterruptThenThreadWait.release.set()
         run = await asyncio.wait_for(task, 10)
         return run, time.monotonic() - started
 

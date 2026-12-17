@@ -783,7 +783,7 @@ class PromptExecutor:
             with comfy.model_management.interrupt_processing_mutex:
                 if comfy.model_management.interrupt_processing:
                     run.interrupted.set()
-                comfy.model_management.interrupt_processing = False
+                    comfy.model_management.interrupt_processing = self.runs == [run]
                 comfy.model_management.interrupt_processing_holder = None
                 self.turn_holder = None
         async with self.turn_changed:
