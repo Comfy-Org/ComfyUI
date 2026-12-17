@@ -72,6 +72,21 @@ def _tensor_version_safe(t: torch.Tensor) -> int:
     return int(t._version)
 
 
+def _packed_graph_safe(module, device, signature):
+    if not isinstance(module, comfy.ops.MixedPrecisionOp) or module.quant_format not in ("mxfp6", "fp8_hc"):
+        return True
+    weight = _resolve_vbar_module_weight(module) if hasattr(module, "_v") and module.comfy_cast_weights else module.weight
+    if not isinstance(weight, comfy.ops.QuantizedTensor):
+        return False
+    params = weight.params
+    scale = params.scale
+    if scale.is_meta or scale.device != device:
+        return False
+    signature.append((module.quant_format, getattr(params, "mode", None), module._full_precision_mm,
+                      scale.data_ptr(), scale.shape, scale.dtype, _tensor_version_safe(scale)))
+    return True
+
+
 @dataclass
 class Qwen4Config:
     vocab_size: int = 248320
@@ -132,6 +147,7 @@ class Qwen4Config:
     transformer_type: str = "qwen4"
     rope_dims: list = None
     rope_scale: float = None
+    allow_pdl: bool = False
 
 
 def qwen4_detect(state_dict: dict, prefix: str = "") -> dict:
@@ -464,6 +480,7 @@ class HyperConnection(nn.Module):
         self.hc_count = config.hc_count
         self.hidden_size = config.hidden_size
         self.hc_lowrank = config.hc_lowrank
+        self.allow_pdl = config.allow_pdl is True
         self.has_inject = has_inject
         hc_dim = self.hc_count * self.hidden_size
 
@@ -594,10 +611,35 @@ class HyperConnection(nn.Module):
             down = self.input_mix_weight_down(xn_flat)
             inject = None
 
-        lo = F.silu(down.float() * inv_c).to(x.dtype)
-        gate = self.input_mix_weight_up(lo).view(batch, seq_len, c, d)
-        mixed = (xn.float() * torch.sigmoid(gate.float())).mean(dim=2).to(x.dtype)
-        return mixed, inject
+        return self._mix(xn, down), inject
+
+    def _mix(self, xn, down):
+        lo = F.silu(down.float() * (1.0 / self.hc_count)).to(xn.dtype)
+        gate = self.input_mix_weight_up(lo).view_as(xn)
+        return (xn.float() * torch.sigmoid(gate.float())).mean(dim=2).to(xn.dtype)
+
+    def pre_mix_after_attention(self, x, h, inject):
+        down = self.input_mix_weight_down
+        if (not isinstance(down, comfy.ops.MixedPrecisionOp) or down.quant_format != "fp8_hc"
+                or down._full_precision_mm or down.comfy_force_forward or down.weight_function
+                or getattr(down, "comfy_force_cast_weights", False)
+                or x.dtype not in (torch.float32, torch.bfloat16) or x.device.type not in ("cpu", "cuda")
+                or x.requires_grad or h.requires_grad or inject.requires_grad or x.shape[-1] % 32
+                or not 1 <= x.shape[0] * x.shape[1] <= 16):
+            return None
+        op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("fp8_hc_down", x.device)
+        if op is None:
+            return None
+        norm = comfy.model_management.cast_to_device(self.hc_norm.weight, x.device, torch.float32)
+        with comfy.ops.CastBiasWeightContext(
+            down, dtype=down.weight.dtype, device=x.device, compute_dtype=x.dtype, want_requant=True, offloadable=True
+        ) as (weight, _):
+            if not isinstance(weight, comfy.ops.QuantizedTensor):
+                return None
+            x, xn, lo = op(x, h.unsqueeze(0), inject, norm, *weight.layout_cls.get_plain_tensors(weight),
+                           eps=self.hc_norm.eps, allow_pdl=self.allow_pdl)
+        next_inject = self.block_inject_weight(xn.flatten(-2)).float() * (1.0 / self.hc_count)
+        return x, self._mix(xn, lo), next_inject
 
     def post_combine(
         self,
@@ -2763,9 +2805,12 @@ class Qwen4TransformerBlock(nn.Module):
                 graph_rope_cs=graph_rope_cs,
                 graph_kv_arange=graph_kv_arange,
             )
-        x = self.attn_hyper_connection.post_combine(x, h, attn_inject, inplace=True)
-
-        mlp_in, mlp_inject = self.mlp_hyper_connection.pre_mix(x)
+        fused = self.mlp_hyper_connection.pre_mix_after_attention(x, h, attn_inject)
+        if fused is None:
+            x = self.attn_hyper_connection.post_combine(x, h, attn_inject, inplace=True)
+            mlp_in, mlp_inject = self.mlp_hyper_connection.pre_mix(x)
+        else:
+            x, mlp_in, mlp_inject = fused
         ffn_out = self.mlp(mlp_in, norm=None)
         x = self.mlp_hyper_connection.post_combine(x, ffn_out, mlp_inject, inplace=True)
         return x, present_key_value
@@ -3297,6 +3342,8 @@ class Qwen4Transformer(nn.Module):
                     return None
                 if getattr(sub, "_v_signature", None) is None:
                     return None
+            if not _packed_graph_safe(sub, device, weight_sig):
+                return None
             for p in sub._parameters.values():
                 if p is None:
                     continue
@@ -4533,6 +4580,8 @@ class Qwen4Transformer(nn.Module):
                     if vs_raw is None:
                         return None, {}
                     vbar_sig.append((layer_idx, int(sub._v[1]), tuple(int(x) for x in vs_raw)))
+                if not _packed_graph_safe(sub, dev, storage_sig):
+                    return None, {}
                 for pname, p in sub._parameters.items():
                     if p is None or (is_vbar_cast and pname in ("weight", "bias")):
                         continue
@@ -4869,6 +4918,8 @@ class Qwen4Transformer(nn.Module):
                     if vs_raw is None:
                         return None, {}
                     vbar_sig.append((int(sub._v[1]), tuple(int(x) for x in vs_raw)))
+                if not _packed_graph_safe(sub, dev, storage_sig):
+                    return None, {}
                 for pname, p in sub._parameters.items():
                     if p is None or (is_vbar_cast and pname in ("weight", "bias")):
                         continue
@@ -5710,6 +5761,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 if getattr(sub, "weight_lowvram_function", None) is not None:
                     return None
                 if hasattr(sub, "_v") and getattr(sub, "comfy_cast_weights", False):
+                    return None
+                if not _packed_graph_safe(sub, device, weight_sig):
                     return None
                 for p in sub._parameters.values():
                     if p is None:

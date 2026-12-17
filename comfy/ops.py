@@ -1401,6 +1401,23 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
         # Per-format scales; fp8 dtype views handle both legacy uint8-on-disk and native fp8.
         if module.quant_format in ("float8_e4m3fn", "float8_e5m2"):
             scales = {"scale": pop_scale("weight_scale")}
+        elif module.quant_format in ("mxfp6", "fp8_hc"):
+            n, k = module._orig_shape
+            fp6 = module.quant_format == "mxfp6"
+            scale = pop_scale("weight_scale")
+            if not fp6 and scale is not None and scale.shape == (n,):
+                scale = scale.reshape(n, 1)
+            valid_scales = ((n, k // 32),) if fp6 else ((n, k // 32), (n, 1))
+            if (k % 32 or weight.shape != (n, k * 3 // 4 if fp6 else k) or weight.dtype != qconfig["storage_t"]
+                    or scale is None or scale.shape not in valid_scales
+                    or not (scale.dtype == torch.float32 or (fp6 and scale.dtype == torch.uint8))):
+                raise ValueError(f"Invalid {module.quant_format} weight or scale for {layer_name}")
+            scales = {"scale": scale}
+            if fp6:
+                mode = layer_conf.get("mode", "e2m3")
+                if mode not in ("e2m3", "e3m2"):
+                    raise ValueError(f"Invalid MXFP6 mode for {layer_name}")
+                scales["mode"] = mode
         elif module.quant_format == "mxfp8":
             bs = pop_scale("weight_scale", torch.float8_e8m0fnu)
             if bs is None:
@@ -1550,7 +1567,9 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
         if getattr(module, '_full_precision_mm_config', False):
             quant_conf["full_precision_matrix_mult"] = True
         params = getattr(module.weight, "_params", None)
-        if module.quant_format == "int8_tensorwise" and getattr(params, "convrot", False):
+        if module.quant_format == "mxfp6":
+            quant_conf["mode"] = params.mode
+        elif module.quant_format == "int8_tensorwise" and getattr(params, "convrot", False):
             quant_conf["convrot"] = True
             quant_conf["convrot_groupsize"] = getattr(params, "convrot_groupsize", 256)
         elif module.quant_format == "convrot_w4a4":
@@ -1716,6 +1735,15 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return _quantized_weight_state_dict(self, sd, prefix, extra_quant_params=("input_scale", "pre_quant_scale"))
 
             def _forward(self, input, weight, bias):
+                if self.quant_format in ("mxfp6", "fp8_hc") and isinstance(weight, QuantizedTensor):
+                    if (not input.requires_grad and not self._full_precision_mm and not getattr(self, "comfy_force_cast_weights", False)
+                            and input.device.type in ("cpu", "cuda") and 1 <= input.numel() // self.in_features <= 16):
+                        op = resolve_comfy_kitchen_nvrtc_op(self.quant_format + "_dense", input.device)
+                        if op is not None:
+                            options = {"mode": weight.params.mode} if self.quant_format == "mxfp6" else {}
+                            out = op(input, *weight.layout_cls.get_plain_tensors(weight), **options)
+                            return out if bias is None else out + bias
+                    weight = weight.dequantize()
                 return torch.nn.functional.linear(input, weight, bias)
 
             def forward_comfy_cast_weights(
