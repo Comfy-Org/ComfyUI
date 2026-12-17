@@ -26,6 +26,7 @@ def _parse_args():
     parser.add_argument("--synthetic-video-gb", type=float, default=0.0, help="Approximate GiB of synthetic Wan weights")
     parser.add_argument("--video-steps", type=int, default=2)
     parser.add_argument("--cycles", type=int, default=2, help="Video runs following the baseline")
+    parser.add_argument("--expert-slab-gb", type=float, help="Total GiB for per-expert caching across target layers")
     parser.add_argument("--max-vram-gb", type=float, default=0.0,
                         help="Simulate a smaller GPU by reserving (total_vram - max_vram_gb) GiB via DynamicVRAM")
     parser.add_argument("--allow-spilling", action="store_true",
@@ -33,6 +34,7 @@ def _parse_args():
     parser.add_argument("--steady-tokens", type=int, default=128)
     parser.add_argument("--warmup-tokens", type=int, default=24)
     parser.add_argument("--json-out", type=Path)
+    parser.add_argument("--require-eviction", action="store_true", help="Fail if video does not evict Qwen4 pages")
     parser.add_argument("--strict", action="store_true")
     args = parser.parse_args()
     args.modes = [mode.strip() for mode in args.modes.split(",")]
@@ -40,6 +42,8 @@ def _parse_args():
         parser.error("Choose distinct modes from " + ", ".join(MODES))
     if not args.video_model and not 0 < args.synthetic_video_gb < math.inf:
         parser.error("Supply --video-model or a positive --synthetic-video-gb")
+    if args.expert_slab_gb is not None and args.expert_slab_gb < 0:
+        parser.error("Expert slab budget must be non-negative")
     if min(args.cycles, args.video_steps, args.steady_tokens, args.warmup_tokens) < 1:
         parser.error("Cycles, steps and token counts must be positive")
     if any(mode.startswith("dflash") for mode in args.modes) and not args.dflash2_path:
@@ -66,6 +70,8 @@ def _load_qwen(args, device):
         draft = str(files[0])
     options = dict(initial_device=torch.device("cpu"), load_device=device, graph_block_group_size=args.group_size,
                    dflash2_path=draft, dflash2_quant=args.dflash2_quant)
+    if args.expert_slab_gb is not None:
+        options["expert_slab_budget_bytes"] = int(args.expert_slab_gb * GIB)
     if args.mtp_path:
         weights, metadata = utils.load_torch_file(path, safe_load=True, return_metadata=True)
         weights, metadata = utils.convert_old_quants(weights, model_prefix="", metadata=metadata)
@@ -235,13 +241,15 @@ def _decode(model, prompt, counters, mode, count):
                         block_captures=counters.graph_block_captures, block_replays=counters.graph_block_replays,
                         tail_captures=counters.tail_graph_captures, tail_replays=counters.tail_graph_replays,
                         eager_fb=counters.graph_block_eager_fallbacks, mtp_steps=counters.mtp_steps,
-                        dflash2_steps=counters.dflash2_steps)
+                        dflash2_steps=counters.dflash2_steps, expert_slab_hits=counters.expert_slab_hits,
+                        expert_slab_misses=counters.expert_slab_misses, expert_slab_evictions=counters.expert_slab_evictions,
+                        expert_slab_bytes_transferred=counters.expert_slab_bytes_transferred)
 
 
 def _benchmark(args, device):
     import torch
     from comfy import model_management as mm, ops
-    from comfy.text_encoders.qwen4 import attach_qwen4_execution_counters
+    from comfy.text_encoders.qwen4 import Qwen4Experts, attach_qwen4_execution_counters
 
     clip, model = _load_qwen(args, device)
     patcher = clip.patcher
@@ -255,6 +263,25 @@ def _benchmark(args, device):
     baseline = {}
     cycles = []
     failures = []
+
+    target = model.model
+    banks = [module for module in model.modules() if isinstance(module, Qwen4Experts)]
+    cap = torch.cuda.get_device_properties(device).total_memory
+    if args.max_vram_gb > 0:
+        cap = min(cap, int(args.max_vram_gb * GIB))
+
+    def snapshot():
+        graphs = dict(blocks=len(target._block_graphs), post=sum(e.get("post_graph") is not None for e in target._block_graphs.values()),
+                      tails=int(target._tail_graph is not None) + sum(e is not None for e, _ in target._other_tails.values()),
+                      whole=int(target._whole_graph is not None) + len(target._whole_verify_graphs),
+                      commits=sum(len(b.get("commit_graphs") or ()) for b in target._decode_graph_buffers.values()),
+                      slots=int("graph" in (target._slot_buffers or {})),
+                      mtp=int(model._mtp_draft_graph is not None) + int(model._mtp_sync_graph is not None))
+        return dict(pinned_host_bytes=sum(bank.pinned_host_bytes() for bank in banks),
+                    slabs_alive=sum(bank.slab is not None for bank in banks),
+                    routing_tables_alive=sum(bank._tier_slot_cache is not None for bank in banks),
+                    graph_counts=graphs, allocated_bytes=torch.cuda.memory_allocated(device),
+                    reserved_bytes=torch.cuda.memory_reserved(device))
 
     def cache_empty():
         return all(ple.gpu_cache is None for ple in ples)
@@ -281,7 +308,11 @@ def _benchmark(args, device):
                               evicted_gib=(before - after) / GIB, evicted_pct=100 * (before - after) / before if before else 0,
                               video_vbar_loaded_gib=loaded / GIB, free_during_video_gib=torch.cuda.mem_get_info(device)[0] / GIB,
                               video_ple_cache_empty=cache_empty())
-                check(before > after and loaded > 0, "video did not evict Qwen4 pages")
+                required = args.require_eviction or before + video.model_size() > cap
+                record.update(eviction_required=required, coexistence=before == after and loaded > 0)
+                check(loaded > 0, "no resident video pages")
+                if required:
+                    check(before > after, "video did not evict Qwen4 pages")
                 check(record["video_ple_cache_empty"], "PLE cache retained during video")
                 video.unpatch_model(torch.device("cpu"), unpatch_weights=True)
                 mm.reset_cast_buffers()
@@ -307,7 +338,7 @@ def _benchmark(args, device):
                     if not args.allow_spilling:
                         check(steady["eager_fb"] == 0, f"{mode} steady eager fallback")
                     check(steady["block_replays"] > 0, f"{mode} no block replay")
-                    if mode == args.modes[0]:
+                    if mode == args.modes[0] and (not cycle or record["evicted_gib"] > 0):
                         check(warm["block_captures"] + steady["block_captures"] > 0, f"{mode} no block capture")
                     if mode != "m1":
                         key = "mtp_steps" if mode == "mtp3" else "dflash2_steps"
@@ -319,8 +350,7 @@ def _benchmark(args, device):
                     check(len(tokens) == matches == args.steady_tokens, f"{mode} token parity {matches}/{args.steady_tokens}")
                     record["modes"][mode] = dict(warmup=warm, steady=steady, matching_tokens=matches,
                                                  recovery_ratio=steady["tok_s"] / rate if rate else None)
-            record.update(free_gib=torch.cuda.mem_get_info(device)[0] / GIB, allocated_bytes=torch.cuda.memory_allocated(device),
-                          qwen4_vbar_bytes=_vbar_bytes(patcher))
+            record.update(free_gib=torch.cuda.mem_get_info(device)[0] / GIB, qwen4_vbar_bytes=_vbar_bytes(patcher), **snapshot())
             check(record["qwen4_vbar_bytes"] > 0, "no resident Qwen4 pages")
             if args.allow_spilling:
                 if cycle >= 2:
@@ -330,18 +360,19 @@ def _benchmark(args, device):
                 growth = record["qwen4_vbar_bytes"] - cycles[0]["qwen4_vbar_bytes"]
                 check(growth <= 0, f"qwen4_vbar_bytes grew by {growth} bytes")
             # The first video run allocates its cuBLAS workspace.
-            if cycle >= 2:
+            if args.strict and cycle >= 2:
                 growth = record["allocated_bytes"] - cycles[1]["allocated_bytes"]
-                check(growth <= 2 * 1024**2, f"allocated_bytes grew by {growth} bytes since Cycle 1")
+                check(growth == 0, f"allocated_bytes changed by {growth} bytes since Cycle 1")
     finally:
-        model.invalidate_cuda_graphs()
-        patcher.unpatch_model(torch.device("cpu"), unpatch_weights=True)
         mm.unload_all_models()
-        mm.reset_cast_buffers()
-        mm.soft_empty_cache()
+        torch.cuda.synchronize(device)
+        final = snapshot()
     remaining = patcher.loaded_size()
+    for key in ("slabs_alive", "routing_tables_alive", "pinned_host_bytes"):
+        check(final[key] == 0, f"{key}={final[key]} after unload")
+    check(not any(final["graph_counts"].values()), "CUDA graphs retained after unload")
     check(remaining == 0, f"{remaining} bytes after unload")
-    return dict(cycles=cycles, failures=failures, final_loaded_bytes=remaining, final_loaded_gib=remaining / GIB,
+    return dict(cycles=cycles, failures=failures, after_unload=final, final_loaded_bytes=remaining, final_loaded_gib=remaining / GIB,
                 final_free_gib=torch.cuda.mem_get_info(device)[0] / GIB)
 
 
@@ -378,7 +409,8 @@ def main():
     sys.stdout.write(report + "\n")
     if args.json_out:
         args.json_out.write_text(report + "\n", encoding="utf-8")
-    return int(args.strict and bool(result["failures"]))
+    return int((args.strict and bool(result["failures"])) or (args.require_eviction and any(
+        cycle["evicted_gib"] <= 0 for cycle in result["cycles"][1:])))
 
 
 if __name__ == "__main__":
