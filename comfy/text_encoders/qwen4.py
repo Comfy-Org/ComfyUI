@@ -6014,7 +6014,8 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             else:
                 with comfy.ops.CastBiasWeightContext(emb, out[:, -1], offloadable=True) as (weight, _bias):
                     logits = F.linear(out[:, -1], weight, None)
-        static_logits.copy_(logits)
+        if static_logits is not None:
+            static_logits.copy_(logits)
         torch.argmax(logits, dim=-1, keepdim=True, out=static_next_tok)
 
     def _run_mtp_graph(self, signature, token, hidden, rope_pos, kv, depth, counters):
@@ -6034,7 +6035,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                     "hidden": torch.empty_like(hidden),
                     "meta": torch.empty(5, dtype=torch.int32, device=dev),
                     "out": torch.empty_like(hidden) if depth else None,
-                    "logits": hidden.new_empty((1, 0 if self.model._screened_head else self.model.vocab_size)) if depth else None,
+                    "logits": hidden.new_empty((1, self.model.vocab_size)) if depth == 1 and self.model._screened_head is None else None,
                 }
             if depth:
                 self._mtp_draft_warmed = entry

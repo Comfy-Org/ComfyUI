@@ -734,3 +734,34 @@ def test_prefix_graphs_follow_verify_buffers_and_writable_state(monkeypatch):
     target._commit_block_prefix(shared, commits, None, 2, device)
     assert len(captured) == 16
     assert len(launches) == 5
+
+
+@torch.inference_mode()
+def test_mtp_chain_matches_individual_draft_steps():
+    model = _model(dtype=torch.bfloat16)
+    device = torch.device("cpu")
+    hidden = torch.randn(1, 1, 4, 128, dtype=model.dtype)
+    token = torch.tensor([[17]])
+    kv = model._borrow_mtp_kv_cache(64, device, model.dtype)
+    _, ids, state = model._run_mtp_graph(((), {}), token, hidden, 0, kv, 3, None)
+    expected_ids = [17]
+    init = model.mtp.layers[0].self_attn.init_kv_cache
+    eager = init(1, 64, device, model.dtype, {}, storage_device=device)
+    reference = init(1, 64, device, model.dtype, {}, storage_device=device)
+    eager_state = expected_state = hidden
+    table = model.model._get_rope_cos_sin_table(device, 64)
+    for step in range(3):
+        pos = torch.tensor([step], dtype=torch.int32)
+        output = torch.empty_like(token)
+        next_state = torch.empty_like(hidden)
+        model._mtp_draft_graph_body(
+            token, expected_state, pos, pos + 1, pos.expand(3), None, table, reference, model.dtype,
+            hidden.new_empty((1, model.model.vocab_size)), output, next_state,
+        )
+        _, token, eager_state = model._run_eager_mtp_draft_step(token, eager_state, step, eager, device, model.dtype)
+        assert torch.equal(token, output)
+        expected_ids.append(int(token))
+        expected_state = next_state
+    assert ids.tolist() == expected_ids
+    assert torch.equal(state, expected_state)
+    assert torch.equal(kv.key[:, :, :3], reference.key[:, :, :3])
