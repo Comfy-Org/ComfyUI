@@ -1,0 +1,566 @@
+"""Unit tests for native Qwen4 Multi-Token Prediction (MTP) speculative decoding.
+
+Covers:
+1. ComfyUI TextGenerateV2 ``mtp`` option resolution (auto, off, 1..5, tree* modes, no-MTP checkpoint).
+2. Qwen4MTPHead K=1, K=2, K=3 exact greedy parity vs ``mtp="off"`` on a hybrid GDN + QSA + PLE model.
+3. Forced full-accept (bonus + MTP KV sync), partial-accept, and full-reject GDN/PLE rollback parity.
+4. Repetition penalty and presence penalty exact greedy parity (with and without initial_tokens).
+5. Mid-verify stop-token truncation and clean KV/GDN/PLE rollback parity.
+6. VLM 3D M-RoPE position_ids parity (where ``next_pos != past_len``).
+7. Stochastic speculative rejection sampling stability and bounds.
+8. TextGenerateV2 end-to-end ``mtp`` option wiring.
+9. ``invalidate_cuda_graphs()`` cleanup of ``_mtp_draft_graph``, ``_mtp_sync_graph``,
+   ``_mtp_kv_pool``, and ``_whole_verify_graphs`` (including ``rollback_graphs``).
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from comfy.cli_args import args as cli_args
+
+cli_args.cpu = True
+
+import comfy.model_state as model_state_mod
+import comfy.ops as comfy_ops
+from comfy.text_encoders import qwen4 as qwen4_mod
+from comfy_extras.nodes_textgen import TextGenerateV2
+
+
+def _make_tiny_mtp_qwen4(
+    *,
+    seed: int = 1234,
+    with_ple: bool = True,
+    with_indexer: bool = True,
+    with_mtp: bool = True,
+    stop_tokens: list[int] | None = None,
+) -> qwen4_mod.Qwen4:
+    """Build a deterministic tiny hybrid Qwen4 (GDN + QSA + optional PLE + optional MTP) on CPU."""
+    torch.manual_seed(seed)
+    cfg = {
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "hc_count": 4,
+        "num_hidden_layers": 3,
+        "layer_types": ["linear_attention", "full_attention", "linear_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "partial_rotary_factor": 0.25,
+        "rope_theta": 10000.0,
+        "mrope_section": [2, 1, 1],
+        "indexer_n_heads": 2 if with_indexer else 0,
+        "indexer_head_dim": 16 if with_indexer else 0,
+        "indexer_compress_ratio": 4 if with_indexer else 0,
+        "indexer_budget": 16 if with_indexer else 0,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "conv_kernel_size": 4,
+        "num_experts": 0,
+        "intermediate_size": 128,
+        "ple_layer_idx": 1 if with_ple else -1,
+        "ple_vocab_size": 256,
+        "ple_embedding_dim": 16,
+        "ple_conv_kernel_size": 3,
+        "ngram_size": 3,
+        "lm_head": True,
+        "mtp": with_mtp,
+        "has_vision": False,
+        "stop_tokens": [0, 1] if stop_tokens is None else list(stop_tokens),
+    }
+    ops = comfy_ops.manual_cast
+    qwen4 = qwen4_mod.Qwen4(cfg, dtype=torch.float32, device="cpu", ops=ops)
+    with torch.no_grad():
+        for name, p in qwen4.named_parameters():
+            if "A_log" in name:
+                p.uniform_(-2.0, -0.5)
+            elif "norm" in name and p.ndim <= 2:
+                p.uniform_(-0.05, 0.05)
+            else:
+                p.normal_(mean=0.0, std=0.08)
+    qwen4.eval()
+    return qwen4
+
+
+def _prompt_embeds_and_ids(qwen4: qwen4_mod.Qwen4, token_ids: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+    ids = torch.tensor([token_ids], dtype=torch.long)
+    with torch.no_grad():
+        emb = qwen4.model.embed_tokens(ids).to(torch.float32)
+    return emb, ids
+
+
+# ---------------------------------------------------------------------------
+# 1. Option Resolution (TextGenerateV2 + Python API)
+# ---------------------------------------------------------------------------
+def test_resolve_mtp_mode_options():
+    q_with = _make_tiny_mtp_qwen4(with_ple=False, with_indexer=False, with_mtp=True)
+    assert q_with._resolve_mtp_mode(False) == (0, False)
+    assert q_with._resolve_mtp_mode(None) == (0, False)
+    assert q_with._resolve_mtp_mode("off") == (0, False)
+    assert q_with._resolve_mtp_mode("0") == (0, False)
+    assert q_with._resolve_mtp_mode(0) == (0, False)
+    assert q_with._resolve_mtp_mode(True) == (3, True)
+    assert q_with._resolve_mtp_mode("auto") == (3, True)
+    assert q_with._resolve_mtp_mode("1") == (1, False)
+    assert q_with._resolve_mtp_mode("2") == (2, False)
+    assert q_with._resolve_mtp_mode("3") == (3, False)
+    assert q_with._resolve_mtp_mode("4") == (4, False)
+    assert q_with._resolve_mtp_mode("5") == (5, False)
+    assert q_with._resolve_mtp_mode("k2") == (2, False)
+    assert q_with._resolve_mtp_mode(3) == (3, False)
+    assert q_with._resolve_mtp_mode("tree2s1") == (2, False)
+    assert q_with._resolve_mtp_mode("tree3s1") == (3, False)
+    assert q_with._resolve_mtp_mode("tree4s1m8") == (4, False)
+
+    q_without = _make_tiny_mtp_qwen4(with_ple=False, with_indexer=False, with_mtp=False)
+    assert q_without.mtp is None
+    assert q_without._resolve_mtp_mode(True) == (0, False)
+    assert q_without._resolve_mtp_mode("3") == (0, False)
+
+
+# ---------------------------------------------------------------------------
+# 2. Qwen4MTPHead K=1, 2, 3 Exact Greedy Parity vs mtp="off"
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mtp_mode", ["1", "2", "3", "auto"])
+def test_mtp_k1_k2_k3_exact_greedy_parity_vs_off(mtp_mode: str):
+    qwen4 = _make_tiny_mtp_qwen4(seed=101, with_ple=True, with_indexer=True, with_mtp=True)
+    counters = qwen4_mod.attach_qwen4_execution_counters(qwen4)
+    prompt_ids = [10, 21, 32, 43, 54, 65]
+    emb, ids = _prompt_embeds_and_ids(qwen4, prompt_ids)
+
+    with torch.no_grad():
+        ref = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=16,
+            temperature=0.0,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp="off",
+        )
+        counters.reset()
+        got = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=16,
+            temperature=0.0,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp=mtp_mode,
+        )
+
+    assert len(ref) == 16
+    assert got == ref
+    assert counters.mtp_steps > 0
+    assert counters.mtp_draft_tokens > 0
+
+
+# ---------------------------------------------------------------------------
+# 3. Forced Full-Accept, Partial-Accept, and Full-Reject GDN + PLE Rollback Parity
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("scenario", ["all_accept", "partial_accept", "all_reject"])
+def test_mtp_forced_accept_partial_reject_rollback_parity(monkeypatch, scenario: str):
+    qwen4 = _make_tiny_mtp_qwen4(seed=202, with_ple=True, with_indexer=True, with_mtp=True, stop_tokens=[])
+    counters = qwen4_mod.attach_qwen4_execution_counters(qwen4)
+    prompt_ids = [7, 14, 28, 42, 56, 70]
+    emb, ids = _prompt_embeds_and_ids(qwen4, prompt_ids)
+
+    ref_state = model_state_mod.ModelState()
+    with torch.no_grad():
+        ref = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=14,
+            temperature=0.0,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp="off",
+            model_state=ref_state,
+        )
+    assert len(ref) == 14
+
+    orig_draft = qwen4._run_eager_mtp_draft_step
+    draft_cursor = {"emitted_so_far": 1, "k_in_step": 0}
+    orig_verify = qwen4.model._run_eager_verify_step
+
+    def _controlled_draft(host_tok_id, in_hc, rope_pos_int, mtp_kv, device, exec_dtype):
+        logits, _, out_hc = orig_draft(host_tok_id, in_hc, rope_pos_int, mtp_kv, device, exec_dtype)
+        k_idx = draft_cursor["k_in_step"]
+        target_pos = draft_cursor["emitted_so_far"] + k_idx
+        draft_cursor["k_in_step"] += 1
+
+        true_tok = ref[target_pos] if target_pos < len(ref) else 5
+        wrong_tok = ((true_tok + 17) % 120) + 2
+        if wrong_tok == true_tok:
+            wrong_tok = ((wrong_tok + 1) % 120) + 2
+
+        if scenario == "all_accept":
+            forced_tok = true_tok
+        elif scenario == "partial_accept":
+            # Accept draft 0, reject draft 1 -> forces rollback at n_acc = 2 (mid-verify)
+            forced_tok = true_tok if k_idx == 0 else wrong_tok
+        else:
+            # Reject draft 0 immediately -> forces rollback at n_acc = 1
+            forced_tok = wrong_tok
+
+        patched_logits = torch.full_like(logits, -10.0)
+        patched_logits[0, forced_tok] = 20.0
+        patched_tok = torch.tensor([[forced_tok]], dtype=torch.long, device=device)
+        return patched_logits, patched_tok, out_hc
+
+    def _tracking_verify(*args, **kwargs):
+        out = orig_verify(*args, **kwargs)
+        # Update cursor based on what scenario will accept in this K=3 verify step
+        if scenario == "all_accept":
+            draft_cursor["emitted_so_far"] += 4
+        elif scenario == "partial_accept":
+            draft_cursor["emitted_so_far"] += 2
+        else:
+            draft_cursor["emitted_so_far"] += 1
+        draft_cursor["k_in_step"] = 0
+        return out
+
+    monkeypatch.setattr(qwen4, "_run_eager_mtp_draft_step", _controlled_draft)
+    monkeypatch.setattr(qwen4.model, "_run_eager_verify_step", _tracking_verify)
+
+    mtp_state = model_state_mod.ModelState()
+    counters.reset()
+    with torch.no_grad():
+        got = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=14,
+            temperature=0.0,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp="3",
+            model_state=mtp_state,
+        )
+
+    assert got == ref
+    assert counters.mtp_steps > 0
+    if scenario == "all_accept":
+        assert counters.mtp_accepted_tokens > 0
+    elif scenario == "partial_accept":
+        assert counters.mtp_accepted_tokens > 0
+        assert counters.mtp_rollbacks > 0
+    else:
+        assert counters.mtp_accepted_tokens == 0
+        assert counters.mtp_rollbacks == counters.mtp_steps
+
+    # Verify exact saved KV / GDN / PLE state parity after rollback!
+    assert mtp_state.metadata["length"] == ref_state.metadata["length"]
+    assert mtp_state.metadata["position"] == ref_state.metadata["position"]
+    assert mtp_state.metadata["pending"] == ref_state.metadata["pending"]
+    for ref_c, mtp_c in zip(ref_state.metadata["caches"], mtp_state.metadata["caches"]):
+        for key in ref_c:
+            val_r, val_m = ref_c[key], mtp_c[key]
+            if torch.is_tensor(val_r):
+                torch.testing.assert_close(val_m, val_r, atol=1e-4, rtol=1e-4)
+            else:
+                assert val_m == val_r
+
+
+# ---------------------------------------------------------------------------
+# 4. Repetition & Presence Penalty Parity
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mtp_mode", ["1", "2", "3"])
+def test_mtp_repetition_and_presence_penalty_parity(mtp_mode: str):
+    qwen4 = _make_tiny_mtp_qwen4(seed=303, with_ple=True, with_indexer=True, with_mtp=True)
+    prompt_ids = [11, 22, 33, 44, 55]
+    emb, ids = _prompt_embeds_and_ids(qwen4, prompt_ids)
+
+    with torch.no_grad():
+        ref = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=16,
+            temperature=0.0,
+            repetition_penalty=1.35,
+            presence_penalty=0.6,
+            initial_tokens=prompt_ids,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp="off",
+        )
+        got = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=16,
+            temperature=0.0,
+            repetition_penalty=1.35,
+            presence_penalty=0.6,
+            initial_tokens=prompt_ids,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp=mtp_mode,
+        )
+
+    assert got == ref
+
+
+# ---------------------------------------------------------------------------
+# 5. Stop-Token Mid-Verify Parity (Rollback Truncates Exactly at Stop Token)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("stop_pos_idx", [1, 2, 3])
+def test_mtp_stop_token_mid_verify_parity(monkeypatch, stop_pos_idx: int):
+    qwen4 = _make_tiny_mtp_qwen4(seed=404, with_ple=True, with_indexer=False, with_mtp=True, stop_tokens=[])
+    prompt_ids = [9, 18, 27, 36]
+    emb, ids = _prompt_embeds_and_ids(qwen4, prompt_ids)
+
+    # First run greedy baseline with no stop tokens to discover exact token at stop_pos_idx
+    with torch.no_grad():
+        full_seq = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=10,
+            temperature=0.0,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            stop_tokens=[],
+            mtp="off",
+        )
+    chosen_stop = full_seq[stop_pos_idx]
+    expected_prefix = full_seq[: full_seq.index(chosen_stop) + 1]
+
+    # Force MTP to draft exact full_seq tokens so stop token occurs mid-verify!
+    orig_draft = qwen4._run_eager_mtp_draft_step
+    step_k = {"k": 0}
+
+    def _exact_draft(host_tok_id, in_hc, rope_pos_int, mtp_kv, device, exec_dtype):
+        logits, _, out_hc = orig_draft(host_tok_id, in_hc, rope_pos_int, mtp_kv, device, exec_dtype)
+        idx = 1 + step_k["k"]
+        step_k["k"] += 1
+        tok = full_seq[idx] if idx < len(full_seq) else 5
+        patched = torch.full_like(logits, -10.0)
+        patched[0, tok] = 20.0
+        return patched, torch.tensor([[tok]], dtype=torch.long, device=device), out_hc
+
+    monkeypatch.setattr(qwen4, "_run_eager_mtp_draft_step", _exact_draft)
+
+    ref_state = model_state_mod.ModelState()
+    mtp_state = model_state_mod.ModelState()
+    with torch.no_grad():
+        ref = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=10,
+            temperature=0.0,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            stop_tokens=[chosen_stop],
+            mtp="off",
+            model_state=ref_state,
+        )
+        got = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=10,
+            temperature=0.0,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            stop_tokens=[chosen_stop],
+            mtp="3",
+            model_state=mtp_state,
+        )
+
+    assert ref == expected_prefix
+    assert got == ref
+    assert got[-1] == chosen_stop
+    assert mtp_state.metadata["length"] == ref_state.metadata["length"]
+
+
+# ---------------------------------------------------------------------------
+# 6. VLM 3D M-RoPE Position IDs Parity (next_pos != past_len)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("mtp_mode", ["2", "3", "auto"])
+def test_mtp_vlm_3d_mrope_parity(mtp_mode: str):
+    qwen4 = _make_tiny_mtp_qwen4(seed=505, with_ple=True, with_indexer=True, with_mtp=True, stop_tokens=[])
+    prompt_ids = [5, 6, 99, 99, 99, 99, 7, 8]  # 4 vision tokens in the middle
+    emb, ids = _prompt_embeds_and_ids(qwen4, prompt_ids)
+
+    # Realistic 3D M-RoPE grid (shape [3, L] matching qwen2vl_mrope_position_ids)
+    # where image tokens share t=2, h in {2,3}, w in {2,3}, so trailing text ends at pos 5
+    # while past_len is 8 (next_pos=6 != past_len=8!).
+    pos_3d = torch.tensor(
+        [
+            [0, 1, 2, 2, 2, 2, 4, 5],  # T
+            [0, 1, 2, 2, 3, 3, 4, 5],  # H
+            [0, 1, 2, 3, 2, 3, 4, 5],  # W
+        ],
+        dtype=torch.long,
+    )
+
+    with torch.no_grad():
+        ref = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=12,
+            temperature=0.0,
+            position_ids=pos_3d.clone(),
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp="off",
+        )
+        got = qwen4.generate(
+            emb.clone(),
+            do_sample=False,
+            max_length=12,
+            temperature=0.0,
+            position_ids=pos_3d.clone(),
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp=mtp_mode,
+        )
+
+    assert len(ref) == 12
+    assert got == ref
+
+
+# ---------------------------------------------------------------------------
+# 7. Stochastic Speculative Rejection Sampling Stability
+# ---------------------------------------------------------------------------
+def test_mtp_stochastic_speculative_sampling():
+    qwen4 = _make_tiny_mtp_qwen4(seed=606, with_ple=True, with_indexer=False, with_mtp=True)
+    counters = qwen4_mod.attach_qwen4_execution_counters(qwen4)
+    prompt_ids = [12, 24, 36, 48]
+    emb, ids = _prompt_embeds_and_ids(qwen4, prompt_ids)
+
+    with torch.no_grad():
+        out = qwen4.generate(
+            emb.clone(),
+            do_sample=True,
+            max_length=12,
+            temperature=0.8,
+            top_k=16,
+            top_p=0.9,
+            min_p=0.05,
+            repetition_penalty=1.15,
+            presence_penalty=0.25,
+            seed=777,
+            initial_tokens=prompt_ids,
+            initial_input_ids=ids,
+            execution_dtype=torch.float32,
+            mtp="3",
+        )
+
+    assert 1 <= len(out) <= 12
+    assert all(0 <= tid < 128 for tid in out)
+    assert counters.mtp_steps > 0
+
+
+# ---------------------------------------------------------------------------
+# 8. TextGenerateV2 End-to-End MTP Option Wiring
+# ---------------------------------------------------------------------------
+def test_text_generate_v2_mtp_option_wiring():
+    qwen4 = _make_tiny_mtp_qwen4(seed=707, with_ple=False, with_indexer=False, with_mtp=True)
+    counters = qwen4_mod.attach_qwen4_execution_counters(qwen4)
+    recorded_mtp_args: list[object] = []
+
+    class _FakeClip:
+        def tokenize(self, prompt, **_kwargs):
+            return [[(10, 1.0), (20, 1.0), (30, 1.0), (40, 1.0)]]
+
+        def generate(self, tokens, do_sample=False, max_length=8, mtp=True, **_kwargs):
+            recorded_mtp_args.append(mtp)
+            ids = torch.tensor([[t[0] for t in tokens[0]]], dtype=torch.long)
+            with torch.no_grad():
+                emb = qwen4.model.embed_tokens(ids).to(torch.float32)
+                return qwen4.generate(
+                    emb,
+                    do_sample=do_sample,
+                    max_length=max_length,
+                    temperature=0.0,
+                    execution_dtype=torch.float32,
+                    mtp=mtp,
+                )
+
+        def decode(self, token_ids, **_kwargs):
+            return " ".join(str(t) for t in token_ids)
+
+    fake_clip = _FakeClip()
+    out_off = TextGenerateV2.execute(
+        clip=fake_clip,
+        prompt="hello",
+        max_length=8,
+        sampling_mode={"sampling_mode": "off"},
+        mtp="off",
+    )
+    counters.reset()
+    out_auto = TextGenerateV2.execute(
+        clip=fake_clip,
+        prompt="hello",
+        max_length=8,
+        sampling_mode={"sampling_mode": "off"},
+        mtp="auto",
+    )
+    out_k3 = TextGenerateV2.execute(
+        clip=fake_clip,
+        prompt="hello",
+        max_length=8,
+        sampling_mode={"sampling_mode": "off"},
+        mtp="3",
+    )
+
+    assert recorded_mtp_args == [False, True, "3"]
+    assert out_auto.result[0] == out_off.result[0]
+    assert out_k3.result[0] == out_off.result[0]
+    assert counters.mtp_steps > 0
+
+
+# ---------------------------------------------------------------------------
+# 9. invalidate_cuda_graphs() Cleanup of All MTP + Verify Graph Resources
+# ---------------------------------------------------------------------------
+def test_invalidate_cuda_graphs_clears_mtp_and_verify_graphs():
+    qwen4 = _make_tiny_mtp_qwen4(seed=808, with_ple=False, with_indexer=False, with_mtp=True)
+
+    reset_log: list[str] = []
+
+    class _FakeGraph:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def reset(self) -> None:
+            reset_log.append(self.tag)
+
+    qwen4._mtp_draft_graph = {"graph": _FakeGraph("mtp_draft")}
+    qwen4._mtp_draft_warmed = {"sig": ("warm",)}
+    qwen4._mtp_sync_graph = {"graph": _FakeGraph("mtp_sync")}
+    qwen4._mtp_sync_warmed = {"sig": ("warm",)}
+    qwen4._mtp_kv_pool[("cpu", torch.float32)] = (64, SimpleNamespace(index=3))
+    qwen4.model._whole_verify_graphs[(4, ())] = {
+        "graph": _FakeGraph("whole_verify_4"),
+        "rollback_graphs": [_FakeGraph("rb_0"), _FakeGraph("rb_1"), _FakeGraph("rb_2")],
+    }
+    qwen4.model._whole_verify_warmed[(4, ())] = {"sig": ("warm",)}
+
+    n_inv = qwen4.invalidate_cuda_graphs()
+    assert n_inv == 3
+    assert set(reset_log) == {"mtp_draft", "mtp_sync", "whole_verify_4", "rb_0", "rb_1", "rb_2"}
+    assert qwen4._mtp_draft_graph is None
+    assert qwen4._mtp_draft_warmed is None
+    assert qwen4._mtp_sync_graph is None
+    assert qwen4._mtp_sync_warmed is None
+    assert len(qwen4._mtp_kv_pool) == 0
+    assert len(qwen4.model._whole_verify_graphs) == 0
+    assert len(qwen4.model._whole_verify_warmed) == 0
+
+    # Default persist_cuda_graphs=False automatically releases _mtp_kv_pool after generate()
+    emb, _ = _prompt_embeds_and_ids(qwen4, [10, 20, 30])
+    qwen4.persist_cuda_graphs = False
+    with torch.no_grad():
+        qwen4.generate(emb.clone(), do_sample=False, max_length=6, temperature=0.0, execution_dtype=torch.float32, mtp="2")
+    assert len(qwen4._mtp_kv_pool) == 0
+
+    # persist_cuda_graphs=True retains _mtp_kv_pool across calls until invalidate_cuda_graphs()
+    qwen4.persist_cuda_graphs = True
+    with torch.no_grad():
+        qwen4.generate(emb.clone(), do_sample=False, max_length=6, temperature=0.0, execution_dtype=torch.float32, mtp="2")
+    assert len(qwen4._mtp_kv_pool) == 1
+    qwen4.invalidate_cuda_graphs()
+    assert len(qwen4._mtp_kv_pool) == 0
