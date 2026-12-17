@@ -1169,7 +1169,10 @@ async def _run_task(
 
 
 def _model_3d_file(model_3d: Types.File3D) -> tuple[str, Any]:
-    return "model", (f"model.{model_3d.format or 'glb'}", model_3d.get_data())
+    file_format = model_3d.format or "glb"
+    if file_format not in ("glb", "fbx", "obj", "stl", "usd", "usda", "usdz", "usdc"):
+        raise ValueError(f"model_3d must be a GLB, FBX, OBJ, STL or USDZ file, got {file_format}.")
+    return "model", (f"model.{file_format}", model_3d.get_data())
 
 
 def _rig_option(
