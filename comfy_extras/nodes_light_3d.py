@@ -14,6 +14,7 @@ from comfy_extras.mesh3d.lighting import (
     light_info_lights,
     normalize_environment,
     normalize_light,
+    PhysicalSurface,
 )
 from comfy_extras.nodes_camera import camera_list
 from comfy_extras.nodes_images import linear_to_srgb, srgb_to_linear
@@ -21,7 +22,10 @@ from comfy_extras.nodes_mesh_postprocess import (
     _barycentric,
     _build_triangle_bvh,
     _closest_hit_rays_bvh,
+    _geometry_roughness,
     _mesh_view_camera,
+    _pixel_rays,
+    _quad_neighbour_pixels,
     _view_rays,
 )
 
@@ -31,6 +35,7 @@ _DEFAULT_FOV = 35.0
 
 
 _SPHERE_ALBEDO, _GROUND_ALBEDO = srgb_to_linear(torch.tensor([0.8, 0.541])).tolist()
+_SPHERE_ROUGHNESS, _GROUND_ROUGHNESS = 0.8, 1.0
 _SKY_COLOR = '#8a8a8a'
 _DEFAULT_AMBIENT_SKY = '#ffffff'
 _DEFAULT_AMBIENT_GROUND = '#808080'
@@ -168,9 +173,9 @@ class RenderLight(IO.ComfyNode):
         faces = torch.cat([sf, gf + sv.shape[0]]).to(dev)
         normals = torch.cat([sn, gn]).to(dev)
         sphere_face_count = sf.shape[0]
-        albedo_per_face = torch.where(
-            torch.arange(faces.shape[0], device=dev) < sphere_face_count,
-            _SPHERE_ALBEDO, _GROUND_ALBEDO)
+        is_sphere = torch.arange(faces.shape[0], device=dev) < sphere_face_count
+        albedo_per_face = torch.where(is_sphere, _SPHERE_ALBEDO, _GROUND_ALBEDO)
+        roughness_per_face = torch.where(is_sphere, _SPHERE_ROUGHNESS, _GROUND_ROUGHNESS)
 
         tri = verts[faces]
         bvh = _build_triangle_bvh(tri)
@@ -194,19 +199,26 @@ class RenderLight(IO.ComfyNode):
             fh = face[hit].clamp_min(0)
             P = o[hit] + t_hit[hit, None] * d[hit]
             bary = _barycentric(P, tri[fh])
-            N = torch.nn.functional.normalize(
-                (bary[:, :, None] * normals[faces[fh]]).sum(1), dim=-1, eps=1e-6)
-            albedo = albedo_per_face[fh, None] / math.pi
-            radiance = environment_contribution(environment, N, dev)
+            def normal_at(b, fh=fh):
+                return torch.nn.functional.normalize((b[:, :, None] * normals[faces[fh]]).sum(1), dim=-1, eps=1e-6)
+
+            N = normal_at(bary)
+            pixel = torch.arange(s, e, device=dev)[hit]
+            neighbour_rays = [_pixel_rays(eye, f, r, u, fov_rad, H, W, ortho_half, i)
+                              for i in _quad_neighbour_pixels(pixel, H, W)]
+            geometry_roughness = _geometry_roughness(tri[fh], normal_at, N, neighbour_rays, torch.stack([r, u, f]))
+            surface = PhysicalSurface(albedo_per_face[fh, None].expand(-1, 3), torch.zeros_like(P[:, 0]),
+                                      roughness_per_face[fh], N, -d[hit], geometry_roughness)
+            radiance = surface.ambient(environment_contribution(environment, N, dev))
             hit_out = hit.to(out_dev)
             for light, buf in zip(lights, per_light):
                 comfy.model_management.throw_exception_if_processing_interrupted()
-                contribution = light_contribution(light, P, N, tri, bvh, dev, shadow_samples)
+                contribution = surface.direct(*light_contribution(light, P, N, tri, bvh, dev, shadow_samples))
                 radiance = radiance + contribution
                 local = buf[s:e]
-                local[hit_out] = linear_to_srgb(albedo * contribution).to(out_dev)
+                local[hit_out] = linear_to_srgb(contribution).to(out_dev)
             local = img[s:e]
-            local[hit_out] = linear_to_srgb(albedo * radiance).to(out_dev)
+            local[hit_out] = linear_to_srgb(radiance).to(out_dev)
 
         image = img.reshape(H, W, 3)[None]
         per_light_images = (torch.stack([buf.reshape(H, W, 3) for buf in per_light])
