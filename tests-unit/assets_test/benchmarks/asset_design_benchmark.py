@@ -3,10 +3,13 @@ number gates a merge. It uses the generated library of ``asset_search_benchmark.
 adds, in the throwaway file only, the columns the designs propose: ``assets.kind``,
 ``assets.folder`` (indexed) and values for ``assets.job_id``.
 
-1. Panel list calls: tab, kind, date, user tag, folder, sorts, a deep cursor, with search.
+1. Panel list calls: tab, kind (as a column and read from ``system_metadata``), date, user tag,
+   folder, sorts, a deep cursor, with search.
 2. Small reads and writes: user tags of a page, folder list, tagging, moving, renaming a
    folder, the write at job end, the lookup that re-links moved files.
-3. One-time work: filling ``kind`` for existing rows, building an index on ``job_id``.
+3. One-time work: the backup Core takes before a migration, filling ``kind`` for existing
+   rows into ``system_metadata`` the way the panel search design's migration does, filling
+   the ``kind`` column, building an index on ``job_id``.
 4. A trigram index over its life: build time, size, and what it adds to inserts and deletes.
 5. The first list call on a new connection, with the OS file cache dropped when
    ``BENCH_DROP_CACHES=1`` (Linux, needs sudo).
@@ -31,6 +34,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
 
 from asset_search_benchmark import FROM, PAGE, Library, build, connect, has_trigram, insert_rows, like, percentile
 
@@ -42,21 +46,81 @@ GENERATION = json.dumps({"duration_ms": 8421, "models": [{"name": "sd_xl_base_1.
                          "prompts": [{"text": "portrait of a fennec girl, cinematic lighting " * 8, "role": "positive"}]})
 
 
-def prepare(connection: sqlite3.Connection) -> dict:
-    """Adds the proposed columns. The two updates are the one-time work an upgrade does."""
+# The classification table of the panel search design: the MIME prefix first, the file
+# extension when the MIME type is empty. A row that matches nothing gets no kind.
+KIND_TABLE = [
+    ("image", ["image/%"], "avif bmp exr hdr ico gif jpeg jpg png svg tif tiff webp"),
+    ("video", ["video/%"], "mp4 m4v webm mov avi mkv"),
+    ("audio", ["audio/%"], "mp3 wav ogg flac opus m4a"),
+    ("3d", ["model/%"], "obj fbx gltf glb stl usdz ply spz splat ksplat"),
+    ("text", ["text/%", "application/json"], "txt md markdown json csv yaml yml xml log"),
+]
+
+
+def kind_sql() -> str:
+    """The table as one CASE. LIKE ignores ASCII case in SQLite, so ``.PNG`` matches too."""
+    def any_like(column: str, patterns: list[str]) -> str:
+        return " OR ".join(f"{column} LIKE '{pattern}'" for pattern in patterns)
+
+    by_mime = " ".join(f"WHEN {any_like('mime_type', prefixes)} THEN '{kind}'" for kind, prefixes, _ in KIND_TABLE)
+    by_name = " ".join(f"WHEN {any_like('name', ['%.' + e for e in extensions.split()])} THEN '{kind}'"
+                       for kind, _, extensions in KIND_TABLE)
+    return f"CASE {by_mime} WHEN coalesce(mime_type, '') = '' THEN CASE {by_name} END END"
+
+
+KIND = kind_sql()
+JSON_KIND = "json_extract(a.system_metadata, '$.kind')"
+
+
+def seed_metadata(connection: sqlite3.Connection) -> None:
+    """Real rows carry small metadata, some carry none, some already have a kind from the image
+    or video extractor, and some have no MIME type. The generated library has none of that."""
+    connection.executescript(f"""
+        UPDATE assets SET mime_type = NULL WHERE rowid % 20 = 1;
+        UPDATE assets SET system_metadata = CASE WHEN rowid % 5 = 0 THEN NULL ELSE json_object(
+            'filename', name, 'content_length', rowid * 7919 % 50000000, 'format', lower(substr(name, -4)),
+            'file_path', 'output/' || name, 'content_type', mime_type, 'width', 1024, 'height', 1024) END;
+        UPDATE assets SET system_metadata = json_set(system_metadata, '$.kind', {KIND})
+            WHERE system_metadata IS NOT NULL AND rowid % 2 = 0 AND ({KIND}) IN ('image', 'video');
+    """)
+    connection.commit()
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+
+def prepare(connection: sqlite3.Connection, path: str) -> tuple[dict, dict]:
+    """Adds the proposed columns. The updates are the one-time work an upgrade does."""
+    seed_metadata(connection)
+    results = {}
+
+    # Core copies the database with sqlite3's backup() before every upgrade (app/database/db.py).
+    started = time.perf_counter()
+    with closing(sqlite3.connect(path)) as source, closing(sqlite3.connect(path + ".bkp")) as backup:
+        source.backup(backup)
+    results["back up the database before the migration"] = round((time.perf_counter() - started) * 1000, 1)
+    backup_mb = os.path.getsize(path + ".bkp") / 1e6
+    os.remove(path + ".bkp")
+
+    started = time.perf_counter()
+    updated = connection.execute(
+        f"UPDATE assets SET system_metadata = json_set(coalesce(system_metadata, '{{}}'), '$.kind', {KIND})"
+        f" WHERE json_extract(system_metadata, '$.kind') IS NULL AND ({KIND}) IS NOT NULL").rowcount
+    connection.commit()
+    results["fill kind in system_metadata for rows without one (one UPDATE, the migration)"] = round((time.perf_counter() - started) * 1000, 1)
+    migration = {"rows": connection.execute("SELECT count(*) FROM assets").fetchone()[0], "updated": updated,
+                 "database_mb": round(backup_mb), "wal_mb": round(os.path.getsize(path + "-wal") / 1e6)}
+    connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
     connection.executescript("ALTER TABLE assets ADD COLUMN kind TEXT; ALTER TABLE assets ADD COLUMN folder TEXT;")
     started = time.perf_counter()
-    connection.execute(
-        "UPDATE assets SET kind = CASE WHEN mime_type LIKE 'image/%' THEN 'image' WHEN mime_type LIKE 'video/%' THEN 'video'"
-        " WHEN mime_type LIKE 'audio/%' THEN 'audio' WHEN mime_type LIKE 'model/%' THEN '3d' ELSE 'other' END")
+    connection.execute(f"UPDATE assets SET kind = {KIND}")
     connection.commit()
-    kind_ms = (time.perf_counter() - started) * 1000
+    results["fill the kind column for every row (one UPDATE)"] = round((time.perf_counter() - started) * 1000, 1)
     started = time.perf_counter()
-    folders = [(os.path.dirname(path).removeprefix("/library/output"), content_id)
-               for content_id, path in connection.execute("SELECT id, path FROM asset_contents")]
+    folders = [(os.path.dirname(file_path).removeprefix("/library/output"), content_id)
+               for content_id, file_path in connection.execute("SELECT id, path FROM asset_contents")]
     connection.executemany("UPDATE assets SET folder=? WHERE content_id=?", folders)
     connection.commit()
-    folder_ms = (time.perf_counter() - started) * 1000
+    results["fill folder for every row from its path (read, split in Python, write back)"] = round((time.perf_counter() - started) * 1000, 1)
     connection.execute(
         "UPDATE assets SET job_id = 'job' || (rowid / 4), folder = CASE WHEN rowid % 5 < 2 THEN ''"
         " ELSE 'project' || (rowid % 40) || CASE WHEN rowid % 3 = 0 THEN '/final' ELSE '' END END")
@@ -66,9 +130,8 @@ def prepare(connection: sqlite3.Connection) -> dict:
     started = time.perf_counter()
     connection.execute("CREATE INDEX ix_assets_folder ON assets(folder)")
     connection.commit()
-    return {"fill kind for every row (one UPDATE)": round(kind_ms, 1),
-            "fill folder for every row from its path (read, split in Python, write back)": round(folder_ms, 1),
-            "build the index on folder (one time)": round((time.perf_counter() - started) * 1000, 1)}
+    results["build the index on folder (one time)"] = round((time.perf_counter() - started) * 1000, 1)
+    return results, migration
 
 
 def list_call(connection, where: list[str], params: list, runs: int, order: str = NEWEST, cursor: str = "") -> dict:
@@ -109,6 +172,8 @@ def panel_cases(connection, library: Library, size: int) -> list[tuple]:
         ("tab + one folder", [TAB, "a.folder = ?"], ["project7"], NEWEST, ""),
         ("tab + folder with subfolders", [TAB, "(a.folder = ? OR a.folder LIKE ?)"], ["project7", "project7/%"], NEWEST, ""),
         ("tab + folder + word", [TAB, "a.folder = ?", WORD], ["project7", *word], NEWEST, ""),
+        ("tab + kind = image, from system_metadata", [TAB, JSON_KIND + "='image'"], [], NEWEST, ""),
+        ("tab + kind = audio, from system_metadata", [TAB, JSON_KIND + "='audio'"], [], NEWEST, ""),
     ]
 
 
@@ -337,6 +402,9 @@ def to_markdown(report: dict) -> str:
     lines += [f"| {label} | {r['hits']:,} | {r['page']:.1f} | {r['count']:.1f} | {r['p50']:.1f} ({r['p95']:.1f}) |" for label, r in report["panel"].items()]
     lines += ["", "**Other reads and writes**", "", "| operation | ms |", "|---|---:|"]
     lines += [f"| {label} | {value} |" for label, value in {**report["one_time"], **report["operations"]}.items()]
+    migration = report["migration"]
+    lines += ["", f"The kind migration updated {migration['updated']:,} of {migration['rows']:,} rows. The database was"
+              f" {migration['database_mb']:,} MB, and the WAL file had grown to {migration['wal_mb']:,} MB when it committed."]
     life = report["index"]
     if life:
         per = life["per_100_assets_ms"]
@@ -379,15 +447,19 @@ def main() -> None:
             library = Library()
             build(path, size, library, False)
             connection = connect(path)
-            one_time = prepare(connection)
+            one_time, migration = prepare(connection, path)
             cases = panel_cases(connection, library, size)
             report = {
                 "size": size,
                 "runs": runs,
                 "one_time": one_time,
+                "migration": migration,
                 "panel": {label: list_call(connection, where, params, runs, order, cursor) for label, where, params, order, cursor in cases},
                 "operations": small_operations(connection, library, runs),
             }
+            for kind in ("image", "audio"):
+                if report["panel"][f"tab + kind = {kind}"]["hits"] != report["panel"][f"tab + kind = {kind}, from system_metadata"]["hits"]:
+                    raise SystemExit(f"the kind column and system_metadata disagree on {kind}")
             connection.close()
             report["first_call"] = first_calls(path, [cases[0], cases[6]])
             chosen = [cases[0], cases[1], cases[6], cases[10]]
