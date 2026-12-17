@@ -5298,15 +5298,23 @@ class Qwen4Transformer(nn.Module):
             cur_stream = torch.cuda.current_stream(dev)
             torch.cuda.synchronize(dev)
             cap_stream.wait_stream(cur_stream)
-            graph_pool = self._get_graph_pool(dev)
+            # Keep DFlash2 tail captures in their own graph pool so resetting a
+            # request-scoped draft_tail releases its private pool immediately
+            # without growing the shared block-graph pool across cycles.
+            graph_pool = None if draft_tail is not None else self._get_graph_pool(dev)
             graph = torch.cuda.CUDAGraph()
             try:
-                with torch.cuda.graph(
-                    graph,
-                    pool=graph_pool,
-                    stream=cap_stream,
-                    capture_error_mode="thread_local",
-                ):
+                graph_ctx = (
+                    torch.cuda.graph(graph, stream=cap_stream, capture_error_mode="thread_local")
+                    if graph_pool is None
+                    else torch.cuda.graph(
+                        graph,
+                        pool=graph_pool,
+                        stream=cap_stream,
+                        capture_error_mode="thread_local",
+                    )
+                )
+                with graph_ctx:
                     static_logits, static_next_tok = self._project_tail(static_in, greedy_only)
                     if draft_tail is not None:
                         draft_tail(shared["ids"], static_next_tok.flatten(), shared["taps"], shared["positions"][:1])

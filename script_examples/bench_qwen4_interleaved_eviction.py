@@ -287,6 +287,7 @@ def _benchmark(args, device):
                 mm.soft_empty_cache()
                 check(video.loaded_size() == 0, "video weights retained")
             torch.cuda.synchronize(device)
+            mm.soft_empty_cache()
             start = time.perf_counter()
             mm.load_models_gpu([patcher])
             with ops.use_quantized_matmul(clip.cond_stage_model, device):
@@ -330,6 +331,7 @@ def _benchmark(args, device):
         model.invalidate_cuda_graphs()
         patcher.unpatch_model(torch.device("cpu"), unpatch_weights=True)
         mm.unload_all_models()
+        mm.soft_empty_cache()
     remaining = patcher.loaded_size()
     check(remaining == 0, f"{remaining} bytes after unload")
     return dict(cycles=cycles, failures=failures, final_loaded_bytes=remaining, final_loaded_gib=remaining / GIB,
