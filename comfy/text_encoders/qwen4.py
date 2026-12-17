@@ -121,6 +121,7 @@ class Qwen4Config:
     num_experts_per_tok: int = 8
     moe_intermediate_size: int = 512
     shared_expert_intermediate_size: int = 512
+    moe_mma_min_rows: int = 4
     # Optional PLE n-gram table (ple_layer_idx < 0 => disabled)
     ple_layer_idx: int = -1
     ngram_size: int = 3
@@ -1799,6 +1800,9 @@ class Qwen4SparseMoe(nn.Module):
         super().__init__()
         self.num_experts = config.num_experts
         self.top_k = config.num_experts_per_tok
+        if not isinstance(config.moe_mma_min_rows, int) or config.moe_mma_min_rows < 2:
+            raise ValueError("moe_mma_min_rows must be an integer >= 2")
+        self.moe_mma_min_rows = config.moe_mma_min_rows
         self.gate = ops.Linear(config.hidden_size, config.num_experts, bias=False, device=device, dtype=dtype)
         self.experts = Qwen4Experts(config, device=device, dtype=dtype, ops=ops)
         self.shared_expert = MLP(config, device=device, dtype=dtype, ops=ops, intermediate_size=config.shared_expert_intermediate_size)
@@ -1919,7 +1923,13 @@ class Qwen4SparseMoe(nn.Module):
             and ((gu_nvfp4.out_features // 2) % 128) == 0
             and (gu_nvfp4.out_features % 8) == 0
         ):
-            grouped_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_dp4a_ws", flat.device)
+            if m >= 4 and m >= self.moe_mma_min_rows:
+                # CSR counts can change on replay. Only the token bound is static.
+                occupancy_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_occupancy", flat.device)
+                if occupancy_op is not None:
+                    grouped_op = partial(occupancy_op, mma_min_rows=self.moe_mma_min_rows)
+            if grouped_op is None:
+                grouped_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_dp4a_ws", flat.device)
         dev = flat.device
         qact_k128_op = comfy.ops.resolve_comfy_kitchen_nvrtc_op("quant_act_k128_i8", dev) if grouped_op is not None else None
         packed = qact_k128_op(flat) if qact_k128_op is not None else None

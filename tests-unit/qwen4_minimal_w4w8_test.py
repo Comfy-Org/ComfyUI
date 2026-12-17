@@ -1160,3 +1160,93 @@ def test_quantized_moe_overlap_graph(m, monkeypatch):
             graph.replay()
             assert torch.equal(output, expected)
     torch.cuda.current_stream(device).wait_stream(stream)
+
+def _nvfp4_block(device, threshold):
+    cfg = qwen4_mod.Qwen4Config(
+        hidden_size=128, num_experts=256, moe_intermediate_size=128,
+        shared_expert_intermediate_size=128, moe_mma_min_rows=threshold,
+    )
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    block = qwen4_mod.Qwen4SparseMoe(cfg, device=device, dtype=torch.float32, ops=ops)
+    projections = (block.experts.gate_up_proj, block.experts.down_proj)
+    for proj in projections:
+        proj.load_state_dict({
+            "w4_qdata": torch.full((256, proj.out_features, 64), 0x11, dtype=torch.uint8, device=device),
+            "w4_block_scale": torch.full((256, proj.out_features, 8), 0x20, dtype=torch.uint8, device=device),
+            "w4_global_scale": torch.ones(256, device=device),
+        })
+    return block
+
+
+@pytest.mark.parametrize("m,threshold,available,expected", [
+    (1, 4, True, None), (3, 2, True, None), (4, 4, True, 4),
+    (8, 6, True, 6), (8, 9, True, None), (16, 4, False, None),
+])
+def test_nvfp4_grouped_dispatch(monkeypatch, m, threshold, available, expected):
+    block = _nvfp4_block("cpu", threshold)
+    projections = (block.experts.gate_up_proj, block.experts.down_proj)
+    offsets = torch.arange(8 * m + 1, dtype=torch.int32).clamp_max(8) * m
+    ids = torch.arange(8 * m, dtype=torch.int32)
+    rows = ids.view(8, m).T.contiguous()
+
+    def route(*args):
+        return torch.full((m, 8), 0.125), offsets, ids, ids % m, rows
+
+    calls = []
+
+    def grouped(x, xs, q, bs, gs, expert_ids, out, expert_offsets, out_dtype, mma_min_rows=None):
+        assert expert_offsets is (None if m == 1 else offsets)
+        assert expert_ids is ids
+        assert q.data_ptr() == projections[len(calls)].weight.data_ptr()
+        calls.append((x.shape[0], mma_min_rows))
+        return out.zero_() if out is not None else torch.zeros((8 * m, q.shape[1]), dtype=out_dtype)
+
+    def resolve(name, device):
+        if name == "nvfp4_moe_grouped_occupancy":
+            assert m >= 4 and m >= threshold
+            return grouped if available else None
+        if name == "nvfp4_moe_grouped_dp4a_ws":
+            return grouped
+
+    # Exercise the CUDA dispatch boundary with CPU tensors and stand-in launches.
+    flat = torch.randn(m, 128)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is flat))
+    monkeypatch.setattr(comfy_ops, "resolve_comfy_kitchen_nvrtc_op", resolve)
+    out, path, _ = block._forward_routed_device_compact(flat, torch.randn(m, 256), route, None)
+    assert path == "nvfp4_grouped_cuda" and out.shape == flat.shape
+    assert calls == [(1 if m == 1 else 8 * m, expected), (8 * m, expected)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_nvfp4_occupancy_graph_replay():
+    block = _nvfp4_block("cuda", 4)
+    block.experts.down_proj._nvfp4_global_scale[8:] = 0.5
+    flat = torch.full((8, 128), 0.125, device="cuda")
+    logits = torch.zeros(8, 256, device="cuda")
+    logits[:, :8] = 1
+    route = comfy_ops.resolve_comfy_kitchen_nvrtc_op("device_route_compact_256", flat.device)
+    assert comfy_ops.resolve_comfy_kitchen_nvrtc_op("nvfp4_moe_grouped_occupancy", flat.device) is not None
+
+    def project():
+        out, path, _ = block._forward_routed_device_compact(flat, logits, route, None)
+        assert path == "nvfp4_grouped_cuda"
+        return out
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        project()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        result = project()
+
+    # Capture with eight populated experts, then replay with 64 singletons.
+    block.moe_mma_min_rows = 9
+    reference = project()
+    graph.replay()
+    torch.testing.assert_close(result, reference)
+    logits.zero_().scatter_(1, torch.arange(8, 72, device="cuda").view(8, 8), 1.0)
+    graph.replay()
+    torch.testing.assert_close(result, project())
+    torch.testing.assert_close(result, reference * 0.5)
