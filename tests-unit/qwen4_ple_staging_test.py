@@ -1,6 +1,7 @@
 """CPU reference checks for batched PLE and speculative state ownership."""
 
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -11,6 +12,7 @@ from comfy.cli_args import args
 
 args.cpu = True
 
+import comfy.model_patcher
 import comfy.ops
 from comfy.text_encoders import qwen4
 from comfy.text_encoders.qwen4_ple_cache import HostPLEStagingCache
@@ -348,3 +350,58 @@ def test_pinned_transfer_reuse_across_streams():
     assert table.weight_table.weight.device.type == "cpu"
     for actual, expected in results:
         assert torch.equal(actual.cpu(), expected)
+
+
+def test_device_rows_match_host_with_repeated_tokens_and_eviction(monkeypatch):
+    model, ple, weights = _tiny_model()
+    calls = []
+    table = ple.ple_embedding.ngram_embedding
+    lookup = table.staging.lookup
+
+    def record(key, prepare, *args, **kwargs):
+        calls.append(prepare()[0])
+        return lookup(key, prepare, *args, **kwargs)
+
+    monkeypatch.setattr(table.staging, "lookup", record)
+    ple.gpu_cache = qwen4.GPUPLECache(3, 128, 4, 8, CPU, torch.bfloat16)
+
+    def check(tokens):
+        expected, _ = _sequential(weights, [tokens], [[]], torch.bfloat16)
+        actual = ple.prepare_host_embedding(torch.tensor(tokens), host_token_ids=tokens, target_device=CPU)
+        assert torch.equal(actual, expected)
+
+    check([5, 5])
+    check([5, 5])
+    check([6])
+    check([5])
+    check([5, 7])
+    assert list(map(len, calls)) == [8, 4, 4]
+    check([5, 5])
+    assert list(map(len, calls)) == [8, 4, 4, 4]
+    assert ple.gpu_cache.vocab_to_slot[6] == -1
+    patcher = comfy.model_patcher.ModelPatcher(model, CPU, CPU)
+    for invalidate in (model.invalidate_vbar_cuda_graphs, model.invalidate_cuda_graphs, patcher.unpatch_model):
+        if ple.gpu_cache is None:
+            ple.gpu_cache = qwen4.GPUPLECache(1, 128, 4, 8, CPU, torch.bfloat16)
+        rows = weakref.ref(ple.gpu_cache.gpu_ple_values)
+        slots = weakref.ref(ple.gpu_cache.vocab_to_slot)
+        invalidate()
+        assert ple.gpu_cache is None and rows() is None and slots() is None
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA allocator")
+def test_ple_device_cache_release():
+    model, ple, weights = _tiny_model()
+    device = torch.device("cuda:0")
+    tokens = [5, 7, 5, 2, 5, 7, 8, 9]
+    ids = torch.tensor(tokens, device=device)
+    expected, _ = _sequential(weights, [tokens], [[]], torch.bfloat16)
+    baseline = torch.cuda.memory_allocated(device)
+    for invalidate in (model.invalidate_vbar_cuda_graphs, model.invalidate_cuda_graphs):
+        ple.gpu_cache = qwen4.GPUPLECache(16, 128, 4, 8, device, torch.bfloat16)
+        for _ in range(2):
+            actual = ple.prepare_host_embedding(ids, host_token_ids=tokens, target_device=device)
+            assert torch.equal(actual.cpu(), expected)
+            del actual
+        invalidate()
+        assert torch.cuda.memory_allocated(device) == baseline

@@ -143,3 +143,39 @@ def test_file_conversion_preserves_metadata(tmp_path):
         assert f.get_tensor(name + ".weight_scale").unique().item() == 125
     with pytest.raises(FileExistsError):
         pack_file(source, dest)
+
+
+@pytest.mark.parametrize("inject", [True, False])
+def test_fp8_pre_mix_dispatch_and_fallback(monkeypatch, inject):
+    config = qwen4.Qwen4Config(hidden_size=32, hc_lowrank=32)
+    source = qwen4.HyperConnection(config, inject, ops=ops.manual_cast)
+    state = {key: torch.randn_like(weight) * 0.01 for key, weight in source.state_dict().items()}
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        if name + ".weight" in state:
+            prefix = "hyper_connection_mixer.input_mix_weight_down."
+            packed, _ = pack_mxfp6_dense_and_fp8_hc({prefix + "weight": state[name + ".weight"]})
+            state.update({name + "." + key.removeprefix(prefix): value for key, value in packed.items()})
+    hc = qwen4.HyperConnection(config, inject, ops=ops.mixed_precision_ops(compute_dtype=torch.bfloat16))
+    hc.load_state_dict(state)
+    hc.requires_grad_(False)
+    x = torch.randn(1, 6, 4, 32, dtype=torch.bfloat16)
+    resolve = ops.resolve_comfy_kitchen_nvrtc_op
+    calls = []
+
+    def fused(rows, norm, dq, ds, uq, us, iq, ins, *, eps, hc_count):
+        calls.append(rows)
+        assert norm.shape == (4, 32) and hc_count == 4 and eps == hc.hc_norm.eps
+        assert ds.shape == (32, 4) and us.shape == (128, 1)
+        assert (iq is not None) == (ins is not None) == inject
+        return rows[:, :, 0].flatten(0, 1), rows[..., 0].float().flatten(0, 1) if inject else None
+
+    op = None
+    monkeypatch.setattr(ops, "resolve_comfy_kitchen_nvrtc_op",
+                        lambda name, dev: op if name == "qwen4_hc_pre_mix_fp8" else resolve(name, dev))
+    with ops.use_quantized_matmul(hc, x.device):
+        fallback, _ = hc.pre_mix(x)
+        assert torch.isfinite(fallback).all()
+        op = fused
+        mixed, gate = hc.pre_mix(x)
+    assert len(calls) == 1 and torch.equal(mixed, x[:, :, 0])
+    assert torch.equal(gate, x[..., 0].float()) if inject else gate is None

@@ -75,7 +75,7 @@ def test_radixark_checkpoint():
         pytest.skip("Optional RadixArk checkpoint is unavailable")
     config = json.loads(path.with_name("config.json").read_text())
     target = Qwen4({}, torch.bfloat16, "meta", ops=comfy.ops.manual_cast)
-    target.load_dflash2_weights(path)
+    target.load_dflash2_weights(path, dflash2_quant="bf16")
     draft = target.dflash2
     c = draft.config
     for name in ("hidden_size", "num_hidden_layers", "vocab_size", "intermediate_size", "sliding_window",
@@ -98,6 +98,14 @@ def test_radixark_checkpoint():
     draft.append_context(cache, taps, 0)
     out = draft(torch.randn(1, 8, 2048, dtype=cache.dtype), cache, 3)
     assert out.shape == (1, 8, 2048) and out.isfinite().all()
+    target.load_dflash2_weights(path, dflash2_quant="w8a8_g32")
+    packed = target.dflash2
+    size = sum(t.nbytes for t in (*packed.parameters(), *packed.buffers()))
+    for table in (packed.candidate_selector.predecessor_codebook, packed.candidate_selector.successor_codebook):
+        assert table.quant_format == "int8_tensorwise"
+        size += table.weight.params.scale.nbytes
+    assert 390 < size / 2**20 < 400
+    assert sum(getattr(m, "quant_format", None) == "w8a8_g32" for m in packed.modules()) == 47
     target.load_dflash2_weights(None)
     assert target.dflash2 is None
 
@@ -241,6 +249,7 @@ def test_every_acceptance_length(monkeypatch, width, accepted):
     output = torch.empty(1, width - 1, dtype=torch.long)
     tail = _DFlash2Tail(d, cache, model.model, output, ())
     tail(ids, pred, taps, torch.tensor([start], dtype=torch.int32))
+    assert tail.accepted.tolist() == [accepted + 1]
     append(expected, {i: t[:, :accepted + 1] for i, t in taps.items()}, start)
     torch.testing.assert_close(cache, expected)
     assert torch.equal(output, d.draft(torch.tensor([[32]]), width, expected, start + accepted + 1, model.model))
@@ -356,12 +365,15 @@ def test_dynamic_unload_and_invalidation(monkeypatch):
 
 @pytest.mark.skipif(os.environ.get("CUDA_VISIBLE_DEVICES") == "" or not torch.cuda.is_available(),
                     reason="CUDA required for DFlash2 graph replay")
+@pytest.mark.parametrize("quant", ["bf16", "w8a8_g32"])
 @pytest.mark.parametrize("width", WIDTHS)
 @torch.no_grad()
-def test_draft_tail_graph_replay(width):
+def test_draft_tail_graph_replay(width, quant, tmp_path):
     device = torch.device("cuda:0")
     model = _model()
-    d = model.dflash2.to(device=device, dtype=torch.bfloat16)
+    path = tmp_path / "draft.safetensors"
+    safetensors.torch.save_file(_raw_weights(model.dflash2.bfloat16()), path)
+    d = load_dflash2_weights(path, config=TINY, dflash2_quant=quant).to(device)
     model.model.embed_tokens.to(device=device, dtype=torch.bfloat16)
     model.model.lm_head.to(device=device, dtype=torch.bfloat16)
     assert d.graph_safe(device)
@@ -393,3 +405,24 @@ def test_draft_tail_graph_replay(width):
         torch.testing.assert_close(cache, expected)
         assert torch.equal(output, eager)
     graph.reset()
+
+
+def test_quantize_draft_on_load(tmp_path):
+    model = _model()
+    draft = model.dflash2
+    path = tmp_path / "draft.safetensors"
+    safetensors.torch.save_file({k: v.bfloat16() for k, v in _raw_weights(draft).items()}, path)
+    packed = load_dflash2_weights(path, config=TINY, dtype=torch.float32, dflash2_quant="w8a8_g32")
+    assert packed.fc.weight.dtype == torch.int8
+    assert packed.fc._dp4a_w_amax.shape == (32, 5)
+    assert all(layer.self_attn.q_proj.quant_format == "w8a8_g32" for layer in packed.layers)
+    x = torch.randn(1, 6, 160)
+    torch.testing.assert_close(packed.fc(x), draft.fc(x), atol=0.04, rtol=0.01)
+    model.dflash2 = packed
+    model.requires_grad_(False)
+    reference = _generate(model, 12, mtp=False)
+    for width in WIDTHS:
+        assert _generate(model, 12, spec_mode="dflash2", dflash2_block_size=width) == reference
+    assert load_dflash2_weights(path, config=TINY, dflash2_quant="bf16").fc.weight.dtype == torch.bfloat16
+    with pytest.raises(ValueError, match="dflash2_quant"):
+        load_dflash2_weights(path, config=TINY, dflash2_quant="unknown")

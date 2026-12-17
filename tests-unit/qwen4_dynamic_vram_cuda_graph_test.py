@@ -114,6 +114,9 @@ class _FakeGraph:
     def reset(self) -> None:
         self.reset_calls += 1
 
+    def replay(self) -> None:
+        assert not self.reset_calls
+
 
 class _FakeVBAR:
     """In-memory mock of comfy_aimdo.model_vbar.ModelVBAR for CPU unit tests."""
@@ -207,6 +210,7 @@ def test_vbar_residency_helpers_and_selective_block_invalidation_cpu() -> None:
 def test_model_patcher_dynamic_residency_and_partial_unload_cpu() -> None:
     ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
     cfg = _make_qwen4_cycle_config(num_hidden_layers=4, vocab_size=64, hidden_size=64, intermediate_size=128)
+    cfg.update(ple_layer_idx=0, ple_n_heads=4, ple_head_dim=8, ple_shard_sizes=[64])
     model = qwen4_mod.Qwen4(cfg, dtype=torch.float32, device="cpu", ops=ops)
     _init_weights(model, device="cpu", dtype=torch.float32)
 
@@ -233,9 +237,12 @@ def test_model_patcher_dynamic_residency_and_partial_unload_cpu() -> None:
             "vbar_pages": {id(vbar): (vbar, {i})},
         }
 
+    ple = model.model.layers[0].ple
+    ple.gpu_cache = qwen4_mod.GPUPLECache(4, 64, 4, 8, "cpu", torch.bfloat16)
     # Partial unload evicting 2 pages (64 MiB) invalidates only blocks 2 and 3.
     freed = patcher.partially_unload(torch.device("cpu"), memory_to_free=2 * _VBAR_PAGE_SIZE)
     assert freed == 2 * _VBAR_PAGE_SIZE
+    assert ple.gpu_cache is None
     assert patcher.is_vbar_fully_resident() is False
     assert set(model.model._block_graphs.keys()) == {0, 1}
     assert graphs[0].reset_calls == 0 and graphs[1].reset_calls == 0
@@ -256,11 +263,16 @@ def test_token_plan_checks_overlapping_block_and_tail_pages():
     vbar = _FakeVBAR(num_pages=4)
 
     def entry(serials):
-        return {"vbar_pages": {id(vbar): (vbar, set(serials))}, "vbar_page_serials": {id(vbar): serials}}
+        return {"graph": _FakeGraph(), "updates": (), "vbar_pages": {id(vbar): (vbar, set(serials))},
+                "vbar_page_serials": {id(vbar): serials}}
 
     blocks = [entry({1: 5, 2: 6}), entry({2: 6})]
     tail = entry({2: 7, 3: 8})
     span, = model._get_fast_token_plan(blocks, tail)
+    replays = model._fast_token_plan["replays"]
+    model._get_fast_token_plan(blocks, tail)
+    assert replays is model._fast_token_plan["replays"]
+    assert replays == tuple(e["graph"].replay for e in [*blocks, tail])
     assert span[1:3] == (1, 4)
     assert set(span[-1]) == {(0, 5), (1, 6), (1, 7), (2, 8)}
 
@@ -585,3 +597,21 @@ def test_page_zero_eviction_drops_mtp_and_all_draft_widths():
     assert model.invalidate_vbar_cuda_graphs(vbar) == 5
     assert all(graph.reset_calls == 1 for graph in graphs)
     assert model._mtp_draft_warmed is model._mtp_sync_warmed is model.model._tail_graph is None
+
+
+def test_eight_layer_groups_drop_only_evicted_pages(monkeypatch):
+    cfg = _make_qwen4_cycle_config(num_hidden_layers=16, hidden_size=64, intermediate_size=128)
+    model = qwen4_mod.Qwen4(cfg, torch.float32, "cpu", ops=comfy_ops.manual_cast).model
+    model.graph_block_group_size = 8
+    monkeypatch.setattr(mm.args, "disable_cuda_graphs", False)
+    groups = model._decode_layer_groups(fixed_kv=True, batch_size=1, seq_len=8, has_padding_mask=False,
+                                         all_intermediate=None, intermediate_output=None, verifying=True)
+    assert groups == [tuple(range(8)), tuple(range(8, 16))]
+    vbar = _FakeVBAR(num_pages=16)
+    graphs = [_FakeGraph(), _FakeGraph()]
+    for group, graph in zip(groups, graphs):
+        model._block_graphs[group] = {"graph": graph, "vbar_pages": {id(vbar): (vbar, set(group))}}
+    assert model.invalidate_vbar_cuda_graphs(vbar, bytes_to_free=_VBAR_PAGE_SIZE) == 1
+    assert list(model._block_graphs) == groups[:1]
+    assert [graph.reset_calls for graph in graphs] == [0, 1]
+    assert model._whole_graph is None and not model._whole_verify_graphs

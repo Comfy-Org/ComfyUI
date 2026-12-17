@@ -741,7 +741,7 @@ def test_prefix_graphs_follow_verify_buffers_and_writable_state(monkeypatch):
 
 
 @torch.inference_mode()
-def test_mtp_chain_matches_individual_draft_steps():
+def test_mtp_chain_matches_individual_draft_steps(monkeypatch):
     model = _model(dtype=torch.bfloat16)
     device = torch.device("cpu")
     hidden = torch.randn(1, 1, 4, 128, dtype=model.dtype)
@@ -769,3 +769,45 @@ def test_mtp_chain_matches_individual_draft_steps():
     assert ids.tolist() == expected_ids
     assert torch.equal(state, expected_state)
     assert torch.equal(kv.key[:, :, :3], reference.key[:, :, :3])
+
+
+    monkeypatch.setattr(model, "_mtp_tail", lambda *args: contextlib.nullcontext(((), {})))
+    target = torch.randn(1, 4, 4, 128, dtype=model.dtype)
+    predictions = torch.tensor([5, 6, 7, 8])
+    saved_key = reference.key[:, :, :3].clone()
+    saved_value = reference.value[:, :, :3].clone()
+    for count in (1, 2, 3, 4):
+        reference.key[:, :, :3].copy_(saved_key)
+        reference.value[:, :, :3].copy_(saved_value)
+        model._clear_mtp_graphs()
+        kv.key[:, :, :3].copy_(reference.key[:, :, :3])
+        kv.value[:, :, :3].copy_(reference.value[:, :, :3])
+        got = model._draft_after_verify(ids, predictions, target, torch.tensor([count]), kv, 0, 0, None)
+        model._clear_mtp_graphs()
+        if count == 4:
+            reference.index = 3
+            model._run_mtp_graph(((), {}), ids[-1:], target[:, 2:3], 3, reference, 0, None)
+        reference.index = count
+        _, expected, _ = model._run_mtp_graph(
+            ((), {}), predictions[count - 1:count], target[:, count - 1:count], count, reference, 3, None,
+        )
+        assert torch.equal(got, expected)
+        assert torch.equal(kv.key[:, :, :count + 3], reference.key[:, :, :count + 3])
+
+
+def test_packed_verification_readback(monkeypatch):
+    host = torch.empty(16, dtype=torch.long)
+    copies = []
+    waits = []
+    copy = torch.Tensor.copy_
+
+    def record(dst, src, non_blocking):
+        copies.append((dst.data_ptr(), non_blocking))
+        return copy(dst, src)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", record)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: SimpleNamespace(synchronize=lambda: waits.append(1)))
+    tokens, proposals = qwen4._read_speculation(host, torch.tensor([3]), torch.arange(8), torch.arange(7)[None])
+    assert tokens == [0, 1, 2] and proposals == list(range(7))
+    assert copies == [(host.data_ptr(), True)] and waits == [1]

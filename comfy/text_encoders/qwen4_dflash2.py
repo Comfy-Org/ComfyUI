@@ -7,6 +7,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 
+import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
 import comfy.utils
@@ -225,18 +226,40 @@ class Qwen4DFlash2Drafter(nn.Module):
         hidden = self(embeddings, cache, start)[:, 1:]
         return self.candidate_selector(hidden, target.lm_head(hidden), anchor)
 
-    def verify_tail(self, cache, target, output, ids, predictions, taps, start, *, stop_tokens=()):
+    def verify_tail(self, cache, target, output, ids, predictions, taps, start, *, stop_tokens=(), accepted_out=None):
         """Capture accepted context update and the next proposal in the target verify graph."""
         matches = ids[0, 1:] == predictions[:-1]
         for token in stop_tokens:
             matches &= predictions[:-1] != token
         accepted = matches.long().cumprod(0).sum().reshape(1)
+        if accepted_out is not None:
+            accepted_out.copy_(accepted + 1)
         anchor = predictions.index_select(0, accepted).view(1, 1)
         self.append_context(cache, taps, start, keep=accepted + 1)
         output.copy_(self.draft(anchor, output.shape[1] + 1, cache, start + accepted + 1, target))
 
 
-def load_dflash2_weights(path, *, config=DFlash2Config(), dtype=torch.bfloat16):
+def _quantize_draft(state, device):
+    for key in list(state):
+        weight = state[key]
+        if not key.endswith(".weight") or weight.ndim != 2 or weight.shape[1] % 32:
+            continue
+        prefix = key[:-6]
+        if not weight.is_floating_point() or prefix + "weight_scale" in state or prefix + "comfy_quant" in state:
+            continue
+        # Selector tables only need per-row scales for indexed lookup.
+        embedding = prefix.endswith("_codebook.")
+        adapter = comfy.ops.Dp4aInt8LinearAdapter.from_float_weight(
+            weight.to(device), group_size=None if embedding else 32,
+        )
+        scale = adapter.scale_1d[:, None] if embedding else adapter.w_amax_f16
+        state[key] = adapter.qweight.cpu()
+        state[prefix + "weight_scale"] = scale.cpu()
+        metadata = b'{"format":"int8_tensorwise"}' if embedding else b'{"format":"w8a8_g32"}'
+        state[prefix + "comfy_quant"] = torch.tensor(list(metadata), dtype=torch.uint8)
+
+
+def load_dflash2_weights(path, *, config=DFlash2Config(), dtype=torch.bfloat16, dflash2_quant: str = "auto"):
     """Load upstream or ComfyUI mixed-precision safetensors on the offload device."""
     path = os.fspath(path)
     if not path.lower().endswith((".safetensors", ".sft")):
@@ -247,6 +270,14 @@ def load_dflash2_weights(path, *, config=DFlash2Config(), dtype=torch.bfloat16):
         key = "candidate_selector." + name
         if key in state:
             state[key + ".weight"] = state.pop(key)
+    if dflash2_quant not in ("auto", "bf16", "w8a8_g32"):
+        raise ValueError("dflash2_quant must be auto, bf16 or w8a8_g32")
+    device = comfy.model_management.get_torch_device()
+    if dflash2_quant == "w8a8_g32" or (
+        dflash2_quant == "auto" and device.type == "cuda"
+        and comfy.ops.resolve_comfy_kitchen_nvrtc_op("w8a8_g32_dp4a_dense", device) is not None
+    ):
+        _quantize_draft(state, device)
     quant = comfy.utils.detect_layer_quantization(state, "")
     ops = comfy.ops.manual_cast
     if quant or any(k.endswith(".weight_scale") for k in state):

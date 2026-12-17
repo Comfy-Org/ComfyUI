@@ -77,7 +77,8 @@ class HostPLEStagingCache:
 
     def _wait_copy(self):
         if self._copy_done is not None:
-            self._copy_done.synchronize()
+            if not self._copy_done.query():
+                self._copy_done.synchronize()
             self._copy_done = None
 
     def _discard(self):
@@ -229,3 +230,40 @@ class HostPLEStagingCache:
                 dst = torch.tensor(list(writes), device="cpu")
                 src = torch.tensor(list(writes.values()), device="cpu")
                 self._hot.index_copy_(0, dst, rows.index_select(0, src))
+
+
+class GPUPLECache:
+    """Request-local PLE rows. The same token can select different rows after different prefixes."""
+
+    def __init__(self, capacity, vocab_size, heads, head_dim, device, dtype):
+        self.gpu_ple_values = torch.empty((capacity, heads, head_dim), device=device, dtype=dtype)
+        self.vocab_to_slot = torch.full((vocab_size,), -1, device=device, dtype=torch.int32)
+        self.slots = OrderedDict()
+        self.current = {}
+
+    def lookup(self, keys, ids, prepare, table):
+        values = self.gpu_ple_values
+        missing = list(dict.fromkeys(key for key in keys if key not in self.slots))
+        if missing:
+            # Protect all hits in this window before reusing any slots.
+            for key in keys:
+                if key in self.slots:
+                    self.slots.move_to_end(key)
+            data, _ = table.staging.lookup(None, lambda: prepare(missing), table._read_rows, values.dtype, values.device)
+            for key, row in zip(missing, data.view(-1, *values.shape[1:])):
+                slot = len(self.slots)
+                if slot == len(values):
+                    (old, _), slot = self.slots.popitem(last=False)
+                    if self.current.get(old) == slot:
+                        del self.current[old]
+                        self.vocab_to_slot[old] = -1
+                token = key[0]
+                values[slot].copy_(row)
+                self.slots[key] = self.current[token] = slot
+                self.vocab_to_slot[token] = slot
+        for key in keys:
+            self.slots.move_to_end(key)
+        if ids is not None and ids.device == values.device and all(self.current.get(k[0]) == self.slots[k] for k in keys):
+            return values.index_select(0, self.vocab_to_slot.index_select(0, ids.reshape(-1)))
+        # Repeated tokens with distinct histories cannot share one vocabulary entry.
+        return torch.stack([values[self.slots[k]] for k in keys])
