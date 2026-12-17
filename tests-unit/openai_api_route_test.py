@@ -40,6 +40,7 @@ from api_server.routes.openai import (
     OpenAIRoutes,
     ToolCallGrammarFSM,
     _discover_mtp_sidecar,
+    build_chat_prompt,
     build_tool_param_schemas,
     compute_root_prefix_text,
     extract_tool_calls,
@@ -1665,4 +1666,459 @@ async def test_unload_all_models_sets_unloading_guard_and_blocks_requests(monkey
         assert manager._is_comfy_prompt_running() is False
     finally:
         release.set()
+        manager.close()
+
+
+# ---------------------------------------------------------------------------
+# 14. Opt-In continue_final_message and prefill_thinking Support
+# ---------------------------------------------------------------------------
+def test_build_chat_prompt_prefill_thinking_and_continue_final_message():
+    base_msgs = [
+        {"role": "system", "content": "You are a concise assistant."},
+        {"role": "user", "content": "Check weather in Paris."},
+    ]
+    tok = TinyHFTokenizer()
+
+    # Normal thinking prompt ends with <|im_start|>assistant\n<think>
+    normal_prompt, _, normal_opens, normal_prefill = build_chat_prompt(base_msgs, effort="high")
+    assert normal_opens is True
+    assert normal_prefill == ""
+    assert normal_prompt.endswith("<|im_start|>assistant\n<think>")
+
+    # prefill_thinking="Plan: call tool X" appends <think>\n...\n</think>\n after <|im_start|>assistant\n
+    prefill_prompt, _, prefill_opens, prefill_ap = build_chat_prompt(
+        base_msgs, effort="high", prefill_thinking="Plan: call tool X"
+    )
+    assert prefill_opens is False
+    assert prefill_ap == ""
+    assert prefill_prompt.endswith("<|im_start|>assistant\n<think>\nPlan: call tool X\n</think>\n")
+    # Exact token prefix up to <|im_start|>assistant\n<think> matches normal thinking prompt for KV cache reuse
+    normal_ids = tok.encode(normal_prompt)
+    prefill_ids = tok.encode(prefill_prompt)
+    assert prefill_ids[: len(normal_ids)] == normal_ids
+    assert prefill_ids[len(normal_ids) :] == tok.encode("\nPlan: call tool X\n</think>\n")
+
+    # Empty string prefill_thinking="" emits <think>\n\n</think>\n
+    empty_prompt, _, empty_opens, _ = build_chat_prompt(base_msgs, effort="high", prefill_thinking="")
+    assert empty_opens is False
+    assert empty_prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n")
+
+    # continue_final_message=True with closed <think>...</think>\n -> post-thinking, no <|im_end|> or extra header
+    closed_msgs = base_msgs + [{"role": "assistant", "content": "<think>\nPlan: call tool X\n</think>\n"}]
+    closed_prompt, _, closed_opens, closed_ap = build_chat_prompt(
+        closed_msgs, effort="high", continue_final_message=True
+    )
+    assert closed_opens is False
+    assert closed_ap == ""
+    assert closed_prompt == prefill_prompt
+    assert not closed_prompt.endswith("<|im_end|>\n")
+    assert closed_prompt.count("<|im_start|>assistant\n") == 1
+
+    # continue_final_message=True with unclosed <think> -> stays inside thinking
+    partial_msgs = base_msgs + [{"role": "assistant", "content": "<think>\nStep 1: check"}]
+    partial_prompt, _, partial_opens, _ = build_chat_prompt(
+        partial_msgs, effort="high", continue_final_message=True
+    )
+    assert partial_opens is True
+    assert partial_prompt.endswith("<|im_start|>assistant\n<think>\nStep 1: check")
+
+    # continue_final_message=True preserves exact trailing whitespace
+    prose_msgs = base_msgs + [{"role": "assistant", "content": "The answer is "}]
+    prose_prompt, _, prose_opens, _ = build_chat_prompt(prose_msgs, effort="off", continue_final_message=True)
+    assert prose_opens is False
+    assert prose_prompt.endswith("<|im_start|>assistant\nThe answer is ")
+
+    # Validation errors
+    with pytest.raises(OpenAIAPIError) as exc_user:
+        build_chat_prompt(base_msgs, effort="off", continue_final_message=True)
+    assert exc_user.value.status == 400
+
+    with pytest.raises(OpenAIAPIError) as exc_mutex:
+        build_chat_prompt(closed_msgs, effort="high", continue_final_message=True, prefill_thinking="Plan")
+    assert exc_mutex.value.status == 400
+
+    with pytest.raises(OpenAIAPIError) as exc_mutex_empty:
+        build_chat_prompt(closed_msgs, effort="high", continue_final_message=True, prefill_thinking="")
+    assert exc_mutex_empty.value.status == 400
+
+    with pytest.raises(OpenAIAPIError) as exc_type:
+        build_chat_prompt(base_msgs, effort="off", prefill_thinking=123)  # type: ignore[arg-type]
+    assert exc_type.value.status == 400
+
+
+@pytest.mark.asyncio
+async def test_prefill_thinking_post_think_tool_call_non_streaming_and_sse_streaming():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather forecast.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "metric": {"type": "boolean"},
+                    },
+                },
+            },
+        }
+    ]
+    tool_pieces = [
+        "<tool_call>",
+        "<function=get_weather>",
+        "<parameter=city>",
+        "Paris",
+        "</parameter>",
+        "<parameter=days>",
+        "3",
+        "</parameter>",
+        "<parameter=metric>",
+        "true",
+        "</parameter>",
+        "</function>",
+        "</tool_call>",
+    ]
+    clip, qwen4, tok = _make_fake_qwen4_clip(["thinking", "</think>", "Hello"])
+    vocab = tok.get_vocab()
+    captured_prompts: list[str] = []
+    orig_tokenize = clip.tokenize
+
+    def _recording_tokenize(text: str, *args, **kwargs):
+        captured_prompts.append(text)
+        return orig_tokenize(text, *args, **kwargs)
+
+    clip.tokenize = _recording_tokenize
+    manager = OpenAIModelManager(prefix_cache_slots=4, max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    base_messages = [
+        {"role": "system", "content": "You are a helpful weather assistant."},
+        {"role": "user", "content": "Weather in Paris for 3 days?"},
+    ]
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1) Warm KV prefix cache with normal thinking request up to <|im_start|>assistant\n<think>
+            r_warm = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": base_messages,
+                    "tools": tools,
+                    "enable_thinking": True,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                },
+            )
+            assert r_warm.status == 200
+
+            # 2) Non-streaming with top-level prefill_thinking -> hits KV cache and extracts tool_calls post-think
+            qwen4.set_scripted_ids([vocab[p] for p in tool_pieces] + [vocab["<|im_end|>"]])
+            captured_prompts.clear()
+            r_ns = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": base_messages,
+                    "tools": tools,
+                    "enable_thinking": True,
+                    "prefill_thinking": "Plan: call tool X",
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                },
+            )
+            assert r_ns.status == 200
+            assert any(
+                p.endswith("<|im_start|>assistant\n<think>\nPlan: call tool X\n</think>\n")
+                for p in captured_prompts
+            )
+            d_ns = await r_ns.json()
+            assert d_ns["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+            assert d_ns["choices"][0]["finish_reason"] == "tool_calls"
+            msg_ns = d_ns["choices"][0]["message"]
+            # Prefilled thinking lives in the prompt; generated reasoning_content is not fabricated
+            assert "reasoning_content" not in msg_ns
+            assert d_ns["usage"]["completion_tokens_details"]["reasoning_tokens"] == 0
+            assert msg_ns["content"] is None
+            assert len(msg_ns["tool_calls"]) == 1
+            assert msg_ns["tool_calls"][0]["function"]["name"] == "get_weather"
+            assert json.loads(msg_ns["tool_calls"][0]["function"]["arguments"]) == {
+                "city": "Paris",
+                "days": 3,
+                "metric": True,
+            }
+
+            # 3) SSE streaming via chat_template_kwargs={"prefill_thinking": ...}
+            qwen4.set_scripted_ids([vocab[p] for p in tool_pieces] + [vocab["<|im_end|>"]])
+            captured_prompts.clear()
+            r_sse = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": base_messages,
+                    "tools": tools,
+                    "enable_thinking": True,
+                    "chat_template_kwargs": {"prefill_thinking": "Plan: call tool X"},
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "stream": True,
+                },
+            )
+            assert r_sse.status == 200
+            assert any(
+                p.endswith("<|im_start|>assistant\n<think>\nPlan: call tool X\n</think>\n")
+                for p in captured_prompts
+            )
+            raw = await r_sse.text()
+            lines = [ln for ln in raw.splitlines() if ln.startswith("data: ")]
+            assert lines[-1] == "data: [DONE]"
+            chunks = [json.loads(ln[6:]) for ln in lines[:-1]]
+            assert all("reasoning_content" not in c["choices"][0]["delta"] for c in chunks)
+            tc_deltas = [
+                tc
+                for c in chunks
+                for tc in (c["choices"][0]["delta"].get("tool_calls") or [])
+            ]
+            assert len(tc_deltas) == 1
+            assert tc_deltas[0]["function"]["name"] == "get_weather"
+            assert json.loads(tc_deltas[0]["function"]["arguments"]) == {
+                "city": "Paris",
+                "days": 3,
+                "metric": True,
+            }
+            assert chunks[-1]["choices"][0]["finish_reason"] == "tool_calls"
+
+            # 4) Empty string prefill_thinking="" via top-level; stays strictly post-thinking even if model emits <think>
+            qwen4.set_scripted_ids([vocab["<think>"], vocab["Hello"], vocab["!"], vocab["<|im_end|>"]])
+            captured_prompts.clear()
+            r_empty = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": base_messages,
+                    "prefill_thinking": "",
+                    "temperature": 0.0,
+                    "max_tokens": 16,
+                },
+            )
+            assert r_empty.status == 200
+            assert any(p.endswith("<|im_start|>assistant\n<think>\n\n</think>\n") for p in captured_prompts)
+            d_empty = await r_empty.json()
+            assert "reasoning_content" not in d_empty["choices"][0]["message"]
+            assert d_empty["choices"][0]["message"]["content"] == "<think>Hello!"
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_continue_final_message_closed_partial_and_validation_errors():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                    },
+                },
+            },
+        }
+    ]
+    tool_pieces = [
+        "<tool_call>",
+        "<function=get_weather>",
+        "<parameter=city>",
+        "Paris",
+        "</parameter>",
+        "<parameter=days>",
+        "3",
+        "</parameter>",
+        "</function>",
+        "</tool_call>",
+    ]
+    clip, qwen4, tok = _make_fake_qwen4_clip(tool_pieces)
+    vocab = tok.get_vocab()
+    captured_prompts: list[str] = []
+    orig_tokenize = clip.tokenize
+
+    def _recording_tokenize(text: str, *args, **kwargs):
+        captured_prompts.append(text)
+        return orig_tokenize(text, *args, **kwargs)
+
+    clip.tokenize = _recording_tokenize
+    manager = OpenAIModelManager(prefix_cache_slots=4, max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1) Trailing assistant with closed <think>...</think>\n -> post-thinking tool call (non-streaming + SSE)
+            closed_messages = [
+                {"role": "user", "content": "Weather in Paris?"},
+                {"role": "assistant", "content": "<think>\nPlan: call get_weather\n</think>\n"},
+            ]
+            captured_prompts.clear()
+            r_closed = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": closed_messages,
+                    "tools": tools,
+                    "continue_final_message": True,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                },
+            )
+            assert r_closed.status == 200
+            assert captured_prompts[0].endswith(
+                "<|im_start|>assistant\n<think>\nPlan: call get_weather\n</think>\n"
+            )
+            assert not captured_prompts[0].endswith("<|im_end|>\n")
+            assert captured_prompts[0].count("<|im_start|>assistant\n") == 1
+            d_closed = await r_closed.json()
+            assert d_closed["choices"][0]["finish_reason"] == "tool_calls"
+            assert "reasoning_content" not in d_closed["choices"][0]["message"]
+            assert d_closed["choices"][0]["message"]["tool_calls"][0]["function"]["name"] == "get_weather"
+            assert json.loads(d_closed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]) == {
+                "city": "Paris",
+                "days": 3,
+            }
+
+            # SSE streaming with closed <think>...</think>\n
+            qwen4.set_scripted_ids([vocab[p] for p in tool_pieces] + [vocab["<|im_end|>"]])
+            r_closed_sse = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": closed_messages,
+                    "tools": tools,
+                    "continue_final_message": True,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "stream": True,
+                },
+            )
+            assert r_closed_sse.status == 200
+            raw_closed = await r_closed_sse.text()
+            closed_lines = [ln for ln in raw_closed.splitlines() if ln.startswith("data: ")]
+            assert closed_lines[-1] == "data: [DONE]"
+            closed_chunks = [json.loads(ln[6:]) for ln in closed_lines[:-1]]
+            assert all("reasoning_content" not in c["choices"][0]["delta"] for c in closed_chunks)
+            closed_tcs = [
+                tc for c in closed_chunks for tc in (c["choices"][0]["delta"].get("tool_calls") or [])
+            ]
+            assert len(closed_tcs) == 1
+            assert closed_tcs[0]["function"]["name"] == "get_weather"
+
+            # 2) Trailing assistant with partial unclosed <think> via chat_template_kwargs -> finishes thinking then content
+            partial_messages = [
+                {"role": "user", "content": "Say hello"},
+                {"role": "assistant", "content": "<think>\nStep 1:"},
+            ]
+            qwen4.set_scripted_ids(
+                [vocab[p] for p in (" step", "</think>", "Hello", "!")] + [vocab["<|im_end|>"]]
+            )
+            captured_prompts.clear()
+            r_partial = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": partial_messages,
+                    "chat_template_kwargs": {"continue_final_message": True},
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                },
+            )
+            assert r_partial.status == 200
+            assert captured_prompts[0].endswith("<|im_start|>assistant\n<think>\nStep 1:")
+            d_partial = await r_partial.json()
+            assert d_partial["choices"][0]["message"]["reasoning_content"] == " step"
+            assert d_partial["choices"][0]["message"]["content"] == "Hello!"
+            assert d_partial["usage"]["completion_tokens_details"]["reasoning_tokens"] > 0
+
+            # SSE streaming with partial unclosed <think> -> reasoning delta then content delta
+            qwen4.set_scripted_ids(
+                [vocab[p] for p in (" step", "</think>", "Hello", "!")] + [vocab["<|im_end|>"]]
+            )
+            r_partial_sse = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": partial_messages,
+                    "extra_body": {"chat_template_kwargs": {"continue_final_message": True}},
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "stream": True,
+                },
+            )
+            assert r_partial_sse.status == 200
+            raw_p = await r_partial_sse.text()
+            p_lines = [ln for ln in raw_p.splitlines() if ln.startswith("data: ")]
+            assert p_lines[-1] == "data: [DONE]"
+            p_chunks = [json.loads(ln[6:]) for ln in p_lines[:-1]]
+            assert "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in p_chunks) == " step"
+            assert "".join(c["choices"][0]["delta"].get("content", "") for c in p_chunks) == "Hello!"
+
+            # 3) HTTP 400 validation errors
+            bad_cases = [
+                # Trailing user message with continue_final_message=True
+                {
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Not an assistant"}],
+                    "continue_final_message": True,
+                },
+                # Mutual exclusion (both top-level)
+                {
+                    "model": "tiny-qwen4",
+                    "messages": closed_messages,
+                    "continue_final_message": True,
+                    "prefill_thinking": "Plan",
+                },
+                # Mutual exclusion across top-level + chat_template_kwargs (with empty string)
+                {
+                    "model": "tiny-qwen4",
+                    "messages": closed_messages,
+                    "continue_final_message": True,
+                    "chat_template_kwargs": {"prefill_thinking": ""},
+                },
+                # Non-string prefill_thinking
+                {
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "prefill_thinking": 42,
+                },
+                {
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chat_template_kwargs": {"prefill_thinking": True},
+                },
+                # Non-bool continue_final_message
+                {
+                    "model": "tiny-qwen4",
+                    "messages": closed_messages,
+                    "continue_final_message": "yes",
+                },
+                # Non-object chat_template_kwargs
+                {
+                    "model": "tiny-qwen4",
+                    "messages": [{"role": "user", "content": "Hi"}],
+                    "chat_template_kwargs": "invalid",
+                },
+            ]
+            for payload in bad_cases:
+                r_bad = await client.post("/v1/chat/completions", json=payload)
+                assert r_bad.status == 400, f"Expected 400 for payload={payload}"
+                err = await r_bad.json()
+                assert err["error"]["type"] == "invalid_request_error"
+    finally:
         manager.close()

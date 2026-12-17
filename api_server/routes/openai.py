@@ -4,8 +4,9 @@ Exposes:
 - ``GET  /v1/health``
 - ``GET  /v1/models``
 - ``POST /v1/chat/completions`` (text, ``image_url``, ``tools``/``tool_calls``/``tool_choice``,
-  ``<think>`` reasoning separation, pinned root + multi-turn ``HybridPrefixCache``,
-  native MTP speculative decoding, continuous batched decode, SSE streaming)
+  ``<think>`` reasoning separation, opt-in ``continue_final_message`` / ``prefill_thinking``,
+  pinned root + multi-turn ``HybridPrefixCache``, native MTP speculative decoding,
+  continuous batched decode, SSE streaming)
 - ``POST /v1/completions`` (streaming and non-streaming raw completions)
 
 Integrates directly with ComfyUI's ``model_management`` lifecycle:
@@ -536,13 +537,43 @@ def build_chat_prompt(
     preserve_thinking: bool = True,
     forced_function_name: Optional[str] = None,
     allow_remote_images: bool = False,
+    continue_final_message: bool = False,
+    prefill_thinking: Optional[str] = None,
 ) -> tuple[str, list[LoadedImage], bool, str]:
     """Render official Qwen4 append-only chat template.
 
     Keeping ``# Tools`` in the initial system block guarantees append-only prefix stability
     even when ``tool_choice`` switches to ``"none"`` mid-conversation.
+
+    Optional prefill controls (mutually exclusive):
+    - ``continue_final_message=True``: requires ``messages[-1]["role"] == "assistant"`` and
+      omits the trailing ``<|im_end|>\\n`` and new assistant turn header so generation
+      continues directly from the trailing assistant message's exact text. Returns
+      ``opens_thinking=True`` iff the trailing assistant text contains an unclosed ``<think>``.
+    - ``prefill_thinking=<str>``: renders the normal prompt ending with
+      ``<|im_start|>assistant\\n`` and appends ``<think>\\n{prefill_thinking}\\n</think>\\n``
+      (``<think>\\n\\n</think>\\n`` when empty) before tokenization, leaving everything up to
+      ``<|im_start|>assistant\\n`` compatible with the KV prefix cache. Returns
+      ``opens_thinking=False`` so generated tokens are parsed strictly as post-thinking
+      content / tool calls (following OpenAI/vLLM prefill conventions, prompt-prefilled
+      thinking text is not echoed back into generated ``reasoning_content``).
     """
+    if prefill_thinking is not None and not isinstance(prefill_thinking, str):
+        raise OpenAIAPIError(400, "'prefill_thinking' must be a string.")
+    if continue_final_message and prefill_thinking is not None:
+        raise OpenAIAPIError(
+            400,
+            "'continue_final_message' and 'prefill_thinking' are mutually exclusive.",
+        )
+
     ordered = _reorder_tool_messages(messages)
+    if continue_final_message:
+        if not ordered or str(ordered[-1].get("role", "")).lower() != "assistant":
+            raise OpenAIAPIError(
+                400,
+                "'continue_final_message=true' requires the final message to have role 'assistant'.",
+            )
+
     images: list[LoadedImage] = []
 
     last_user_idx = -1
@@ -556,6 +587,8 @@ def build_chat_prompt(
         chunks.append("\n\n" + render_tools_block(tools))
     chunks.append("<|im_end|>\n")
 
+    final_assistant_text = ""
+    last_idx = len(ordered) - 1
     for i, msg in enumerate(ordered):
         raw_role = str(msg.get("role", "user")).lower()
         role = "system" if raw_role == "developer" else raw_role
@@ -566,6 +599,29 @@ def build_chat_prompt(
             )
             chunks.append(f"<|im_start|>{role}\n{body}<|im_end|>\n")
         elif role == "assistant":
+            if continue_final_message and i == last_idx:
+                raw_content = _render_content_and_collect_images(
+                    msg.get("content"), images, allow_remote_images=allow_remote_images
+                )
+                tc_xml = render_tool_calls_xml(msg.get("tool_calls") or []) if msg.get("tool_calls") else ""
+                has_reasoning = (
+                    ("reasoning_content" in msg and msg["reasoning_content"] is not None)
+                    or ("reasoning" in msg and msg["reasoning"] is not None)
+                )
+                if has_reasoning:
+                    raw_reasoning = (
+                        str(msg["reasoning_content"])
+                        if ("reasoning_content" in msg and msg["reasoning_content"] is not None)
+                        else str(msg["reasoning"])
+                    )
+                    if msg.get("content") is None and not tc_xml:
+                        final_assistant_text = f"<think>{raw_reasoning}"
+                    else:
+                        final_assistant_text = f"<think>{raw_reasoning}</think>{raw_content}{tc_xml}"
+                else:
+                    final_assistant_text = f"{raw_content}{tc_xml}"
+                chunks.append(f"<|im_start|>assistant\n{final_assistant_text}")
+                continue
             if not preserve_thinking and i < last_user_idx:
                 reasoning = ""
             elif "reasoning_content" in msg and msg["reasoning_content"] is not None:
@@ -587,8 +643,18 @@ def build_chat_prompt(
         else:
             raise OpenAIAPIError(400, f"Unexpected message role {raw_role!r}.")
 
-    opens_thinking = effort != "off"
-    think_prefix = "<think>" if opens_thinking else "<think></think>"
+    if continue_final_message:
+        last_open_think = final_assistant_text.rfind("<think>")
+        last_close_think = final_assistant_text.rfind("</think>")
+        opens_thinking = last_open_think != -1 and last_open_think > last_close_think
+        return "".join(chunks), images, opens_thinking, ""
+
+    if prefill_thinking is not None:
+        opens_thinking = False
+        think_prefix = f"<think>\n{prefill_thinking}\n</think>\n"
+    else:
+        opens_thinking = effort != "off"
+        think_prefix = "<think>" if opens_thinking else "<think></think>"
     assistant_prefill = ""
     if forced_function_name and not opens_thinking:
         assistant_prefill = f"<tool_call>\n<function={forced_function_name}>\n"
@@ -4655,26 +4721,53 @@ class OpenAIRoutes:
             raise OpenAIAPIError(400, "'messages' must be a non-empty list.")
 
         extra = body.get("extra_body") if isinstance(body.get("extra_body"), dict) else {}
+        body_ctk = body.get("chat_template_kwargs")
+        if body_ctk is not None and not isinstance(body_ctk, dict):
+            raise OpenAIAPIError(400, "'chat_template_kwargs' must be a JSON object.")
+        extra_ctk = extra.get("chat_template_kwargs")
+        if extra_ctk is not None and not isinstance(extra_ctk, dict):
+            raise OpenAIAPIError(400, "'chat_template_kwargs' must be a JSON object.")
+        chat_template_kwargs: dict[str, Any] = {}
+        if isinstance(extra_ctk, dict):
+            chat_template_kwargs.update(extra_ctk)
+        if isinstance(body_ctk, dict):
+            chat_template_kwargs.update(body_ctk)
+
+        def _req_opt(key: str, default: Any = None) -> Any:
+            if body.get(key) is not None:
+                return body[key]
+            if extra.get(key) is not None:
+                return extra[key]
+            if chat_template_kwargs.get(key) is not None:
+                return chat_template_kwargs[key]
+            return default
+
         reasoning_obj = (
             body.get("reasoning")
             if isinstance(body.get("reasoning"), dict)
             else (extra.get("reasoning") if isinstance(extra.get("reasoning"), dict) else None)
         )
-        enable_thinking = (
-            body.get("enable_thinking")
-            if body.get("enable_thinking") is not None
-            else extra.get("enable_thinking")
-        )
-        reasoning_effort = (
-            body.get("reasoning_effort")
-            if body.get("reasoning_effort") is not None
-            else extra.get("reasoning_effort")
-        )
-        preserve_thinking = (
-            body.get("preserve_thinking")
-            if body.get("preserve_thinking") is not None
-            else extra.get("preserve_thinking", True)
-        )
+        enable_thinking = _req_opt("enable_thinking")
+        reasoning_effort = _req_opt("reasoning_effort")
+        preserve_thinking = _req_opt("preserve_thinking", True)
+        raw_continue_final = _req_opt("continue_final_message")
+        if raw_continue_final is None:
+            continue_final_message = False
+        elif isinstance(raw_continue_final, bool):
+            continue_final_message = raw_continue_final
+        else:
+            raise OpenAIAPIError(400, "'continue_final_message' must be a boolean.")
+
+        raw_prefill_thinking = _req_opt("prefill_thinking")
+        if raw_prefill_thinking is not None and not isinstance(raw_prefill_thinking, str):
+            raise OpenAIAPIError(400, "'prefill_thinking' must be a string.")
+        prefill_thinking: Optional[str] = raw_prefill_thinking
+        if continue_final_message and prefill_thinking is not None:
+            raise OpenAIAPIError(
+                400,
+                "'continue_final_message' and 'prefill_thinking' are mutually exclusive.",
+            )
+
         tool_call_grammar = bool(
             body.get("tool_call_grammar")
             if body.get("tool_call_grammar") is not None
@@ -4706,7 +4799,18 @@ class OpenAIRoutes:
             preserve_thinking=bool(preserve_thinking),
             forced_function_name=forced_fn,
             allow_remote_images=self.manager.allow_remote_images,
+            continue_final_message=continue_final_message,
+            prefill_thinking=prefill_thinking,
         )
+        # When prefill_thinking is used (or continue_final_message already closed </think> or
+        # continued mid-prose), the parser starts strictly post-thinking and must not enter
+        # thinking mode on generated tokens.
+        if prefill_thinking is not None:
+            parse_thinking = False
+        elif continue_final_message and not opens_thinking:
+            parse_thinking = prompt_text.endswith("<|im_start|>assistant\n")
+        else:
+            parse_thinking = True
         root_prefix_text = compute_root_prefix_text(
             messages,
             effort=effort,
@@ -4748,7 +4852,7 @@ class OpenAIRoutes:
             seed=seed,
             stop_seqs=stop_seqs,
             started_in_thinking=opens_thinking,
-            parse_thinking=True,
+            parse_thinking=parse_thinking,
             parse_tools=parse_tools,
             param_schemas=param_schemas,
             disallow_tool_call=disallow_tool_call,
