@@ -1384,9 +1384,11 @@ class PromptServer():
                 # install tree's own links and still refuses any other
                 # resolution, keeping the containment guard aiohttp's default
                 # exists for.
-                self.app.add_routes([
+                # Registered as a RESOURCE: add_routes takes route
+                # definitions, and a StaticResource is not one.
+                self.app.router.register_resource(
                     AssetTreeResource('/templates', workflow_templates_path)
-                ])
+                )
         else:
             handler = FrontendManager.template_asset_handler()
             if handler:
@@ -1395,18 +1397,19 @@ class PromptServer():
         # Serve embedded documentation from the package
         embedded_docs_path = FrontendManager.embedded_docs_path()
         if embedded_docs_path:
-            self.app.add_routes([
+            self.app.router.register_resource(
                 AssetTreeResource('/docs', embedded_docs_path)
-            ])
+            )
 
         async def get_user_css(request):
             return user_css_file_response(os.path.join(self.web_root, "user.css"))
         self.app.router.add_get("/user.css", get_user_css)
-        self.app.add_routes([
-            # see the templates route above: the install tree's own links are
-            # served, any other resolution is refused.
-            AssetTreeResource('/', self.web_root),
-        ])
+        # The web root is registered with the EMPTY prefix - what add_static
+        # would make of '/' - because a '/' prefix builds
+        # _prefix2 == '//' and matches no URL.
+        self.app.router.register_resource(
+            AssetTreeResource('', self.web_root)
+        )
 
     def get_queue_info(self):
         prompt_info = {}
