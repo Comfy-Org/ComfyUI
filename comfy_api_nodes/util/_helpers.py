@@ -214,7 +214,7 @@ def get_usage_source(node_cls: type[IO.ComfyNode]) -> str:
 
 
 def get_comfy_api_headers(node_cls: type[IO.ComfyNode]) -> dict[str, str]:
-    """Common headers (auth, deploy environment, usage source) for Comfy API requests.
+    """Common headers (auth, deploy environment, usage source, run attribution) for Comfy API requests.
 
     Centralizes the shared header set so every Comfy API request sends a consistent
     set and new shared headers only need to be added in one place. Intended for
@@ -230,6 +230,12 @@ def get_comfy_api_headers(node_cls: type[IO.ComfyNode]) -> dict[str, str]:
     ctx = get_executing_context()
     if ctx is not None:
         headers["Comfy-Job-Id"] = ctx.prompt_id
+    platform_job_id = node_cls.hidden.comfy_platform_job_id
+    if isinstance(platform_job_id, str) and platform_job_id:
+        headers["Comfy-Platform-Job-Id"] = platform_job_id
+    deployment_id = node_cls.hidden.comfy_deployment_id
+    if isinstance(deployment_id, str) and deployment_id:
+        headers["Comfy-Deployment-Id"] = deployment_id
     return headers
 
 

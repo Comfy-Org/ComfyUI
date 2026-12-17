@@ -211,6 +211,10 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
                 hidden_inputs_v3[io.Hidden.api_key_comfy_org] = extra_data.get("api_key_comfy_org", None)
             if io.Hidden.comfy_usage_source.name in hidden:
                 hidden_inputs_v3[io.Hidden.comfy_usage_source] = extra_data.get("comfy_usage_source", None)
+            if io.Hidden.comfy_platform_job_id.name in hidden:
+                hidden_inputs_v3[io.Hidden.comfy_platform_job_id] = extra_data.get("comfy_platform_job_id", None)
+            if io.Hidden.comfy_deployment_id.name in hidden:
+                hidden_inputs_v3[io.Hidden.comfy_deployment_id] = extra_data.get("comfy_deployment_id", None)
             if io.Hidden.execution_list.name in hidden:
                 hidden_inputs_v3[io.Hidden.execution_list] = execution_list
     else:
@@ -233,6 +237,10 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
                     input_data_all[x] = [extra_data.get("api_key_comfy_org", None)]
                 if h[x] == "COMFY_USAGE_SOURCE":
                     input_data_all[x] = [extra_data.get("comfy_usage_source", None)]
+                if h[x] == "COMFY_PLATFORM_JOB_ID":
+                    input_data_all[x] = [extra_data.get("comfy_platform_job_id", None)]
+                if h[x] == "COMFY_DEPLOYMENT_ID":
+                    input_data_all[x] = [extra_data.get("comfy_deployment_id", None)]
     v3_data["hidden_inputs"] = hidden_inputs_v3
     return input_data_all, missing_keys, v3_data
 
