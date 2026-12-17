@@ -7111,7 +7111,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                     suffix.extend([token_id])
                 pbar.update(1)
                 tbar.update(1)
-                if ple_state is not None and self.model.config.ple_layer_idx >= 0:
+                if (
+                    ple_state is not None
+                    and self.model.config.ple_layer_idx >= 0
+                    and (draft is not None or mtp_enabled or suffix is not None)
+                ):
                     ple = self.model.layers[self.model.config.ple_layer_idx].ple
                     ple.start_gpu_cache(self.model.config, device, execution_dtype)
                 # Decode loop (step >= 1)
