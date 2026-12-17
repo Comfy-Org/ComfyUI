@@ -3190,8 +3190,8 @@ def g32_linear_group_forward(
     if eff_counters is not None and hasattr(eff_counters, "g32_shared_act_quant_saves"):
         eff_counters.g32_shared_act_quant_saves += len(modules) - 1
 
-    # Single-launch small-M (1..5) multi-projection fast path (2 or 3 sibling projections sharing one x_i8x4).
-    if 1 <= int(x_2d.shape[0]) <= 5 and len(modules) in (2, 3):
+    # Single-launch small-M (1..16) multi-projection fast path (2 or 3 sibling projections sharing one x_i8x4).
+    if 1 <= int(x_2d.shape[0]) <= 16 and len(modules) in (2, 3):
         multi_op = _resolve_ck_nvrtc_op("w8a8_g32_dp4a_dense_prequant_multi", x.device)
         if multi_op is not None:
             lead_shape = tuple(x.shape[:-1])

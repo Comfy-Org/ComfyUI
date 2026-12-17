@@ -422,11 +422,14 @@ def test_single_tier_nvfp4_moe_experts_roundtrip_and_dispatch(monkeypatch) -> No
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for resident block CUDA Graphs test")
-def test_inference_mode_and_resident_block_cuda_graphs_parity_and_invalidation() -> None:
+@pytest.mark.parametrize("batch,mode", [(1, "bf16"), (4, "bf16"), (8, "int8_sink5"), (16, "int8_sink5")])
+def test_inference_mode_and_resident_block_cuda_graphs_parity_and_invalidation(batch, mode) -> None:
     torch.manual_seed(23)
     device = torch.device("cuda:0")
     ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
-    cfg = _make_tiny_qwen4_config()
+    cfg = _make_tiny_qwen4_config(kv_cache_mode=mode)
+    if batch > 1:
+        cfg.update(indexer_n_heads=2, indexer_head_dim=16, indexer_compress_ratio=4, indexer_budget=4)
 
     model_eager = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=ops)
     _init_missing_linear_weights(model_eager, device=device, dtype=torch.bfloat16)
@@ -441,19 +444,21 @@ def test_inference_mode_and_resident_block_cuda_graphs_parity_and_invalidation()
         t_inf = torch.ones((4, 4), device=device, dtype=torch.bfloat16)
         assert qwen4_mod._tensor_version_safe(t_inf) == -1
 
-        cache_e = model_eager.create_cache(batch_size=1, max_seq_len=32, device=device, dtype=torch.bfloat16)
-        cache_g = model_graph.create_cache(batch_size=1, max_seq_len=32, device=device, dtype=torch.bfloat16)
+        cache_e = model_eager.create_cache(batch_size=batch, max_seq_len=32, device=device, dtype=torch.bfloat16)
+        cache_g = model_graph.create_cache(batch_size=batch, max_seq_len=32, device=device, dtype=torch.bfloat16)
 
-        prompt = torch.tensor([[3, 7, 11, 15]], dtype=torch.long, device=device)
+        slots = torch.arange(batch, device=device)[:, None]
+        prompt = torch.tensor([[3, 7, 11, 15]], dtype=torch.long, device=device) + slots
         lg_e, cache_e = model_eager.forward_logits(prompt, past_key_values=cache_e, last_only=True)
         lg_g, cache_g = model_graph.forward_logits(prompt, past_key_values=cache_g, last_only=True)
         assert torch.allclose(lg_e.float(), lg_g.float(), atol=5e-2, rtol=5e-2)
 
         # Decode 4 tokens: step 0 warms, step 1 captures, steps 2-3 replay.
-        for tok_val in (21, 22, 23, 24):
-            tok = torch.tensor([[tok_val]], dtype=torch.long, device=device)
-            lg_e, cache_e = model_eager.forward_logits(tok, past_key_values=cache_e, last_only=True)
-            lg_g, cache_g = model_graph.forward_logits(tok, past_key_values=cache_g, last_only=True)
+        for step, tok_val in enumerate((21, 22, 23, 24)):
+            tok = slots + tok_val
+            lengths = 5 + step - slots[:, 0].int() % 4 if batch > 1 else None
+            lg_e, cache_e = model_eager.forward_logits(tok, past_key_values=cache_e, last_only=True, seq_lens=lengths)
+            lg_g, cache_g = model_graph.forward_logits(tok, past_key_values=cache_g, last_only=True, seq_lens=lengths)
             assert torch.allclose(lg_e.float(), lg_g.float(), atol=5e-2, rtol=5e-2)
 
     assert counters.graph_block_captures == 2
@@ -521,7 +526,8 @@ def test_fast_python_ple_hash_and_sharded_fp8_gather_parity() -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for whole-model CUDA Graph tests")
-def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_invalidation(monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["bf16", "int8_sink5"])
+def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_invalidation(monkeypatch, mode) -> None:
     torch.manual_seed(47)
     device = torch.device("cuda:0")
     ops = comfy_ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
@@ -541,7 +547,8 @@ def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_inval
         indexer_n_heads=2,
         indexer_head_dim=64,
         indexer_compress_ratio=4,
-        indexer_budget=8,  # Small budget to test exact >indexer_budget sparse handoff!
+        indexer_budget=8,
+        kv_cache_mode=mode,
         linear_num_key_heads=2,
         linear_num_value_heads=4,
         linear_key_head_dim=32,
@@ -603,7 +610,7 @@ def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_inval
     model_graph.persist_cuda_graphs = True
     counters = qwen4_mod.attach_qwen4_execution_counters(model_graph)
 
-    # 1. Greedy parity + exact >indexer_budget (8) handoff inside torch.inference_mode().
+    # Check replay continues past the eight-token sparse budget.
     prompt_ids = torch.tensor([[5, 9, 13, 17]], dtype=torch.long, device=device)
     with torch.inference_mode():
         prompt_emb = model_eager.model.embed_tokens(prompt_ids, out_dtype=torch.bfloat16)
@@ -626,7 +633,7 @@ def test_whole_model_cuda_graph_generate_parity_zero_recapture_handoff_and_inval
         assert len(toks_eager) == 10 and len(toks_graph_run1) == 10
         assert toks_graph_run1 == toks_eager
         assert counters.whole_graph_captures == 1
-        assert counters.whole_graph_replays >= 2
+        assert counters.whole_graph_replays >= 7
 
         # 2. Hot Run 2 must incur ZERO recaptures (reuses resident KV pool + whole-model graph).
         captures_before = counters.whole_graph_captures
@@ -914,3 +921,109 @@ def test_cuda_graph_generate_default_releases_all_pools_and_model_patcher_unload
     assert len(model.model._resident_kv_pool) == 0
     assert len(model.model._rope_cos_sin_tables) == 0
     assert len(model.model._graph_capture_streams) == 0
+
+
+@pytest.mark.parametrize("batch", [2, 4, 8, 16])
+@pytest.mark.parametrize("mode", ["bf16", "int8_sink5"])
+def test_independent_slot_decode(batch, mode):
+    torch.manual_seed(43)
+    cfg = _make_tiny_qwen4_config(
+        hidden_size=64, hc_lowrank=16, indexer_n_heads=2, indexer_head_dim=16,
+        indexer_compress_ratio=4, indexer_budget=8, kv_cache_mode=mode,
+        ple_layer_idx=1, ple_n_heads=4, ple_head_dim=8, ple_shard_sizes=[128], ple_eos_token_id=2,
+    )
+    model = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device="cpu", ops=comfy_ops.manual_cast)
+    with torch.inference_mode():
+        for param in model.parameters():
+            param.normal_(std=0.03)
+        ple = model.model.layers[1].ple.ple_embedding
+        ple.layer_multipliers.copy_(torch.tensor([-29, 37, 65537]))
+        ple.ngram_heads_vocab_sizes.fill_(32)
+        ple.ngram_heads_offsets.copy_(torch.arange(4) * 32)
+        caches = model.create_cache(batch_size=batch, max_seq_len=32)
+        single = [model.create_cache(max_seq_len=32) for _ in range(batch)]
+        # Start from different prefix lengths. Copy each slot's convolution,
+        # recurrence, indexer and PLE state from its own independently run prefix.
+        lengths = torch.arange(batch, dtype=torch.int32) + 3
+        for slot, (cache, length) in enumerate(zip(single, lengths.tolist())):
+            prompt = torch.randint(0, 128, (1, length))
+            if slot % 2:
+                prompt[0, -1] = 2
+            model.forward_logits(prompt, cache)
+            for src, dst in zip(cache["caches"], caches["caches"]):
+                for name in src.state_tensors():
+                    getattr(dst, name)[slot].copy_(getattr(src, name)[0])
+                dst.index = 1
+            caches["ple_state"].conv_state[slot].copy_(cache["ple_state"].conv_state[0])
+            caches["ple_state"].token_history.append(cache["ple_state"].token_history)
+            caches["ple_state"].index = 1
+        for _ in range(4):
+            lengths.add_(1)
+            ids = torch.randint(0, 128, (batch, 1))
+            actual, _ = model.forward_logits(ids, caches, seq_lens=lengths)
+            expected = torch.cat([model.forward_logits(row[None], cache)[0] for row, cache in zip(ids, single)])
+            torch.testing.assert_close(actual, expected, atol=1e-3, rtol=1e-3)
+            assert caches["ple_state"].token_history == [c["ple_state"].token_history for c in single]
+            for i, state in enumerate(caches["caches"]):
+                for name in state.state_tensors():
+                    reference = torch.cat([getattr(c["caches"][i], name) for c in single])
+                    torch.testing.assert_close(getattr(state, name), reference)
+        kv = caches["caches"][1]
+        attn = model.model.layers[1].self_attn
+        sig = attn.graph_cache_signature(kv, torch.device("cpu"))
+        assert sig is not None
+        if mode == "int8_sink5":
+            assert kv.key.dtype == torch.int8 and kv.k_sink.shape[2] == 5
+            kv.k_scale = kv.k_scale.clone()
+            assert sig != attn.graph_cache_signature(kv, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("mode", ["bf16", "int8_sink5"])
+@torch.inference_mode()
+def test_qsa_decode_across_sparse_budget(mode, monkeypatch):
+    torch.manual_seed(53)
+    device = torch.device("cpu")
+    cfg = _make_tiny_qwen4_config(
+        indexer_n_heads=4, indexer_head_dim=16, indexer_compress_ratio=4,
+        indexer_budget=2048, kv_cache_mode=mode,
+    )
+    model = qwen4_mod.Qwen4(cfg, dtype=torch.bfloat16, device=device, ops=comfy_ops.manual_cast)
+    attn = model.model.layers[1].self_attn
+    for param in attn.parameters():
+        param.normal_(std=0.03)
+    lengths = torch.tensor([512, 2047, 2049, 4096], dtype=torch.int32)
+    cache = attn.init_kv_cache(4, 4096, device, torch.bfloat16, {})
+    for t in (cache.key, cache.value):
+        if t.dtype == torch.int8:
+            t.random_(-127, 128)
+        else:
+            t.normal_()
+    if cache.k_sink is not None:
+        cache.k_sink.normal_()
+        cache.v_sink.normal_()
+        cache.k_scale.fill_(1 / 64)
+        cache.v_scale.fill_(1 / 64)
+    cache.k_pool.normal_()
+    cache.k_raw.normal_()
+    x = torch.randn(4, 1, cfg["hidden_size"], dtype=torch.bfloat16)
+    pos = lengths - 1
+    cos, sin, _ = qwen4_mod.precompute_freqs_cis(attn.rotary_dim, pos[:, None], attn.rope_theta, device=device)
+    cs = torch.stack((cos[..., :sin.shape[-1]], sin), -2)
+    monkeypatch.setattr(torch, "topk", lambda *a, **kw: pytest.fail("Unexpected eager topk"))
+    actual, _ = attn(
+        x, past_key_value=cache, graph_kv_pos=pos, graph_kv_seqlen=lengths,
+        graph_rope_pos=pos[:, None].expand(-1, 3), graph_rope_cs=cs,
+    )
+    # Compare each slot to the ordinary attention path with an explicit prefix.
+    for slot, length in enumerate(lengths.tolist()):
+        single = attn.init_kv_cache(1, 4096, device, torch.bfloat16, {})
+        for name in single.state_tensors():
+            getattr(single, name)[0].copy_(getattr(cache, name)[slot])
+        single.index = length - 1
+        ids = pos[slot:slot + 1, None]
+        expected, _ = attn(
+            x[slot:slot + 1], past_key_value=single, position_ids=ids,
+            freqs_cis=model.model.compute_freqs_cis(ids, device),
+            optimized_attention=qwen4_mod.optimized_attention_for_device(device, mask=False, small_input=True),
+        )
+        torch.testing.assert_close(actual[slot], expected[0], atol=1e-3, rtol=1e-3)
