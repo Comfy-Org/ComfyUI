@@ -703,3 +703,29 @@ def test_cuda_resident_slot_graph_readback(batch):
     assert not target._block_graphs
     model.invalidate_cuda_graphs()
     assert target._slot_buffers is None
+
+
+def test_prefix_graphs_follow_verify_buffers_and_writable_state(monkeypatch):
+    model = _model(dtype=torch.bfloat16)
+    target = model.model
+    cache = model.create_cache(1, 64)
+    kv = cache["caches"][0]
+    device = torch.device("cpu")
+    launches = _simulate_capture(monkeypatch, target, 1, 4)
+    captured = []
+    commits = [(kv, lambda conv, recurrent, inputs, count: captured.append(count), ())]
+    for width in (4, 6):
+        shared = {"padded": None, "positions": torch.empty(width)}
+        target._decode_graph_buffers[width] = shared
+        target._block_graphs[width] = {"shared_key": width}
+        target._commit_block_prefix(shared, commits, None, 1, device)
+        target._commit_block_prefix(shared, commits, None, width, device)
+    assert captured == list(range(1, 5)) + list(range(1, 7))
+    assert len(launches) == 4
+    target._invalidate_block_graph(4)
+    assert "commit_graphs" not in target._decode_graph_buffers[4]
+    assert len(shared["commit_graphs"]) == 6
+    kv.key = kv.key.clone()
+    target._commit_block_prefix(shared, commits, None, 2, device)
+    assert len(captured) == 16
+    assert len(launches) == 5

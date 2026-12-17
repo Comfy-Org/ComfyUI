@@ -3046,6 +3046,27 @@ def _vbar_pages_have_flags(
     return True
 
 
+def _vbar_eviction_check(vbar, bytes_to_free):
+    """Check captured page ranges before freeing memory, or residency after freeing it."""
+    evict_from = None
+    if bytes_to_free > 0 and callable(getattr(vbar, "get_watermark", None)):
+        pages = (bytes_to_free + _VBAR_PAGE_SIZE - 1) // _VBAR_PAGE_SIZE
+        evict_from = max(0, int(vbar.get_watermark()) - pages)
+
+    def affected(entry):
+        for owner, pages in entry.get("vbar_pages", {}).values():
+            if vbar is not None and owner is not vbar:
+                continue
+            if bytes_to_free > 0:
+                if evict_from is None or any(page >= evict_from for page in pages):
+                    return True
+            elif not _vbar_pages_have_flags(owner, pages, 1):
+                return True
+        return False
+
+    return affected
+
+
 def _resolve_vbar_module_weight(mod: nn.Module) -> Any:
     """Return the active VBAR weight tensor (or combined linear weight) for ``mod``."""
     group = getattr(mod, "_combined_linear", None)
@@ -3256,6 +3277,8 @@ class Qwen4Transformer(nn.Module):
             + (1 if self._whole_graph is not None else 0)
             + len(self._whole_verify_graphs)
         )
+        for shared in self._decode_graph_buffers.values():
+            self._clear_prefix_graphs(shared)
         for entry in self._block_graphs.values():
             _reset_cuda_graph_entry(entry)
         _reset_cuda_graph_entry(self._tail_graph)
@@ -3284,7 +3307,6 @@ class Qwen4Transformer(nn.Module):
                 layer.mlp._identity_tier_slot_cache = None
         self._graph_capture_streams.clear()
         self._graph_pools.clear()
-        self._clear_prefix_graphs()
         self._decode_graph_buffers.clear()
         self._fast_token_plan = None
         self._last_decode_tail_ctx = None
@@ -3313,11 +3335,11 @@ class Qwen4Transformer(nn.Module):
                 one = torch.empty((2, 2), device=dev, dtype=torch.float32)
                 torch.addmm(one[0], one, one)
 
-    def _clear_prefix_graphs(self):
+    @staticmethod
+    def _clear_prefix_graphs(shared):
         # Prefix graphs read intermediate tensors owned by the verify blocks.
-        for shared in self._decode_graph_buffers.values():
-            for graph in shared.pop("commit_graphs", {}).values():
-                _reset_cuda_graph_entry(graph)
+        for graph in shared.pop("commit_graphs", ()):
+            _reset_cuda_graph_entry(graph)
 
     def _invalidate_block_graph(self, group_key: Any, *, _rewarm: bool = True) -> int:
         """Reset and drop a single block or block-group CUDA Graph entry."""
@@ -3326,7 +3348,9 @@ class Qwen4Transformer(nn.Module):
         self._block_graph_warmed.pop(group_key, None)
         if entry is None:
             return 0
-        self._clear_prefix_graphs()
+        shared = self._decode_graph_buffers.get(entry.get("shared_key"))
+        if shared is not None:
+            self._clear_prefix_graphs(shared)
         _reset_cuda_graph_entry(entry)
         if _rewarm:
             self._rewarm_graph_capture_streams()
@@ -3334,7 +3358,7 @@ class Qwen4Transformer(nn.Module):
 
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
         """Selectively drop CUDA Graphs whose VBAR pages are being or have been evicted."""
-        dropped = self._clear_other_tails() + self._clear_slot_buffers()
+        dropped = self._clear_slot_buffers()
         if self._whole_graph is not None or self._whole_verify_graphs:
             dropped += (1 if self._whole_graph is not None else 0) + len(self._whole_verify_graphs)
             _reset_cuda_graph_entry(self._whole_graph)
@@ -3348,49 +3372,20 @@ class Qwen4Transformer(nn.Module):
             self._whole_verify_warmed.clear()
             self._graph_generation += 1
 
-        evict_from: Optional[int] = None
-        if bytes_to_free > 0 and vbar is not None and callable(getattr(vbar, "get_watermark", None)):
-            old_wm = int(vbar.get_watermark())
-            pages_to_free = (int(bytes_to_free) + _VBAR_PAGE_SIZE - 1) // _VBAR_PAGE_SIZE
-            evict_from = max(0, old_wm - pages_to_free)
-
+        affected = _vbar_eviction_check(vbar, bytes_to_free)
         for group_key, entry in list(self._block_graphs.items()):
-            vbar_pages = entry.get("vbar_pages") or {}
-            should_drop = False
-            if evict_from is not None:
-                vb_entry = vbar_pages.get(id(vbar))
-                if vb_entry is not None and any(p >= evict_from for p in vb_entry[1]):
-                    should_drop = True
-            else:
-                for vb, pages in vbar_pages.values():
-                    if vbar is not None and vb is not vbar:
-                        continue
-                    if not _vbar_pages_have_flags(vb, pages, 1):
-                        should_drop = True
-                        break
-            if should_drop:
+            if affected(entry):
                 dropped += self._invalidate_block_graph(group_key, _rewarm=False)
-
-        if self._tail_graph is not None:
-            tail_vp = self._tail_graph.get("vbar_pages") or {}
-            drop_tail = False
-            if evict_from is not None:
-                vb_entry = tail_vp.get(id(vbar))
-                if vb_entry is not None and any(p >= evict_from for p in vb_entry[1]):
-                    drop_tail = True
-            else:
-                for vb, pages in tail_vp.values():
-                    if vbar is not None and vb is not vbar:
-                        continue
-                    if not _vbar_pages_have_flags(vb, pages, 1):
-                        drop_tail = True
-                        break
-            if drop_tail:
-                _reset_cuda_graph_entry(self._tail_graph)
-                self._tail_graph = None
-                self._tail_graph_warmed = None
-                self._fast_token_plan = None
+        for width, (entry, _) in list(self._other_tails.items()):
+            if entry is not None and affected(entry):
+                _reset_cuda_graph_entry(entry)
+                del self._other_tails[width]
                 dropped += 1
+        if self._tail_graph is not None and affected(self._tail_graph):
+            _reset_cuda_graph_entry(self._tail_graph)
+            self._tail_graph = None
+            self._tail_graph_warmed = None
+            dropped += 1
         if dropped > 0:
             self._fast_token_plan = None
             self._rewarm_graph_capture_streams()
@@ -4226,34 +4221,37 @@ class Qwen4Transformer(nn.Module):
                 states.append(ple)
             addresses = []
             for state in states:
-                stack.enter_context(_cast_verify_cache(state, device))
-                addresses.append(state.conv_state.data_ptr())
-                if state is not ple:
-                    addresses.append(state.recurrent_state.data_ptr())
                 if state.storage is not None:
                     for weight in state.storage.values():
                         if hasattr(weight, "_v"):
                             if not _is_vbar_module_resident(weight, device, require_pinned=True):
-                                self._clear_prefix_graphs()
+                                self._clear_prefix_graphs(shared)
+                                stack.close()
                                 return _commit_prefix(commits, ple, padded, count, device)
                             addresses.append(tuple(weight._v_signature))
+                stack.enter_context(state.cast(device))
+                addresses.append(state.conv_state.data_ptr())
+                if state is not ple:
+                    addresses.append(state.recurrent_state.data_ptr())
             if addresses != shared.get("commit_addresses"):
-                self._clear_prefix_graphs()
+                self._clear_prefix_graphs(shared)
                 shared["commit_addresses"] = addresses
-            graphs = shared.setdefault("commit_graphs", {})
-            if count not in graphs:
+            if "commit_graphs" not in shared:
                 stream = self._get_graph_capture_stream(device)
                 current = torch.cuda.current_stream(device)
                 stream.wait_stream(current)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
-                    for kv, commit, inputs in commits:
-                        commit(kv.conv_state, kv.recurrent_state, inputs, count)
-                    if padded is not None:
-                        ple.conv_state.copy_(padded[..., count:count + ple.conv_state.shape[-1]])
+                graphs = []
+                for accepted in range(1, shared["positions"].numel() + 1):
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream, capture_error_mode="thread_local"):
+                        for kv, commit, inputs in commits:
+                            commit(kv.conv_state, kv.recurrent_state, inputs, accepted)
+                        if padded is not None:
+                            ple.conv_state.copy_(padded[..., accepted:accepted + ple.conv_state.shape[-1]])
+                    graphs.append(graph)
                 current.wait_stream(stream)
-                graphs[count] = graph
-            graphs[count].replay()
+                shared["commit_graphs"] = graphs
+            shared["commit_graphs"][count - 1].replay()
 
     def _run_eager_verify_step(
         self,
@@ -4561,14 +4559,15 @@ class Qwen4Transformer(nn.Module):
         all_intermediate: Any,
         intermediate_output: Any,
         allow_ple_in_group: bool = False,
+        verifying: bool = False,
     ) -> list[tuple[int, ...]]:
         """Partition decoder layers into single blocks (default) or contiguous graph groups."""
-        group_size = max(1, int(getattr(self, "graph_block_group_size", 1)))
+        group_size = min(4, max(1, int(self.graph_block_group_size)))
         can_group = (
-            group_size > 1
+            1 < group_size < len(self.layers)
             and fixed_kv
             and batch_size == 1
-            and seq_len == 1
+            and (seq_len == 1 or verifying)
             and not has_padding_mask
             and self.enable_block_cuda_graphs
             and not comfy.model_management.args.disable_cuda_graphs
@@ -4973,6 +4972,7 @@ class Qwen4Transformer(nn.Module):
                     vs_raw = getattr(sub, "_v_signature", None)
                     if vs_raw is None:
                         return None, {}
+                    _record_vbar_mod(sub)
                     vbar_sig.append((int(sub._v[1]), tuple(int(x) for x in vs_raw)))
                 if not _packed_graph_safe(sub, dev, storage_sig):
                     return None, {}
@@ -5310,6 +5310,7 @@ class Qwen4Transformer(nn.Module):
             all_intermediate=all_intermediate,
             intermediate_output=intermediate_output,
             allow_ple_in_group=ple_state is not None and (ple_emb is not None or ple_mod is not None),
+            verifying=verifying,
         )
 
         graph_step = (
@@ -6167,7 +6168,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         return dropped
 
     def invalidate_vbar_cuda_graphs(self, vbar: Any = None, *, bytes_to_free: int = 0) -> int:
-        dropped = self._clear_mtp_graphs()
+        affected = _vbar_eviction_check(vbar, bytes_to_free)
+        entries = (self._mtp_draft_warmed, self._mtp_sync_warmed)
+        dropped = 0
+        if vbar is None or any(entry is not None and (not entry.get("vbar_pages") or affected(entry)) for entry in entries):
+            dropped = self._clear_mtp_graphs()
         if hasattr(self, "model") and self.model is not None:
             dropped += self.model.invalidate_vbar_cuda_graphs(vbar, bytes_to_free=bytes_to_free)
         return dropped

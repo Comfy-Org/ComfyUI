@@ -560,3 +560,23 @@ def test_hc_uses_only_pinned_unpatched_vbar_weights(monkeypatch, rows):
     down.weight_function = []
     down._prefetch = None
     assert hc._resolve_plain_resident_linear_weight(down, x.device) is None
+
+
+def test_page_zero_eviction_drops_mtp_and_all_draft_widths():
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    cfg = _make_qwen4_cycle_config(num_hidden_layers=4, vocab_size=64, hidden_size=64, intermediate_size=128)
+    model = qwen4_mod.Qwen4(cfg, dtype=torch.float32, device="cpu", ops=ops)
+    vbar = _FakeVBAR(num_pages=3)
+    graphs = [_FakeGraph() for _ in range(5)]
+    entries = [{"graph": graph, "vbar_pages": {id(vbar): (vbar, {0})}} for graph in graphs]
+    model._mtp_draft_graph = model._mtp_draft_warmed = entries[0]
+    model._mtp_sync_graph = model._mtp_sync_warmed = entries[1]
+    for width, entry in zip((4, 6, 8), entries[2:]):
+        model.model._select_tail_width(width)
+        model.model._tail_graph = entry
+    assert model.invalidate_vbar_cuda_graphs(vbar, bytes_to_free=2 * _VBAR_PAGE_SIZE) == 0
+    assert all(graph.reset_calls == 0 for graph in graphs)
+    vbar.free_memory(3 * _VBAR_PAGE_SIZE)
+    assert model.invalidate_vbar_cuda_graphs(vbar) == 5
+    assert all(graph.reset_calls == 1 for graph in graphs)
+    assert model._mtp_draft_warmed is model._mtp_sync_warmed is model.model._tail_graph is None
