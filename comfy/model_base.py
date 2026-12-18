@@ -2264,7 +2264,7 @@ class WAN22_MoBack(WAN21):
             out["moback_reference_latents"] = _CONDMoBackReferenceLatents(self.process_latent_in(moback_reference_latents))
         anchors = kwargs.get("anchor_latent_indices")
         if anchors is not None:
-            out["anchor_latent_indices"] = _CONDMoBackAnchors(anchors)
+            out["anchor_latent_indices"] = _CONDMoBackAnchors(torch.as_tensor(anchors, dtype=torch.long))
         for k in ("reference_kind_ids", "anchor_subframe_ids"):
             v = kwargs.get(k, None)
             if v is not None:

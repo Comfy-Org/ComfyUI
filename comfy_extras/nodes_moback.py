@@ -182,12 +182,7 @@ def _encode_moback_queries(
     if selected == 1:
         indices = [0]
     else:
-        indices = (
-            torch.linspace(0, total_frames - 1, selected, dtype=torch.float64)
-            .round()
-            .to(torch.long)
-            .tolist()
-        )
+        indices = [round(i * (total_frames - 1) / (selected - 1)) for i in range(selected)]
     if len(indices) % 2 == 1:
         indices.append(indices[-1])
 

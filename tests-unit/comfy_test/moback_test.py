@@ -104,10 +104,11 @@ def test_failed_block_cancels_prefetch(monkeypatch, cleanup_fails):
     assert not queue
 
 
-def test_reference_anchors_are_local_to_temporal_area():
+@pytest.mark.parametrize("indices", [[[4, 6]], torch.tensor([[4, 6]])], ids=["list", "tensor"])
+def test_reference_anchors_are_local_to_temporal_area(indices):
     model = load_moback("0.9").model
     x = torch.zeros(1, 16, 9, 2, 2)
-    anchors = model.extra_conds(noise=x, anchor_latent_indices=torch.tensor([[4, 6]]))["anchor_latent_indices"]
+    anchors = model.extra_conds(noise=x, anchor_latent_indices=indices)["anchor_latent_indices"]
     assert anchors.process_cond(1, area=(5, 2, 2, 4, 0, 0)).cond.tolist() == [[0, 2]]
     assert anchors.process_cond(1, area=(2, 2, 0, 0)).cond.tolist() == [[4, 6]]
     with pytest.raises(ValueError, match="temporal sampling area"):
