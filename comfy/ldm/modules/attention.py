@@ -140,6 +140,15 @@ def exists(val):
     return val is not None
 
 
+def bool_mask_to_bias(mask, dtype):
+    """A boolean mask (True: attend, as scaled_dot_product_attention takes it) as an additive bias:
+    0 to attend, -inf not to. A query with no key to attend attends to all keys instead of giving nan."""
+    if mask is None or mask.dtype != torch.bool:
+        return mask
+    mask = mask | ~mask.any(dim=-1, keepdim=True)
+    return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill_(~mask, float("-inf"))
+
+
 def default(val, d):
     if exists(val):
         return val
@@ -385,6 +394,7 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
     if query_chunk_size is None:
         query_chunk_size = 512
 
+    mask = bool_mask_to_bias(mask, query.dtype)
     if mask is not None:
         if len(mask.shape) == 2:
             bs = 1
@@ -462,6 +472,7 @@ def attention_split(q, k, v, heads, mask=None, attn_precision=None, skip_reshape
         raise RuntimeError(f'Not enough memory, use lower resolution (max approx. {max_res}x{max_res}). '
                             f'Need: {mem_required/64/gb:0.1f}GB free, Have:{mem_free_total/gb:0.1f}GB free')
 
+    mask = bool_mask_to_bias(mask, q.dtype)
     if mask is not None:
         if len(mask.shape) == 2:
             bs = 1
@@ -570,6 +581,7 @@ def attention_xformers(q, k, v, heads, mask=None, attn_precision=None, skip_resh
         q, k, v = _reshape_qkv_to_heads(q, k, v, b, heads, dim_head, kwargs.get("enable_gqa", False))
 
     if mask is not None:
+        mask = bool_mask_to_bias(mask, q.dtype)
         # add a singleton batch dimension
         if mask.ndim == 2:
             mask = mask.unsqueeze(0)
