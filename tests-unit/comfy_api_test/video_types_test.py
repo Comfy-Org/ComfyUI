@@ -1693,3 +1693,40 @@ def test_save_to_preset_transcodes_playable_output(tmp_path):
         assert tuple(saved.images.shape[1:3]) == (16, 16)
     finally:
         os.unlink(source)
+
+
+def _write_white_h264(path, width):
+    white = np.full((64, width, 3), 255, np.uint8)
+    with av.open(path, "w") as container:
+        stream = container.add_stream("libx264", rate=24)
+        stream.width, stream.height, stream.pix_fmt = width, 64, "yuv420p"
+        stream.options = {"crf": "0"}
+        for _ in range(2):
+            container.mux(stream.encode(av.VideoFrame.from_ndarray(white, format="rgb24")))
+        container.mux(stream.encode())
+
+
+@pytest.mark.parametrize("width", [64, 62])
+@pytest.mark.parametrize("source", ["gray.png", "la.png", "rgb.bmp", "rgb.webp", "yuv420p.mp4"])
+def test_8bit_sources_decode_at_exact_scale(tmp_path, source, width):
+    """8-bit sources that are not yuvj/rgb24/rgba/pal8 must decode as code/255, not at swscale's 65280/65535 float scale."""
+    from PIL import Image
+
+    ramp = np.tile((np.arange(width) * 255 // (width - 1)).astype(np.uint8), (64, 1))
+    path = str(tmp_path / source)
+    if source == "gray.png":
+        Image.fromarray(ramp, "L").save(path)
+    elif source == "la.png":
+        Image.fromarray(np.stack([ramp, np.full_like(ramp, 255)], -1), "LA").save(path)
+    elif source == "rgb.bmp":
+        Image.fromarray(np.stack([ramp] * 3, -1)).save(path)
+    elif source == "rgb.webp":
+        Image.fromarray(np.full((64, width, 3), 255, np.uint8)).save(path, quality=100)
+    else:
+        _write_white_h264(path, width)
+
+    images = VideoFromFile(path).get_components().images
+    assert images.max().item() == 1.0
+    if source in ("gray.png", "la.png", "rgb.bmp"):
+        codes = images[0, 0, :, 0].numpy() * 255.0
+        np.testing.assert_allclose(codes, ramp[0].astype(np.float32), atol=1e-3)
