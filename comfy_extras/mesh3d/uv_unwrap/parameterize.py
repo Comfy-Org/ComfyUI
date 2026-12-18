@@ -15,6 +15,15 @@ from . import mesh as _mesh
 LSCM_BATCH_MAX_VERTS = 256      # charts above this solve per-chart sparse (lscm_chart)
 
 
+def _lscm_solve_on_gpu(device: "torch.device | None") -> bool:
+    """True if the dense batched normal-equations solve should run on device rather
+    than CPU. Excludes ROCm: hipBLAS's batched getrf (torch.linalg.solve's backing
+    call) raises HIPBLAS_STATUS_ALLOC_FAILED on these chart batches even with plenty
+    of free VRAM, and PyTorch reports a ROCm device's .type as "cuda", so the type
+    check alone can't tell AMD and NVIDIA apart."""
+    return device is not None and device.type == "cuda" and not torch.version.hip
+
+
 def solve_least_squares(A: sp.csr_matrix, b: np.ndarray) -> np.ndarray:
     """Solve ||Ax - b||^2 by factorizing AtA."""
     At = A.T.tocsr()
@@ -319,7 +328,7 @@ def lscm_charts_batch(
         np.put_along_axis(cval, pin_cols, pin_vals, axis=1)
 
         # normal equations + batched solve; the fp64 dense algebra goes to the GPU when available
-        use_gpu = device is not None and device.type == "cuda"
+        use_gpu = _lscm_solve_on_gpu(device)
         if use_gpu:
             A_t = torch.from_numpy(A).to(device)
             At = A_t.transpose(1, 2)
@@ -342,10 +351,13 @@ def lscm_charts_batch(
             Atb = (At @ rhs[:, :, None])[:, :, 0]
             AtA *= (~con[:, :, None]) & (~con[:, None, :])
             dg = AtA.reshape(B, -1)[:, ::N + 1]
-            # median positive diagonal (see GPU branch): robust to degenerate-face weights
+            # lower median positive diagonal, matching torch.nanmedian in the GPU branch:
+            # np.nanmedian averages the middle pair, which lets one degenerate face's
+            # ~1e19 weight into the scale when the positive count is even
             dpos = np.where(dg > 0, dg, np.nan)
-            with np.errstate(all="ignore"):
-                dsc = 1e-12 * np.nan_to_num(np.nanmedian(dpos, axis=1), nan=1e-8).clip(min=1e-20)
+            npos = np.count_nonzero(dg > 0, axis=1)
+            lo_med = np.sort(dpos, axis=1)[np.arange(B), np.maximum(npos - 1, 0) // 2]  # NaNs sort last
+            dsc = 1e-12 * np.nan_to_num(lo_med, nan=1e-8).clip(min=1e-20)
             dg += np.where(con, 1.0, dsc[:, None])
             Atb2 = np.where(con, cval, Atb)
             x = np.linalg.solve(AtA, Atb2[..., None])[..., 0]
