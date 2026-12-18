@@ -234,7 +234,8 @@ class StartLoop(io.ComfyNode):
 
     @classmethod
     def fingerprint_inputs(cls, cache_iterations=False, **kwargs):
-        return float("NaN")
+        # A linked cache_iterations is not known yet (None), so it must not be cached.
+        return None if _cache_enabled(cache_iterations) is True else float("NaN")
 
 
 class LoopIteration(io.ComfyNode):
