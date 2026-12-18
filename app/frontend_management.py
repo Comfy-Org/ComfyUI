@@ -214,6 +214,98 @@ def download_release_asset_zip(release: Release, destination_path: str) -> None:
             zip_ref.extractall(destination_path)
 
 
+def trusted_asset_locations(directory: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What a static route under `directory` may resolve into, read once.
+
+    Returns ``(directories, files)``:
+
+    * the route root itself, plus - when the install links whole
+      subdirectories out of it - the target directory of each such link;
+    * the exact target file of each of the tree's own FILE links (uv's
+      ``symlink`` link mode points the package's assets at an unpacked
+      cache, often on another drive, one file at a time).
+
+    Trust is per LINK, not per directory: a file link trusts exactly the
+    file the install shipped, so a link planted later - by anything, at
+    request time - into a directory the install links out of resolves
+    outside these locations and is refused, exactly as aiohttp's default
+    containment would refuse it. The traversal guard stays intact for
+    everything the install did not ship.
+    """
+    root = os.path.realpath(directory)
+    trusted_dirs = {root}
+    trusted_files = set()
+    for current, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            entry = os.path.join(current, name)
+            try:
+                if not os.path.islink(entry):
+                    continue
+                target = os.path.realpath(entry)
+            except OSError:
+                continue  # an unreadable entry is not a trusted location
+            if os.path.isdir(target):
+                trusted_dirs.add(target)
+            else:
+                trusted_files.add(target)
+    return tuple(sorted(trusted_dirs)), tuple(sorted(trusted_files))
+
+
+class AssetTreeResource(web.StaticResource):
+    """A ``web.static`` that serves the install tree's own symlinks and
+    refuses every other resolution.
+
+    Package managers that link the install site leave the route root itself
+    symlinked (resolved once by the caller, which is enough for whole-tree
+    links) or the package's FILES symlinked out of a real directory (uv's
+    ``symlink`` link mode), which aiohttp's default containment 404s asset by
+    asset. Following every symlink instead serves those assets but also serves
+    anything else planted in the tree pointing anywhere at all - that guard
+    is what stops a runtime symlink from escaping the web root, so it stays:
+    the requested file is resolved and must land in one of
+    ``trusted_asset_locations``' locations - a trusted directory, or one of
+    the exact files the install shipped - and a link created later resolves
+    outside them and is refused.
+
+    Register with ``router.register_resource(resource)``: this is a
+    resource, not a route definition. The root mount uses the empty prefix
+    (``add_static``'s own normalization of ``'/'``) because a ``'/'`` prefix
+    builds ``_prefix2 == '//'`` and matches no URL.
+    """
+
+    def __init__(self, prefix: str, directory: str, *, name: Optional[str] = None):
+        super().__init__(prefix, directory, name=name)
+        self._trusted_dirs, self._trusted_files = trusted_asset_locations(directory)
+        self._trusted_dirs = tuple(Path(d) for d in self._trusted_dirs)
+        self._trusted_files = frozenset(Path(f) for f in self._trusted_files)
+
+    def _resolution_within_trust(self, file_path: Path) -> bool:
+        if file_path in self._trusted_files:
+            return True
+        return any(trusted == file_path or trusted in file_path.parents for trusted in self._trusted_dirs)
+
+    def _resolve_path_to_response(self, unresolved_path: Path) -> web.StreamResponse:
+        try:
+            file_path = unresolved_path.resolve()
+        except OSError as error:  # a circular link raises here on <3.13
+            raise web.HTTPNotFound() from error
+        if not self._resolution_within_trust(file_path):
+            raise web.HTTPNotFound()
+        try:
+            if file_path.is_dir():
+                if self._show_index:
+                    return web.Response(
+                        text=self._directory_as_html(file_path),
+                        content_type="text/html",
+                    )
+                raise web.HTTPForbidden()
+        except PermissionError as error:
+            raise web.HTTPForbidden() from error
+        if not file_path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(file_path, chunk_size=self._chunk_size)
+
+
 class FrontendManager:
     CUSTOM_FRONTENDS_ROOT = str(Path(__file__).parents[1] / "web_custom_versions")
 
@@ -247,7 +339,18 @@ class FrontendManager:
             import comfyui_frontend_package
         except ImportError:
             return None
-        return str(importlib.resources.files(comfyui_frontend_package) / "static")
+
+        # Package managers that symlink the install site (uv's symlink
+        # link mode points site-packages entries at a cache on another
+        # drive) leave this path behind a symlink, and aiohttp's
+        # web.static refuses to follow symlinks inside the served tree by
+        # design - that guard is what keeps a runtime symlink from
+        # escaping the web root. Resolve the route root to the real
+        # directory once here instead: symlinks created inside the tree
+        # at request time are still refused.
+        return os.path.realpath(
+            str(importlib.resources.files(comfyui_frontend_package) / "static")
+        )
 
     @classmethod
     def default_frontend_path(cls) -> str:
@@ -347,8 +450,11 @@ comfyui-workflow-templates is not installed.
         try:
             import comfyui_workflow_templates
 
-            return str(
-                importlib.resources.files(comfyui_workflow_templates) / "templates"
+            # realpath for the same reason as default_frontend_path: the
+            # route served from this directory must not sit behind an install
+            # symlink
+            return os.path.realpath(
+                str(importlib.resources.files(comfyui_workflow_templates) / "templates")
             )
         except ImportError:
             logging.error(
@@ -370,8 +476,11 @@ comfyui-workflow-templates is not installed.
         try:
             import comfyui_embedded_docs
 
-            return str(
-                importlib.resources.files(comfyui_embedded_docs) / "docs"
+            # realpath for the same reason as default_frontend_path: the
+            # route served from this directory must not sit behind an install
+            # symlink
+            return os.path.realpath(
+                str(importlib.resources.files(comfyui_embedded_docs) / "docs")
             )
         except ImportError:
             logging.info("comfyui-embedded-docs package not found")
