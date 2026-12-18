@@ -206,13 +206,15 @@ def execute_prestartup_script():
             continue
 
         for possible_module in possible_modules:
+            if possible_module in ("__pycache__", ".ipynb_checkpoints"):
+                continue
             module_path = os.path.join(custom_node_path, possible_module)
 
             if args.enable_manager:
                 if comfyui_manager.should_be_disabled(module_path):
                     continue
 
-            if os.path.isfile(module_path) or module_path.endswith(".disabled") or module_path == "__pycache__":
+            if os.path.isfile(module_path) or module_path.endswith(".disabled"):
                 continue
 
             refusal = governance.pack_refusal(module_path)
