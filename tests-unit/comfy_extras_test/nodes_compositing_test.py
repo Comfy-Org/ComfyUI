@@ -67,6 +67,19 @@ def test_blend_modes_use_source_over_alpha(mode, source_alpha, backdrop_alpha):
     torch.testing.assert_close(output_mask.flatten(), torch.tensor([expected_mask]))
 
 
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_composite_treats_2d_masks_as_single_masks(batch_size):
+    source = torch.ones(batch_size, 3, 2, 3)
+    destination = torch.zeros_like(source)
+    mask = torch.arange(6, dtype=torch.float32).reshape(3, 2) / 5
+    backdrop_mask = torch.zeros_like(mask)
+
+    images, masks = PorterDuffImageComposite.execute(source, mask, destination, backdrop_mask, "SRC_OVER").result
+
+    torch.testing.assert_close(images, (1 - mask).unsqueeze(-1).expand_as(source))
+    torch.testing.assert_close(masks, torch.zeros(batch_size, 3, 2))
+
+
 @pytest.mark.parametrize(
     "batch_sizes", [(3, 1, 3, 1), (1, 3, 3, 3), (3, 3, 1, 3), (3, 3, 3, 1), (2, 1, 3, 1), (1, 3, 1, 1), (1, 1, 1, 3), (3, 3, 3, 3)]
 )

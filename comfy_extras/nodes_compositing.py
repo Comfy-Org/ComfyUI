@@ -128,6 +128,10 @@ class PorterDuffImageComposite(io.ComfyNode):
 
     @classmethod
     def execute(cls, source: torch.Tensor, source_alpha: torch.Tensor, destination: torch.Tensor, destination_alpha: torch.Tensor, mode) -> io.NodeOutput:
+        if source_alpha.ndim == 2:
+            source_alpha = source_alpha.unsqueeze(0)
+        if destination_alpha.ndim == 2:
+            destination_alpha = destination_alpha.unsqueeze(0)
         batch_size = max(len(source), len(source_alpha), len(destination), len(destination_alpha))
         out_images = []
         out_alphas = []
