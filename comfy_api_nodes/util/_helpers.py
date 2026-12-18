@@ -14,6 +14,7 @@ from io import BytesIO
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
+from aiohttp import hdrs
 from aiohttp.client_exceptions import ClientError
 from yarl import URL
 
@@ -231,12 +232,32 @@ def get_comfy_api_headers(node_cls: type[IO.ComfyNode]) -> dict[str, str]:
     if ctx is not None:
         headers["Comfy-Job-Id"] = ctx.prompt_id
     platform_job_id = node_cls.hidden.comfy_platform_job_id
-    if isinstance(platform_job_id, str) and platform_job_id:
+    if _is_header_value(platform_job_id):
         headers["Comfy-Platform-Job-Id"] = platform_job_id
     deployment_id = node_cls.hidden.comfy_deployment_id
-    if isinstance(deployment_id, str) and deployment_id:
+    if _is_header_value(deployment_id):
         headers["Comfy-Deployment-Id"] = deployment_id
     return headers
+
+
+def _is_header_value(value) -> bool:
+    return isinstance(value, str) and value != "" and all(" " <= c <= "\xff" and c != "\x7f" for c in value)
+
+
+async def _drop_run_attribution_on_cross_origin_redirect(session, ctx, params: aiohttp.TraceRequestRedirectParams) -> None:
+    # aiohttp strips only Authorization and Cookie when a redirect leaves the origin.
+    location = params.response.headers.get(hdrs.LOCATION) or params.response.headers.get(hdrs.URI)
+    try:
+        same_origin = location is not None and params.url.join(URL(location)).origin() == params.url.origin()
+    except ValueError:
+        same_origin = False
+    if not same_origin:
+        params.headers.popall("Comfy-Platform-Job-Id", None)
+        params.headers.popall("Comfy-Deployment-Id", None)
+
+
+run_attribution_trace_config = aiohttp.TraceConfig()
+run_attribution_trace_config.on_request_redirect.append(_drop_run_attribution_on_cross_origin_redirect)
 
 
 def default_base_url() -> str:

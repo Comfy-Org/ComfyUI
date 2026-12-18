@@ -21,6 +21,7 @@ from ._helpers import (
     get_comfy_api_headers,
     is_processing_interrupted,
     refresh_partner_token,
+    run_attribution_trace_config,
     sleep_with_interrupt,
     to_aiohttp_url,
 )
@@ -97,7 +98,7 @@ async def download_url_to_bytesio(
             with contextlib.suppress(Exception):
                 request_logger.log_request_response(operation_id=op_id, request_method="GET", request_url=url)
 
-            session = aiohttp.ClientSession(timeout=timeout_cfg, trust_env=True)
+            session = aiohttp.ClientSession(timeout=timeout_cfg, trust_env=True, trace_configs=[run_attribution_trace_config])
             stop_evt = asyncio.Event()
 
             async def _monitor():

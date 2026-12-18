@@ -1,7 +1,11 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 import torch
+from aiohttp import web
+from multidict import CIMultiDict
+from yarl import URL
 
 from comfy.cli_args import args
 
@@ -10,9 +14,12 @@ if not torch.cuda.is_available():
 
 import execution
 from comfy_api.latest import io
-from comfy_api_nodes.util._helpers import get_comfy_api_headers
+from comfy_api_nodes.util._helpers import _drop_run_attribution_on_cross_origin_redirect, get_comfy_api_headers
+from comfy_api_nodes.util.client import ApiEndpoint, sync_op_raw
+from comfy_api_nodes.util.download_helpers import download_url_as_bytesio
 
 PROMPT_ID = "11111111-1111-4111-8111-111111111111"
+RUN_ATTRIBUTION = {"Comfy-Platform-Job-Id": "platform-job", "Comfy-Deployment-Id": "deployment"}
 
 
 def _headers_sent_by_api_node(extra_data: dict) -> dict[str, str]:
@@ -46,8 +53,8 @@ def test_run_attribution_headers_are_added_to_the_existing_ones():
     assert headers == {**baseline, "Comfy-Platform-Job-Id": "platform-job", "Comfy-Deployment-Id": "deployment"}
 
 
-@pytest.mark.parametrize("value", ["", None, 123, {"id": "x"}])
-def test_run_attribution_headers_need_a_non_empty_string(value):
+@pytest.mark.parametrize("value", ["", None, 123, {"id": "x"}, "a\nb", "a\r\nb", "a\x00b", "a\tb", "a\x7fb", "日本"])
+def test_run_attribution_headers_need_a_valid_header_value(value):
     headers = _headers_sent_by_api_node({"comfy_platform_job_id": value, "comfy_deployment_id": value})
     assert headers == _headers_sent_by_api_node({})
     assert "Comfy-Platform-Job-Id" not in headers
@@ -76,3 +83,84 @@ def test_legacy_node_receives_run_attribution_hidden_inputs():
         "platform_job_id": ["platform-job"], "deployment_id": ["deployment"],
     }
     assert execution.get_input_data({}, LegacyNode, "1")[0] == {"platform_job_id": [None], "deployment_id": [None]}
+
+
+async def _start(app: web.Application) -> tuple[web.AppRunner, str]:
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    return runner, f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}"
+
+
+def _follow_comfy_api_redirect(monkeypatch, cross_origin: bool, send) -> tuple[object, list[tuple[str, dict]]]:
+    """Have comfy-api redirect a relative request to an asset, same-origin or on a second server; return what each hop received."""
+    node = type("FakeApiNode", (), {"hidden": SimpleNamespace(
+        auth_token_comfy_org=None, api_key_comfy_org="key", comfy_usage_source=None, unique_id="1",
+        comfy_platform_job_id="platform-job", comfy_deployment_id="deployment",
+    )})
+    received = []
+
+    async def asset(request: web.Request) -> web.Response:
+        received.append(("asset", dict(request.headers)))
+        return web.json_response({"ok": True})
+
+    async def main():
+        asset_app = web.Application()
+        asset_app.router.add_get("/asset", asset)
+        asset_runner, asset_base = await _start(asset_app)
+        target = f"{asset_base}/asset" if cross_origin else "/proxy/asset"
+
+        async def redirect(request: web.Request) -> web.Response:
+            received.append(("comfy-api", dict(request.headers)))
+            raise web.HTTPFound(target)
+
+        api_app = web.Application()
+        api_app.router.add_get("/proxy/result", redirect)
+        api_app.router.add_get("/proxy/asset", asset)
+        api_runner, api_base = await _start(api_app)
+        monkeypatch.setattr(args, "comfy_api_base", api_base)
+        try:
+            return await send(node)
+        finally:
+            await api_runner.cleanup()
+            await asset_runner.cleanup()
+
+    return asyncio.run(main()), received
+
+
+async def _download(node):
+    return (await download_url_as_bytesio("/proxy/result", cls=node)).getvalue()
+
+
+async def _sync_op(node):
+    return await sync_op_raw(node, ApiEndpoint("/proxy/result", "GET"), monitor_progress=False, max_retries=0, as_binary=True)
+
+
+@pytest.mark.parametrize("send", [_download, _sync_op])
+def test_cross_origin_redirect_drops_run_attribution_headers(monkeypatch, send):
+    result, received = _follow_comfy_api_redirect(monkeypatch, True, send)
+    assert result == b'{"ok": true}'
+    (first_hop, first), (second_hop, second) = received
+    assert (first_hop, second_hop) == ("comfy-api", "asset")
+    assert RUN_ATTRIBUTION.items() <= first.items()
+    assert "Comfy-Platform-Job-Id" not in second
+    assert "Comfy-Deployment-Id" not in second
+    assert second["Comfy-Usage-Source"] == first["Comfy-Usage-Source"]
+
+
+@pytest.mark.parametrize("send", [_download, _sync_op])
+def test_same_origin_redirect_keeps_run_attribution_headers(monkeypatch, send):
+    result, received = _follow_comfy_api_redirect(monkeypatch, False, send)
+    assert result == b'{"ok": true}'
+    assert [hop for hop, _ in received] == ["comfy-api", "asset"]
+    for _, headers in received:
+        assert RUN_ATTRIBUTION.items() <= headers.items()
+
+
+@pytest.mark.parametrize("response_headers", [{}, {"Location": "http://[bad"}])
+def test_redirect_without_a_usable_location_drops_run_attribution_headers(response_headers):
+    headers = CIMultiDict({**RUN_ATTRIBUTION, "Comfy-Usage-Source": "my-script"})
+    params = SimpleNamespace(url=URL("http://127.0.0.1:1/proxy/result"), headers=headers, response=SimpleNamespace(headers=CIMultiDict(response_headers)))
+    asyncio.run(_drop_run_attribution_on_cross_origin_redirect(None, None, params))
+    assert dict(headers) == {"Comfy-Usage-Source": "my-script"}
