@@ -112,12 +112,6 @@ class BFLFluxProUltraGenerateRequest(BaseModel):
     image_prompt_strength: float | None = Field(None)
 
 
-class BFLFluxProGenerateResponse(BaseModel):
-    id: str = Field(...)
-    polling_url: str = Field(...)
-    cost: float | None = Field(None, description="Price in cents")
-
-
 class BFLStatus(str, Enum):
     task_not_found = "Task not found"
     pending = "Pending"
@@ -165,6 +159,34 @@ class Flux3VideoContinuationRequest(Flux3VideoRequest):
     mode: str = Field("v2v")
     start_video: str = Field(
         ..., description="MP4 (URL or base64); the new clip carries on from its final frames."
+    )
+
+
+class Flux31VideoReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(..., description="'image', 'video' or 'audio'.")
+    url: str = Field(..., description="Public URL of the media.")
+
+
+class Flux31VideoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str = Field(...)
+    mode: str = Field(..., description="'quality' or 'fast'.")
+    aspect_ratio: str = Field(...)
+    duration: int = Field(..., ge=5, le=20)
+    resolution: str = Field(..., description="'hd' is the 720p class, 'uhd' the 2160p class.")
+    safety_tolerance: int = Field(..., ge=0, le=4)
+
+
+class Flux31ImageToVideoRequest(Flux31VideoRequest):
+    start_frame: str = Field(..., description="Opening frame (URL); cannot be sent with references.")
+
+
+class Flux31ReferenceToVideoRequest(Flux31VideoRequest):
+    references: list[Flux31VideoReference] = Field(
+        ..., description="1 to 8 images, videos and audio clips, numbered per type by their order."
     )
 
 
@@ -232,14 +254,6 @@ class Flux3MaxVideoRequest(BaseModel):
     image_url: str | None = Field(None)
     end_image_url: str | None = Field(None)
     keyframes: list[Flux3MaxKeyframe] | None = Field(None)
-
-
-class Flux3MaxSubmitResponse(BaseModel):
-    request_id: str = Field(...)
-
-
-class Flux3MaxStatusResponse(BaseModel):
-    status: str | None = Field(None)
 
 
 class Flux3MaxVideo(BaseModel):

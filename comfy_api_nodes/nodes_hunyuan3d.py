@@ -227,18 +227,14 @@ class TencentTextToModelNode(IO.ComfyNode):
             response_model=To3DProTaskResultResponse,
             status_extractor=lambda r: r.Status,
         )
+        glb = await download_url_to_file_3d(
+            get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
+        )
         obj_file_response = get_file_from_response(result.ResultFile3Ds, "obj", raise_if_not_found=False)
-        obj_result = None
         if obj_file_response:
             obj_result = await download_and_extract_obj_zip(obj_file_response.Url)
-        return IO.NodeOutput(
-            f"{task_id}.glb",
-            await download_url_to_file_3d(
-                get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
-            ),
-            obj_result.obj if obj_result else None,
-            obj_result.texture if obj_result else None,
-        )
+            return IO.NodeOutput(f"{task_id}.glb", glb, obj_result.obj, obj_result.texture)
+        return IO.NodeOutput(f"{task_id}.glb", glb, glb, None)
 
 
 class TencentImageToModelNode(IO.ComfyNode):
@@ -388,31 +384,22 @@ class TencentImageToModelNode(IO.ComfyNode):
             response_model=To3DProTaskResultResponse,
             status_extractor=lambda r: r.Status,
         )
+        glb = await download_url_to_file_3d(
+            get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
+        )
         obj_file_response = get_file_from_response(result.ResultFile3Ds, "obj", raise_if_not_found=False)
         if obj_file_response:
             obj_result = await download_and_extract_obj_zip(obj_file_response.Url)
             return IO.NodeOutput(
                 f"{task_id}.glb",
-                await download_url_to_file_3d(
-                    get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
-                ),
+                glb,
                 obj_result.obj,
                 obj_result.texture,
                 obj_result.metallic if obj_result.metallic is not None else torch.zeros(1, 1, 1, 3),
                 obj_result.normal if obj_result.normal is not None else torch.zeros(1, 1, 1, 3),
                 obj_result.roughness if obj_result.roughness is not None else torch.zeros(1, 1, 1, 3),
             )
-        return IO.NodeOutput(
-            f"{task_id}.glb",
-            await download_url_to_file_3d(
-                get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
-            ),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        return IO.NodeOutput(f"{task_id}.glb", glb, glb, None, None, None, None)
 
 
 def _hy3d36_generate_type_input() -> IO.DynamicCombo.Input:
@@ -434,7 +421,7 @@ def _hy3d36_generate_type_input() -> IO.DynamicCombo.Input:
             ),
             IO.DynamicCombo.Option("Geometry", []),
         ],
-        tooltip="Geometry returns an untextured mesh as GLB only.",
+        tooltip="Geometry returns an untextured mesh as GLB only, which the OBJ output then carries too.",
     )
 
 
@@ -442,7 +429,7 @@ async def _hy3d36_node_output(result: Hunyuan3D36Result) -> IO.NodeOutput:
     urls = {f.type.lower(): f.url for f in result.data}
     glb = await download_url_to_file_3d(urls["glb"], "glb")
     if "obj" not in urls:
-        return IO.NodeOutput(glb, None, None, None, None, None)
+        return IO.NodeOutput(glb, glb, None, None, None, None)
     obj = await download_and_extract_obj_zip(urls["obj"])
     empty = torch.zeros(1, 1, 1, 3)
     return IO.NodeOutput(
