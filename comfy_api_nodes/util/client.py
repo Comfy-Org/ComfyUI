@@ -86,6 +86,7 @@ class _RequestConfig:
     response_header_validator: Callable[[dict[str, str]], None] | None = None
     idempotency_key: str | None = None
     asset_urls: bool = False
+    read_timeout: float | None = None
 
 
 @dataclass
@@ -308,6 +309,7 @@ async def sync_op_raw(
     response_header_validator: Callable[[dict[str, str]], None] | None = None,
     idempotent: bool = True,
     asset_urls: bool = False,
+    read_timeout: float | None = None,
 ) -> dict[str, Any] | bytes:
     """
     Make a single network request.
@@ -343,6 +345,7 @@ async def sync_op_raw(
         response_header_validator=response_header_validator,
         idempotency_key=uuid.uuid4().hex if idempotent and endpoint.method != "GET" else None,
         asset_urls=asset_urls,
+        read_timeout=read_timeout,
     )
     return await _request_base(cfg, expect_binary=as_binary)
 
@@ -631,7 +634,7 @@ async def router_op_raw(
     return await sync_op_raw(
         cls,
         ApiEndpoint(path=path),
-        timeout=120.0,
+        read_timeout=120.0,
         max_retries=0 if failed else 10,
         retry_backoff=1.4,
         max_retries_on_rate_limit=0 if failed else 16,
@@ -860,6 +863,9 @@ def _friendly_http_message(status: int, body: Any) -> str:
     if status == 429:
         return "Rate Limit Exceeded: The server returned 429 after all retry attempts. Please wait and try again."
     if isinstance(body, dict) and body.get("error_type") == "service_unavailable":
+        detail = body.get("detail")
+        if isinstance(detail, str) and detail and "Idempotency" not in detail and "same key" not in detail:
+            return f"API Error: {detail}"
         return "The API server could not verify this request right now. Please try again in a moment."
     try:
         if isinstance(body, dict):
@@ -1049,7 +1055,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
             if cfg.monitor_progress:
                 monitor_task = asyncio.create_task(_monitor(stop_event, start_time))
 
-            timeout = aiohttp.ClientTimeout(total=cfg.timeout)
+            timeout = aiohttp.ClientTimeout(total=cfg.timeout, sock_read=cfg.read_timeout)
             sess = aiohttp.ClientSession(timeout=timeout, trust_env=True, trace_configs=[run_attribution_trace_config])
 
             if cfg.content_type == "multipart/form-data" and method != "GET":
