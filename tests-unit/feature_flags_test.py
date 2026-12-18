@@ -198,8 +198,8 @@ class TestCliFeatureFlagRegistry:
     def test_local_sso_flags_are_on_by_default(self, key):
         assert CLI_FEATURE_FLAG_REGISTRY[key]["default"] is True
 
-    def test_local_mcp_connect_is_off_by_default(self):
-        assert CLI_FEATURE_FLAG_REGISTRY["local_mcp_connect"]["default"] is False
+    def test_local_mcp_connect_is_on_by_default(self):
+        assert CLI_FEATURE_FLAG_REGISTRY["local_mcp_connect"]["default"] is True
 
     def test_server_features_report_registry_defaults(self, monkeypatch):
         monkeypatch.setattr("comfy_api.feature_flags.args", type("Args", (), {"feature_flag": []})())
@@ -207,7 +207,7 @@ class TestCliFeatureFlagRegistry:
         for key, info in CLI_FEATURE_FLAG_REGISTRY.items():
             assert features[key] == info["default"], key
 
-    @pytest.mark.parametrize("key", ["partner_node_token", "local_web_sso"])
+    @pytest.mark.parametrize("key", ["partner_node_token", "local_web_sso", "local_mcp_connect"])
     def test_cli_flag_turns_a_default_on_flag_off(self, monkeypatch, key):
         monkeypatch.setattr("comfy_api.feature_flags.args", type("Args", (), {"feature_flag": [f"{key}=false"]})())
         assert _server_feature_flags()[key] is False

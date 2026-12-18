@@ -48,7 +48,7 @@ CLI_FEATURE_FLAG_REGISTRY: dict[str, FeatureFlagInfo] = {
     },
     "local_mcp_connect": {
         "type": "bool",
-        "default": False,
+        "default": True,
         "description": "Show the Comfy MCP connect sidebar tab in the frontend",
     },
 }
