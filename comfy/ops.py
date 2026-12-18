@@ -557,12 +557,11 @@ class WritableWeight(torch.nn.Module, CastWeightBiasOp):
         if not self.comfy_cast_weights:
             yield self.weight, None
             return
-        assert hasattr(self, "_prefetch"), "Writable weights require prefetch"
         with CastBiasWeightContext(self, dtype=self.weight.dtype, device=device, offloadable=True) as values:
             try:
                 yield values
             finally:
-                if write and self._v_signature is None:
+                if write and getattr(self, "_v_signature", None) is None:
                     self.writeback(values[0])
 
     def writeback(self, value):
