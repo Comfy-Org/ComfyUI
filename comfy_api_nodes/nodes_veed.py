@@ -12,6 +12,7 @@ from comfy_api_nodes.apis.veed import (
     VeedCleanAudioRequest,
     VeedCleanAudioVideoRequest,
     VeedDubbingRequest,
+    VeedFabric2Request,
     VeedFabricH3Request,
     VeedFabricRequest,
     VeedGreenScreenRequest,
@@ -39,6 +40,8 @@ from comfy_api_nodes.util import (
 
 VEED_PATH = "/proxy/veed/v1"
 MAX_FABRIC_AUDIO_SECONDS = 300
+MIN_FABRIC_2_AUDIO_SECONDS = 1
+MAX_FABRIC_2_AUDIO_SECONDS = 300
 MIN_FABRIC_H3_AUDIO_SECONDS = 1
 MAX_FABRIC_H3_AUDIO_SECONDS = 14
 MIN_FABRIC_H3_IMAGE_SIDE = 128
@@ -156,6 +159,75 @@ class VeedFabricNode(IO.ComfyNode):
             ),
         )
         return IO.NodeOutput(await download_url_to_video_output(job.result.video.url))
+
+
+class VeedFabric2Node(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="VeedFabric2Node",
+            display_name="VEED Fabric 2.0",
+            category="partner/video/VEED",
+            description="Turn a still image and a speech track into a talking, lip-synced video with VEED Fabric 2.0. "
+            "Made for long takes, up to 5 minutes; the video is as long as the audio.",
+            inputs=[
+                IO.Image.Input(
+                    "image",
+                    tooltip="Image with a clearly visible face. The video is 16:9, 9:16, 1:1 or close to 3:2 or 2:3; "
+                    "the image is cropped to the nearest of these.",
+                ),
+                IO.Audio.Input(
+                    "audio",
+                    tooltip=f"Speech to lip-sync to, {MIN_FABRIC_2_AUDIO_SECONDS} to {MAX_FABRIC_2_AUDIO_SECONDS} "
+                    "seconds. Sets the video length.",
+                ),
+                IO.Combo.Input("resolution", options=["720p", "1080p", "2k"], default="1080p"),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+            ],
+            outputs=[IO.Video.Output()],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
+                expr="""
+                {
+                  "type":"usd",
+                  "usd": $lookup({"720p": 0.143, "1080p": 0.2145, "2k": 0.3575}, widgets.resolution),
+                  "format":{"suffix":"/second"}
+                }
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, image: Input.Image, audio: Input.Audio, resolution: str, seed: int) -> IO.NodeOutput:
+        validate_audio_duration(
+            audio, min_duration=MIN_FABRIC_2_AUDIO_SECONDS, max_duration=MAX_FABRIC_2_AUDIO_SECONDS
+        )
+        response = await router_op(
+            cls,
+            "veed/fabric-2.0",
+            response_model=VeedJobResponse,
+            data=VeedFabric2Request(
+                image_url=await upload_image_to_comfyapi(cls, image, mime_type="image/png"),
+                audio_url=await _upload_audio(cls, audio),
+                resolution=resolution,
+            ),
+        )
+        return IO.NodeOutput(await download_url_to_video_output(response.data.result.video.url))
 
 
 class VeedFabricH3Node(IO.ComfyNode):
@@ -624,6 +696,7 @@ class VeedExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
         return [
             VeedFabricNode,
+            VeedFabric2Node,
             VeedFabricH3Node,
             VeedLipsyncNode,
             VeedRemoveVideoBackgroundNode,

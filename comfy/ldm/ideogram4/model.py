@@ -21,6 +21,7 @@ import comfy.patcher_extension
 import comfy.quant_ops
 from comfy.ldm.lumina.model import FeedForward
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
+from comfy.ldm.modules.torus import torus_layout
 from comfy.text_encoders.llama import precompute_freqs_cis
 
 SEQUENCE_PADDING_INDICATOR = -1
@@ -82,11 +83,7 @@ class Ideogram4Attention(nn.Module):
         v = AttentionTensorContainer(v.transpose(1, 2))
         del qkv
 
-        preferred_attention = self.comfy_attention
-        # TODO: Remove the Turing workaround after the comfy-kitchen attention fix lands in core.
-        if x.is_cuda and comfy.model_management.is_nvidia() and torch.cuda.get_device_capability(x.device) == (7, 5):
-            preferred_attention = None
-        out = optimized_attention_masked(q, k, v, self.num_heads, attn_mask, skip_reshape=True, preferred_attention=preferred_attention, transformer_options=transformer_options)
+        out = optimized_attention_masked(q, k, v, self.num_heads, attn_mask, skip_reshape=True, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
         return self.o(out)
 
 
@@ -194,7 +191,7 @@ class Ideogram4Transformer(nn.Module):
 
         self.final_layer = Ideogram4FinalLayer(emb_dim, in_channels, adaln_dim, dtype=dtype, device=device, operations=operations)
 
-    def _backbone(self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask, transformer_options={}):
+    def _backbone(self, llm_features, ref_tokens, img_tokens, t, position_ids, text_mask, grid, transformer_options={}):
         """Runs the packed ``[text, references, image]`` sequence, any of text/references may be None. Returns the image tokens."""
         B, L_img, _ = img_tokens.shape
         device = img_tokens.device
@@ -234,6 +231,11 @@ class Ideogram4Transformer(nn.Module):
             rope_dims=self.mrope_section, interleaved_mrope=True, device=device,
         )
         freqs_cis = _split_half_rope_matrix(freqs_cis)
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # references (a coarser grid) stay put, and with them so does the text, which keeps edits aligned
+            texts = [(0, L_text)] if ref_tokens is None else []
+            transformer_options["torus"] = [torus_layout(h.shape[1], [(L_cond, 1)], texts, (1,) + grid, tiling, freqs_cis[0, L_cond:, 0], split_half=True)]
 
         # Block-diagonal mask from segment ids: padded text tokens form their own segment.
         attn_mask = None
@@ -244,8 +246,9 @@ class Ideogram4Transformer(nn.Module):
             attn_mask = torch.zeros_like(attn_mask, dtype=h.dtype).masked_fill_(~attn_mask, -torch.finfo(h.dtype).max)
 
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), device, transformer_options)
-        for layer in self.layers:
+        for i, layer in enumerate(self.layers):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, layer, h.dtype)
+            transformer_options["block_index"] = i
             h = layer(h, attn_mask, freqs_cis, adaln_input, transformer_options=transformer_options)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
 
@@ -340,6 +343,6 @@ class Ideogram4Transformer2DModel(Ideogram4Transformer):
             ref_tokens = torch.cat(ref_tokens, dim=1)
 
         positions.append(self._grid_position_ids(gh, gw, IMAGE_POSITION_OFFSET, device))
-        out = self._backbone(context, ref_tokens, self._img_to_tokens(x), timesteps, torch.cat(positions), attention_mask,
+        out = self._backbone(context, ref_tokens, self._img_to_tokens(x), timesteps, torch.cat(positions), attention_mask, (gh, gw),
                              transformer_options=transformer_options)
         return -self._tokens_to_img(out, gh, gw)

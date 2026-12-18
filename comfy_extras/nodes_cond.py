@@ -38,6 +38,24 @@ class CLIPTextEncodeControlnet(io.ComfyNode):
             c.append(n)
         return io.NodeOutput(c)
 
+class ConditioningEmpty(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ConditioningEmpty",
+            search_aliases=["null conditioning", "no prompt", "unconditional"],
+            display_name="Empty Conditioning",
+            category="model/conditioning",
+            description="Conditioning without a prompt, for models that don't use one. Needs no text encoder.",
+            inputs=[],
+            outputs=[io.Conditioning.Output()],
+        )
+
+    @classmethod
+    def execute(cls) -> io.NodeOutput:
+        return io.NodeOutput([[None, {}]])
+
+
 class T5TokenizerOptions(io.ComfyNode):
     @classmethod
     def define_schema(cls) -> io.Schema:
@@ -139,6 +157,7 @@ class CondExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         return [
             CLIPTextEncodeControlnet,
+            ConditioningEmpty,
             T5TokenizerOptions,
             ConditioningLoader,
             SaveConditioning,
