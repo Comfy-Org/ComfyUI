@@ -83,7 +83,7 @@ class BOFTAdapter(WeightAdapterBase):
                 if q_norm > alpha:
                     normed_q = q * alpha / q_norm
             # use float() to prevent unsupported type in .inverse()
-            r = (I + normed_q) @ (I - normed_q).float().inverse()
+            r = (I + normed_q).float() @ (I - normed_q).float().inverse()
             r = r.to(weight)
             inp = org = weight
 
