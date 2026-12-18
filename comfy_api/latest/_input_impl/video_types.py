@@ -281,6 +281,15 @@ def write_output_metadata(container: InputContainer, output, metadata: dict | No
             output.metadata[key] = value if isinstance(value, str) else json.dumps(value)
 
 
+def video_audio_encoder(output_format: VideoContainer, sample_rate: int) -> tuple[str, int]:
+    if output_format == VideoContainer.WEBM:
+        return "libopus", 48000
+    rates = av.Codec("aac", "w").audio_rates
+    if rates and sample_rate > 0:
+        return "aac", min(rates, key=lambda rate: abs(rate - sample_rate))
+    return "aac", sample_rate
+
+
 def video_output_config(path: str | io.BytesIO, format: VideoContainer, codec: VideoCodec) -> tuple[dict, VideoContainer, VideoCodec]:
     if isinstance(format, str):
         format = VideoContainer(format)
@@ -1048,7 +1057,7 @@ class VideoFromFile(VideoInput):
                     logging.warning("Audio stream parameters could not be determined; ignoring audio.")
                     audio_stream = None
         if audio_stream is not None:
-            sample_rate = 48000 if output_format == VideoContainer.WEBM else audio_sample_rate or sample_rate
+            audio_codec, sample_rate = video_audio_encoder(output_format, audio_sample_rate or sample_rate)
             audio_time_base = Fraction(1, sample_rate)
             layout = audio_layout or {1: "mono", 2: "stereo", 6: "5.1"}.get(channels, "stereo")
             resampler = av.audio.resampler.AudioResampler(format="fltp", layout=layout, rate=sample_rate)
@@ -1207,7 +1216,6 @@ class VideoFromFile(VideoInput):
                                 out_video.codec_context.max_b_frames = 0
                                 out_video.codec_context.time_base = video_stream.time_base
                             if audio_stream is not None:
-                                audio_codec = "libopus" if output_format == VideoContainer.WEBM else "aac"
                                 out_audio = output.add_stream(audio_codec, rate=sample_rate, layout=layout)
                         if (frame.width, frame.height) != source_size:
                             # encoding would silently rescale the new geometry into the old one
@@ -1301,7 +1309,10 @@ class VideoFromFile(VideoInput):
                         pbar.update(1)
 
                 elif packet.stream == audio_stream and not audio_done:
-                    for resampled in itertools.chain.from_iterable(map(resampler.resample, packet.decode())):
+                    decoded = packet.decode()
+                    if packet.size == 0 and packet.pts is None and packet.dts is None:
+                        decoded.append(None)  # Flush the resampler after the decoder's final frames.
+                    for resampled in itertools.chain.from_iterable(map(resampler.resample, decoded)):
                         frame_start = None
                         if resampled.pts is not None:
                             # passthrough frames keep the source stream's time base
@@ -1488,11 +1499,10 @@ class VideoFromComponents(VideoInput):
             audio_stream: Optional[av.AudioStream] = None
             if self.__components.audio:
                 source_audio_sample_rate = int(self.__components.audio['sample_rate'])
-                audio_sample_rate = 48000 if output_format == VideoContainer.WEBM else source_audio_sample_rate
+                audio_codec, audio_sample_rate = video_audio_encoder(output_format, source_audio_sample_rate)
                 waveform = self.__components.audio['waveform']
                 waveform = waveform[0, :, :math.ceil((source_audio_sample_rate / frame_rate) * self.__components.images.shape[0])]
                 layout = {1: 'mono', 2: 'stereo', 6: '5.1'}.get(waveform.shape[0], 'stereo')
-                audio_codec = "libopus" if output_format == VideoContainer.WEBM else "aac"
                 audio_stream = output.add_stream(audio_codec, rate=audio_sample_rate, layout=layout)
                 if audio_sample_rate != source_audio_sample_rate:
                     audio_resampler = av.audio.resampler.AudioResampler(format="fltp", layout=layout, rate=audio_sample_rate)
@@ -1818,13 +1828,9 @@ class VideoFromList(VideoInput):
                         else:
                             source_rate = layout = None
                         if layout is not None:
-                            target_rate = 48000 if output_format == VideoContainer.WEBM else source_rate
+                            audio_codec, target_rate = video_audio_encoder(output_format, source_rate)
                             audio_layout = layout
-                            output_audio = output.add_stream(
-                                "libopus" if output_format == VideoContainer.WEBM else "aac",
-                                rate=target_rate,
-                                layout=layout,
-                            )
+                            output_audio = output.add_stream(audio_codec, rate=target_rate, layout=layout)
                             audio_resampler = av.AudioResampler(format="fltp", layout=layout, rate=target_rate)
                     hevc_filter = isobmff_hevc_filter(output, video_stream, output_video)
                     video_end = video_offset
