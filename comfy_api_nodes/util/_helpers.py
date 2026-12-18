@@ -103,8 +103,6 @@ async def _request_partner_token_renewal(lineage: str, sid: str, token: str) -> 
         retry_delays = ()
     deadline = time.monotonic() + 30.0
     for retry_delay in (*retry_delays, None):
-        if is_processing_interrupted():
-            return None
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=max(deadline - time.monotonic(), 1.0)), trust_env=True) as session:
                 async with session.post(url, headers={"Authorization": f"Bearer {token}"}) as resp:
@@ -125,7 +123,7 @@ async def _request_partner_token_renewal(lineage: str, sid: str, token: str) -> 
             return None
         except (ClientError, OSError) as e:
             error = type(e).__name__
-        if retry_delay is None or time.monotonic() + 2 * retry_delay > deadline or is_processing_interrupted():
+        if retry_delay is None or time.monotonic() + 2 * retry_delay > deadline:
             logging.warning("Could not renew the sign-in token: %s", error)
             return None
         await asyncio.sleep(retry_delay)
