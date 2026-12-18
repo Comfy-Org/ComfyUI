@@ -20,6 +20,7 @@ import comfy.ldm.hunyuan3dv2_1
 import comfy.ldm.hunyuan3dv2_1.hunyuandit
 import torch
 import logging
+import json
 import comfy.ldm.lightricks.av_model
 import comfy.ldm.minimax.model
 import comfy.ldm.minimax.sampling
@@ -53,6 +54,7 @@ import comfy.ldm.wan.model
 import comfy.ldm.wan.model_animate
 import comfy.ldm.wan.model_animate2
 import comfy.ldm.wan.ar_model
+import comfy.ldm.wan.model_moback
 import comfy.ldm.wan.model_wandancer
 import comfy.ldm.wan.model_vsr
 import comfy.ldm.hunyuan3d.model
@@ -2199,6 +2201,86 @@ class WAN21_SCAIL2(WAN21_SCAIL):
     def scale_latent_inpaint(self, sigma, noise, latent_image, **kwargs):
         # Hold anchor constant across all sigmas instead of base sigma*noise + (1-sigma)*latent_image.
         return latent_image
+
+
+class _CONDMoBackReferenceLatents(comfy.conds.CONDRegular):
+    """MoBack packed reference latents [B, C, R, H, W]; crops spatial (H, W) with regional area."""
+
+    def process_cond(self, batch_size, area=None, **kwargs):
+        data = self.cond
+        if area is not None:
+            dims = len(area) // 2
+            if dims >= 2:
+                # Narrow the trailing spatial (H, W) dimensions while keeping all R reference frames.
+                h_idx = dims - 2
+                w_idx = dims - 1
+                data = data.narrow(-2, area[dims + h_idx], area[h_idx])
+                data = data.narrow(-1, area[dims + w_idx], area[w_idx])
+        return self._copy_with(comfy.utils.repeat_to_batch_size(data, batch_size))
+
+
+class _CONDMoBackAnchors(comfy.conds.CONDConstant):
+    def process_cond(self, batch_size, area=None, **kwargs):
+        if area is None or len(area) != 6:
+            return super().process_cond(batch_size)
+        anchors = self.cond - area[3]
+        if ((anchors < 0) | (anchors >= area[0])).any():
+            raise ValueError("MoBack reference anchors must be inside the temporal sampling area.")
+        return self._copy_with(anchors)
+
+
+class WAN22_MoBack(WAN21):
+    def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
+        super(WAN21, self).__init__(model_config, model_type, device=device, unet_model=comfy.ldm.wan.model_moback.MoBackModel)
+        self.image_to_video = False
+        self.memory_usage_factor_conds = ("source_latents", "moback_reference_latents")
+
+    def extra_metadata_for_saving(self, metadata):
+        sparsity = self.diffusion_model.vsa_sparsity
+        config = json.loads(metadata.get("config", "{}"))
+        config.setdefault("transformer", {}).update(model_type="moback", vsa_sparsity=sparsity)
+        return {"config": json.dumps(config), "vsa_sparsity": "none" if sparsity is None else str(sparsity)}
+
+    def extra_conds_shapes(self, **kwargs):
+        out = {}
+        for k in ("source_latents", "moback_reference_latents"):
+            v = kwargs.get(k, None)
+            if v is not None:
+                out[k] = list(v.size())
+        return out
+
+    def extra_conds(self, **kwargs):
+        if kwargs.get("reference_latents", None) is not None:
+            raise ValueError(
+                "WAN22_MoBack does not support generic ReferenceLatent conditioning; "
+                "use the MoBackConditioning node instead."
+            )
+        out = super().extra_conds(**kwargs)
+        source_latents = kwargs.get("source_latents", None)
+        if source_latents is not None:
+            out["source_latents"] = comfy.conds.CONDNoiseShape(self.process_latent_in(source_latents))
+        moback_reference_latents = kwargs.get("moback_reference_latents", None)
+        if moback_reference_latents is not None:
+            out["moback_reference_latents"] = _CONDMoBackReferenceLatents(self.process_latent_in(moback_reference_latents))
+        anchors = kwargs.get("anchor_latent_indices")
+        if anchors is not None:
+            out["anchor_latent_indices"] = _CONDMoBackAnchors(torch.as_tensor(anchors, dtype=torch.long))
+        for k in ("reference_kind_ids", "anchor_subframe_ids"):
+            v = kwargs.get(k, None)
+            if v is not None:
+                out[k] = comfy.conds.CONDConstant(v)
+        return out
+
+    def resize_cond_for_context_window(self, cond_key, cond_value, window, x_in, device, retain_index_list=[]):
+        if cond_key in ("moback_reference_latents", "anchor_latent_indices", "reference_kind_ids", "anchor_subframe_ids"):
+            full_len = x_in.size(window.dim)
+            if list(window.index_list) != list(range(full_len)):
+                raise ValueError(
+                    "MoBack reference-conditioned workflows (Tasks B/C) do not support Context Windows "
+                    "because reference anchor timestamps cannot be aligned across shifted temporal windows; "
+                    "disable Context Windows or use Task A."
+                )
+        return super().resize_cond_for_context_window(cond_key, cond_value, window, x_in, device, retain_index_list=retain_index_list)
 
 
 class WAN22_WanDancer(WAN21):
