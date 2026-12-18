@@ -24,11 +24,11 @@ def load_extra_path_config(yaml_path):
             for y in conf[x].split("\n"):
                 if len(y) == 0:
                     continue
-                full_path = y
+                full_path = os.path.expandvars(os.path.expanduser(y))
                 if base_path:
                     full_path = os.path.join(base_path, full_path)
                 elif not os.path.isabs(full_path):
-                    full_path = os.path.abspath(os.path.join(yaml_dir, y))
+                    full_path = os.path.abspath(os.path.join(yaml_dir, full_path))
                 normalized_path = os.path.normpath(full_path)
                 logging.info("Adding extra search path {} {}".format(x, normalized_path))
                 folder_paths.add_model_folder_path(x, normalized_path, is_default)
