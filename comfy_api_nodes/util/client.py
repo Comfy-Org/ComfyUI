@@ -36,6 +36,7 @@ from ._helpers import (
     is_processing_interrupted,
     refresh_partner_token,
     renew_rejected_partner_token,
+    run_attribution_trace_config,
     sleep_with_interrupt,
 )
 from .common_exceptions import ApiServerError, LocalNetworkError, ProcessingInterrupted
@@ -1055,7 +1056,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 monitor_task = asyncio.create_task(_monitor(stop_event, start_time))
 
             timeout = aiohttp.ClientTimeout(total=cfg.timeout, sock_read=cfg.read_timeout)
-            sess = aiohttp.ClientSession(timeout=timeout, trust_env=True)
+            sess = aiohttp.ClientSession(timeout=timeout, trust_env=True, trace_configs=[run_attribution_trace_config])
 
             if cfg.content_type == "multipart/form-data" and method != "GET":
                 payload_headers.pop("Content-Type", None)
