@@ -28,7 +28,8 @@ def split_quotation(prompt):
     parts = re.split(f"({QUOTE_PATTERN})", prompt)
     result = []
     for part in parts:
-        for word_src, word_tgt in mapping:
+        # placeholders are repeats of the same string, restore the longest first
+        for word_src, word_tgt in reversed(mapping):
             part = part.replace(word_tgt, word_src)
         if not part:
             continue
