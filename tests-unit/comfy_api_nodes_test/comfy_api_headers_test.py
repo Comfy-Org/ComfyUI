@@ -165,6 +165,41 @@ def test_same_origin_redirect_keeps_run_attribution_headers(monkeypatch, send):
         assert RUN_ATTRIBUTION.items() <= headers.items()
 
 
+def test_relative_download_resolving_to_another_origin_drops_run_attribution_headers(monkeypatch):
+    node = type("FakeApiNode", (), {"hidden": SimpleNamespace(
+        auth_token_comfy_org=None, api_key_comfy_org="key", comfy_usage_source=None, unique_id="1",
+        comfy_platform_job_id="platform-job", comfy_deployment_id="deployment",
+    )})
+    received = []
+
+    async def asset(request: web.Request) -> web.Response:
+        received.append((request.host, dict(request.headers)))
+        return web.json_response({"ok": True})
+
+    async def main():
+        app_a, app_b = web.Application(), web.Application()
+        app_a.router.add_get("/proxy/asset", asset)
+        app_b.router.add_get("/asset", asset)
+        runner_a, base_a = await _start(app_a)
+        runner_b, base_b = await _start(app_b)
+        monkeypatch.setattr(args, "comfy_api_base", base_a)
+        try:
+            other = (await download_url_as_bytesio("/" + base_b + "/asset", cls=node)).getvalue()
+            same = (await download_url_as_bytesio("/proxy/asset", cls=node)).getvalue()
+            return base_a, base_b, other, same
+        finally:
+            await runner_a.cleanup()
+            await runner_b.cleanup()
+
+    base_a, base_b, other, same = asyncio.run(main())
+    assert other == same == b'{"ok": true}'
+    (host_b, to_b), (host_a, to_a) = received
+    assert (host_a, host_b) == (URL(base_a).raw_authority, URL(base_b).raw_authority)
+    assert "Comfy-Platform-Job-Id" not in to_b
+    assert "Comfy-Deployment-Id" not in to_b
+    assert RUN_ATTRIBUTION.items() <= to_a.items()
+
+
 @pytest.mark.parametrize("response_headers", [{}, {"Location": "http://[bad"}])
 def test_redirect_without_a_usable_location_drops_run_attribution_headers(response_headers):
     headers = CIMultiDict({**RUN_ATTRIBUTION, "Comfy-Usage-Source": "my-script"})

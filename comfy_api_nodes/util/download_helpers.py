@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlparse
 import aiohttp
 import torch
 from aiohttp.client_exceptions import ClientError, ContentTypeError
+from yarl import URL
 
 from comfy_api.latest import IO as COMFY_IO
 from comfy_api.latest import InputImpl, Types
@@ -76,6 +77,14 @@ async def download_url_to_bytesio(
         except asyncio.CancelledError:
             raise ProcessingInterrupted("Task cancelled") from None
         headers = get_comfy_api_headers(cls)
+        # A path like "/https://host/x" resolves to another origin.
+        try:
+            same_origin = URL(url).origin() == URL(default_base_url()).origin()
+        except ValueError:
+            same_origin = False
+        if not same_origin:
+            headers.pop("Comfy-Platform-Job-Id", None)
+            headers.pop("Comfy-Deployment-Id", None)
 
     while True:
         attempt += 1
