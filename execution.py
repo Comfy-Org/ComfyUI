@@ -464,7 +464,9 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
     inputs = dynprompt.get_node(unique_id)['inputs']
     class_type = dynprompt.get_node(unique_id)['class_type']
     class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
-    cached = await caches.outputs.get(unique_id)
+    cached = execution_list.get_cache(unique_id, unique_id)
+    if cached is None:
+        cached = await caches.outputs.get(unique_id)
     # A forced output node runs once per prompt; after that its fresh result is reused.
     if cached is not None and (unique_id in executed or not _should_force_output_rerun(class_def)):
         emit_cached_output(server, unique_id, _node_meta(dynprompt, unique_id), cached, prompt_id, ui_outputs, asset_manager)
