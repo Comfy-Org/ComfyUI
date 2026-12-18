@@ -14,34 +14,23 @@ QUOTE_PATTERN = "|".join(
         for q1, q2 in QUOTE_PAIRS
     ]
 )
-WORD_INTERNAL_QUOTE_RE = re.compile(r"[a-zA-Z]+'[a-zA-Z]+")
-
-
-PLACEHOLDER_RE = re.compile(r"longcat_\$##(\d+)##\$_longcat")
+WORD_INTERNAL_QUOTE_RE = re.compile(r"[a-zA-Z]+(?:'[a-zA-Z]+)+")
 
 
 def split_quotation(prompt):
-    # Hide word-internal apostrophes in one pass. Each distinct word gets an indexed placeholder
-    # that is neither a prefix nor a substring of another and cannot join with a neighbour, and
-    # replacing by match (not by str.replace) never touches "man's" inside "woman's".
-    words = []
-
-    def hide(match):
-        word = match.group(0)
-        if word not in words:
-            words.append(word)
-        return f"longcat_$##{words.index(word)}##$_longcat"
-
-    prompt = WORD_INTERNAL_QUOTE_RE.sub(hide, prompt)
-
-    parts = re.split(f"({QUOTE_PATTERN})", prompt)
+    # Find the quoted spans with word-internal apostrophes (can't, man's, rock'n'roll)
+    # masked out, then cut the original prompt at the same positions, so the prompt
+    # text itself is never rewritten.
+    masked = WORD_INTERNAL_QUOTE_RE.sub(lambda m: m.group(0).replace("'", " "), prompt)
     result = []
-    for part in parts:
-        part = PLACEHOLDER_RE.sub(lambda m: words[int(m.group(1))], part)
-        if not part:
-            continue
-        is_quoted = bool(re.match(QUOTE_PATTERN, part))
-        result.append((part, is_quoted))
+    pos = 0
+    for match in re.finditer(QUOTE_PATTERN, masked):
+        if match.start() > pos:
+            result.append((prompt[pos:match.start()], False))
+        result.append((prompt[match.start():match.end()], True))
+        pos = match.end()
+    if pos < len(prompt):
+        result.append((prompt[pos:], False))
     return result
 
 
