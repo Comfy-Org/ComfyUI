@@ -1,5 +1,5 @@
 comfyui-frontend-package==1.62.3
-comfyui-workflow-templates==0.11.139
+comfyui-workflow-templates==0.11.142
 comfyui-embedded-docs==0.5.20
 torch
 torchsde
