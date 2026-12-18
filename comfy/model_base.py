@@ -119,6 +119,7 @@ class ModelType(Enum):
     IMG_TO_IMG_FLOW = 11
     V_PREDICTION_DDPM = 12
     FLOW_AV = 13
+    FLOW_NOISY_LATENT = 14
 
 
 def model_sampling(model_config, model_type):
@@ -158,6 +159,9 @@ def model_sampling(model_config, model_type):
     elif model_type == ModelType.FLOW_AV:
         c = comfy.model_sampling.CONST
         s = comfy.model_sampling.ModelSamplingAV
+    elif model_type == ModelType.FLOW_NOISY_LATENT:
+        c = comfy.model_sampling.CONST_NOISY_LATENT
+        s = comfy.model_sampling.ModelSamplingDiscreteFlow
 
     class ModelSampling(s, c):
         pass
@@ -3217,6 +3221,13 @@ class Kandinsky5Image(Kandinsky5):
         super().__init__(model_config, model_type, device=device)
 
     def concat_cond(self, **kwargs):
+        return None
+
+class KandinskyImageSR(Kandinsky5Image):
+    def __init__(self, model_config, model_type=ModelType.FLOW_NOISY_LATENT, device=None):
+        super().__init__(model_config, model_type, device=device)
+
+    def encode_adm(self, **kwargs):
         return None
 
 class RT_DETR_v4(BaseModel):
