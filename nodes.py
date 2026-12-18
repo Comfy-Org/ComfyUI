@@ -1767,11 +1767,14 @@ class LoadImage:
         dtype = comfy.model_management.intermediate_dtype()
         device = comfy.model_management.intermediate_device()
 
-        components = InputImpl.VideoFromFile(image_path).get_components()
-        if components.images.shape[0] > 0:
-            return (components.images.to(device=device, dtype=dtype), (1.0 - components.alpha[..., -1]).to(device=device, dtype=dtype) if components.alpha is not None else torch.zeros((components.images.shape[0], 64, 64), dtype=dtype, device=device))
+        # FFmpeg decodes only the first frame of an animated WebP, without its EXIF orientation,
+        # so those go to the Pillow path below.
+        if not node_helpers.is_animated_webp(image_path):
+            components = InputImpl.VideoFromFile(image_path).get_components()
+            if components.images.shape[0] > 0:
+                return (components.images.to(device=device, dtype=dtype), (1.0 - components.alpha[..., -1]).to(device=device, dtype=dtype) if components.alpha is not None else torch.zeros((components.images.shape[0], 64, 64), dtype=dtype, device=device))
 
-        # This code is left here to handle animated webp which pyav does not support loading
+        # Animated WebP, and anything else pyav does not load
         img = node_helpers.pillow(Image.open, image_path)
 
         output_images = []
@@ -1779,7 +1782,9 @@ class LoadImage:
         w, h = None, None
 
         for i in ImageSequence.Iterator(img):
-            i = node_helpers.pillow(ImageOps.exif_transpose, i)
+            # Skip XMP-only orientation: browsers ignore it, but exif_transpose applies it.
+            if node_helpers.pillow(node_helpers.exif_orientation, i) != 1:
+                i = node_helpers.pillow(ImageOps.exif_transpose, i)
 
             image = i.convert("RGB")
 
