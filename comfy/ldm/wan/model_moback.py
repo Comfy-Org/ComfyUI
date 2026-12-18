@@ -7,6 +7,7 @@ and three lightweight segment/reference/subframe embeddings.
 """
 
 from dataclasses import dataclass
+from functools import partial
 import logging
 import math
 
@@ -28,8 +29,6 @@ from .model import (
     WanAttentionBlock,
     WanModel,
     WanSelfAttention,
-    modulate,
-    repeat_e,
     sinusoidal_embedding_1d,
 )
 
@@ -244,7 +243,8 @@ class MoBackSelfAttention(WanSelfAttention):
             dtype=operation_settings.get("dtype"),
         )
 
-    def forward(self, x, freqs, vsa_layout=None, transformer_options={}):
+    def forward(self, x, freqs, transformer_options={}):
+        vsa_layout = transformer_options["moback_vsa_layout"]
         b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
         patches = transformer_options.get("patches", {})
 
@@ -329,56 +329,6 @@ class MoBackAttentionBlock(WanAttentionBlock):
             operation_settings=operation_settings,
         )
 
-    def forward(
-        self,
-        x,
-        e,
-        freqs,
-        context,
-        context_img_len=None,
-        vsa_layout=None,
-        prune_slice=None,
-        transformer_options={},
-    ):
-        patches = transformer_options.get("patches", {})
-
-        if e.ndim < 4:
-            e = (comfy.model_management.cast_to(self.modulation, dtype=x.dtype, device=x.device) + e).chunk(6, dim=1)
-        else:
-            e = (comfy.model_management.cast_to(self.modulation, dtype=x.dtype, device=x.device).unsqueeze(0) + e).unbind(2)
-
-        x = x.contiguous()
-        y = self.self_attn(
-            modulate(x, self.norm1, e[0], e[1]),
-            freqs,
-            vsa_layout=vsa_layout,
-            transformer_options=transformer_options,
-        )
-
-        # Last-block pruning: discard reference/source tokens before cross-attention & FFN.
-        if prune_slice is not None:
-            first, end = prune_slice
-            x = x[:, first:end].contiguous()
-            y = y[:, first:end].contiguous()
-
-        x = torch.addcmul(x, y, repeat_e(e[2], x))
-        del y
-
-        x = x + self.cross_attn(
-            self.norm3(x),
-            context,
-            context_img_len=context_img_len,
-            transformer_options=transformer_options,
-        )
-
-        if "attn2_patch" in patches:
-            for p in patches["attn2_patch"]:
-                x = p({"x": x, "transformer_options": transformer_options})
-
-        y = self.ffn(modulate(x, self.norm2, e[3], e[4]))
-        x = torch.addcmul(x, y, repeat_e(e[5], x))
-        return x
-
 
 def build_incontext_position_ids(
     anchor_latent_indices: torch.Tensor,
@@ -440,30 +390,6 @@ class MoBackModel(WanModel):
         operations=None,
         **kwargs,
     ):
-        def _block_factory(
-            cross_attn_type,
-            b_dim,
-            b_ffn_dim,
-            b_num_heads,
-            b_window_size,
-            b_qk_norm,
-            b_cross_attn_norm,
-            b_eps,
-            operation_settings={},
-        ):
-            return MoBackAttentionBlock(
-                cross_attn_type,
-                b_dim,
-                b_ffn_dim,
-                b_num_heads,
-                b_window_size,
-                b_qk_norm,
-                b_cross_attn_norm,
-                b_eps,
-                vsa_sparsity=vsa_sparsity,
-                operation_settings=operation_settings,
-            )
-
         super().__init__(
             model_type="t2v",
             patch_size=patch_size,
@@ -484,7 +410,7 @@ class MoBackModel(WanModel):
             device=device,
             dtype=dtype,
             operations=operations,
-            wan_attn_block_class=_block_factory,
+            wan_attn_block_class=partial(MoBackAttentionBlock, vsa_sparsity=vsa_sparsity),
         )
         self.vsa_sparsity = vsa_sparsity
         self.segment_role_embedding = operations.Embedding(3, dim, device=device, dtype=dtype)
@@ -599,7 +525,8 @@ class MoBackModel(WanModel):
 
         # Segment-aware 4x4x4 VSA layout (built per-forward so no device buffers persist across executions)
         segment_shapes = tuple([(1, patch_h, patch_w)] * ref_frames + [(target_frames, patch_h, patch_w)] + ([(source_frames, patch_h, patch_w)] if source_frames > 0 else []))
-        vsa_layout = build_vsa_layout(segment_shapes, device) if self.vsa_sparsity is not None else None
+        transformer_options = transformer_options.copy()
+        transformer_options["moback_vsa_layout"] = build_vsa_layout(segment_shapes, device) if self.vsa_sparsity is not None else None
 
         # Time & context embeddings
         e = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, timestep.flatten()).to(dtype=dtype))
@@ -614,7 +541,6 @@ class MoBackModel(WanModel):
 
         first = ref_frames * patch_h * patch_w
         end = first + target_frames * patch_h * patch_w
-        target_token_count = end - first
         last_index = len(self.blocks) - 1
 
         patches_replace = transformer_options.get("patches_replace", {})
@@ -629,7 +555,6 @@ class MoBackModel(WanModel):
                 for i, block in enumerate(self.blocks):
                     comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
                     transformer_options["block_index"] = i
-                    prune_slice = (first, end) if i == last_index else None
                     if ("double_block", i) in blocks_replace:
                         def block_wrap(args):
                             return {
@@ -638,8 +563,6 @@ class MoBackModel(WanModel):
                                     context=args["txt"],
                                     e=args["vec"],
                                     freqs=args["pe"],
-                                    vsa_layout=vsa_layout,
-                                    prune_slice=prune_slice,
                                     transformer_options=args["transformer_options"],
                                 )
                             }
@@ -654,13 +577,10 @@ class MoBackModel(WanModel):
                             e=e0,
                             freqs=freqs,
                             context=context,
-                            vsa_layout=vsa_layout,
-                            prune_slice=prune_slice,
                             transformer_options=transformer_options,
                         )
 
-                    # Ensure target-only selection even if a block replacement (e.g. SkipLayerGuidanceDiT) skipped block_wrap.
-                    if i == last_index and hidden.shape[1] != target_token_count:
+                    if i == last_index and hidden.shape[1] != end - first:
                         hidden = hidden[:, first:end].contiguous()
 
                     if "double_block" in patches:

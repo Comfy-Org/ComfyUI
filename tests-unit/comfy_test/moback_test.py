@@ -58,6 +58,25 @@ def test_checkpoint_round_trip_preserves_vsa_sparsity(tmp_path, metadata_value, 
     torch.testing.assert_close(dit.segment_role_embedding.weight, original.model.diffusion_model.segment_role_embedding.weight)
 
 
+@pytest.mark.parametrize("target_only", [False, True])
+def test_final_block_selects_target_once(target_only):
+    dit = load_moback("0.9").model.diffusion_model
+    x = torch.zeros(1, 16, 2, 2, 2)
+    # One token per frame, in reference, target, source order.
+    tokens = torch.arange(5.0).view(1, 5, 1).expand(1, 5, 128)
+    target = tokens[:, 1:3]
+    replace = Mock(return_value={"img": target if target_only else tokens})
+    patch = Mock(side_effect=lambda args: args)
+    options = {"patches_replace": {"dit": {("double_block", 0): replace}}, "patches": {"double_block": [patch]}}
+
+    result = dit(x, torch.ones(1), torch.zeros(1, 1, 4096), source_latents=x,
+                 moback_reference_latents=x[:, :, :1], transformer_options=options)
+
+    assert result.shape == x.shape
+    torch.testing.assert_close(patch.call_args.args[0]["img"], target)
+    assert patch.call_args.args[0]["img_offset"] == 0
+
+
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_failed_block_cancels_prefetch(monkeypatch, cleanup_fails):
     dit = load_moback("none", num_layers=2).model.diffusion_model
