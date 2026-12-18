@@ -17,20 +17,27 @@ QUOTE_PATTERN = "|".join(
 WORD_INTERNAL_QUOTE_RE = re.compile(r"[a-zA-Z]+'[a-zA-Z]+")
 
 
+PLACEHOLDER_RE = re.compile(r"longcat_\$##(\d+)##\$_longcat")
+
+
 def split_quotation(prompt):
-    matches = WORD_INTERNAL_QUOTE_RE.findall(prompt)
-    mapping = []
-    for i, word_src in enumerate(set(matches)):
-        word_tgt = "longcat_$##$_longcat" * (i + 1)
-        prompt = prompt.replace(word_src, word_tgt)
-        mapping.append((word_src, word_tgt))
+    # Hide word-internal apostrophes in one pass. Each distinct word gets an indexed placeholder
+    # that is neither a prefix nor a substring of another and cannot join with a neighbour, and
+    # replacing by match (not by str.replace) never touches "man's" inside "woman's".
+    words = []
+
+    def hide(match):
+        word = match.group(0)
+        if word not in words:
+            words.append(word)
+        return f"longcat_$##{words.index(word)}##$_longcat"
+
+    prompt = WORD_INTERNAL_QUOTE_RE.sub(hide, prompt)
 
     parts = re.split(f"({QUOTE_PATTERN})", prompt)
     result = []
     for part in parts:
-        # placeholders are repeats of the same string, restore the longest first
-        for word_src, word_tgt in reversed(mapping):
-            part = part.replace(word_tgt, word_src)
+        part = PLACEHOLDER_RE.sub(lambda m: words[int(m.group(1))], part)
         if not part:
             continue
         is_quoted = bool(re.match(QUOTE_PATTERN, part))
