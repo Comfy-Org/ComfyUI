@@ -1372,7 +1372,8 @@ class LatentUpscale:
                 width = max(64, width)
                 height = max(64, height)
 
-            s["samples"] = comfy.utils.common_upscale(samples["samples"], width // 8, height // 8, upscale_method, crop)
+            ratio = samples.get("downscale_ratio_spacial", 8)  # width/height are in pixels
+            s["samples"] = comfy.utils.common_upscale(samples["samples"], width // ratio, height // ratio, upscale_method, crop)
         return (s,)
 
 class LatentUpscaleBy:
@@ -1598,7 +1599,7 @@ def common_ksampler(model, seed, steps, cfg, sampler_name, scheduler, positive, 
                                   denoise=denoise, disable_noise=disable_noise, start_step=start_step, last_step=last_step,
                                   force_full_denoise=force_full_denoise, noise_mask=noise_mask, callback=callback, disable_pbar=disable_pbar, seed=seed)
     out = latent.copy()
-    out.pop("downscale_ratio_spacial", None)
+    out["downscale_ratio_spacial"] = model.get_model_object("latent_format").spacial_downscale_ratio
     out.pop("downscale_ratio_temporal", None)
     out["samples"] = samples
     return (out, )
