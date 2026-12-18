@@ -50,7 +50,9 @@ class MESH:
                  normal_map: torch.Tensor | None = None,
                  occlusion_in_mr: bool = False,
                  material: dict | None = None,
-                 emissive: torch.Tensor | None = None):
+                 emissive: torch.Tensor | None = None,
+                 face_material_ids: torch.Tensor | None = None,
+                 material_slots: list[dict] | None = None):
 
         assert (vertex_counts is None) == (face_counts is None), \
             "vertex_counts and face_counts must be provided together (both or neither)"
@@ -77,6 +79,13 @@ class MESH:
         self.occlusion_in_mr = occlusion_in_mr  # True = R channel of metallic_roughness holds AO (ORM)
         self.material = material             # SetMeshMaterial scalar/factor overrides
         self.emissive = emissive             # emissive map: (B, H, W, 3)
+        # Every material of a multi-material model, for renderers: face_material_ids (B, M) indexes
+        # material_slots, each {"texture": (H, W, 3) sRGB or None, "factor": (3,) linear, "unlit": bool,
+        # "emissive": (H, W, 3) sRGB or None, "emissive_factor": (3,) linear, "emissive_strength": float,
+        # "wrap" / "emissive_wrap": glTF sampler (wrapS, wrapT)}.
+        # Nodes that rebuild faces or replace the texture set both to None.
+        self.face_material_ids = face_material_ids
+        self.material_slots = material_slots
 
     def _comfy_cache_tensors(self):
         return (
@@ -93,6 +102,9 @@ class MESH:
             self.normal_map,
             self.material,
             self.emissive,
+            self.face_material_ids,
+            [slot[key] for slot in self.material_slots or [] for key in ("texture", "emissive")
+             if slot.get(key) is not None],
         )
 
 
