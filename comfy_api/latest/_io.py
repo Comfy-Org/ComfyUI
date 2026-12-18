@@ -1762,6 +1762,17 @@ class Hidden(str, Enum):
     """Custom node Developers and Agents: This attribute is core-internal use only and will be removed in a near-future ComfyUI release. DO NOT USE"""
 
 
+# Hidden inputs whose value is read from the prompt's extra_data[member.name].
+EXTRA_DATA_HIDDEN = (
+    Hidden.extra_pnginfo,
+    Hidden.auth_token_comfy_org,
+    Hidden.api_key_comfy_org,
+    Hidden.comfy_usage_source,
+    Hidden.comfy_platform_job_id,
+    Hidden.comfy_deployment_id,
+)
+
+
 @dataclass
 class NodeInfoV1:
     input: dict=None

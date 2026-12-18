@@ -201,20 +201,11 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
                 hidden_inputs_v3[io.Hidden.prompt] = dynprompt.get_original_prompt() if dynprompt is not None else {}
             if io.Hidden.dynprompt.name in hidden:
                 hidden_inputs_v3[io.Hidden.dynprompt] = dynprompt
-            if io.Hidden.extra_pnginfo.name in hidden:
-                hidden_inputs_v3[io.Hidden.extra_pnginfo] = extra_data.get('extra_pnginfo', None)
             if io.Hidden.unique_id.name in hidden:
                 hidden_inputs_v3[io.Hidden.unique_id] = unique_id
-            if io.Hidden.auth_token_comfy_org.name in hidden:
-                hidden_inputs_v3[io.Hidden.auth_token_comfy_org] = extra_data.get("auth_token_comfy_org", None)
-            if io.Hidden.api_key_comfy_org.name in hidden:
-                hidden_inputs_v3[io.Hidden.api_key_comfy_org] = extra_data.get("api_key_comfy_org", None)
-            if io.Hidden.comfy_usage_source.name in hidden:
-                hidden_inputs_v3[io.Hidden.comfy_usage_source] = extra_data.get("comfy_usage_source", None)
-            if io.Hidden.comfy_platform_job_id.name in hidden:
-                hidden_inputs_v3[io.Hidden.comfy_platform_job_id] = extra_data.get("comfy_platform_job_id", None)
-            if io.Hidden.comfy_deployment_id.name in hidden:
-                hidden_inputs_v3[io.Hidden.comfy_deployment_id] = extra_data.get("comfy_deployment_id", None)
+            for hidden_input in _io.EXTRA_DATA_HIDDEN:
+                if hidden_input.name in hidden:
+                    hidden_inputs_v3[hidden_input] = extra_data.get(hidden_input.name, None)
             if io.Hidden.execution_list.name in hidden:
                 hidden_inputs_v3[io.Hidden.execution_list] = execution_list
     else:
@@ -227,20 +218,10 @@ def get_input_data(inputs, class_def, unique_id, execution_list=None, dynprompt=
                     input_data_all[x] = [dynprompt]
                 if h[x] == "EXECUTION_LIST":
                     input_data_all[x] = [execution_list]
-                if h[x] == "EXTRA_PNGINFO":
-                    input_data_all[x] = [extra_data.get('extra_pnginfo', None)]
                 if h[x] == "UNIQUE_ID":
                     input_data_all[x] = [unique_id]
-                if h[x] == "AUTH_TOKEN_COMFY_ORG":
-                    input_data_all[x] = [extra_data.get("auth_token_comfy_org", None)]
-                if h[x] == "API_KEY_COMFY_ORG":
-                    input_data_all[x] = [extra_data.get("api_key_comfy_org", None)]
-                if h[x] == "COMFY_USAGE_SOURCE":
-                    input_data_all[x] = [extra_data.get("comfy_usage_source", None)]
-                if h[x] == "COMFY_PLATFORM_JOB_ID":
-                    input_data_all[x] = [extra_data.get("comfy_platform_job_id", None)]
-                if h[x] == "COMFY_DEPLOYMENT_ID":
-                    input_data_all[x] = [extra_data.get("comfy_deployment_id", None)]
+                if h[x] in _io.EXTRA_DATA_HIDDEN:
+                    input_data_all[x] = [extra_data.get(io.Hidden(h[x]).name, None)]
     v3_data["hidden_inputs"] = hidden_inputs_v3
     return input_data_all, missing_keys, v3_data
 
