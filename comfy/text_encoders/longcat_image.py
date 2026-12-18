@@ -14,7 +14,7 @@ QUOTE_PATTERN = "|".join(
         for q1, q2 in QUOTE_PAIRS
     ]
 )
-WORD_INTERNAL_QUOTE_RE = re.compile(r"[a-zA-Z]+(?:'[a-zA-Z]+)+")
+WORD_INTERNAL_QUOTE_RE = re.compile(r"(?<![a-zA-Z])[a-zA-Z]+(?:'[a-zA-Z]+)+")
 
 
 def split_quotation(prompt):
