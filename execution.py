@@ -702,7 +702,7 @@ class PromptRun:
         self.prompt_id = prompt_id
         self.client_id = client_id
         self.blocked = False
-        self.interrupted = threading.Event()
+        self.interrupted = comfy.model_management.InterruptEvent()
         self.cancel_requested = False
         self.last_node_id = None
         self.model_tracker = comfy.model_patcher.PromptModelTracker()
@@ -750,7 +750,7 @@ class PromptExecutor:
         if notify:
             # Wrappers of interrupt_current_processing run outside the lock, on a throwaway event instead of the real flags.
             context = contextvars.copy_context()
-            context.run(comfy.model_management.interrupt_processing_event.set, threading.Event())
+            context.run(comfy.model_management.interrupt_processing_event.set, comfy.model_management.InterruptEvent())
             context.run(nodes.interrupt_processing)
 
     def can_start(self):
@@ -986,7 +986,7 @@ class PromptExecutor:
             run.model_tracker.end()
             self._notify_prompt_lifecycle("end", prompt_id)
             await self.release_turn(run)
-            run.interrupted.clear()
+            run.interrupted.closed = True
             comfy.model_management.interrupt_processing_event.reset(interrupt_event_token)
         return run
 

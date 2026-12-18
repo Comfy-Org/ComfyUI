@@ -2307,9 +2307,12 @@ interrupt_processing = False
 interrupt_processing_event = contextvars.ContextVar("interrupt_processing_event", default=None)
 interrupt_processing_holder = None
 
+class InterruptEvent(threading.Event):
+    closed = False
+
 def detached_interrupt_event():
     event = interrupt_processing_event.get()
-    if event is None or event is interrupt_processing_holder:
+    if event is None or event is interrupt_processing_holder or event.closed:
         return None
     return event
 
@@ -2346,5 +2349,6 @@ def throw_exception_if_processing_interrupted():
             if interrupt_processing_holder is not None:
                 return
         if interrupt_processing:
-            interrupt_processing = False
+            event = interrupt_processing_event.get()
+            interrupt_processing = event is not None and event.closed
             raise InterruptProcessingException()

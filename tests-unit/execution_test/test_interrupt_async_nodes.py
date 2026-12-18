@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import threading
 import time
 
@@ -146,7 +147,7 @@ def test_nodes(monkeypatch):
     ThreadWait.started.clear()
     InterruptThenThreadWait.release.clear()
     monkeypatch.setattr(comfy.model_management, "interrupt_processing_holder", None)
-    comfy.model_management.interrupt_current_processing(False)
+    monkeypatch.setattr(comfy.model_management, "interrupt_processing", False)
 
 
 def new_executor():
@@ -344,3 +345,41 @@ def test_interrupt_before_turn_release_reaches_a_thread_of_the_async_node():
     run, elapsed = asyncio.run(test())
     assert ended(run) == "execution_interrupted"
     assert elapsed < 2
+
+
+def test_context_of_an_ended_run_interrupts_the_next_one():
+    async def test():
+        executor = new_executor()
+        task = start_waiting(executor, "a")
+        await until(lambda: "a" in Wait.waiting)
+        context = contextvars.copy_context()
+        context.run(comfy.model_management.interrupt_processing_event.set, executor.runs[0].interrupted)
+        executor.interrupt("a")
+        await asyncio.wait_for(task, 5)
+        task = start_waiting(executor, "b")
+        await until(lambda: "b" in Wait.waiting)
+        before = context.run(comfy.model_management.processing_interrupted)
+        context.run(comfy.model_management.interrupt_current_processing)
+        await asyncio.wait({task}, timeout=2)
+        Wait.finish.add("b")
+        await asyncio.wait_for(task, 5)
+        return before, task.result().success
+
+    assert asyncio.run(test()) == (False, False)
+
+
+def test_context_of_an_ended_run_does_not_consume_the_interrupt_of_the_next_one():
+    async def test():
+        executor = new_executor()
+        task = start_waiting(executor, "a")
+        await until(lambda: "a" in Wait.waiting)
+        context = contextvars.copy_context()
+        context.run(comfy.model_management.interrupt_processing_event.set, executor.runs[0].interrupted)
+        Wait.finish.add("a")
+        await asyncio.wait_for(task, 5)
+        comfy.model_management.interrupt_current_processing()
+        with pytest.raises(comfy.model_management.InterruptProcessingException):
+            context.run(comfy.model_management.throw_exception_if_processing_interrupted)
+        return comfy.model_management.processing_interrupted()
+
+    assert asyncio.run(test())
