@@ -20,6 +20,7 @@ import comfy.ldm.hunyuan3dv2_1
 import comfy.ldm.hunyuan3dv2_1.hunyuandit
 import torch
 import logging
+import json
 import comfy.ldm.lightricks.av_model
 import comfy.ldm.minimax.model
 import comfy.ldm.minimax.sampling
@@ -2218,17 +2219,27 @@ class _CONDMoBackReferenceLatents(comfy.conds.CONDRegular):
         return self._copy_with(comfy.utils.repeat_to_batch_size(data, batch_size))
 
 
+class _CONDMoBackAnchors(comfy.conds.CONDConstant):
+    def process_cond(self, batch_size, area=None, **kwargs):
+        if area is None or len(area) != 6:
+            return super().process_cond(batch_size)
+        anchors = self.cond - area[3]
+        if ((anchors < 0) | (anchors >= area[0])).any():
+            raise ValueError("MoBack reference anchors must be inside the temporal sampling area.")
+        return self._copy_with(anchors)
+
+
 class WAN22_MoBack(WAN21):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
         super(WAN21, self).__init__(model_config, model_type, device=device, unet_model=comfy.ldm.wan.model_moback.MoBackModel)
         self.image_to_video = False
         self.memory_usage_factor_conds = ("source_latents", "moback_reference_latents")
 
-    def extra_metadata_for_saving(self):
-        vsa_sparsity = getattr(self.diffusion_model, "vsa_sparsity", None)
-        if vsa_sparsity is None:
-            return {"vsa_sparsity": "none"}
-        return {"vsa_sparsity": str(float(vsa_sparsity))}
+    def extra_metadata_for_saving(self, metadata):
+        sparsity = self.diffusion_model.vsa_sparsity
+        config = json.loads(metadata.get("config", "{}"))
+        config.setdefault("transformer", {}).update(model_type="moback", vsa_sparsity=sparsity)
+        return {"config": json.dumps(config), "vsa_sparsity": "none" if sparsity is None else str(sparsity)}
 
     def extra_conds_shapes(self, **kwargs):
         out = {}
@@ -2251,7 +2262,10 @@ class WAN22_MoBack(WAN21):
         moback_reference_latents = kwargs.get("moback_reference_latents", None)
         if moback_reference_latents is not None:
             out["moback_reference_latents"] = _CONDMoBackReferenceLatents(self.process_latent_in(moback_reference_latents))
-        for k in ("reference_kind_ids", "anchor_latent_indices", "anchor_subframe_ids"):
+        anchors = kwargs.get("anchor_latent_indices")
+        if anchors is not None:
+            out["anchor_latent_indices"] = _CONDMoBackAnchors(anchors)
+        for k in ("reference_kind_ids", "anchor_subframe_ids"):
             v = kwargs.get(k, None)
             if v is not None:
                 out[k] = comfy.conds.CONDConstant(v)

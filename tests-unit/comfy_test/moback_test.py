@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -49,7 +50,9 @@ def test_regional_sampling_crops_source_and_keeps_all_reference_frames(area, fra
 def test_checkpoint_round_trip_preserves_vsa_sparsity(tmp_path, metadata_value, expected):
     original = load_moback(metadata_value)
     path = str(tmp_path / "moback.safetensors")
-    comfy.sd.save_checkpoint(path, original)
+    comfy.sd.save_checkpoint(path, original, metadata={"config": '{"vae": {}}'})
+    _, metadata = comfy.utils.load_torch_file(path, return_metadata=True)
+    assert json.loads(metadata["config"]) == {"vae": {}, "transformer": {"model_type": "moback", "vsa_sparsity": expected}}
     reloaded = comfy.sd.load_diffusion_model(path, model_options=CPU_OPTIONS, disable_dynamic=True)
 
     dit = reloaded.model.diffusion_model
@@ -98,4 +101,42 @@ def test_failed_block_cancels_prefetch(monkeypatch, cleanup_fails):
     pin.assert_called_once()
     release.assert_called_once_with(dit.blocks[0], [])
     abort_graph.assert_called_once()
+    assert not queue
+
+
+def test_reference_anchors_are_local_to_temporal_area():
+    model = load_moback("0.9").model
+    x = torch.zeros(1, 16, 9, 2, 2)
+    anchors = model.extra_conds(noise=x, anchor_latent_indices=torch.tensor([[4, 6]]))["anchor_latent_indices"]
+    assert anchors.process_cond(1, area=(5, 2, 2, 4, 0, 0)).cond.tolist() == [[0, 2]]
+    assert anchors.process_cond(1, area=(2, 2, 0, 0)).cond.tolist() == [[4, 6]]
+    with pytest.raises(ValueError, match="temporal sampling area"):
+        anchors.process_cond(1, area=(2, 2, 2, 4, 0, 0))
+
+
+def test_wan_rope_transform_keeps_reference_target_and_source_aligned():
+    dit = load_moback("0.9").model.diffusion_model
+    block = Mock(side_effect=lambda args, extra: {"img": args["img"]})
+    options = {"patches_replace": {"dit": {("double_block", 0): block}},
+               "rope_options": {"scale_t": 2.0, "shift_y": 0.5, "shift_x": 257.0}}
+    x = torch.zeros(1, 16, 2, 2, 2)
+    dit(x, torch.ones(1), torch.zeros(1, 1, 4096), source_latents=x, moback_reference_latents=x[:, :, :1],
+        anchor_latent_indices=torch.tensor([[1]]), transformer_options=options)
+    expected = dit.rope_encode(2, 2, 2, device=x.device, dtype=torch.float32, transformer_options=options)
+    torch.testing.assert_close(block.call_args.args[0]["pe"], expected[:, [1, 0, 1, 0, 1]])
+
+
+def test_failed_stream_wait_keeps_prefetch_reachable(monkeypatch):
+    stream = Mock()
+    stream.wait_stream.side_effect = [RuntimeError("stream wait failed"), None]
+    module = nn.Module()
+    queue = [(stream, (module, [])), None]
+    release = Mock()
+    monkeypatch.setattr(prefetch.comfy.model_management, "current_stream", lambda device: None)
+    monkeypatch.setattr(prefetch, "cleanup_prefetched_modules", release)
+    with pytest.raises(RuntimeError, match="stream wait failed"):
+        prefetch.prefetch_queue_pop(queue, torch.device("cpu"), None)
+    release.assert_not_called()
+    prefetch.cleanup_prefetch_queue(queue, torch.device("cpu"))
+    release.assert_called_once_with(module, [])
     assert not queue

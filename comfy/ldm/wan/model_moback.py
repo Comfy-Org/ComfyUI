@@ -330,41 +330,6 @@ class MoBackAttentionBlock(WanAttentionBlock):
         )
 
 
-def build_incontext_position_ids(
-    anchor_latent_indices: torch.Tensor,
-    reference_frames: int,
-    target_frames: int,
-    source_frames: int,
-    height: int,
-    width: int,
-    device: torch.device,
-) -> torch.Tensor:
-    """Build frame-aligned 3D (t, h, w) coordinates for [reference, target, source] tokens."""
-    spatial_h, spatial_w = torch.meshgrid(
-        torch.arange(height, device=device),
-        torch.arange(width, device=device),
-        indexing="ij",
-    )
-    spatial_h = spatial_h.reshape(-1)
-    spatial_w = spatial_w.reshape(-1)
-
-    total_frames = reference_frames + target_frames + source_frames
-    all_positions = []
-    for sample_anchors in anchor_latent_indices:
-        parts = []
-        if reference_frames > 0:
-            parts.append(sample_anchors.to(device=device, dtype=torch.long))
-        parts.append(torch.arange(target_frames, device=device, dtype=torch.long))
-        if source_frames > 0:
-            parts.append(torch.arange(source_frames, device=device, dtype=torch.long))
-        temporal_ids = torch.cat(parts)
-        token_t = temporal_ids.repeat_interleave(height * width)
-        token_h = spatial_h.repeat(total_frames)
-        token_w = spatial_w.repeat(total_frames)
-        all_positions.append(torch.stack([token_t, token_h, token_w], dim=-1))
-    return torch.stack(all_positions, dim=0)
-
-
 class MoBackModel(WanModel):
     def __init__(
         self,
@@ -511,17 +476,17 @@ class MoBackModel(WanModel):
         token_parts = [p for p in (ref_tokens, target_tokens, source_tokens) if p is not None]
         hidden = torch.cat(token_parts, dim=1)
 
-        # Frame-aligned 3D RoPE via WanModel's native EmbedND
-        pos_ids = build_incontext_position_ids(
-            anchor_idx,
-            reference_frames=ref_frames,
-            target_frames=target_frames,
-            source_frames=source_frames,
-            height=patch_h,
-            width=patch_w,
-            device=device,
-        )
-        freqs = self.rope_embedder(pos_ids.to(dtype=dtype)).movedim(1, 2)
+        # Reuse the same Wan positions for corresponding reference, target and source frames.
+        frames = max(target_frames, source_frames)
+        freqs = self.rope_encode(frames * self.patch_size[0], x.shape[-2], x.shape[-1],
+                                 device=device, dtype=torch.float32, transformer_options=transformer_options)
+        frame_freqs = freqs.expand(bs, *freqs.shape[1:]).unflatten(1, (frames, patch_h * patch_w))
+        parts = [frame_freqs[:, :target_frames]]
+        if ref_frames:
+            parts.insert(0, frame_freqs[0][anchor_idx.expand(bs, -1)])
+        if source_frames:
+            parts.append(frame_freqs[:, :source_frames])
+        freqs = torch.cat(parts, dim=1).flatten(1, 2)
 
         # Segment-aware 4x4x4 VSA layout (built per-forward so no device buffers persist across executions)
         segment_shapes = tuple([(1, patch_h, patch_w)] * ref_frames + [(target_frames, patch_h, patch_w)] + ([(source_frames, patch_h, patch_w)] if source_frames > 0 else []))

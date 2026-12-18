@@ -329,11 +329,13 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
         if malloc_graph.iterate(malloc_scope if module is not None and not graph_hit else None):
             _malloc_graph_break()
 
-    consumed = queue.pop(0)
+    consumed = queue[0]
     if consumed is not None:
         offload_stream, prefetch_state = consumed
         if offload_stream is not None:
             offload_stream.wait_stream(comfy.model_management.current_stream(device))
+    queue.pop(0)
+    if consumed is not None:
         prefetched_module, comfy_modules = prefetch_state
         if comfy_modules is not None:
             cleanup_prefetched_modules(prefetched_module, comfy_modules)
