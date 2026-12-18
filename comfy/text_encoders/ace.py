@@ -8,6 +8,7 @@ import logging
 
 from tokenizers import Tokenizer
 from .ace_text_cleaners import multilingual_cleaners, japanese_to_romaji
+from .tokenizer import compile_tokenizer
 
 SUPPORT_LANGUAGES = {
     "en": 259, "de": 260, "fr": 262, "es": 284, "it": 285,
@@ -25,7 +26,7 @@ class VoiceBpeTokenizer:
     def __init__(self, vocab_file=DEFAULT_VOCAB_FILE):
         self.tokenizer = None
         if vocab_file is not None:
-            self.tokenizer = Tokenizer.from_file(vocab_file)
+            self.tokenizer = compile_tokenizer(Tokenizer.from_file(vocab_file))
 
     def preprocess_text(self, txt, lang):
         txt = multilingual_cleaners(txt, lang)
