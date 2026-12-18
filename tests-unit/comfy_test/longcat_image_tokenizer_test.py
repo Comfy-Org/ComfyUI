@@ -39,3 +39,12 @@ def test_split_quotation_keeps_apostrophes_inside_words():
 def test_split_quotation_keeps_placeholder_like_text():
     prompt = "longcat_$##0##$_longcat and longcat_$##$_longcat can't"
     assert split_quotation(prompt) == [(prompt, False)]
+
+
+def test_split_quotation_closing_quote_next_to_text():
+    assert split_quotation("a sign 'it's'beautiful day") == [
+        ("a sign ", False),
+        ("'it's'", True),
+        ("beautiful day", False),
+    ]
+    assert split_quotation("'rock'n'roll' band") == [("'rock'n'roll'", True), (" band", False)]

@@ -21,7 +21,17 @@ def split_quotation(prompt):
     # Find the quoted spans with word-internal apostrophes (can't, man's, rock'n'roll)
     # masked out, then cut the original prompt at the same positions, so the prompt
     # text itself is never rewritten.
-    masked = WORD_INTERNAL_QUOTE_RE.sub(lambda m: m.group(0).replace("'", " "), prompt)
+    def mask(m):
+        word = m.group(0)
+        start, end = m.span()
+        # A word that follows an opening quote keeps its last apostrophe when no other
+        # quote comes after it, because that apostrophe closes the quote: 'it's'beautiful
+        if prompt[start - 1:start] == "'" and not prompt[start - 2:start - 1].isalpha() and prompt[end:end + 1] != "'" and word.count("'") > 1:
+            cut = word.rindex("'")
+            return word[:cut].replace("'", " ") + word[cut:]
+        return word.replace("'", " ")
+
+    masked = WORD_INTERNAL_QUOTE_RE.sub(mask, prompt)
     result = []
     pos = 0
     for match in re.finditer(QUOTE_PATTERN, masked):
