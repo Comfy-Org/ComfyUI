@@ -213,6 +213,7 @@ class Wan3TaskCreationRequest(BaseModel):
 class HappyWanParametersField(BaseModel):
     reference_task_type: str = Field(...)
     resolution: str = Field(...)
+    dynamic_range: str | None = Field(None)
     ratio: str = Field(...)
     duration: int = Field(..., ge=-1, le=45)
     audio: bool = Field(...)
