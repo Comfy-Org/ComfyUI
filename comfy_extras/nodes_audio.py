@@ -422,6 +422,8 @@ class LoadAudio(IO.ComfyNode):
 
     @classmethod
     def fingerprint_inputs(cls, audio):
+        if audio is None:
+            return float("NaN")
         image_path = folder_paths.get_annotated_filepath(audio)
         m = hashlib.sha256()
         with open(image_path, 'rb') as f:
@@ -430,6 +432,8 @@ class LoadAudio(IO.ComfyNode):
 
     @classmethod
     def validate_inputs(cls, audio):
+        if audio is None:
+            return True
         if not folder_paths.exists_annotated_filepath(audio):
             return "Invalid audio file: {}".format(audio)
         return True
