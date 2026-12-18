@@ -371,6 +371,7 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
     need_gc = False
     gc_collect_interval = 10.0
     background_scan_paused = False
+    output_scan_pending = False
     running = set()
     changed = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -424,6 +425,33 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 need_gc = True
                 task.result()
 
+            if not running:
+                # Between prompts, also while more are queued: a busy queue must not hold off
+                # /free requests and garbage collection until it drains.
+                flags = q.get_flags()
+                free_memory = flags.get("free_memory", False)
+
+                if flags.get("unload_models", free_memory):
+                    comfy.model_management.unload_all_models()
+                    need_gc = True
+                    last_gc_collect = 0
+
+                if free_memory:
+                    e.reset()
+                    need_gc = True
+                    last_gc_collect = 0
+
+                if need_gc:
+                    current_time = time.perf_counter()
+                    if (current_time - last_gc_collect) > gc_collect_interval:
+                        gc.collect()
+                        comfy.model_management.soft_empty_cache()
+                        last_gc_collect = current_time
+                        need_gc = False
+                        hook_breaker_ac10a0.restore_functions()
+                        # Asset scans still wait for an empty queue.
+                        output_scan_pending = True
+
             queue_item = None
             if len(running) < args.max_concurrent_workflows:
                 await e.wait_for_start()
@@ -445,31 +473,11 @@ async def prompt_worker_loop(q, server_instance, asset_manager, e):
                 changed.clear()
                 continue
 
-            flags = q.get_flags()
-            free_memory = flags.get("free_memory", False)
-
-            if flags.get("unload_models", free_memory):
-                comfy.model_management.unload_all_models()
-                need_gc = True
-                last_gc_collect = 0
-
-            if free_memory:
-                e.reset()
-                need_gc = True
-                last_gc_collect = 0
-
-            if need_gc:
-                current_time = time.perf_counter()
-                if (current_time - last_gc_collect) > gc_collect_interval:
-                    gc.collect()
-                    comfy.model_management.soft_empty_cache()
-                    last_gc_collect = current_time
-                    need_gc = False
-                    hook_breaker_ac10a0.restore_functions()
-
-                    asset_manager.queue_output_scan()
-                    asset_manager.resume_background_scan()
-                    background_scan_paused = False
+            if output_scan_pending and q.get_tasks_remaining() == 0:
+                output_scan_pending = False
+                asset_manager.queue_output_scan()
+                asset_manager.resume_background_scan()
+                background_scan_paused = False
 
             timeout = 1000.0
             if need_gc:
