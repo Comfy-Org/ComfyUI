@@ -2232,6 +2232,13 @@ def lora_compute_dtype(device):
     LORA_COMPUTE_DTYPES[device] = dtype
     return dtype
 
+def lora_merge_dtype(device):
+    """dtype to dequantize quantized weights to before merging LoRA/patches into them, None keeps the default."""
+    if is_device_mps(device):
+        # A 16 bit merge rounds away most small LoRA deltas before the weight is requantized.
+        return torch.float32
+    return None
+
 def synchronize():
     if cpu_mode():
         return
