@@ -284,6 +284,9 @@ class LatentBatch(io.ComfyNode):
         s = torch.cat((s1, s2), dim=0)
         samples_out["samples"] = s
         samples_out["batch_index"] = samples1.get("batch_index", [x for x in range(0, s1.shape[0])]) + samples2.get("batch_index", [x for x in range(0, s2.shape[0])])
+        noise_mask = comfy_extras.nodes_post_processing.batch_noise_masks([samples1, samples2])
+        if noise_mask is not None:
+            samples_out["noise_mask"] = noise_mask
         return io.NodeOutput(samples_out)
 
 class LatentBatchSeedBehavior(io.ComfyNode):
