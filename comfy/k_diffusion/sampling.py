@@ -209,6 +209,7 @@ def sample_euler(model, x, sigmas, extra_args=None, callback=None, disable=None,
         dt = sigmas[i + 1] - sigma_hat
         # Euler method
         x = x + d * dt
+        del denoised, d
     return x
 
 
@@ -234,6 +235,7 @@ def sample_euler_ancestral(model, x, sigmas, extra_args=None, callback=None, dis
             # Euler method
             dt = sigma_down - sigmas[i]
             x = x + d * dt + noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * sigma_up
+            del denoised, d
     return x
 
 @torch.no_grad()
@@ -261,6 +263,7 @@ def sample_euler_ancestral_RF(model, x, sigmas, extra_args=None, callback=None, 
             # Euler method
             sigma_down_i_ratio = sigma_down / sigmas[i]
             x = sigma_down_i_ratio * x + (1 - sigma_down_i_ratio) * denoised
+            del denoised
             if eta > 0:
                 x = (alpha_ip1 / alpha_down) * x + noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * renoise_coeff
     return x
@@ -416,6 +419,104 @@ def linear_multistep_coeff(order, t, i, j):
     return integrate.quad(fn, t[i], t[i + 1], epsrel=1e-4)[0]
 
 
+def _sample_cfgpp_history(model, x, sigmas, extra_args=None, callback=None, disable=None, history_weight=0.5, zero_weight=None, zero_order=1, uncond_history_weight=0.0):
+    """CFG++ Euler with variable-step AB2 history and optional sigma-zero extrapolation."""
+    extra_args = {} if extra_args is None else extra_args
+    model_sampling = model.inner_model.model_patcher.get_model_object("model_sampling")
+    lambda_fn = partial(sigma_to_half_log_snr, model_sampling=model_sampling)
+    s_in = x.new_ones([x.shape[0]])
+    sigmas_cpu = sigmas.detach().cpu().numpy()
+    derivatives = []
+    denoised_history = []
+    old_uncond_d = None
+    uncond_denoised = None
+
+    def post_cfg_function(args):
+        nonlocal uncond_denoised
+        uncond_denoised = args["uncond_denoised"] if args["uncond"] is not None else args["cond_denoised"]
+        return args["denoised"]
+
+    model_options = extra_args.get("model_options", {}).copy()
+    extra_args["model_options"] = comfy.model_patcher.set_model_options_post_cfg_function(model_options, post_cfg_function)
+
+    for i in trange(len(sigmas) - 1, disable=disable):
+        denoised = model(x, sigmas[i] * s_in, **extra_args)
+        if callback is not None:
+            callback({'x': x, 'i': i, 'sigma': sigmas[i], 'sigma_hat': sigmas[i], 'denoised': denoised})
+
+        alpha_s = sigmas[i] * lambda_fn(sigmas[i]).exp()
+        alpha_t = sigmas[i + 1] * lambda_fn(sigmas[i + 1]).exp() if sigmas[i + 1] != 0 else sigmas[i + 1].new_ones([])
+        current_uncond_d = to_d(x, sigmas[i], alpha_s * uncond_denoised)
+        uncond_d = current_uncond_d
+        dt = sigmas[i + 1] - sigmas[i]
+        if i > 0 and uncond_history_weight:
+            step_ratio = dt / (sigmas[i] - sigmas[i - 1])
+            uncond_d = uncond_d + uncond_history_weight * step_ratio * (current_uncond_d - old_uncond_d)
+        euler_step = alpha_t * denoised + sigmas[i + 1] * uncond_d - x
+        d = euler_step / dt
+        derivatives.append(d)
+        if len(derivatives) > 2:
+            derivatives.pop(0)
+
+        if len(derivatives) == 1:
+            step = euler_step
+        else:
+            coeffs = [linear_multistep_coeff(2, sigmas_cpu, i, j) for j in range(2)]
+            history_step = sum(coeff * derivative for coeff, derivative in zip(coeffs, reversed(derivatives)))
+            step = torch.lerp(euler_step, history_step, history_weight)
+        x = x + step
+        if sigmas[i + 1] == 0 and zero_weight is not None and denoised_history:
+            if zero_order == 2 and len(denoised_history) > 1:
+                sigma_0, sigma_1, sigma_2 = sigmas[i - 2], sigmas[i - 1], sigmas[i]
+                weight_0 = sigma_1 * sigma_2 / ((sigma_0 - sigma_1) * (sigma_0 - sigma_2))
+                weight_1 = sigma_0 * sigma_2 / ((sigma_1 - sigma_0) * (sigma_1 - sigma_2))
+                weight_2 = sigma_0 * sigma_1 / ((sigma_2 - sigma_0) * (sigma_2 - sigma_1))
+                zero_prediction = weight_0 * denoised_history[-2] + weight_1 * denoised_history[-1] + weight_2 * denoised
+            else:
+                denoised_slope = (denoised - denoised_history[-1]) / (sigmas[i] - sigmas[i - 1])
+                zero_prediction = denoised - sigmas[i] * denoised_slope
+            x = torch.lerp(x, zero_prediction, zero_weight)
+        denoised_history.append(denoised)
+        if len(denoised_history) > 2:
+            denoised_history.pop(0)
+        old_uncond_d = current_uncond_d
+    return x
+
+
+def sample_cfgpp_ud10_ab(model, x, sigmas, extra_args=None, callback=None, disable=None):
+    return _sample_cfgpp_history(model, x, sigmas, extra_args=extra_args, callback=callback, disable=disable, history_weight=0.25, zero_weight=1.0, uncond_history_weight=0.1)
+
+
+def sample_ab3(model, x, sigmas, extra_args=None, callback=None, disable=None):
+    """Third-order Adams–Bashforth in sigma space with an explicit midpoint first step."""
+    extra_args = {} if extra_args is None else extra_args
+    times = sigmas.tolist()
+    batch = x.new_ones(x.shape[0])
+    history = []
+    nodes = []
+    for i in trange(len(times) - 1, desc="AB3 sampling", unit="step", disable=disable):
+        t, end = times[i:i + 2]
+        if t == end:
+            continue
+        denoised = model(x, batch * sigmas[i], **extra_args)
+        d = to_d(x, sigmas[i], denoised)
+        if callback is not None:
+            callback(dict(x=x, i=i, sigma=sigmas[i], sigma_hat=sigmas[i], denoised=denoised))
+        history = [d, *history[:2]]
+        nodes = [*nodes[-2:], t]
+        if len(nodes) == 1:
+            mid = (t + end) / 2
+            x_mid = x + (mid - t) * d
+            d_mid = (x_mid - model(x_mid, batch * mid, **extra_args)) / mid
+            x = x + (end - t) * d_mid
+        else:
+            order = len(nodes)
+            grid = nodes + [end]
+            coeffs = [linear_multistep_coeff(order, grid, order - 1, j) for j in range(order)]
+            x = x + sum(weight * d for weight, d in zip(coeffs, history))
+    return x
+
+
 @torch.no_grad()
 def sample_lms(model, x, sigmas, extra_args=None, callback=None, disable=None, order=4):
     extra_args = {} if extra_args is None else extra_args
@@ -437,6 +538,7 @@ def sample_lms(model, x, sigmas, extra_args=None, callback=None, disable=None, o
             cur_order = min(i + 1, order)
             coeffs = [linear_multistep_coeff(cur_order, sigmas_cpu, i, j) for j in range(cur_order)]
             x = x + sum(coeff * d for coeff, d in zip(coeffs, reversed(ds)))
+            del denoised
     return x
 
 
@@ -814,6 +916,7 @@ def sample_dpmpp_2m(model, x, sigmas, extra_args=None, callback=None, disable=No
             r = h_last / h
             denoised_d = (1 + 1 / (2 * r)) * denoised - (1 / (2 * r)) * old_denoised
             x = (sigma_fn(t_next) / sigma_fn(t)) * x - (-h).expm1() * denoised_d
+            del denoised_d
         old_denoised = denoised
     return x
 
@@ -926,12 +1029,14 @@ def sample_dpmpp_3m_sde(model, x, sigmas, extra_args=None, callback=None, disabl
                 phi_2 = h_eta.neg().expm1() / h_eta + 1
                 phi_3 = phi_2 / h_eta - 0.5
                 x = x + (alpha_t * phi_2) * d1 - (alpha_t * phi_3) * d2
+                del d1_0, d1_1, d1, d2
             elif h_1 is not None:
                 # DPM-Solver++(2M) SDE
                 r = h_1 / h
                 d = (denoised - denoised_1) / r
                 phi_2 = h_eta.neg().expm1() / h_eta + 1
                 x = x + (alpha_t * phi_2) * d
+                del d
 
             if eta > 0 and s_noise > 0:
                 x = x + noise_sampler(sigmas[i], sigmas[i + 1]) * sigmas[i + 1] * (-2 * h * eta).expm1().neg().sqrt() * s_noise
@@ -1002,6 +1107,7 @@ def generic_step_sampler(model, x, sigmas, extra_args=None, callback=None, disab
         if callback is not None:
             callback({'x': x, 'i': i, 'sigma': sigmas[i], 'sigma_hat': sigmas[i], 'denoised': denoised})
         x = step_function(x / torch.sqrt(1.0 + sigmas[i] ** 2.0), sigmas[i], sigmas[i + 1], (x - denoised) / sigmas[i], noise_sampler)
+        del denoised
         if sigmas[i + 1] != 0:
             x *= torch.sqrt(1.0 + sigmas[i + 1] ** 2.0)
     return x
@@ -1042,6 +1148,7 @@ def sample_lcm(model, x, sigmas, extra_args=None, callback=None, disable=None, n
             if s_noise_i != 1.0:
                 noise = noise * s_noise_i
             x = model_sampling.noise_scaling(sigmas[i + 1], noise, x)
+            del denoised, noise
     return x
 
 
@@ -1141,6 +1248,7 @@ def sample_ipndm(model, x, sigmas, extra_args=None, callback=None, disable=None,
             buffer_model[-1] = d_cur
         else:
             buffer_model.append(d_cur)
+        del denoised
 
     return x_next
 
@@ -1207,6 +1315,7 @@ def sample_ipndm_v(model, x, sigmas, extra_args=None, callback=None, disable=Non
             buffer_model[-1] = d_cur.detach()
         else:
             buffer_model.append(d_cur.detach())
+        del denoised
 
     return x_next
 
@@ -1258,6 +1367,7 @@ def sample_deis(model, x, sigmas, extra_args=None, callback=None, disable=None, 
             buffer_model[-1] = d_cur.detach()
         else:
             buffer_model.append(d_cur.detach())
+        del denoised
 
     return x_next
 
@@ -1428,6 +1538,7 @@ def res_multistep(model, x, sigmas, extra_args=None, callback=None, disable=None
                 d = to_d(x, sigmas[i], denoised)
                 dt = sigma_down - sigmas[i]
                 x = x + d * dt
+            del d
         else:
             # Second order multistep method in https://arxiv.org/pdf/2308.02157
             t, t_old, t_next, t_prev = t_fn(sigmas[i]), t_fn(old_sigma_down), t_fn(sigma_down), t_fn(sigmas[i - 1])
@@ -1445,7 +1556,7 @@ def res_multistep(model, x, sigmas, extra_args=None, callback=None, disable=None
                 x = sigma_fn(h) * x + h * (b1 * denoised + b2 * old_denoised)
 
         # Noise addition
-        if sigmas[i + 1] > 0:
+        if sigma_up > 0:
             x = x + noise_sampler(sigmas[i], sigmas[i + 1]) * s_noise * sigma_up
 
         if cfg_pp:
@@ -1512,7 +1623,9 @@ def sample_gradient_estimation(model, x, sigmas, extra_args=None, callback=None,
                 # Gradient estimation
                 d_bar = (ge_gamma - 1) * (d - old_d)
                 x = x + d_bar * dt
+                del d_bar
         old_d = d
+        del denoised
     return x
 
 
@@ -1580,6 +1693,7 @@ def sample_er_sde(model, x, sigmas, extra_args=None, callback=None, disable=None
                     s_u = torch.sum((lambda_pos - er_lambda_s) / scaled_pos) * lambda_step_size
                     denoised_u = (denoised_d - old_denoised_d) / ((er_lambda_s - er_lambdas[i - 2]) / 2)
                     x = x + alpha_t * ((dt ** 2) / 2 + s_u * noise_scaler(er_lambda_t)) * denoised_u
+                    del denoised_u
                 old_denoised_d = denoised_d
 
             if s_noise > 0:

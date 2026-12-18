@@ -1,3 +1,4 @@
+import math
 import nodes
 import node_helpers
 import torch
@@ -13,7 +14,7 @@ class Kandinsky5ImageToVideo(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="Kandinsky5ImageToVideo",
-            category="model/conditioning/video_models",
+            category="model/conditioning/kandinsky",
             inputs=[
                 io.Conditioning.Input("positive"),
                 io.Conditioning.Input("negative"),
@@ -71,7 +72,7 @@ class NormalizeVideoLatentStart(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="NormalizeVideoLatentStart",
-            category="model/conditioning/video_models",
+            category="model/conditioning",
             description="Normalizes the initial frames of a video latent to match the mean and standard deviation of subsequent reference frames. Helps reduce differences between the starting frames and the rest of the video.",
             inputs=[
                 io.Latent.Input("latent"),
@@ -104,8 +105,9 @@ class CLIPTextEncodeKandinsky5(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="CLIPTextEncodeKandinsky5",
+            display_name="CLIP Text Encode (Kandinsky 5)",
             search_aliases=["kandinsky prompt"],
-            category="advanced/conditioning/kandinsky5",
+            category="model/conditioning/kandinsky",
             inputs=[
                 io.Clip.Input("clip"),
                 io.String.Input("clip_l", multiline=True, dynamic_prompts=True),
@@ -124,6 +126,43 @@ class CLIPTextEncodeKandinsky5(io.ComfyNode):
         return io.NodeOutput(clip.encode_from_tokens_scheduled(tokens))
 
 
+# one-step timesteps of the reference creativity levels 0-8 at 1x, 2x and 4x
+IMAGESR_CREATIVITY = {
+    1: (0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118),
+    2: (0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.3),
+    4: (0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38),
+}
+
+
+class KandinskyImageSRScheduler(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="KandinskyImageSRScheduler",
+            display_name="Kandinsky ImageSR Scheduler",
+            category="model/sampling/schedulers",
+            description="Sigmas for Kandinsky ImageSR, which samples in a single euler step. Creativity sets the starting sigma. "
+                        "Upscale the image with bicubic by the scale, split it into tiles of 1024x1024 or larger with 25% overlap, encode them with the FLUX.1 VAE, "
+                        "and merge the decoded tiles with the same overlap. Larger tiles score slightly higher and use more VRAM.",
+            inputs=[
+                io.Float.Input("scale", default=2.0, min=1.0, max=4.0, step=0.01, tooltip="The factor the image was upscaled by, 4 for anything larger. Values between 1, 2 and 4 interpolate between the reference levels."),
+                io.Float.Input("creativity", default=4.0, min=0.0, max=8.0, step=0.1, tooltip="Higher generates more new detail. Fractional values interpolate between the reference levels."),
+            ],
+            outputs=[io.Sigmas.Output()],
+        )
+
+    @classmethod
+    def execute(cls, scale, creativity) -> io.NodeOutput:
+        scale = min(max(scale, 1.0), 4.0)
+        creativity = min(max(creativity, 0.0), 8.0)
+        low = 1 if scale < 2 else 2
+        blend = math.log2(scale / low)
+        levels = [a + (b - a) * blend for a, b in zip(IMAGESR_CREATIVITY[low], IMAGESR_CREATIVITY[low * 2])]
+        i = min(int(creativity), len(levels) - 2)
+        t = levels[i] + (levels[i + 1] - levels[i]) * (creativity - i)
+        return io.NodeOutput(torch.tensor([t, 0.0]))
+
+
 class Kandinsky5Extension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
@@ -131,6 +170,7 @@ class Kandinsky5Extension(ComfyExtension):
             Kandinsky5ImageToVideo,
             NormalizeVideoLatentStart,
             CLIPTextEncodeKandinsky5,
+            KandinskyImageSRScheduler,
         ]
 
 async def comfy_entrypoint() -> Kandinsky5Extension:
