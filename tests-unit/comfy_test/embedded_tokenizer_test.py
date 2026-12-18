@@ -1,7 +1,9 @@
+import json
+
 import pytest
 import safetensors.torch
 import torch
-from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers, processors
+from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
 
 from comfy.cli_args import args
 
@@ -10,16 +12,44 @@ if not torch.cuda.is_available():
 
 import comfy.sd
 from comfy import sd1_clip
-from comfy.text_encoders import qwen35
+from comfy.supported_models_base import ClipTarget
+from comfy.text_encoders import longcat_image, qwen35, yue2
 from comfy_extras.nodes_model_merging import CLIPSave
 
 
-def tokenizer_json(first="alpha", second="beta"):
-    tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0, "[BOS]": 1, "[EOS]": 2, first: 3, second: 4}, unk_token="[UNK]"))
-    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-    tokenizer.add_special_tokens(["[UNK]", "[BOS]", "[EOS]"])
-    tokenizer.post_processor = processors.TemplateProcessing(single="[BOS] $A [EOS]", special_tokens=[("[BOS]", 1), ("[EOS]", 2)])
-    return tokenizer.to_str()
+def tokenizer_json(first="alpha", second="beta", padded=False):
+    # Exercise the tokenizer.json format used in existing checkpoints on both library versions.
+    vocab = {"[UNK]": 0, "[BOS]": 1, "[EOS]": 2, first: 3, second: 4}
+    data = {
+        "version": "1.0",
+        "model": {"type": "WordLevel", "vocab": vocab, "unk_token": "[UNK]"},
+        "pre_tokenizer": {"type": "WhitespaceSplit"},
+        "post_processor": {"type": "BertProcessing", "cls": ["[BOS]", 1], "sep": ["[EOS]", 2]},
+        "added_tokens": [{"id": i, "content": word, "special": True, "normalized": False,
+                          "single_word": False, "lstrip": False, "rstrip": False} for word, i in vocab.items() if i < 3],
+    }
+    if padded:
+        data["padding"] = {"strategy": {"Fixed": 8}, "direction": "Right", "pad_token": "[PAD]", "pad_id": 5, "pad_type_id": 0}
+        data["truncation"] = {"max_length": 3, "strategy": "LongestFirst", "direction": "Right", "stride": 0}
+    return json.dumps(data, ensure_ascii=False)
+
+
+def test_yue2_tokenizer_metadata_round_trip(tmp_path):
+    data = tokenizer_json("café", "猫")
+    target = ClipTarget(yue2.YuE2Tokenizer, yue2.YuE2TEModel)
+    target.params["config"] = {"vocab_size": 5, "hidden_size": 128, "intermediate_size": 256, "num_hidden_layers": 1,
+                               "num_attention_heads": 1, "num_key_value_heads": 1}
+    options = {"load_device": torch.device("cpu"), "offload_device": torch.device("cpu"), "dtype": torch.float32}
+    clip = comfy.sd.CLIP(target, tokenizer_data={"yue2_tokenizer_json": data}, model_options=options)
+    saver = CLIPSave()
+    saver.output_dir = str(tmp_path)
+    saver.save(clip, "yue2")
+    with safetensors.safe_open(next(tmp_path.glob("*.safetensors")), framework="pt") as f:
+        assert f.metadata()["yue2_tokenizer_json"] == data
+        saved = f.get_tensor("yue2_tokenizer_json")
+    assert saved.numpy().tobytes() == data.encode("utf-8")
+    loaded = yue2.YuE2Tokenizer(tokenizer_data={"yue2_tokenizer_json": saved})
+    assert loaded.tokenize_with_weights("", abc="café 猫")["abc_ids"] == [1, 3, 4, 2]
 
 
 def test_embedded_tokenizers_are_scoped_and_invalid_json_is_not_ignored():
@@ -31,6 +61,16 @@ def test_embedded_tokenizers_are_scoped_and_invalid_json_is_not_ignored():
     assert left.decode([1, 3, 4, 2]) == "alpha beta"
     with pytest.raises(Exception, match="expected"):
         sd1_clip.SDTokenizer(tokenizer_data={"clip_l_tokenizer_json": "not json"})
+
+
+def test_embedded_tokenizer_leaves_padding_and_chunking_to_sd_tokenizer():
+    wrapped = sd1_clip.SDTokenizer(tokenizer_data={"clip_l_tokenizer_json": tokenizer_json(padded=True)}, max_length=8)
+    assert wrapped.tokenizer("alpha beta", add_special_tokens=False)["input_ids"] == [3, 4]
+    batches = wrapped.tokenize_with_weights("alpha beta " * 4)
+    ids = [[t[0] for t in batch] for batch in batches]
+    assert ids == [[1, 3, 4, 3, 4, 3, 4, 2], [1, 3, 4, 2, 2, 2, 2, 2]]
+    assert wrapped.decode(torch.tensor(ids)) == ["alpha beta alpha beta alpha beta", "alpha beta"]
+    assert wrapped.decode([5, 3]) == "alpha"
 
 
 def test_clip_metadata_survives_load_clone_save_and_reload(tmp_path, monkeypatch):
@@ -55,6 +95,18 @@ def test_clip_metadata_survives_load_clone_save_and_reload(tmp_path, monkeypatch
         assert f.metadata() == {"clip_l_tokenizer_json": metadata["clip_l_tokenizer_json"]}
     loaded = comfy.sd.load_clip([str(saved)], model_options=options, disable_dynamic=True)
     assert loaded.tokenize("alpha beta") == clip.tokenize("alpha beta")
+
+
+def test_longcat_tokenizes_raw_prompts_and_quoted_image_edits():
+    tokenizer = longcat_image.LongCatImageTokenizer()
+    raw = tokenizer.tokenize_with_weights("<|im_start|>cat<|im_end|>")["qwen25_7b"][0]
+    assert [t[0] for t in raw[:3]] == [151644, 4616, 151645]
+
+    image = torch.zeros(1, 16, 16, 3)
+    edited = tokenizer.tokenize_with_weights('"cat"', images=[image])["qwen25_7b"][0]
+    index = next(i for i, t in enumerate(edited) if isinstance(t[0], dict))
+    assert edited[index][0]["data"] is image
+    assert [t[0] for t in edited[index + 1:index + 7]] == [151653, 1, 66, 64, 83, 1]
 
 
 def test_qwen_uses_embedded_special_ids_and_reduced_geometry():
