@@ -101,7 +101,13 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
     target_weights = dict(cond_model.named_parameters(remove_duplicate=False))
     patches = {}
     for key, down in sd.items():
-        if not key.startswith(prefix_src) or not key.endswith(".lora_A.default.weight"):
+        if not key.startswith(prefix_src):
+            continue
+        if key.endswith(".lora_B.default.weight"):
+            down_key = key.removesuffix(".lora_B.default.weight") + ".lora_A.default.weight"
+            if down_key not in sd:
+                raise ValueError(f"MoBack query checkpoint is missing matching LoRA down weight '{down_key}'.")
+        if not key.endswith(".lora_A.default.weight"):
             continue
         base = key[len(prefix_src) : -len(".lora_A.default.weight")]
         up_key = f"{prefix_src}{base}.lora_B.default.weight"
@@ -119,6 +125,7 @@ def _apply_query_lora_to_clip(clip, sd: dict[str, torch.Tensor], lora_alpha: flo
         if (
             down.ndim != 2
             or up.ndim != 2
+            or down.shape[0] == 0
             or up.shape[1] != down.shape[0]
             or (up.shape[0], down.shape[1]) != target_shape
         ):
@@ -276,6 +283,15 @@ def _encode_moback_queries(
         return _query_connector_forward(query_hidden, query_sd).to(device="cpu")
 
 
+def _resize_video(images, width, height):
+    h, w = images.shape[1:3]
+    if (h, w) == (height, width):
+        return images
+    # A symmetric center crop can round a subpixel span down to zero.
+    crop = "disabled" if h * width <= height or w * height <= width else "center"
+    return comfy.utils.common_upscale(images.movedim(-1, 1), width, height, "bilinear", crop).movedim(1, -1)
+
+
 class MoBackConditioning(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -352,14 +368,8 @@ class MoBackConditioning(io.ComfyNode):
                 f"anchor_frames {anchors} out of range for effective encoded clip length {effective_frames} "
                 f"(from {out_frames} frames capped by length={length})."
             )
-        src = src[:effective_frames]
-        if src.shape[1] != height or src.shape[2] != width:
-            src = comfy.utils.common_upscale(src.movedim(-1, 1), width, height, "bilinear", "center").movedim(1, -1)
-        refs = None
-        if ref_count > 0:
-            refs = reference_images[:ref_count, ..., :3]
-            if refs.shape[1] != height or refs.shape[2] != width:
-                refs = comfy.utils.common_upscale(refs.movedim(-1, 1), width, height, "bilinear", "center").movedim(1, -1)
+        src = _resize_video(src[:effective_frames], width, height)
+        refs = _resize_video(reference_images[..., :3], width, height) if ref_count else None
 
         query_path = _resolve_query_weight_path(query_weights)
         query_sd = comfy.utils.load_torch_file(query_path)

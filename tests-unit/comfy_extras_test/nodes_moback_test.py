@@ -11,7 +11,7 @@ if not torch.cuda.is_available():
 
 from comfy import ops
 from comfy.model_patcher import ModelPatcher
-from comfy_extras.nodes_moback import _apply_query_lora_to_clip
+from comfy_extras.nodes_moback import _apply_query_lora_to_clip, _resize_video
 
 
 def make_clip(projection):
@@ -40,7 +40,8 @@ def adapter_weights(target="q_proj", down_shape=(4, 32), up_shape=(16, 4)):
     ("q_proj", (4, 32), None, "missing matching LoRA up weight"),
     ("q_proj", (4, 32), (16, 2), "shape mismatch"),
     ("q_proj", (4, 16), (16, 4), "shape mismatch"),
-], ids=["missing-target", "missing-up", "rank-mismatch", "width-mismatch"])
+    ("q_proj", (0, 32), (16, 0), "shape mismatch"),
+], ids=["missing-target", "missing-up", "rank-mismatch", "width-mismatch", "empty-rank"])
 def test_invalid_query_adapter(target, down_shape, up_shape, error):
     clip = make_clip(nn.Linear(32, 16, bias=False))
     with pytest.raises(ValueError, match=error):
@@ -63,3 +64,17 @@ def test_nvfp4_query_adapter_uses_logical_projection_shape():
     assert "qwen3vl_8b.transformer.model.q_proj.weight" in patched.patcher.patches
     with pytest.raises(ValueError, match="shape mismatch"):
         _apply_query_lora_to_clip(clip, adapter_weights(down_shape=(4, 16)))
+
+
+def test_unpaired_lora_up_rejected_even_with_a_valid_pair():
+    clip = make_clip(nn.Linear(32, 16, bias=False))
+    weights = adapter_weights()
+    weights["backbone.language_model.base_model.model.v_proj.lora_B.default.weight"] = torch.ones(16, 4)
+    with pytest.raises(ValueError, match="missing matching LoRA down"):
+        _apply_query_lora_to_clip(clip, weights)
+
+
+def test_extreme_aspect_ratio_preserves_nonempty_input():
+    images = torch.ones(1, 96, 640, 3)
+    assert _resize_video(images, 16, 4096).shape == (1, 4096, 16, 3)
+    assert _resize_video(images.transpose(1, 2), 4096, 16).shape == (1, 16, 4096, 3)
