@@ -1693,3 +1693,15 @@ def test_save_to_preset_transcodes_playable_output(tmp_path):
         assert tuple(saved.images.shape[1:3]) == (16, 16)
     finally:
         os.unlink(source)
+
+
+def test_video_from_file_without_decoder_raises_instead_of_decoding(tmp_path):
+    svg_path = tmp_path / "vector.svg"
+    svg_path.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>')
+    with av.open(str(svg_path)) as container:
+        assert container.streams.video[0].codec_context is None  # decoding this segfaults av < 19
+
+    with pytest.raises(ValueError, match="no decoder is available"):
+        VideoFromFile(str(svg_path)).get_components()
+    with pytest.raises(ValueError, match="no decoder is available"):
+        VideoFromFile(str(svg_path))._get_display_dimensions()
