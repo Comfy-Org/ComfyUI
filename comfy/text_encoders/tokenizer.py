@@ -45,8 +45,8 @@ class FastTokenizer:
                 result.add_tokens([AddedToken(pad, special=True)])
         return result
 
-    def __call__(self, text):
-        return {"input_ids": self.tokenizer.encode(text).ids}
+    def __call__(self, text, add_special_tokens=True):
+        return {"input_ids": self.tokenizer.encode(text, add_special_tokens=add_special_tokens).ids}
 
     def encode(self, text, add_special_tokens=True, split_special_tokens=False):
         if TOKENIZERS_V1:

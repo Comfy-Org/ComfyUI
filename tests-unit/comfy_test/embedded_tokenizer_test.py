@@ -13,7 +13,7 @@ if not torch.cuda.is_available():
 import comfy.sd
 from comfy import sd1_clip
 from comfy.supported_models_base import ClipTarget
-from comfy.text_encoders import qwen35, yue2
+from comfy.text_encoders import longcat_image, qwen35, yue2
 from comfy_extras.nodes_model_merging import CLIPSave
 
 
@@ -65,6 +65,7 @@ def test_embedded_tokenizers_are_scoped_and_invalid_json_is_not_ignored():
 
 def test_embedded_tokenizer_leaves_padding_and_chunking_to_sd_tokenizer():
     wrapped = sd1_clip.SDTokenizer(tokenizer_data={"clip_l_tokenizer_json": tokenizer_json(padded=True)}, max_length=8)
+    assert wrapped.tokenizer("alpha beta", add_special_tokens=False)["input_ids"] == [3, 4]
     batches = wrapped.tokenize_with_weights("alpha beta " * 4)
     ids = [[t[0] for t in batch] for batch in batches]
     assert ids == [[1, 3, 4, 3, 4, 3, 4, 2], [1, 3, 4, 2, 2, 2, 2, 2]]
@@ -94,6 +95,18 @@ def test_clip_metadata_survives_load_clone_save_and_reload(tmp_path, monkeypatch
         assert f.metadata() == {"clip_l_tokenizer_json": metadata["clip_l_tokenizer_json"]}
     loaded = comfy.sd.load_clip([str(saved)], model_options=options, disable_dynamic=True)
     assert loaded.tokenize("alpha beta") == clip.tokenize("alpha beta")
+
+
+def test_longcat_tokenizes_raw_prompts_and_quoted_image_edits():
+    tokenizer = longcat_image.LongCatImageTokenizer()
+    raw = tokenizer.tokenize_with_weights("<|im_start|>cat<|im_end|>")["qwen25_7b"][0]
+    assert [t[0] for t in raw[:3]] == [151644, 4616, 151645]
+
+    image = torch.zeros(1, 16, 16, 3)
+    edited = tokenizer.tokenize_with_weights('"cat"', images=[image])["qwen25_7b"][0]
+    index = next(i for i, t in enumerate(edited) if isinstance(t[0], dict))
+    assert edited[index][0]["data"] is image
+    assert [t[0] for t in edited[index + 1:index + 7]] == [151653, 1, 66, 64, 83, 1]
 
 
 def test_qwen_uses_embedded_special_ids_and_reduced_geometry():
