@@ -241,7 +241,7 @@ def get_comfy_api_headers(node_cls: type[IO.ComfyNode]) -> dict[str, str]:
 
 
 def _is_header_value(value) -> bool:
-    return isinstance(value, str) and value != "" and all(" " <= c <= "\xff" and c != "\x7f" for c in value)
+    return isinstance(value, str) and 0 < len(value) <= 64 and all(" " <= c <= "\xff" and c != "\x7f" for c in value)
 
 
 async def _drop_run_attribution_on_cross_origin_redirect(session, ctx, params: aiohttp.TraceRequestRedirectParams) -> None:

@@ -53,12 +53,19 @@ def test_run_attribution_headers_are_added_to_the_existing_ones():
     assert headers == {**baseline, "Comfy-Platform-Job-Id": "platform-job", "Comfy-Deployment-Id": "deployment"}
 
 
-@pytest.mark.parametrize("value", ["", None, 123, {"id": "x"}, "a\nb", "a\r\nb", "a\x00b", "a\tb", "a\x7fb", "日本"])
+@pytest.mark.parametrize("value", ["", None, 123, {"id": "x"}, "a\nb", "a\r\nb", "a\x00b", "a\tb", "a\x7fb", "日本", "x" * 65])
 def test_run_attribution_headers_need_a_valid_header_value(value):
     headers = _headers_sent_by_api_node({"comfy_platform_job_id": value, "comfy_deployment_id": value})
     assert headers == _headers_sent_by_api_node({})
     assert "Comfy-Platform-Job-Id" not in headers
     assert "Comfy-Deployment-Id" not in headers
+    assert headers["Comfy-Job-Id"] == PROMPT_ID
+
+
+def test_run_attribution_headers_accept_values_up_to_64_characters():
+    value = "x" * 64
+    headers = _headers_sent_by_api_node({"comfy_platform_job_id": value, "comfy_deployment_id": value})
+    assert headers == {**_headers_sent_by_api_node({}), "Comfy-Platform-Job-Id": value, "Comfy-Deployment-Id": value}
     assert headers["Comfy-Job-Id"] == PROMPT_ID
 
 
