@@ -1750,6 +1750,11 @@ class LoadImage:
         input_dir = folder_paths.get_input_directory()
         files = [f for f in os.listdir(input_dir) if os.path.isfile(os.path.join(input_dir, f))]
         files = folder_paths.filter_files_content_types(files, ["image"])
+        if any(f.lower().endswith(".jxl") for f in files):
+            try:
+                node_helpers.require_jxl()
+            except RuntimeError:
+                files = [f for f in files if not f.lower().endswith(".jxl")]
         return {"required":
                     {"image": (sorted(files), {"image_upload": True})},
                 }
@@ -1767,11 +1772,14 @@ class LoadImage:
         dtype = comfy.model_management.intermediate_dtype()
         device = comfy.model_management.intermediate_device()
 
-        components = InputImpl.VideoFromFile(image_path).get_components()
-        if components.images.shape[0] > 0:
-            return (components.images.to(device=device, dtype=dtype), (1.0 - components.alpha[..., -1]).to(device=device, dtype=dtype) if components.alpha is not None else torch.zeros((components.images.shape[0], 64, 64), dtype=dtype, device=device))
+        if image_path.lower().endswith(".jxl"):
+            node_helpers.require_jxl()
+        else:
+            components = InputImpl.VideoFromFile(image_path).get_components()
+            if components.images.shape[0] > 0:
+                return (components.images.to(device=device, dtype=dtype), (1.0 - components.alpha[..., -1]).to(device=device, dtype=dtype) if components.alpha is not None else torch.zeros((components.images.shape[0], 64, 64), dtype=dtype, device=device))
 
-        # This code is left here to handle animated webp which pyav does not support loading
+        # Pillow handles JPEG XL and animated WebP when PyAV cannot decode them.
         img = node_helpers.pillow(Image.open, image_path)
 
         output_images = []
@@ -1818,6 +1826,11 @@ class LoadImage:
         if not folder_paths.exists_annotated_filepath(image):
             return "Invalid image file: {}".format(image)
 
+        if folder_paths.get_annotated_filepath(image).lower().endswith(".jxl"):
+            try:
+                node_helpers.require_jxl()
+            except RuntimeError as exc:
+                return str(exc)
         return True
 
 

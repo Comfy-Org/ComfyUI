@@ -1,5 +1,6 @@
-"""SaveImageAdvanced writes a content-addressed preview next to each EXR when assets are on."""
+"""SaveImageAdvanced output files and asset previews."""
 
+import json
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -97,3 +98,44 @@ def test_the_preview_pixels_match_the_golden_for_outputs_and_uploads(dirs, image
     uploaded = np.asarray(_decode_for_preview(str(dirs / "output" / entry["filename"])))
     assert written.tolist() == expected, "the save node's preview"
     assert uploaded.tolist() == expected, "the upload decoder's preview of the saved EXR"
+
+
+@pytest.mark.parametrize("file_format", ["png", "exr", "avif"])
+def test_other_formats_validate_without_jxl(monkeypatch, file_format):
+    monkeypatch.setitem(sys.modules, "pillow_jxl", None)
+    assert SaveImageAdvanced.validate_inputs(format={"format": file_format}) is True
+
+
+def test_jxl_requires_plugin_only_when_selected(dirs, monkeypatch):
+    monkeypatch.setitem(sys.modules, "pillow_jxl", None)
+    assert "pillow-jxl-plugin" in SaveImageAdvanced.validate_inputs(format={"format": "jxl", "effort": 7})
+    with pytest.raises(RuntimeError, match="pillow-jxl-plugin"):
+        SaveImageAdvanced.execute(torch.zeros(1, 8, 8, 3), "test", {"format": "jxl", "effort": 7})
+    assert not list((dirs / "output").iterdir())
+
+
+@pytest.mark.parametrize("disable_metadata", [False, True])
+def test_jxl_preserves_pixels_and_respects_metadata_flag(dirs, monkeypatch, disable_metadata):
+    pytest.importorskip("pillow_jxl")
+    assert SaveImageAdvanced.validate_inputs(format={"format": "jxl", "effort": 7}) is True
+    monkeypatch.setattr(args, "disable_metadata", disable_metadata)
+    prompt = {"1": {"class_type": "KSampler", "inputs": {}}}
+    workflow = {"nodes": [], "extra": {"note": "猫" + "x" * 65536}}
+    SaveImageAdvanced.hidden.prompt = prompt
+    SaveImageAdvanced.hidden.extra_pnginfo = {"workflow": workflow}
+    pixels = np.arange(512, dtype=np.uint16).astype(np.uint8).reshape(2, 8, 8, 4)
+    pixels[1] = 255 - pixels[1]
+    images = torch.from_numpy(pixels).float() / 255
+    entries = SaveImageAdvanced.execute(images, "test", {"format": "jxl", "effort": 7}).ui["images"]
+
+    assert len(entries) == 2
+    for entry, expected in zip(entries, pixels):
+        assert entry["filename"].endswith(".jxl")
+        with Image.open(dirs / "output" / entry["filename"]) as saved:
+            np.testing.assert_array_equal(np.asarray(saved), expected)
+            exif = saved.getexif()
+            if disable_metadata:
+                assert not exif
+            else:
+                assert exif[0x0110] == "prompt:" + json.dumps(prompt)
+                assert exif[0x010F] == "workflow:" + json.dumps(workflow)
