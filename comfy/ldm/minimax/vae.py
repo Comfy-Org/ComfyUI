@@ -189,7 +189,7 @@ class ResnetShortcut3D(nn.Module):
 
 
 class EncoderFCN3D(nn.Module):
-    def __init__(self, ch, ch_mult, space_down, time_down, num_res_blocks, in_channels, z_channels, double_z=True, kept_blocks=None):
+    def __init__(self, ch, ch_mult, space_down, time_down, num_res_blocks, in_channels, z_channels, double_z=True, kept_blocks=None, operations=ops):
         super().__init__()
         self.num_levels = len(ch_mult)
         if isinstance(num_res_blocks, int):
@@ -230,6 +230,11 @@ class EncoderFCN3D(nn.Module):
             kernel_size=3,
             padding=1,
         )
+        for m in self.modules():
+            if isinstance(m, CausalConv3d):
+                m.comfy_cast_weights = operations.Conv3d.comfy_cast_weights
+            elif isinstance(m, TemporalIsolatedGroupNorm):
+                m.comfy_cast_weights = operations.GroupNorm.comfy_cast_weights
 
     def forward(self, x):
         h = self.conv_in(x)
@@ -301,8 +306,8 @@ class Attention(nn.Module):
         self.dim_head = dim_head
         self.heads = heads
         inner_dim = dim_head * heads
-        self.norm_q = ops.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
-        self.norm_k = ops.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
+        self.norm_q = operations.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
+        self.norm_k = operations.RMSNorm(dim_head, eps=eps, elementwise_affine=False)
         # unit scale for the fused rms+rope kernel; the qk norms are not affine
         self.register_buffer("qk_norm_scale", torch.ones(dim_head), persistent=False)
         self.to_qkv = operations.Linear(inner_dim, inner_dim * 3, bias=bias)
@@ -352,10 +357,10 @@ class TransformerBlock(nn.Module):
     def __init__(self, heads, dim_head, bias=True, eps=1e-5, operations=ops):
         super().__init__()
         dim = heads * dim_head
-        self.norm1 = ops.RMSNorm(dim, elementwise_affine=True, eps=eps)
+        self.norm1 = operations.RMSNorm(dim, elementwise_affine=True, eps=eps)
         self.attn = Attention(heads=heads, dim_head=dim_head, bias=bias, eps=eps, operations=operations)
         self.scale1 = nn.Parameter(torch.empty(dim))
-        self.norm2 = ops.RMSNorm(dim, elementwise_affine=True, eps=eps)
+        self.norm2 = operations.RMSNorm(dim, elementwise_affine=True, eps=eps)
         self.ff = FeedForward(dim=dim, bias=bias, operations=operations)
         self.scale2 = nn.Parameter(torch.empty(dim))
 
@@ -387,7 +392,7 @@ class ViT3DDecoder(nn.Module):
 
         # rope over the trailing rope_dims latent axes of (t, h, w)
         self.pos_embed = RotaryEmbeddingND(int(dim_head * rope_dim_ratio), rope_theta, n_dim=rope_dims)
-        self.x_embedder = ops.Linear(in_channels, dim)
+        self.x_embedder = operations.Linear(in_channels, dim)
         self.register_tokens = nn.Parameter(torch.empty(1, num_register_tokens, dim))
         # unused at inference; kept so the checkpoint loads without leftover keys
         self.register_buffer("mask_token", torch.empty(1, 1, dim))
@@ -397,8 +402,8 @@ class ViT3DDecoder(nn.Module):
              for _ in range(num_layers)]
         )
 
-        self.norm_out = ops.LayerNorm(dim, elementwise_affine=True, eps=eps)
-        self.proj_out = ops.Linear(dim, out_channels * patch_size_t * patch_size * patch_size)
+        self.norm_out = operations.LayerNorm(dim, elementwise_affine=True, eps=eps)
+        self.proj_out = operations.Linear(dim, out_channels * patch_size_t * patch_size * patch_size)
 
     def _token_ids(self, T, H, W, device, dtype):
         return create_token_ids((T, H, W)[-self.pos_embed.n_dim:], device, dtype)
@@ -466,7 +471,7 @@ class NonCausalViT3DDecoder(nn.Module):
         self.blocks = nn.ModuleList(
             [TransformerBlock(heads=heads, dim_head=dim_head, bias=bias, eps=eps, operations=operations)
              for _ in range(num_layers)])
-        self.norm_out = ops.LayerNorm(dim, eps=eps)
+        self.norm_out = operations.LayerNorm(dim, eps=eps)
         self.proj_out = operations.Linear(dim, out_channels * patch_size_t * patch_size * patch_size, bias=bias)
         self.pos_embed = RotaryEmbeddingND(int(dim_head * rope_dim_ratio), rope_theta, n_dim=3)
 
@@ -622,12 +627,13 @@ class MiniMaxH3VideoVAE(nn.Module):
                 z_channels=z_channels,
                 double_z=True,
                 kept_blocks=encoder_kept_blocks,
+                operations=operations,
             )
-            self.quant_conv = ops.Conv3d(z_channels * 2, 2 * embed_dim, 1)
+            self.quant_conv = operations.Conv3d(z_channels * 2, 2 * embed_dim, 1)
         # Sol-H3-VAE: a distilled decoder that takes the whole clip at once, no tiling or temporal chunking
         self.noncausal = noncausal_decoder
         if decoder:
-            self.post_quant_conv = ops.Conv3d(embed_dim, z_channels, 1)
+            self.post_quant_conv = operations.Conv3d(embed_dim, z_channels, 1)
             decoder_cls = NonCausalViT3DDecoder if noncausal_decoder else ViT3DDecoder
             self.decoder = decoder_cls(
                 patch_size=self.vae_ratio,
@@ -1016,8 +1022,8 @@ class MiniMaxH3VideoVAE(nn.Module):
 class H3ImageVAE(MiniMaxH3VideoVAE):
     """The H3 encoder with a single-frame decoder; subclasses attach the decoder."""
 
-    def __init__(self):
-        super().__init__(still_frame=0, decoder=False)
+    def __init__(self, operations=ops):
+        super().__init__(still_frame=0, decoder=False, operations=operations)
 
     def encode(self, x, device=None):
         # x: [B, 3, 1, H, W] in [-1, 1]
@@ -1037,8 +1043,8 @@ class PH3ImageVAE(H3ImageVAE):
     """p-h3-image: a 3D-rope ViT decoder at a fixed time coordinate."""
 
     def __init__(self, operations=ops, num_layers=36):
-        super().__init__()
-        self.post_quant_conv = ops.Conv3d(24, 24, 1)
+        super().__init__(operations=operations)
+        self.post_quant_conv = operations.Conv3d(24, 24, 1)
         self.decoder = PH3ImageDecoder(patch_size=self.vae_ratio, num_layers=num_layers, operations=operations)
 
 
@@ -1046,8 +1052,8 @@ class MiniMaxH3ImageVAE(H3ImageVAE):
     """MiniMax-H3-Image: a 2D ViT decoder (16 heads, 2D rope over half the head)."""
 
     def __init__(self, operations=ops, num_layers=24):
-        super().__init__()
-        self.post_quant_conv = ops.Conv2d(24, 24, 1)
+        super().__init__(operations=operations)
+        self.post_quant_conv = operations.Conv2d(24, 24, 1)
         self.decoder = ViT3DDecoder(patch_size=self.vae_ratio, patch_size_t=1, num_layers=num_layers, heads=16,
                                     rope_dim_ratio=0.5, rope_dims=2, operations=operations)
 
