@@ -16,6 +16,7 @@
     along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
+import math
 import torch
 import logging
 import contextlib
@@ -131,6 +132,49 @@ try:
             logging.info("working around nvidia conv3d memory bug.")
 except:
     pass
+
+KITCHEN_CONV_MIN_COLUMN_BUFFER = 512 * 1024 ** 2
+
+def kitchen_conv(conv, input, weight, bias):
+    """Run a large ROCm conv2d or conv3d on comfy-kitchen, or return None to leave it to torch.
+
+    Without MIOpen, torch's convs copy every input patch into a column buffer, which for large
+    frames takes gigabytes and most of the time. The kitchen conv has no such buffer. Small convs
+    are faster on torch, and above this buffer size the kitchen kernel never declines the launch."""
+    if torch.version.hip is None or torch.backends.cudnn.enabled or not input.is_cuda or torch.is_grad_enabled():
+        return None
+    dims = len(conv.kernel_size)
+    if input.ndim != dims + 2 or conv.groups != 1 or any(d != 1 for d in conv.dilation) or conv.padding_mode != "zeros" or isinstance(conv.padding, str):
+        return None
+    channels = input.shape[1]
+    patch = channels * math.prod(weight.shape[2:])
+    if weight.shape[-2:] == (1, 1) or patch > 16384 or (channels % 8 and channels > 8):
+        return None
+    positions = math.prod((i + 2 * p - k) // s + 1 for i, p, k, s in zip(input.shape[2:], conv.padding, weight.shape[2:], conv.stride))
+    if patch * positions * input.element_size() < KITCHEN_CONV_MIN_COLUMN_BUFFER:
+        return None
+    ck = getattr(quant_ops, "ck", None)
+    constraints = ck.registry.get_constraints("hip", "fp16_conv3d") if hasattr(ck, "fp16_conv3d") else None
+    if constraints is None or input.dtype not in constraints.params["x"].dtypes:
+        return None
+
+    memory_format = torch.contiguous_format if input.is_contiguous() else torch.channels_last if dims == 2 else torch.channels_last_3d
+    padding, stride = conv.padding, conv.stride
+    if dims == 2:
+        input, weight, padding, stride = input.unsqueeze(2), weight.unsqueeze(2), (0, *padding), (1, *stride)
+    if padding[0] > 0:
+        input = torch.nn.functional.pad(input, (0, 0, 0, 0, padding[0], padding[0]))
+    # pads and converts to channels last in one pass
+    input = ck.group_norm_silu_pad3d(input, None, None, 1, 0.0, [padding[2], padding[2], padding[1], padding[1], 0], False, zero_pad=True)
+    out_channels = weight.shape[0]
+    extra = -out_channels % 8  # the kernel writes multiples of 8 channels
+    if extra:
+        weight = torch.nn.functional.pad(weight, (0, 0, 0, 0, 0, 0, 0, 0, 0, extra))
+        bias = torch.nn.functional.pad(bias, (0, extra)) if bias is not None else None
+    out = ck.fp16_conv3d(input, weight, bias, None, stride)[:, :out_channels]
+    if dims == 2:
+        out = out.squeeze(2)
+    return out.contiguous(memory_format=memory_format)
 
 cast_to = comfy.model_management.cast_to #TODO: remove once no more references
 
@@ -690,6 +734,10 @@ class disable_weight_init:
         def reset_parameters(self):
             return None
 
+        def _conv_forward(self, input, weight, bias):
+            out = kitchen_conv(self, input, weight, bias)
+            return out if out is not None else super()._conv_forward(input, weight, bias)
+
         def forward_comfy_cast_weights(self, input):
             with CastBiasWeightContext(self, input, offloadable=True) as (weight, bias):
                 return self._conv_forward(input, weight, bias)
@@ -708,6 +756,9 @@ class disable_weight_init:
         def _conv_forward(self, input, weight, bias, autopad=None, *args, **kwargs):
             if autopad == "causal_zero":
                 weight = weight[:, :, -input.shape[2]:, :, :]
+            out = kitchen_conv(self, input, weight, bias)
+            if out is not None:
+                return out
             if NVIDIA_MEMORY_CONV_BUG_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
                 out = torch.cudnn_convolution(input, weight, self.padding, self.stride, self.dilation, self.groups, benchmark=False, deterministic=False, allow_tf32=True)
                 if bias is not None:
