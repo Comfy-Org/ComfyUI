@@ -1,5 +1,3 @@
-import numpy as np
-import scipy.ndimage
 import torch
 import comfy.utils
 import comfy.model_management
@@ -366,20 +364,21 @@ class GrowMask(IO.ComfyNode):
 
     @classmethod
     def execute(cls, mask, expand, tapered_corners) -> IO.NodeOutput:
-        c = 0 if tapered_corners else 1
-        kernel = np.array([[c, 1, c],
-                           [1, 1, 1],
-                           [c, 1, c]])
         mask = mask.reshape((-1, mask.shape[-2], mask.shape[-1]))
+        op = torch.minimum if expand < 0 else torch.maximum
         out = []
         for m in mask:
-            output = m.numpy()
-            for _ in range(abs(expand)):
-                if expand < 0:
-                    output = scipy.ndimage.grey_erosion(output, footprint=kernel)
-                else:
-                    output = scipy.ndimage.grey_dilation(output, footprint=kernel)
-            output = torch.from_numpy(output)
+            output = m
+            # more steps than height + width cannot change anything
+            for _ in range(min(abs(expand), sum(m.shape))):
+                grown = output.clone()
+                op(grown[1:], output[:-1], out=grown[1:])
+                op(grown[:-1], output[1:], out=grown[:-1])
+                # square corners grow sideways from the vertically grown mask, tapered ones from the previous step
+                source = output if tapered_corners else grown.clone()
+                op(grown[:, 1:], source[:, :-1], out=grown[:, 1:])
+                op(grown[:, :-1], source[:, 1:], out=grown[:, :-1])
+                output = grown
             out.append(output)
         return IO.NodeOutput(torch.stack(out, dim=0))
 
