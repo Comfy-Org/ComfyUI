@@ -501,7 +501,19 @@ class LRUCache(BasicCache):
                 del self.used_generation[key]
                 if key in self.children:
                     del self.children[key]
+        self._prune_bookkeeping()
         self._clean_subcaches()
+
+    def _prune_bookkeeping(self):
+        # set_prompt()/get() record a generation for every node of every prompt, also for
+        # nodes that never store an output (failed, interrupted, not part of a partial run).
+        # Entries are otherwise only dropped together with a cache entry, so keys (which hold
+        # the prompt's input values) would pile up forever. Keep the current prompt's keys.
+        stale = [key for key, generation in self.used_generation.items() if generation < self.generation and key not in self.cache]
+        for key in stale:
+            del self.used_generation[key]
+            self.children.pop(key, None)
+        return stale
 
     async def get(self, node_id):
         self._mark_used(node_id)
@@ -574,7 +586,13 @@ class RAMPressureCache(LRUCache):
         await super().set_prompt(dynprompt, node_ids, is_changed_cache)
 
     def clean_unused(self):
+        self._prune_bookkeeping()
         self._clean_subcaches()
+
+    def _prune_bookkeeping(self):
+        super()._prune_bookkeeping()
+        for key in [key for key in self.timestamps if key not in self.cache and key not in self.used_generation]:
+            del self.timestamps[key]
 
     async def set(self, node_id, value):
         self.timestamps[self.cache_key_set.get_data_key(node_id)] = time.time()
