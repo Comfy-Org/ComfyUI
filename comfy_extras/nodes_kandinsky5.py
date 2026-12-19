@@ -142,7 +142,7 @@ class KandinskyImageSRScheduler(io.ComfyNode):
             display_name="Kandinsky ImageSR Scheduler",
             category="model/sampling/schedulers",
             description="Sigmas for Kandinsky ImageSR, which samples in a single euler step. Creativity sets the starting sigma. "
-                        "Upscale the image with bicubic by the scale, split it into tiles of 1024x1024 or larger with 25% overlap, encode them with the FLUX.1 VAE, "
+                        "Upscale with bicubic first. For Original 4B, use 1024x1024 RGB tiles with 25% overlap, encode each with the FLUX.1 VAE, "
                         "and merge the decoded tiles with the same overlap. For Flash, keep the full latent together and use tiled VAE encoding and decoding if needed.",
             inputs=[
                 io.Float.Input("scale", default=2.0, min=1.0, max=4.0, step=0.01, tooltip="The factor the image was upscaled by, 4 for anything larger. Values between 1, 2 and 4 interpolate between the reference levels."),

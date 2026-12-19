@@ -105,9 +105,23 @@ class Modulation(nn.Module):
         return self.out_layer(self.activation(x))
 
 
+def apply_qk_norm_rope(q, k, freqs, query_norm, key_norm):
+    if comfy.model_management.in_training:
+        q = apply_rope1(query_norm(q), freqs)
+        k = apply_rope1(key_norm(k), freqs)
+    else:
+        q_scale, _, q_stream = comfy.ops.cast_bias_weight(query_norm, q, offloadable=True)
+        k_scale, _, k_stream = comfy.ops.cast_bias_weight(key_norm, k, offloadable=True)
+        q, k = comfy.quant_ops.ck.rms_rope(q, k, freqs, q_scale, k_scale, torch.finfo(torch.float32).eps)
+        comfy.ops.uncast_bias_weight(query_norm, q_scale, None, q_stream)
+        comfy.ops.uncast_bias_weight(key_norm, k_scale, None, k_stream)
+    return q, k
+
+
 class SelfAttention(nn.Module):
-    def __init__(self, num_channels, head_dim, operation_settings=None):
+    def __init__(self, num_channels, head_dim, operation_settings=None, paired_qk=False):
         super().__init__()
+        self.paired_qk = paired_qk
         self.comfy_attention = ComfyAttention()
         assert num_channels % head_dim == 0
         self.num_heads = num_channels // head_dim
@@ -133,8 +147,13 @@ class SelfAttention(nn.Module):
         return result
 
     def forward(self, x, freqs, transformer_options={}):
-        q = self._compute_qk(x, freqs, self.to_query, self.query_norm)
-        k = self._compute_qk(x, freqs, self.to_key, self.key_norm)
+        if self.paired_qk:
+            q = self.to_query(x).view(*x.shape[:-1], self.num_heads, -1)
+            k = self.to_key(x).view(*x.shape[:-1], self.num_heads, -1)
+            q, k = apply_qk_norm_rope(q, k, freqs, self.query_norm, self.key_norm)
+        else:
+            q = self._compute_qk(x, freqs, self.to_query, self.query_norm)
+            k = self._compute_qk(x, freqs, self.to_key, self.key_norm)
         v = self.to_value(x).view(*x.shape[:-1], self.num_heads, -1)
         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         out = attention(q, k, v, self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
@@ -155,15 +174,7 @@ class NeighborhoodAttention(nn.Module):
     def forward(self, x, freqs, spatial_shape):
         h, w = spatial_shape
         q, k, v = self.qkv(x).view(*x.shape[:2], 3, -1, self.head_dim).unbind(2)
-        if comfy.model_management.in_training:
-            q = apply_rope1(self.query_norm(q), freqs)
-            k = apply_rope1(self.key_norm(k), freqs)
-        else:
-            q_scale, _, q_stream = comfy.ops.cast_bias_weight(self.query_norm, q, offloadable=True)
-            k_scale, _, k_stream = comfy.ops.cast_bias_weight(self.key_norm, k, offloadable=True)
-            q, k = comfy.quant_ops.ck.rms_rope(q, k, freqs, q_scale, k_scale, torch.finfo(torch.float32).eps)
-            comfy.ops.uncast_bias_weight(self.query_norm, q_scale, None, q_stream)
-            comfy.ops.uncast_bias_weight(self.key_norm, k_scale, None, k_stream)
+        q, k = apply_qk_norm_rope(q, k, freqs, self.query_norm, self.key_norm)
 
         # Each token sees a sliding 31x31 neighborhood, shifted inward at image edges.
         window = min(31, h, w)
@@ -283,7 +294,7 @@ class TransformerDecoderBlock(nn.Module):
         if self.neighborhood:
             self.self_attention = NeighborhoodAttention(model_dim, attention_dim, head_dim, operation_settings)
         else:
-            self.self_attention = SelfAttention(model_dim, head_dim, operation_settings=operation_settings)
+            self.self_attention = SelfAttention(model_dim, head_dim, operation_settings=operation_settings, paired_qk=self.baked)
 
         if not self.baked:
             self.cross_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
@@ -295,20 +306,22 @@ class TransformerDecoderBlock(nn.Module):
     def forward(self, visual_embed, text_embed, time_embed, freqs, transformer_options={}, spatial_shape=None, compute_dtype=None):
         if self.baked:
             # time_embed holds the interpolation weights over the baked timesteps
-            params = (time_embed @ comfy.ops.cast_to_input(self.visual_modulation_table, time_embed)).to(visual_embed.dtype).chunk(2, dim=-1)
+            params = (time_embed @ comfy.ops.cast_to_input(self.visual_modulation_table, time_embed, copy=False)).to(visual_embed.dtype).chunk(2, dim=-1)
         else:
             params = torch.chunk(self.visual_modulation(time_embed), 3, dim=-1)
         # self attention
         shift, scale, gate = get_shift_scale_gate(params[0])
         visual_out = apply_scale_shift_norm(self.self_attention_norm, visual_embed, scale, shift)
+        if self.baked:
+            visual_out = visual_out.to(compute_dtype)
         if self.neighborhood:
-            visual_out = self.self_attention(visual_out.to(compute_dtype), freqs, spatial_shape)
+            visual_out = self.self_attention(visual_out, freqs, spatial_shape)
         else:
             visual_out = self.self_attention(visual_out, freqs, transformer_options=transformer_options)
         visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
         # cross attention
         if self.baked:
-            visual_embed.add_((time_embed @ comfy.ops.cast_to_input(self.xattn_bias_table, time_embed)).unsqueeze(1))
+            visual_embed.add_((time_embed @ comfy.ops.cast_to_input(self.xattn_bias_table, time_embed, copy=False)).unsqueeze(1))
         else:
             shift, scale, gate = get_shift_scale_gate(params[1])
             visual_out = apply_scale_shift_norm(self.cross_attention_norm, visual_embed, scale, shift)
@@ -317,7 +330,7 @@ class TransformerDecoderBlock(nn.Module):
         # feed forward
         shift, scale, gate = get_shift_scale_gate(params[-1])
         visual_out = apply_scale_shift_norm(self.feed_forward_norm, visual_embed, scale, shift)
-        if self.neighborhood:
+        if self.baked:
             visual_out = visual_out.to(compute_dtype)
         visual_out = self.feed_forward(visual_out)
         visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
@@ -441,7 +454,7 @@ class Kandinsky5(nn.Module):
         patches_replace = transformer_options.get("patches_replace", {})
         if self.baked_timesteps is not None:
             block_time = self.baked_timestep_weights(timestep)
-            time_embed = (block_time @ comfy.ops.cast_to_input(self.time_embed_table, block_time)).to(x.dtype)
+            time_embed = (block_time @ comfy.ops.cast_to_input(self.time_embed_table, block_time, copy=False)).to(x.dtype)
         else:
             context = self.text_embeddings(context)
             time_embed = self.time_embeddings(timestep, x.dtype) + self.pooled_text_embeddings(y)
@@ -454,8 +467,8 @@ class Kandinsky5(nn.Module):
         visual_embed = visual_embed.flatten(1, -2)
 
         block_kwargs = {}
-        if self.bridge is not None:
-            # Flash accumulates residuals in fp32 between low-precision projections.
+        if self.baked_timesteps is not None:
+            # ImageSR accumulates residuals in fp32 between low-precision projections.
             visual_embed = visual_embed.float()
             block_kwargs = {"spatial_shape": visual_shape[-2:], "compute_dtype": x.dtype}
 
@@ -466,7 +479,7 @@ class Kandinsky5(nn.Module):
         for i, block in enumerate(self.visual_transformer_blocks):
             comfy.model_prefetch.prefetch_queue_pop(queue, x.device, block, x.dtype)
             if self.bridge is not None and i == 35:
-                visual_embed = visual_embed + self.bridge(visual_embed.to(x.dtype)) + comfy.ops.cast_to_input(self.bridge_bias, visual_embed)
+                visual_embed = visual_embed + self.bridge(visual_embed.to(x.dtype)) + comfy.ops.cast_to_input(self.bridge_bias, visual_embed, copy=False)
             transformer_options["block_index"] = i
             if ("double_block", i) in blocks_replace:
                 def block_wrap(args):
@@ -476,7 +489,7 @@ class Kandinsky5(nn.Module):
                 visual_embed = block(visual_embed, context, block_time, freqs=freqs, transformer_options=transformer_options, **block_kwargs)
 
         comfy.model_prefetch.prefetch_queue_pop(queue, x.device, None)
-        if self.bridge is not None:
+        if self.baked_timesteps is not None:
             visual_embed = visual_embed.to(x.dtype)
         visual_embed = visual_embed.reshape(*visual_shape, -1)
         return self.out_layer(visual_embed, time_embed)

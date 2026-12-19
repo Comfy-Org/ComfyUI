@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 import comfy.ops
-from comfy.ldm.kandinsky5.model import NeighborhoodAttention
+from comfy.ldm.kandinsky5.model import NeighborhoodAttention, TransformerDecoderBlock
 from comfy.model_detection import detect_unet_config
 
 
@@ -59,3 +59,21 @@ def test_imagesr_flash_neighborhood():
         pooled = F.avg_pool2d(x.movedim(-1, 1), window, stride=1)
         expected = F.pad(pooled, [window // 2] * 4, mode="replicate")
         torch.testing.assert_close(out.view_as(x), expected.movedim(1, -1))
+
+
+def test_imagesr_original_full_attention_and_residual():
+    settings = {"operations": comfy.ops.disable_weight_init, "device": "cpu", "dtype": torch.bfloat16}
+    block = TransformerDecoderBlock(16, 16, 32, 16, num_baked=2, operation_settings=settings)
+    state = {k: torch.zeros_like(v) for k, v in block.state_dict().items()}
+    # A uniform full-attention head broadcasts the last token to every position.
+    state["self_attention.to_value.weight"] = torch.eye(16)
+    state["self_attention.out_layer.weight"] = torch.eye(16)
+    state["visual_modulation_table"][:, 32:48] = 1
+    state["xattn_bias_table"][1] = 0.001
+    block.load_state_dict(state)
+    x = torch.ones(1, 33 * 33, 16)
+    x[:, -1, :8] = -1
+    freqs = torch.eye(2).expand(1, x.shape[1], 1, 8, 2, 2)
+    result = block(x, None, torch.tensor([[0., 1.]]), freqs, spatial_shape=(33, 33), compute_dtype=torch.bfloat16)
+    expected = x + (x[:, -1:] / x.shape[1]).bfloat16().float() + 0.001
+    torch.testing.assert_close(result, expected, rtol=0, atol=1e-5)
