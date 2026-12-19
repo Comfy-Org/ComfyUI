@@ -627,8 +627,12 @@ class Qwen35VisionPatchEmbed(nn.Module):
         self.proj = ops.Conv3d(self.in_channels, self.embed_dim, kernel_size=kernel_size, stride=kernel_size, bias=True, device=device, dtype=dtype)
 
     def forward(self, x):
-        x = x.view(-1, self.in_channels, self.temporal_patch_size, self.patch_size, self.patch_size)
-        return self.proj(x).view(-1, self.embed_dim)
+        # The kernel equals the stride and x is already cut into patches, so the
+        # convolution is a linear layer over the flattened patch. This avoids the
+        # native Conv3d path used when cudnn is disabled, which crashes on ROCm.
+        x = x.view(-1, self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size)
+        with comfy.ops.CastBiasWeightContext(self.proj, x, offloadable=True) as (weight, bias):
+            return F.linear(x, weight.flatten(1), bias)
 
 
 class Qwen35VisionMLP(nn.Module):
