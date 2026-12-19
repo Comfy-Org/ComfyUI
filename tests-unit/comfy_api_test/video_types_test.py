@@ -318,6 +318,17 @@ def test_save_to_h264_crf_controls_quality(tmp_path):
     assert os.path.getsize(transcoded) < os.path.getsize(high_quality)
 
 
+def test_save_to_keeps_frame_order_across_conversion_batches(tmp_path):
+    # 11 frames crosses the 8-frame conversion batch; each frame is a flat grey of its own level
+    levels = torch.linspace(0.1, 0.9, 11)
+    images = levels.view(11, 1, 1, 1).expand(11, 32, 32, 3).contiguous()
+    path = str(tmp_path / "order.mp4")
+    VideoFromComponents(VideoComponents(images=images, frame_rate=Fraction(24))).save_to(path, codec=VideoCodec.H264, crf=0)
+    decoded = VideoFromFile(path).get_components().images
+    assert decoded.shape[0] == 11
+    assert torch.allclose(decoded.mean(dim=(1, 2, 3)), levels, atol=0.02)
+
+
 def video_packet_bytes(path):
     with av.open(path) as container:
         return [bytes(packet) for packet in container.demux(container.streams.video[0]) if packet.size]
