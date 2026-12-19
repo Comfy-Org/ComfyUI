@@ -1,0 +1,84 @@
+{
+  "name": "MiniMax H3 - Phone Studio Image Edit",
+  "sha256": "h3-phone-edit-v1",
+  "graph": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {"title": "H3 Image 모델"}
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "type": "minimax",
+        "device": "cpu"
+      },
+      "_meta": {"title": "H3 CLIP"}
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {"title": "H3 Image VAE"}
+    },
+    "4": {
+      "class_type": "LoadImage",
+      "inputs": {"image": "example.png"},
+      "_meta": {"title": "편집할 이미지"}
+    },
+    "5": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": ["2", 0],
+        "vae": ["3", 0],
+        "prompt": "Change her outfit to a red raincoat. Preserve the exact facial identity.",
+        "width": 0,
+        "height": 0,
+        "images.image_1": ["4", 0]
+      },
+      "_meta": {"title": "H3 편집 · 원본 참조"}
+    },
+    "6": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {"conditioning": ["5", 0]},
+      "_meta": {"title": "CFG1 부정"}
+    },
+    "7": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": ["1", 0],
+        "positive": ["5", 0],
+        "negative": ["6", 0],
+        "latent_image": ["5", 1],
+        "seed": 0,
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0
+      },
+      "_meta": {"title": "H3 편집 · 6스텝"}
+    },
+    "8": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["7", 0],
+        "vae": ["3", 0]
+      },
+      "_meta": {"title": "디코드"}
+    },
+    "9": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "FrameStudio/EditH3",
+        "images": ["8", 0]
+      },
+      "_meta": {"title": "저장"}
+    }
+  }
+}
