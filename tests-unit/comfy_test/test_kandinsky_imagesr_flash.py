@@ -1,3 +1,4 @@
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -6,15 +7,13 @@ from comfy.ldm.kandinsky5.model import NeighborhoodAttention, TransformerDecoder
 from comfy.model_detection import detect_unet_config
 
 
-def test_imagesr_flash_detection():
-    prefix = "model.diffusion_model."
+def flash_state_dict(layout, prefix=""):
     with torch.device("meta"):
         sd = {
             prefix + "visual_embeddings.in_layer.bias": torch.empty(2560),
             prefix + "bridge.weight": torch.empty(2560, 2560),
             prefix + "bridge_bias": torch.empty(2560),
         }
-        layout = [(1536, 1280), (512, 4096)] * 23 + [(512, 1280)]
         for i, (inner, width) in enumerate(layout):
             block = prefix + f"visual_transformer_blocks.{i}."
             sd[block + "visual_modulation_table"] = torch.empty(26, 15360)
@@ -22,14 +21,40 @@ def test_imagesr_flash_detection():
             sd[block + "self_attention.qkv.weight"] = torch.empty(inner * 3, 1280)
             sd[block + "feed_forward.in_layer.weight"] = torch.empty(width, 1280)
 
+    return sd
+
+
+def test_imagesr_flash_detection():
+    prefix = "model.diffusion_model."
+    layout = [(1536, 1280), (512, 4096)] * 23 + [(512, 1280)]
+    sd = flash_state_dict(layout, prefix)
     config = detect_unet_config(sd, prefix)
     assert config["flash_layout"] == layout
     assert config["num_visual_blocks"] == len(layout)
     bias = sd.pop(prefix + "bridge_bias")
     assert detect_unet_config(sd, prefix) is None
     sd[prefix + "bridge_bias"] = bias
-    del sd[block + "self_attention.qkv.weight"]
+    del sd[prefix + "visual_transformer_blocks.0.self_attention.qkv.weight"]
     assert detect_unet_config(sd, prefix) is None
+
+
+def test_imagesr_flash_requires_bridge_block():
+    # The bridge is applied immediately before zero-based block 35.
+    sd = flash_state_dict([(512, 1280)] * 36)
+    assert detect_unet_config(sd, "")["num_visual_blocks"] == 36
+    truncated = {k: v for k, v in sd.items() if not k.startswith("visual_transformer_blocks.35.")}
+    assert detect_unet_config(truncated, "") is None
+
+
+@pytest.mark.parametrize("shape", [None, (0, 1280), (1536,), (1537, 1280), (3 * 513, 1280)])
+def test_imagesr_flash_invalid_qkv(shape):
+    sd = flash_state_dict([(512, 1280)] * 47)
+    key = "visual_transformer_blocks.41.self_attention.qkv.weight"
+    if shape is None:
+        del sd[key]
+    else:
+        sd[key] = torch.empty(shape, device="meta")
+    assert detect_unet_config(sd, "") is None
 
 
 def test_imagesr_original_detection():

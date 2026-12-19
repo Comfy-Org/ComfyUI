@@ -11,6 +11,8 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.flux.layers import EmbedND
 
+FLASH_BRIDGE_BLOCK = 35
+
 def attention(q, k, v, heads, transformer_options={}, preferred_attention=None):
     if isinstance(q, AttentionTensorContainer):
         q, k, v = q.take(), k.take(), v.take()
@@ -477,7 +479,7 @@ class Kandinsky5(nn.Module):
         queue = comfy.model_prefetch.make_prefetch_queue(list(self.visual_transformer_blocks), x.device, transformer_options)
         for i, block in enumerate(self.visual_transformer_blocks):
             comfy.model_prefetch.prefetch_queue_pop(queue, x.device, block, x.dtype)
-            if self.bridge is not None and i == 35:
+            if self.bridge is not None and i == FLASH_BRIDGE_BLOCK:
                 visual_embed = visual_embed + self.bridge(visual_embed.to(x.dtype)) + comfy.ops.cast_to_input(self.bridge_bias, visual_embed, copy=False)
             transformer_options["block_index"] = i
             if ("double_block", i) in blocks_replace:
