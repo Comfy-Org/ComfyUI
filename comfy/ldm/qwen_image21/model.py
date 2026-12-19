@@ -15,6 +15,7 @@ from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.lightricks.model import TimestepEmbedding
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+from comfy.ldm.modules.torus import torus_layout
 from comfy.ldm.wan.model_animate2 import PoseBranchCache, quantize_cache
 
 
@@ -129,6 +130,8 @@ def _modulated_norm(norm, x, scale, prefix_len, zero):
 
 def _gated_residual(x, y, gate, prefix_len):
     g_prefix, g_target = gate
+    if comfy.model_management.in_training:
+        x = x.clone()
     x[:, prefix_len:].addcmul_(y[:, prefix_len:], g_target)
     if prefix_len:
         x[:, :prefix_len].addcmul_(y[:, :prefix_len], g_prefix)
@@ -277,8 +280,8 @@ class PrefixCache:
         with contextlib.ExitStack() as stack:
             unprefetched = [slot[i] for slot in self.slots if slot[i].comfy_cast_weights and not hasattr(slot[i], "_prefetch")]
             if unprefetched:
-                comfy.model_prefetch.pin_modules(unprefetched, device)
                 stack.callback(comfy.model_prefetch.cleanup_prefetched_modules, self, unprefetched)
+                comfy.model_prefetch.pin_modules(unprefetched, device)
             self.values = []
             for slot in self.slots:
                 layer = slot[i]
@@ -322,6 +325,7 @@ class QwenImage21Transformer2DModel(nn.Module):
     ):
         super().__init__()
         self.dtype = dtype
+        self.diffusion_graphs = comfy.model_prefetch.diffusion_graphs_enabled()
         self.out_channels = out_channels
         self.inner_dim = num_attention_heads * attention_head_dim
 
@@ -356,7 +360,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         patches = transformer_options.get("patches", {})
         hooked = (transformer_options.get("patches_replace", {}).get("dit") or patches.get("post_input")
                   or patches.get("single_block") or patches.get("attn1_patch"))
-        return self.prefix_cache_enabled and not hooked
+        return self.prefix_cache_enabled and not comfy.model_management.in_training and not hooked
 
     def select_prefix_cache(self, key, cache_bytes, device, options):
         # returns (cache with the slot to read or fill selected, whether the slot is filled), or (None, False) to recompute
@@ -417,11 +421,15 @@ class QwenImage21Transformer2DModel(nn.Module):
         return torch.cat(parts, dim=1), pe, segments
 
     def forward(self, x, timestep, context, ref_latents=None, image_slots=None, transformer_options={}, **kwargs):
-        return comfy.patcher_extension.WrapperExecutor.new_class_executor(
-            self._forward,
-            self,
-            comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
-        ).execute(x, timestep, context, ref_latents, image_slots, transformer_options, **kwargs)
+        # Separate CFG prompts can have different prefix lengths.
+        cache_slots = kwargs.get("prefix_cache", {}).get(x.device, ())
+        compile_allocations = transformer_options.get("cond_or_uncond") != [1] and all(slot.key is not None for slot in cache_slots)
+        with comfy.model_prefetch.malloc_graph_scope(x.device) if compile_allocations else contextlib.nullcontext():
+            return comfy.patcher_extension.WrapperExecutor.new_class_executor(
+                self._forward,
+                self,
+                comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
+            ).execute(x, timestep, context, ref_latents, image_slots, transformer_options, **kwargs)
 
     def _forward(self, x, timesteps, context, ref_latents=None, image_slots=None, transformer_options={}, prefix_cache=None, **kwargs):
         B, C, H, W = x.shape
@@ -442,20 +450,30 @@ class QwenImage21Transformer2DModel(nn.Module):
         scale1, gate1, scale2, gate2 = self.modulation(temb).chunk(4, dim=-1)
         mod = (_split_rows(scale1), _split_rows(gate1.tanh()), _split_rows(scale2), _split_rows(gate2.tanh()), torch.zeros_like(scale1[:1, None]))
 
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # only the target segment has every key and matches the layout
+            image_starts = [start for start, _, mask in segments if mask is None]
+            grids = [(prefix_len, 1)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (H, W)]
+            texts = [(start, end) for start, end, mask in segments if mask is not None]
+            # a copy: layout tensors left in the caller's dict would outlive the memory compiler region
+            transformer_options = {**transformer_options, "torus": [torus_layout(hidden_states.shape[1], grids, texts, (1, H, W), tiling, pe[0, -H * W:, 0], q_start=prefix_len)]}
+
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         cache, cached = None, False
         if prefix_len > 0 and self.can_cache_prefix(transformer_options):
-            key = prefix_cache_key(x, context, ref_latents, image_slots)
-            options = transformer_options.get("qwen_image21_cache", {})
-            if prefix_cache is not None and x.device in prefix_cache:
-                cache = PrefixCache(prefix_cache[x.device])
-                cached = cache.filled(key)
-                for slot in cache.slots:
-                    for layer in slot:
-                        layer.read_before_write = cached
-            elif options.get("device", "auto") in ("cpu", "gpu") or not self.current_patcher.is_dynamic():
-                cache_bytes = 2 * len(self.transformer_blocks) * B * prefix_len * self.inner_dim * hidden_states.element_size()
-                cache, cached = self.select_prefix_cache(key, cache_bytes, x.device, options)
+            with comfy.model_prefetch.pause_malloc_graph():
+                key = prefix_cache_key(x, context, ref_latents, image_slots)
+                options = transformer_options.get("qwen_image21_cache", {})
+                if prefix_cache is not None and x.device in prefix_cache:
+                    cache = PrefixCache(prefix_cache[x.device])
+                    cached = cache.filled(key)
+                    for slot in cache.slots:
+                        for layer in slot:
+                            layer.read_before_write = cached
+                elif options.get("device", "auto") in ("cpu", "gpu") or not self.current_patcher.is_dynamic():
+                    cache_bytes = 2 * len(self.transformer_blocks) * B * prefix_len * self.inner_dim * hidden_states.element_size()
+                    cache, cached = self.select_prefix_cache(key, cache_bytes, x.device, options)
         if cached:
             hidden_states, pe, prefix_len = hidden_states[:, prefix_len:], pe[:, prefix_len:], 0
         elif cache is not None:
@@ -465,13 +483,12 @@ class QwenImage21Transformer2DModel(nn.Module):
 
         transformer_options["total_blocks"] = len(self.transformer_blocks)
         transformer_options["block_type"] = "single"
-        units = [(block, *(slot[i] for slot in cache.slots)) for i, block in enumerate(self.transformer_blocks)] if isinstance(cache, PrefixCache) else list(self.transformer_blocks)
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(units, x.device, transformer_options)
-        comfy.model_prefetch.malloc_graph_begin(x.device)
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.transformer_blocks), x.device, transformer_options)
+        enable_graph = self.diffusion_graphs and (cache is None or isinstance(cache, PrefixCache) and cached) and not blocks_replace and not patches and "optimized_attention_override" not in transformer_options
         for i, block in enumerate(self.transformer_blocks):
-            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, block, dtype, malloc_scope="block")
             transformer_options["block_index"] = i
-            with cache.layer(i, x.device, write=not cached) if isinstance(cache, PrefixCache) else contextlib.nullcontext():
+            def core():
+                nonlocal hidden_states, prefix_states
                 if cache is not None:
                     if not cached:
                         with comfy.model_prefetch.pause_malloc_graph():
@@ -479,27 +496,30 @@ class QwenImage21Transformer2DModel(nn.Module):
                             prefix_states = block(prefix_states, mod, prefix_pe, prefix_attn, prefix_states.shape[1], transformer_options)
                     prefix_k, prefix_v = cache.take(i, x.device, dtype, B).unbind(1)
                     if cached and not isinstance(cache, PrefixCache):
-                        cache.prefetch(i + 1, x.device, dtype)  # queue the next block before the compute it should overlap
+                        cache.prefetch(i + 1, x.device, dtype)
                     attn_fn = prefix_cached_attention(prefix_k, prefix_v, transformer_options)
                 else:
                     attn_fn = block_causal_attention(segments, transformer_options, cache, i, prefix_len)
                 if ("single_block", i) in blocks_replace:
                     def block_wrap(args):
                         return {"img": block(args["img"], mod, args["pe"], attn_fn, prefix_len, args["transformer_options"])}
-                    args = {"img": hidden_states, "vec": temb, "pe": pe, "mod": mod, "attn_fn": attn_fn, "prefix_len": prefix_len, "transformer_options": transformer_options}
-                    hidden_states = blocks_replace[("single_block", i)](args, {"original_block": block_wrap})["img"]
+                    block_args = {"img": hidden_states, "vec": temb, "pe": pe, "mod": mod, "attn_fn": attn_fn, "prefix_len": prefix_len, "transformer_options": transformer_options}
+                    hidden_states = blocks_replace[("single_block", i)](block_args, {"original_block": block_wrap})["img"]
                 else:
                     hidden_states = block(hidden_states, mod, pe, attn_fn, prefix_len, transformer_options)
                 for p in patches.get("single_block", []):
                     hidden_states = p({"img": hidden_states, "x": x, "block_index": i, "transformer_options": transformer_options})["img"]
-                if cache is not None:
-                    # Release dequantized K/V before leaving the block's allocation scope.
-                    del attn_fn, prefix_k, prefix_v
+
+            # Cache pages must stay pinned even when the block's graph skips its Python body.
+            with cache.layer(i, x.device, write=not cached) if isinstance(cache, PrefixCache) else contextlib.nullcontext():
+                comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, block, dtype, core=core, enable_graph=enable_graph, malloc_scope="block")
 
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
-        comfy.model_prefetch.malloc_graph_end()
         if isinstance(cache, PrefixCache) and not cached:
-            cache.finish(key)
-        hidden_states = self.norm_out(hidden_states[:, prefix_len:], temb[:-1])
-        hidden_states = self.proj_out(hidden_states)
-        return hidden_states.transpose(1, 2).reshape(B, self.out_channels, H, W)
+            with comfy.model_prefetch.pause_malloc_graph():
+                cache.finish(key)
+        with comfy.model_prefetch.pause_malloc_graph():
+            output = self.norm_out(hidden_states[:, prefix_len:], temb[:-1])
+            output = self.proj_out(output)
+            output = output.transpose(1, 2).reshape(B, self.out_channels, H, W)
+        return output

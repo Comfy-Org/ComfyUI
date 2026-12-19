@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import collections
-import contextlib
 import inspect
 import logging
 import math
@@ -38,6 +37,7 @@ import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
+import comfy.storage
 import comfy.utils
 import comfy_aimdo.host_buffer
 from comfy.comfy_types import UnetWrapperFunction
@@ -54,9 +54,6 @@ def is_model_patcher_output(output):
 class PromptModelTracker:
     def __init__(self):
         self.models = {}
-
-    def start(self):
-        self.end()
 
     def add(self, outputs):
         if isinstance(outputs, collections.abc.Mapping):
@@ -86,12 +83,13 @@ class PromptModelTracker:
                 if not isinstance(model, ModelPatcher) or not model.is_dynamic():
                     continue
                 key = (id(model.model), model.load_device)
-                self.models[key] = model
-                model.set_in_use_by_current_prompt(True)
+                if key not in self.models:
+                    model.acquire_prompt_ref()
+                    self.models[key] = model
 
     def end(self):
         for model in self.models.values():
-            model.set_in_use_by_current_prompt(False)
+            model.release_prompt_ref()
         self.models.clear()
 
 def set_model_options_patch_replace(model_options, patch, name, block_name, number, transformer_index=None):
@@ -893,7 +891,11 @@ class ModelPatcher:
                     continue
             bk = self.backup.get(k, None)
             hbk = self.hook_backup.get(k, None)
-            weight, set_func, convert_func = get_key_weight(self.model, k)
+            try:
+                weight, set_func, convert_func = get_key_weight(self.model, k)
+            except AttributeError as e:
+                logging.warning("Skipping state dict key %s during patch collection (%s)", k, e)
+                continue
             if not isinstance(weight, torch.Tensor):
                 continue
             if bk is not None:
@@ -962,12 +964,16 @@ class ModelPatcher:
             self.pinned.remove(key)
 
     def unpin_all_weights(self):
+        for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
+            callback(self)
         for key in list(self.pinned):
             self.unpin_weight(key)
 
-    def _load_list(self, for_dynamic=False, default_device=None):
+    def _load_list(self, for_dynamic=False, default_device=None, modules=None):
         loading = []
         for n, m in self.model.named_modules():
+            if modules is not None and m not in modules:
+                continue
             default = False
             params = { name: param for name, param in m.named_parameters(recurse=False) }
             for name, param in m.named_parameters(recurse=True):
@@ -1404,18 +1410,6 @@ class ModelPatcher:
     def set_additional_models(self, key: str, models: list['ModelPatcher']):
         self.additional_models[key] = models
 
-    @contextlib.contextmanager
-    def writable_models(self, conds, noise_shape, model_options):
-        with contextlib.ExitStack() as stack:
-            for patcher in [self] + self.get_additional_models_with_key("multigpu"):
-                if not patcher.is_dynamic():
-                    continue
-                model = patcher.model.get_writable_model(conds, noise_shape, model_options, patcher.load_device)
-                if model is not None:
-                    with comfy.model_management.cuda_device_context(patcher.load_device):
-                        stack.enter_context(patcher.writable_model(model))
-            yield
-
     def remove_additional_models(self, key: str):
         if key in self.additional_models:
             self.additional_models.pop(key)
@@ -1828,43 +1822,40 @@ class ModelPatcherDynamic(ModelPatcher):
                 "hostbufs_initialized": False,
                 "failed": False,
                 "active": False,
-                "current_prompt": False,
+                "prompt_refs": 0,
+                "load_modules": None,
             }
 
     def is_dynamic(self):
         return True
 
-    @contextlib.contextmanager
-    def writable_model(self, model):
-        state, file = comfy.utils.create_safetensors(model.state_dict())
-        patcher = None
-        try:
-            model.load_state_dict(state, assign=True)
-            patcher = ModelPatcherDynamic(model, self.load_device, torch.device("cpu"), fast_disk=self.fast_disk)
-            self.set_additional_models("writable", [patcher])
-            # Loading reverses this list; the writable model gets priority over its owner.
-            comfy.model_management.load_models_gpu([patcher, self])
-            patcher.set_in_use_by_current_prompt(True)
-            yield patcher
-        finally:
-            with comfy.model_management.cuda_device_context(self.load_device):
-                # The final forward may still be using the allocation graph's pages.
-                comfy.model_management.synchronize()
-                comfy.model_prefetch.cleanup_prefetch_queues()
-                comfy.model_prefetch.cleanup_malloc_graph()
-                if patcher is not None:
-                    self.remove_additional_models("writable")
-                    vbar = model.dynamic_vbars.pop(patcher.load_device, None)
-                    if vbar is not None:
-                        vbar.close()
-                    for module in model.modules():
-                        for pin in getattr(module, "_pins", {}).values():
-                            pin["dirty"] = False
-                    comfy.model_management.unload_model_and_clones(patcher, unload_additional_models=False)
-                file.close()
+    def discard_writes(self):
+        """Forget resident and pinned writes without flushing them to the backing file."""
+        for module in self.model.modules():
+            if hasattr(module, "_v_signature"):
+                module._v_signature = None
+        pin_state = self.model.dynamic_pins[self.load_device]
+        for subset in ("weights", "weights-loaded", "weights-fast"):
+            for module, _ in pin_state[subset][1]:
+                module._pins[subset]["dirty"] = False
 
-    def set_in_use_by_current_prompt(self, in_use):
-        self.model.dynamic_pins[self.load_device]["current_prompt"] = in_use
+    def flush_writes(self):
+        """Write every value of a writable model back to its backing file without evicting it."""
+        for m in self.model.modules():
+            if hasattr(m, "_v") and m._v_signature is not None:
+                m.writeback(m._v_weight)
+        pin_state = self.model.dynamic_pins[self.load_device]
+        for subset in ("weights", "weights-loaded", "weights-fast"):
+            for module, _ in pin_state[subset][1]:
+                comfy.pinned_memory.flush_pin(module, module._pins[subset])
+
+    def acquire_prompt_ref(self):
+        self.model.dynamic_pins[self.load_device]["prompt_refs"] += 1
+
+    def release_prompt_ref(self):
+        pin_state = self.model.dynamic_pins[self.load_device]
+        assert pin_state["prompt_refs"] > 0
+        pin_state["prompt_refs"] -= 1
 
     def _vbar_get(self, create=False):
         if self.load_device == torch.device("cpu"):
@@ -1911,6 +1902,7 @@ class ModelPatcherDynamic(ModelPatcher):
         raise RuntimeError("unpin_weight invalid for dymamic weight loading")
 
     def unpin_all_weights(self):
+        super().unpin_all_weights()
         self.partially_unload_ram(1e32)
 
     def __del__(self):
@@ -1937,7 +1929,8 @@ class ModelPatcherDynamic(ModelPatcher):
             bk = self.backup.pop(key)
             comfy.utils.set_attr_param(self.model, key, bk.weight)
         for key in list(self.backup_buffers.keys()):
-            comfy.utils.set_attr_buffer(self.model, key, self.backup_buffers.pop(key))
+            owner, buf = self.backup_buffers.pop(key)
+            comfy.utils.set_attr_buffer(owner, key.rsplit(".", 1)[-1], buf)
         self.model.model_loaded_weight_memory = 0
         return restored
 
@@ -1962,8 +1955,21 @@ class ModelPatcherDynamic(ModelPatcher):
         with self.use_ejected():
             self.unpatch_hooks()
 
-            vbar = self._vbar_get(create=True)
             pin_state = self.model.dynamic_pins[self.load_device]
+            get_modules = getattr(self.model, "get_dynamic_vram__modules", None)
+            modules = None if get_modules is None else frozenset(m for root in get_modules() for m in root.modules())
+            if modules != pin_state["load_modules"] and self._vbar_get() is not None:
+                comfy.model_management.synchronize()
+                comfy.model_prefetch.cleanup_prefetch_queues()
+                for m in self.model.modules():
+                    for name in ("_v", "_v_block", "_v_signature", "_v_weight", "_v_bias"):
+                        m.__dict__.pop(name, None)
+                    group = getattr(m, "_combined_linear", None)
+                    if group is not None:
+                        group._v = group._v_weight = None
+                self.model.dynamic_vbars.pop(self.load_device).close()
+            pin_state["load_modules"] = modules
+            vbar = self._vbar_get(create=True)
             if not pin_state["hostbufs_initialized"]:
                 hostbuf_size = comfy.model_management.pinned_hostbuf_size(self.model_size())
                 pin_state["weights"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
@@ -1978,7 +1984,7 @@ class ModelPatcherDynamic(ModelPatcher):
             if vbar is not None:
                 vbar.prioritize()
 
-            loading = self._load_list(for_dynamic=True, default_device=device_to)
+            loading = self._load_list(for_dynamic=True, default_device=device_to, modules=modules)
             loading.sort()
 
             get_units = getattr(self.model, "get_dynamic_vram__units", None)
@@ -2112,9 +2118,11 @@ class ModelPatcherDynamic(ModelPatcher):
                     v_block = None
 
             for key, buf in self.model.named_buffers(recurse=True):
-                if key not in self.backup_buffers:
-                    self.backup_buffers[key] = buf
                 module, buf_name = comfy.utils.resolve_attr(self.model, key)
+                if modules is not None and module not in modules:
+                    continue
+                if key not in self.backup_buffers:
+                    self.backup_buffers[key] = (module, buf)
                 model_dtype = getattr(module, buf_name + "_comfy_model_dtype", None)
                 casted_buf = buf.to(dtype=model_dtype, device=device_to)
                 comfy.utils.set_attr_buffer(self.model, key, casted_buf)
@@ -2199,8 +2207,11 @@ class ModelPatcherDynamic(ModelPatcher):
         return freed
 
     def partially_unload_ram(self, ram_to_unload, subsets=[ "weights-fast", "patches-fast", "weights-loaded", "patches-loaded", "weights", "patches" ]):
-        freed = 0
         pin_state = self.model.dynamic_pins[self.load_device]
+        if ram_to_unload > 0 and any(pin_state[subset][1] for subset in subsets):
+            for callback in self.get_all_callbacks(CallbacksMP.ON_UNLOAD_RAM):
+                callback(self)
+        freed = 0
         for subset in subsets:
             hostbuf, stack, stack_split, pinned_size, *_ = pin_state[subset]
             while len(stack) > 0:

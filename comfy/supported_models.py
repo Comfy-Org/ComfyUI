@@ -16,6 +16,7 @@ import comfy.text_encoders.genmo
 import comfy.text_encoders.lt
 import comfy.text_encoders.hunyuan_video
 import comfy.text_encoders.minimax
+import comfy.text_encoders.ace_music_flash
 import comfy.text_encoders.minimax_music
 import comfy.text_encoders.cosmos
 import comfy.text_encoders.lumina2
@@ -44,6 +45,7 @@ import comfy.text_encoders.sensenova
 import comfy.text_encoders.pixeldit
 import comfy.text_encoders.moss_image
 import comfy.text_encoders.fibo2
+import comfy.text_encoders.pan2
 
 from . import supported_models_base
 from . import latent_formats
@@ -1691,6 +1693,29 @@ class Hunyuan3Dv2mini(Hunyuan3Dv2):
 
     latent_format = latent_formats.Hunyuan3Dv2mini
 
+class Direct3DV3(supported_models_base.BASE):
+    unet_config = {
+        "image_model": "direct3d_v3",
+    }
+
+    unet_extra_config = {}
+    memory_usage_factor = 3.0
+    latent_format = latent_formats.Direct3DV3
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.Direct3DV3(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
+class Direct3DV3_1_1(Direct3DV3):
+    unet_config = {
+        "image_model": "direct3d_v3",
+        "depth": 22,
+    }
+
+    supported_inference_dtypes = [torch.bfloat16, torch.float32]  # the decoder's per-voxel state exceeds the fp16 range
+
 class TripoSplat(supported_models_base.BASE):
     # Image -> 3D gaussian splat flow denoiser
     unet_config = {
@@ -1810,21 +1835,14 @@ class SenseNovaU15(supported_models_base.BASE):
     def get_model(self, state_dict, prefix="", device=None):
         return model_base.SenseNovaU15(self, device=device)
 
-    def process_unet_state_dict(self, state_dict):
-        state_dict.pop("language_model.lm_head.weight", None)
-        return state_dict
-
-    def process_vae_state_dict(self, state_dict):
-        return {"pixel_space_vae": torch.tensor(1.0)}
-
-    def process_clip_state_dict(self, state_dict):
-        return {"_sensenova_te_sentinel": torch.zeros(1)}
-
     def clip_target(self, state_dict={}):
-        return supported_models_base.ClipTarget(
-            comfy.text_encoders.sensenova.SenseNovaTokenizer,
-            comfy.text_encoders.sensenova.SenseNovaTextEncoder,
-        )
+        prefix = self.text_encoder_key_prefix[0]
+        if prefix + "language_model.model.embed_tokens.weight" not in state_dict or prefix + "language_model.model.norm.weight" not in state_dict:
+            return None
+        target = supported_models_base.ClipTarget(comfy.text_encoders.sensenova.SenseNovaTokenizer, comfy.text_encoders.sensenova.SenseNovaTextEncoder)
+        target.params = comfy.text_encoders.sensenova.clip_parameters(state_dict, prefix)
+        return target
+
 
 class Chroma(supported_models_base.BASE):
     unet_config = {
@@ -2030,6 +2048,14 @@ class Ideogram4(supported_models_base.BASE):
         hunyuan_detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, "{}qwen3vl_8b.transformer.".format(pref))
         return supported_models_base.ClipTarget(comfy.text_encoders.ideogram4.Ideogram4Tokenizer, comfy.text_encoders.ideogram4.te(**hunyuan_detect))
 
+class Ideogram46(Ideogram4):
+    unet_config = {
+        "image_model": "ideogram4",
+        "ref_in_channels": 512,
+    }
+
+    latent_format = latent_formats.Ideogram46
+
 
 class Krea2(supported_models_base.BASE):
     unet_config = {
@@ -2119,6 +2145,35 @@ class Fibo2(supported_models_base.BASE):
         pref = self.text_encoder_key_prefix[0]
         hunyuan_detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, "{}qwen3vl_4b.transformer.".format(pref))
         return supported_models_base.ClipTarget(comfy.text_encoders.fibo2.Fibo2Tokenizer, comfy.text_encoders.fibo2.te(**hunyuan_detect))
+
+class PAN2(supported_models_base.BASE):
+    unet_config = {
+        "image_model": "pan2",
+    }
+
+    sampling_settings = {
+        "multiplier": 1.0,
+        "shift": 9.0,
+    }
+
+    memory_usage_factor = 3.5
+
+    unet_extra_config = {}
+    latent_format = latent_formats.Wan22
+
+    supported_inference_dtypes = [torch.bfloat16, torch.float32]
+
+    vae_key_prefix = ["vae."]
+    text_encoder_key_prefix = ["text_encoders."]
+
+    def get_model(self, state_dict, prefix="", device=None):
+        out = model_base.PAN2(self, device=device)
+        return out
+
+    def clip_target(self, state_dict={}):
+        pref = self.text_encoder_key_prefix[0]
+        hunyuan_detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, "{}qwen35_9b.transformer.".format(pref))
+        return supported_models_base.ClipTarget(comfy.text_encoders.pan2.PAN2Tokenizer, comfy.text_encoders.pan2.te(**hunyuan_detect))
 
 class MageFlow(supported_models_base.BASE):
     unet_config = {
@@ -2383,6 +2438,36 @@ class Kandinsky5Image(Kandinsky5):
         return supported_models_base.ClipTarget(comfy.text_encoders.kandinsky5.Kandinsky5TokenizerImage, comfy.text_encoders.kandinsky5.te(**hunyuan_detect))
 
 
+class KandinskyImageSR(Kandinsky5):
+    unet_config = {
+        "image_model": "kandinsky5",
+        "use_text": False,
+        "model_dim": 2560,
+    }
+
+    unet_extra_config = {
+        "visual_embed_dim": 64,
+        "axes_dims": (32, 48, 48),
+        "rope_scale_factor": (1.0, 1.0, 1.0),
+        "baked_timesteps": (0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17, 0.18, 0.1885, 0.207, 0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38),
+    }
+
+    # one step from the input latent itself, x0 = x - t * v
+    sampling_settings = {
+        "shift": 1.0,
+        "noise_scale": 0.0,
+    }
+
+    latent_format = latent_formats.KandinskyImageSR
+    supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.KandinskyImageSR(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
+
 class ACEStep15(supported_models_base.BASE):
     unet_config = {
         "audio_model": "ace1.5",
@@ -2440,7 +2525,25 @@ class YuE2(supported_models_base.BASE):
 
     def clip_target(self, state_dict={}):
         detect = comfy.text_encoders.hunyuan_video.llama_detect(state_dict, self.text_encoder_key_prefix[0])
+        detect["num_hidden_layers"] = comfy.text_encoders.yue2.layer_count(state_dict, self.text_encoder_key_prefix[0])
         return supported_models_base.ClipTarget(comfy.text_encoders.yue2.YuE2Tokenizer, comfy.text_encoders.yue2.te(**detect))
+
+
+class AceMusicFlash(supported_models_base.BASE):
+    unet_config = {"audio_model": "ace_music_flash"}
+    unet_extra_config = {}
+    latent_format = comfy.latent_formats.AceMusicFlash
+    supported_inference_dtypes = [torch.bfloat16, torch.float32]
+    sampling_settings = {"multiplier": 1.0}
+    vae_key_prefix = ["vae."]
+    text_encoder_key_prefix = ["text_encoders."]
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.AceMusicFlash(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return supported_models_base.ClipTarget(comfy.text_encoders.ace_music_flash.AceMusicFlashTokenizer,
+                                                comfy.text_encoders.ace_music_flash.AceMusicFlashTextEncoder)
 
 
 class MiniMaxMusic3(supported_models_base.BASE):
@@ -2763,6 +2866,7 @@ models = [
     ChromaRadiance,
     ACEStep,
     ACEStep15,
+    AceMusicFlash,
     MiniMaxMusic3,
     YuE2,
     Omnigen2,
@@ -2771,13 +2875,16 @@ models = [
     QwenImage,
     QwenImage21,
     JoyImage,
+    Ideogram46,
     Ideogram4,
     Krea2,
     MOSSImage,
     Fibo2,
+    PAN2,
     Flux2,
     Flux3,
     Lens,
+    KandinskyImageSR,
     Kandinsky5Image,
     Kandinsky5,
     Anima,
@@ -2790,5 +2897,7 @@ models = [
     CogVideoX_T2V,
     SVD_img2vid,
     Trellis2,
+    Direct3DV3_1_1,
+    Direct3DV3,
     DepthAnything3,
 ]

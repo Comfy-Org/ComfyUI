@@ -356,6 +356,21 @@ def test_causal_memory_cache_offloads_small_tails_and_parked_frames_exactly():
     cache.free()
 
 
+def test_seedvr2_encode_off_cuda_runs_frame_chunks_in_place():
+    """Parking frames in host memory is a CUDA copy: off CUDA (CPU, MPS) the channels_last IMAGE
+    sd.py hands over is chunked in place, even with host room for the cache."""
+    torch.manual_seed(0)
+    encoder = vae_mod.Encoder3D(3, 4, (32, 32), layers_per_block=1, norm_num_groups=8, temporal_down_num=1)
+    for p in encoder.parameters():
+        torch.nn.init.normal_(p, std=0.1)
+    x = torch.randn(3, 16, 16, 3).movedim(-1, 1).movedim(1, 0).unsqueeze(0)   # an IMAGE as sd.py hands it over
+    assert x.is_contiguous(memory_format=torch.channels_last_3d)
+    whole = encoder(x, vae_mod.MemoryState.DISABLED, None, head_frames=None)
+    with patch.object(vae_mod, "_offload_caches_for", lambda frame_pixels: True):
+        chunked = encoder(x, vae_mod.MemoryState.DISABLED, None, head_frames=1)
+    torch.testing.assert_close(chunked, whole)
+
+
 def _plan(free_gib, tail_gib=1, compiler=True, room_on_host=True, dtype=torch.float16, vram_state="NORMAL_VRAM", latents=80):
     mm = vae_mod.comfy.model_management
     gib = 1024 ** 3

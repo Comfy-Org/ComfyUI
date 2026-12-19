@@ -4,8 +4,10 @@ import torch.nn.functional as F
 from dataclasses import dataclass, field
 from tqdm import tqdm
 import contextlib
+import json
 import os
 import time
+from types import SimpleNamespace
 
 import comfy.model_management
 import comfy.model_prefetch
@@ -17,7 +19,10 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention
 from comfy import sd1_clip
 import comfy.text_encoders.qwen_vl
 
-from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
+from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
+from .token_stream import report_generated_tokens
+from .tokenizer import Qwen2Tokenizer, tokenizer_from_json
+from .dflash import DFlash
 
 
 @dataclass
@@ -36,6 +41,17 @@ class LinearKV(FixedKV):
     ctl: torch.Tensor = None
     ctl_tracker: dict = None
     uncommitted: int = 0
+
+    def state_tensors(self):
+        return {**super().state_tensors(), **{name: (self, name) for name in ("qkv_buf", "proj_buf", "gates_buf", "sumsq_buf")}}
+
+    def checkpoint_state(self):
+        # the accepted verify rows the next step still has to commit
+        return {"index": self.index, "uncommitted": self.uncommitted, "parity": self.ctl_tracker["parity"], "path": self.ctl_tracker["path"]}
+
+    def restore_state(self, state):
+        self.index, self.uncommitted = state["index"], state["uncommitted"]
+        self.ctl_tracker.update(parity=state["parity"], path=state["path"], step=None)
 
     @staticmethod
     def deferred_tracker(device):
@@ -302,7 +318,7 @@ def torch_chunk_gated_delta_rule(query, key, value, g, beta, chunk_size=64, init
     value = attn @ v_beta
     k_cumdecay = attn @ (k_beta * g.exp().unsqueeze(-1))
     last_recurrent_state = (
-        torch.zeros(batch_size, num_heads, k_head_dim, v_head_dim).to(value)
+        value.new_zeros((batch_size, num_heads, k_head_dim, v_head_dim))
         if initial_state is None
         else initial_state.to(value)
     )
@@ -363,7 +379,7 @@ class GatedDeltaNet(nn.Module):
 
         self.norm = RMSNormGated(self.value_head_dim, eps=config.rms_norm_eps, device=device, dtype=dtype)
 
-    def forward(self, x, past_key_value=None, **kwargs):
+    def forward(self, x, past_key_value=None, delta_rule=torch_chunk_gated_delta_rule, **kwargs):
         batch_size, seq_len, _ = x.shape
 
         # Projections (shared)
@@ -373,6 +389,12 @@ class GatedDeltaNet(nn.Module):
             z = self.in_proj_z(x)
         else:
             proj, z = qkvz.split((self.key_dim * 2 + self.value_dim, self.value_dim), dim=-1)
+
+        # A restored cache can start on a decode step, before any prefill ran here.
+        if past_key_value is not None and past_key_value.g_decay is None:
+            past_key_value.g_decay = -comfy.model_management.cast_to_device(self.A_log, x.device, torch.float32).exp()
+            past_key_value.dt_bias = comfy.model_management.cast_to_device(self.dt_bias, x.device, torch.float32)
+            past_key_value.norm_weight = comfy.model_management.cast_to(self.norm.weight, dtype=x.dtype, device=x.device)
 
         if past_key_value is not None and past_key_value.decode_step(seq_len):
             # decode: conv step into the side buffer, then gates + delta rule + gated norm in one
@@ -406,12 +428,8 @@ class GatedDeltaNet(nn.Module):
         # Split QKV and compute beta/g
         mixed_qkv = mixed_qkv.transpose(1, 2)  # [B, seq_len, conv_dim]
         query, key, value = mixed_qkv.split([self.key_dim, self.key_dim, self.value_dim], dim=-1)
-        g_decay = -comfy.model_management.cast_to_device(self.A_log, x.device, torch.float32).exp()
-        dt_bias = comfy.model_management.cast_to_device(self.dt_bias, x.device, torch.float32)
-        if past_key_value is not None:
-            past_key_value.g_decay = g_decay
-            past_key_value.dt_bias = dt_bias
-            past_key_value.norm_weight = comfy.model_management.cast_to(self.norm.weight, dtype=x.dtype, device=x.device)
+        g_decay = past_key_value.g_decay if past_key_value is not None else -comfy.model_management.cast_to_device(self.A_log, x.device, torch.float32).exp()
+        dt_bias = past_key_value.dt_bias if past_key_value is not None else comfy.model_management.cast_to_device(self.dt_bias, x.device, torch.float32)
 
         beta = b.sigmoid()
         g = g_decay * F.softplus(a.float() + dt_bias)
@@ -424,7 +442,7 @@ class GatedDeltaNet(nn.Module):
             key = key.repeat_interleave(rep, dim=2)
 
         # Delta rule
-        core_attn_out, last_recurrent_state = torch_chunk_gated_delta_rule(
+        core_attn_out, last_recurrent_state = delta_rule(
             query, key, value, g=g, beta=beta,
             initial_state=None,
             output_final_state=past_key_value is not None,
@@ -487,11 +505,11 @@ class GatedAttention(nn.Module):
                 return Int8FixedKVCache
         return FixedKVCache
 
-    def init_kv_cache(self, batch, capacity, device, dtype, shared):
+    def init_kv_cache(self, batch, capacity, device, dtype, shared, storage_device=None):
         cache_type = self.kv_cache_type(device, dtype)
         if cache_type not in shared:
             shared[cache_type] = cache_type.shared(batch, device)
-        return cache_type.zeros(batch, self.num_kv_heads, capacity, self.head_dim, device, dtype, shared[cache_type])
+        return cache_type.zeros(batch, self.num_kv_heads, capacity, self.head_dim, device if storage_device is None else storage_device, dtype, shared[cache_type])
 
     def forward(self, x, attention_mask=None, freqs_cis=None, optimized_attention=None, past_key_value=None):
         batch_size, seq_length, _ = x.shape
@@ -860,14 +878,22 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
 
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
+        config_dict = config_dict.copy()
+        dflash_config = config_dict.pop("dflash", None)
         config = _make_config(self.model_type, config_dict)
         self.num_layers = config.num_hidden_layers
         self.model = Qwen35Transformer(config, device=device, dtype=dtype, ops=operations)
         self.mtp = None
         if config.mtp:
             self.mtp = MTPHead(config, device=device, dtype=dtype, ops=operations)
+        self.dflash = None
+        self.generation_mode = False
+        if dflash_config is not None:
+            if dflash_config["hidden_size"] != config.hidden_size or dflash_config["num_target_layers"] != config.num_hidden_layers or dflash_config["vocab_size"] != config.vocab_size:
+                raise ValueError("DFlash configuration does not match the target's hidden size, layers, and vocabulary")
+            self.dflash = DFlash(SimpleNamespace(**dflash_config), device, dtype, operations)
         # Prefer small-M execution for autoregressive linears, including the draft/head.
-        decode_units = [self.model.layers] + ([self.mtp] if config.mtp else []) + ([self.model.lm_head] if config.lm_head else [])
+        decode_units = [self.model.layers] + [m for m in (self.mtp, self.dflash) if m is not None] + ([self.model.lm_head] if config.lm_head else [])
         for unit in decode_units:
             for m in unit.modules():
                 if isinstance(m, comfy.ops.MixedPrecisionOp):
@@ -885,10 +911,23 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # a separate embedding goes last: evicted, its rows are gathered from the host copy instead.
         # a tied table is the head, so it stays first.
         head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
-        hot = head if self.mtp is None else (head, self.mtp)
+        dflash = self.generation_mode in ("dflash8", "dflash16", "dflash auto")
+        hot = [head]
+        if self.generation_mode and not dflash and self.mtp is not None:
+            hot.append(self.mtp)
+        if dflash and self.dflash is not None:
+            hot.extend((self.dflash.norm, self.dflash.candidate_selector))
+            units = [[self.dflash.fc, self.dflash.hidden_norm], *self.dflash.layers, *units]
         if hasattr(self.model, "lm_head"):
             return [hot, *units], [*last_units, self.model.embed_tokens]
         return [hot, *units], last_units
+
+    def get_dynamic_vram__modules(self):
+        modules = [self.model, self.visual]
+        drafter = self.dflash if self.generation_mode in ("dflash8", "dflash16", "dflash auto") else self.mtp
+        if self.generation_mode and drafter is not None:
+            modules.append(drafter)
+        return modules
 
     def preprocess_embed(self, embed, device):
         if embed["type"] == "image":
@@ -905,9 +944,46 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
         return super().forward(x, attention_mask=attention_mask, embeds=embeds, num_tokens=num_tokens, intermediate_output=intermediate_output, final_layer_norm_intermediate=final_layer_norm_intermediate, dtype=dtype, position_ids=position_ids, past_key_values=past_key_values)
 
+    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
+        if past_key_values[0].index == 0:
+            return super().prefill(embeds, past_key_values, position_ids, **kwargs)
+        # Resumed DeltaNet must preserve its recurrent and convolution state, so the new
+        # tokens go through the deferred decode kernels in rows of 1, 4 or 8. A multi-row
+        # chunk is a verify tree that is one chain: each row attends and commits after the
+        # row before it.
+        kwargs.pop("decode_buffers", None)
+        trackers = [kv.ctl_tracker if isinstance(kv, LinearKV) else kv.tracker for kv in past_key_values]
+        start = 0
+        while start < embeds.shape[1]:
+            size = next(s for s in (SPEC_ROWS, 4, 1) if start + s <= embeds.shape[1])
+            spec = []
+            for _ in range(size - 1):
+                spec = [spec]
+            tree = VerifyTree(spec, size, embeds.device) if size > 1 else None
+            for tracker in trackers:
+                tracker["tree"] = tree
+            positions = position_ids[..., start:start + size] if position_ids is not None else None
+            result = super().prefill(embeds[:, start:start + size], past_key_values, positions, **kwargs)
+            start += size
+        for tracker in trackers:
+            tracker["tree"] = None
+        return result
+
+    def cache_capacity(self, needed, state):
+        # a saved state fixes its capacity when first created, rounded up so later turns fit
+        capacity = state.get("capacity", (needed + 4095) // 4096 * 4096)
+        if needed > capacity:
+            raise ValueError(f"The saved cache holds {capacity} tokens but this generation needs {needed}")
+        return capacity
+
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
-        if self.mtp is None or not mtp or kwargs.get("initial_input_ids") is not None:
+        drafter = self.dflash if mtp in ("dflash8", "dflash16", "dflash auto") else None
+        if mtp in ("dflash8", "dflash16", "dflash auto") and drafter is None:
+            raise ValueError("This checkpoint has no DFlash drafter; use auto or a native MTP mode")
+        if mtp == "dflash16" and SPEC_ROWS < 16:
+            raise ValueError("DFlash M16 requires a backend with sixteen-row verification support")
+        if (self.mtp is None and drafter is None) or not mtp or kwargs.get("initial_input_ids") is not None:
             return super().generate(embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
                                     top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
                                     seed=seed, stop_tokens=stop_tokens, **kwargs)
@@ -916,9 +992,12 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
                         "seed": seed if seed is not None else 42}
         return self._generate_mtp(embeds, max_length, stop_tokens, mtp, sampling=sampling, position_ids=kwargs.get("position_ids"),
-                                  repetition_penalty=repetition_penalty, presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0)
+                                  repetition_penalty=repetition_penalty, presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
+                                  model_state=kwargs.get("model_state"), drafter=drafter)
 
-    def _generate_mtp(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None, repetition_penalty=1.0, presence_penalty=0.0):
+    def _generate_mtp(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None, repetition_penalty=1.0, presence_penalty=0.0, model_state=None, drafter=None):
+        if max_length <= 0:
+            return []
         device = embeds.device
         cfg = self.model.config
         if stop_tokens is None:
@@ -927,10 +1006,23 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         embeds = embeds.to(dt)
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
-        cap = embeds.shape[1] + max_length + 7
-        pkv = self.init_kv_cache(embeds.shape[0], cap, device, dt)
+        if drafter is None:
+            capacity, spec = MTP_MODES["auto" if mtp is True else mtp]
+        else:
+            capacity = 16 if mtp == "dflash16" else 8
+            spec = tree_spec((1,) * (capacity - 1))
+        depth_adaptive = drafter is not None and mtp == "dflash auto" and SPEC_ROWS >= 16
+        verify_widths = (8, 16) if depth_adaptive else (capacity,)
+        max_rows = 16 if depth_adaptive else max(8, capacity)
+        state = model_state.metadata
+        past_length = state.get("length", 0)
+        cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + max_rows - 1, state)
+        generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
+        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, mtp=drafter is None).load(model_state, device)
+        self.restore_generation_state(state, cache, generator)
+        pkv = cache.caches
         # repair window: drafting ahead plus a near-full rollback
-        mtp_kv = self.mtp.layers[0].self_attn.init_kv_cache(embeds.shape[0], cap, device, dt, {})
+        mtp_kv = cache.extra_caches[0] if drafter is None else None
         head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
 
         def verify_logits(x):
@@ -939,13 +1031,10 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             with comfy.ops.CastBiasWeightContext(head, x, offloadable=True) as (w, _bias):
                 return F.linear(x, w)
 
-        generator = None
-        if sampling is not None:
-            generator = torch.Generator(device=device).manual_seed(sampling["seed"])
         penalized = penalty_active(repetition_penalty, presence_penalty)
 
         # after an image, text positions run behind the cache index (MRoPE); decode continues from the last prefill position
-        rope_offset = 0 if position_ids is None else int(position_ids[:, -1].max()) + 1 - embeds.shape[1]
+        rope_offset = 0 if position_ids is None else int(position_ids[:, -1].max()) + 1 - past_length - embeds.shape[1]
 
         # rope table once per generate, sliced per draft
         ftab = rope_matrix(self.model.compute_freqs_cis(torch.arange(rope_offset, cap + rope_offset, device=device, dtype=torch.float).unsqueeze(0), device))
@@ -956,14 +1045,31 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # cross-step state lives in static carriers: nothing allocated inside a step may outlive it
         nt_buf = torch.empty((embeds.shape[0], 1), device=device, dtype=torch.long)
         h_buf = torch.empty((embeds.shape[0], 1, cfg.hidden_size), device=device, dtype=dt)
-        x, _, _ = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=pkv, position_ids=position_ids)
+        feature_args = {} if drafter is None else {"intermediate_output": drafter.target_layers, "final_layer_norm_intermediate": False}
+        x, features, _ = self.prefill(embeds, pkv, position_ids, **feature_args)
+        if drafter is not None:
+            context_length = min(features.shape[2], drafter.window - 1)
+            context = torch.empty((embeds.shape[0], max(max_rows, context_length), cfg.hidden_size * len(drafter.target_layers)), device=device, dtype=dt)
+            context[:, :context_length].copy_(features[:, :, -context_length:].transpose(1, 2).flatten(2))
+            draft_states = {
+                rows: (drafter.init_cache(embeds.shape[0], device, dt, rows),
+                       torch.full((embeds.shape[0], rows), drafter.mask_token_id, device=device, dtype=torch.long),
+                       torch.empty((embeds.shape[0], rows, cfg.hidden_size), device=device, dtype=dt))
+                for rows in verify_widths
+            }
+            draft_cache, block_tokens, block_embeds = draft_states[capacity]
+        del features
         lg0 = self.logits(x)[:, -1]
+        pen_mask = torch.zeros((lg0.shape[-1],), device=device, dtype=torch.bool) if penalized else None
+        if penalized and "penalty_tokens" in state:
+            pen_mask.index_fill_(0, torch.tensor(state["penalty_tokens"], device=device, dtype=torch.long), True)
         if sampling is None:
+            if penalized:
+                lg0 = torch.where(pen_mask, apply_penalty(lg0, repetition_penalty, presence_penalty), lg0)
             nt_buf.copy_(lg0.argmax(dim=-1, keepdim=True))
         else:
             nt_buf.copy_(self.sample_token(lg0, sampling["temperature"], sampling["top_k"], sampling["top_p"], sampling["min_p"],
-                                           1.0, [], generator))
-        pen_mask = torch.zeros((lg0.shape[-1],), device=device, dtype=torch.bool) if penalized else None
+                                           repetition_penalty, [], generator, presence_penalty=presence_penalty, penalty_mask=pen_mask))
         h_buf.copy_(x[:, -1:, :])
         del x, lg0
         if hasattr(self.model.embed_tokens, "_v"):
@@ -973,7 +1079,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         ids = [nt_buf[0].item()]
         if penalized:
             pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
-        pos = embeds.shape[1]
+        pos = pkv[0].index
         progress = comfy.utils.ProgressBar(max_length)
         console = tqdm(total=max_length, desc="Generating tokens", initial=1)
 
@@ -981,7 +1087,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             progress.update(n)
             console.update(n)
 
-        adaptive = mtp is True
+        adaptive = drafter is None and mtp is True
         # auto: seven draft rows as a chain of widths, reshaped from rank hits and measured step cost
         widths = (4, 3)
         hits = [[0.0] * 8 for _ in range(7)]
@@ -989,19 +1095,28 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         draft_ranks = torch.zeros((7, 7), device=device, dtype=torch.long) if adaptive else None
         timers = [torch.cuda.Event(enable_timing=True) for _ in range(3)] if adaptive and device.type == "cuda" else None
         clocks = [0.0] * 3
-        capacity, spec = MTP_MODES["auto" if adaptive else mtp]
         tree = VerifyTree(tree_spec(widths) if adaptive else spec, capacity, device)
         depth = tree.chain
+        verify_states = {}
+        for rows in verify_widths:
+            topology = tree if rows == capacity else VerifyTree(tree_spec((1,) * (rows - 1)), rows, device)
+            verify_states[rows] = (
+                topology, torch.zeros((embeds.shape[0], rows), device=device, dtype=torch.long),
+                (torch.empty((embeds.shape[0], rows, cfg.hidden_size), device=device, dtype=dt), freqs_at(pos, rows).clone()),
+                {} if depth_adaptive else None)
+        tree, verify_tokens, verify_buffers, graph_owners = verify_states[capacity]
         for kv in pkv:
             if isinstance(kv, LinearKV):
                 kv.ctl_tracker["tree"] = tree
             else:
                 kv.tracker["tree"] = tree
-        verify_tokens = torch.zeros((embeds.shape[0], tree.rows), device=device, dtype=torch.long)
-        verify_buffers = (torch.empty((embeds.shape[0], tree.rows, cfg.hidden_size), device=device, dtype=dt), freqs_at(pos, tree.rows).clone())
+        # only attention caches move rows on commit; linear caches record the path for the next forward
+        attention_kv = [kv for kv in pkv if not isinstance(kv, LinearKV)]
         draft_top = torch.empty((embeds.shape[0], 7 if adaptive else tree.fanout), device=device, dtype=torch.long)
         use_graph = self.model.graph_dynamic_vbar_blocks
         compile_allocations = use_graph and comfy.model_prefetch.malloc_graph_enabled(device)
+        depth_hits = []
+        visited_m16 = False
         embed = self.model.embed_tokens
         draft_token = torch.empty_like(nt_buf)
         draft_emb = torch.empty_like(h_buf)
@@ -1016,14 +1131,15 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             draft_freqs.copy_(freqs_at(p))
             host_rows = hasattr(embed, "_v") and embed.weight_lowvram_function is None and len(embed.weight_function) == 0 and comfy.ops.vbar_above_watermark(embed)
             queue = comfy.model_prefetch.make_prefetch_queue(
-                [None if host_rows else embed, [head, self.mtp]], device,
+                [None if host_rows else embed, [head, self.mtp, mtp_kv.storage]], device,
                 {"prefetch_dynamic_vbars": self.model.prefetch_dynamic_vbars})
 
             def embed_core():
                 draft_emb.copy_(embed.host_rows(draft_token, out_dtype=dt) if host_rows else embed(draft_token).to(dt))
 
             def core():
-                n1, r1 = self.mtp(draft_emb, draft_hidden, draft_freqs, mtp_kv)
+                with mtp_kv.cast(device):
+                    n1, r1 = self.mtp(draft_emb, draft_hidden, draft_freqs, mtp_kv)
                 draft_hidden.copy_(r1)
                 logits = self.logits(n1)[:, -1]
                 if adaptive:
@@ -1060,7 +1176,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
 
         def step():
             # scoped so every temporary dies before the compiler bracket closes
-            nonlocal pos
+            nonlocal pos, context_length
             if adaptive:
                 if timers:
                     timers[0].record(torch.cuda.current_stream(device))
@@ -1068,27 +1184,37 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
                     clocks[0] = time.perf_counter()
             # chain draft k fills row k + 1, its runner-ups that node's sibling rows
             verify_tokens[:, :1].copy_(nt_buf)
-            hid_in = h_buf
-            for k in range(depth):
-                dk, top, hid_in = draft(verify_tokens[:, k:k + 1], hid_in, pos + k)
-                if adaptive:
-                    draft_ranks[k].copy_(top[0])
-                children = tree.children[k]
-                verify_tokens[:, children[0]:children[0] + 1].copy_(dk)
-                for j, c in enumerate(children[1:], 1):
-                    verify_tokens[:, c:c + 1].copy_(top[:, j:j + 1])
+            if drafter is not None:
+                block_tokens[:, :1].copy_(nt_buf)
+                if hasattr(embed, "_v") and embed.weight_lowvram_function is None and len(embed.weight_function) == 0 and comfy.ops.vbar_above_watermark(embed):
+                    block_embeds.copy_(embed.host_rows(block_tokens, out_dtype=dt))
+                else:
+                    block_embeds.copy_(embed(block_tokens))
+                prefill = pos == past_length + embeds.shape[1]
+                feature_rows = context_length if prefill else capacity
+                verify_tokens[:, 1:].copy_(drafter(block_embeds, context[:, :feature_rows], pos, context_length, draft_cache,
+                                                  head, nt_buf, enable_graph=use_graph and not prefill, graph_owners=graph_owners))
+            else:
+                hid_in = h_buf
+                for k in range(depth):
+                    dk, top, hid_in = draft(verify_tokens[:, k:k + 1], hid_in, pos + k)
+                    if adaptive:
+                        draft_ranks[k].copy_(top[0])
+                    children = tree.children[k]
+                    verify_tokens[:, children[0]:children[0] + 1].copy_(dk)
+                    for j, c in enumerate(children[1:], 1):
+                        verify_tokens[:, c:c + 1].copy_(top[:, j:j + 1])
             if adaptive:
                 if timers:
                     timers[1].record(torch.cuda.current_stream(device))
                 else:
                     clocks[1] = time.perf_counter()
-            embed = self.model.embed_tokens
             if hasattr(embed, "_v") and embed.weight_lowvram_function is None and len(embed.weight_function) == 0 and comfy.ops.vbar_above_watermark(embed):
                 ev = embed.host_rows(verify_tokens, out_dtype=dt)
             else:
                 ev = embed(verify_tokens).to(dt)
             verify_pos = tree.positions + pos + rope_offset
-            x, _, _ = self.model.forward(None, embeds=ev, attention_mask=None, past_key_values=pkv, position_ids=verify_pos, decode_buffers=verify_buffers)
+            x, features, _ = self.model.forward(None, embeds=ev, attention_mask=None, past_key_values=pkv, position_ids=verify_pos, decode_buffers=verify_buffers, graph_owners=graph_owners, **feature_args)
             # all verify positions in one lm_head GEMV, accept decided GPU-side, one sync
             lg = verify_logits(x)
             toks = lg.argmax(dim=-1) if sampling is None and not penalized else verify_sample(lg)
@@ -1100,40 +1226,53 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
             packet = [toks[0], verify_tokens[0, 1:]]
             if adaptive:
                 packet.append(draft_ranks.reshape(-1))
-            vals = torch.cat(packet).tolist()
-            t, dr = vals[:tree.rows], [None] + vals[tree.rows:2 * tree.rows - 1]
-            # Continue only along a child containing the main model's chosen token.
-            path = [0]
-            while True:
-                node = next((c for c in tree.children[path[-1]] if dr[c] == t[path[-1]]), None)
-                if node is None:
-                    break
-                path.append(node)
-            ranks = []
-            if adaptive:
-                for node in path:
-                    if node >= depth:
+            # the accepted rows may move within the attention caches: pin and cast them while the GPU
+            # is still verifying, so only the moves themselves run after the accept sync
+            storages = tuple(kv.storage for kv in attention_kv)
+            queue = comfy.model_prefetch.make_prefetch_queue([storages], device,
+                                                             {"prefetch_dynamic_vbars": self.model.prefetch_dynamic_vbars})
+            with contextlib.ExitStack() as casts:
+                comfy.model_prefetch.prefetch_queue_pop(queue, device, storages,
+                                                        core=lambda: [casts.enter_context(kv.cast(device)) for kv in attention_kv])
+                vals = torch.cat(packet).tolist()
+                t, dr = vals[:tree.rows], [None] + vals[tree.rows:2 * tree.rows - 1]
+                # Continue only along a child containing the main model's chosen token.
+                path = [0]
+                while True:
+                    node = next((c for c in tree.children[path[-1]] if dr[c] == t[path[-1]]), None)
+                    if node is None:
                         break
-                    candidates = vals[15 + 7 * node:22 + 7 * node]
-                    ranks.append(next((r for r, token in enumerate(candidates) if token == t[node]), 7))
-                if timers:
-                    clocks[0], clocks[1], clocks[2] = 0.0, timers[0].elapsed_time(timers[1]), timers[0].elapsed_time(timers[2])
-                else:
-                    clocks[:] = [t * 1000 for t in clocks]
-            commit = tuple(dr[r] for r in path[1:]) + (t[path[-1]],)
-            row = path[-1]
-            next_tok = toks[:, row:row + 1]
-            if len(path) < tree.rows:
-                for kv in pkv:
-                    kv.rollback(tree.rows - len(path))
-            on_chain = row == len(path) - 1
-            if not on_chain:
-                for kv in pkv:
-                    kv.commit_path(pos, path)
+                    path.append(node)
+                ranks = []
+                if adaptive:
+                    for node in path:
+                        if node >= depth:
+                            break
+                        candidates = vals[15 + 7 * node:22 + 7 * node]
+                        ranks.append(next((r for r, token in enumerate(candidates) if token == t[node]), 7))
+                    if timers:
+                        clocks[0], clocks[1], clocks[2] = 0.0, timers[0].elapsed_time(timers[1]), timers[0].elapsed_time(timers[2])
+                    else:
+                        clocks[:] = [t * 1000 for t in clocks]
+                commit = tuple(dr[r] for r in path[1:]) + (t[path[-1]],)
+                row = path[-1]
+                next_tok = toks[:, row:row + 1]
+                if len(path) < tree.rows:
+                    for kv in pkv:
+                        kv.rollback(tree.rows - len(path))
+                on_chain = row == len(path) - 1
+                if not on_chain:
+                    for kv in pkv:
+                        kv.commit_path(pos, path)
+            comfy.model_prefetch.prefetch_queue_pop(queue, device, None)
             # mtp entries fed by a rejected or off-chain draft token
             kept = min(len(path) if on_chain else len(path) - 1, depth)
-            if kept < depth:
+            if mtp_kv is not None and kept < depth:
                 mtp_kv.rollback(depth - kept)
+            if drafter is not None:
+                context_length = len(path)
+                context[:, :max_rows].zero_()
+                context[:, :context_length].copy_(features[:, :, :context_length].transpose(1, 2).flatten(2))
             nt_buf.copy_(next_tok)
             h_buf.copy_(x[:, row:row + 1, :])
             if penalized:
@@ -1141,12 +1280,41 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
                     pen_mask.index_fill_(0, verify_tokens[:, r], True)
                 pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
             pos += len(commit)
-            return commit, ranks
+            return commit, ranks, kept
 
         try:
+            report_generated_tokens(ids)
             while len(ids) < max_length and ids[-1] not in stop_tokens:
                 with (comfy.model_prefetch.malloc_graph_scope(device) if compile_allocations else contextlib.nullcontext()):
-                    commit, ranks = step()
+                    commit, ranks, kept = step()
+                if depth_adaptive:
+                    depth_hits.append(len(commit))
+                    if len(depth_hits) == 16:
+                        full = sum(n >= 8 for n in depth_hits)
+                        next_rows = capacity
+                        if capacity == 8 and full >= 3 and (visited_m16 or max_length - len(ids) - len(commit) >= 1024):
+                            next_rows = 16
+                        elif capacity == 16 and context_length <= 8 and (full <= 1 or sum(depth_hits) / 16 < 4.5):
+                            next_rows = 8
+                        depth_hits.clear()
+                        if next_rows != capacity:
+                            cached_end = pos - context_length
+                            cached_positions = torch.arange(max(0, cached_end - drafter.window + 1), cached_end, device=device)
+                            old_slots = cached_positions.remainder(drafter.window + capacity)
+                            new_slots = cached_positions.remainder(drafter.window + next_rows)
+                            next_cache, block_tokens, block_embeds = draft_states[next_rows]
+                            for previous, following in zip(draft_cache, next_cache):
+                                following.index_copy_(3, new_slots, previous.index_select(3, old_slots))
+                            draft_cache = next_cache
+                            capacity = next_rows
+                            visited_m16 |= capacity == 16
+                            tree, verify_tokens, verify_buffers, graph_owners = verify_states[capacity]
+                            depth = tree.chain
+                            for kv in pkv:
+                                if isinstance(kv, LinearKV):
+                                    kv.ctl_tracker["tree"] = tree
+                                else:
+                                    kv.tracker["tree"] = tree
                 if adaptive:
                     steps += 1
                     for row in hits:
@@ -1165,50 +1333,66 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
                             widths = best
                             tree.update(tree_spec(widths))
                             depth = tree.chain
+                accepted = len(commit)
                 commit = list(commit[:max_length - len(ids)])
                 stop = next((i for i, t in enumerate(commit) if t in stop_tokens), None)
                 if stop is not None:
                     del commit[stop + 1:]
+                if accepted > len(commit):
+                    for kv in pkv:
+                        kv.rollback(accepted - len(commit))
+                    if mtp_kv is not None:
+                        mtp_kv.rollback(max(0, kept - len(commit)))
                 ids.extend(commit)
+                report_generated_tokens(ids)
                 update_progress(len(commit))
         finally:
             console.close()
             comfy.model_prefetch.cleanup_prefetch_queues()
+            # A resumed cache decodes as a chain until its next verify installs a tree.
+            for kv in pkv:
+                (kv.ctl_tracker if isinstance(kv, LinearKV) else kv.tracker)["tree"] = None
+        self.save_generation_state(state, cache, ids, generator, cap, pkv[0].index + rope_offset)
         return ids
 
-    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype):
-        model_config = self.model.config
+    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, mtp=False):
+        past_key_values = self.init_layer_caches(self.model.config, self.model.layers, batch, max_cache_len, device, execution_dtype)
+        extra = [self.mtp.layers[0].self_attn.init_kv_cache(batch, max_cache_len, device, execution_dtype, {}, storage_device="meta")] if mtp else []
+        return KVCacheModel(past_key_values, extra)
+
+    @staticmethod
+    def init_layer_caches(model_config, layers, batch, max_cache_len, device, execution_dtype):
         past_key_values = []
         shared = {}
         tracker = LinearKV.deferred_tracker(device)
-        for i in range(model_config.num_hidden_layers):
-            if model_config.layer_types[i] == "linear_attention":
+        for layer in layers:
+            if layer.layer_type == "linear_attention":
                 recurrent_state = torch.zeros(
                     [batch, model_config.linear_num_value_heads, model_config.linear_key_head_dim, model_config.linear_value_head_dim],
-                    device=device, dtype=torch.float32
+                    device="meta", dtype=torch.float32
                 )
                 conv_dim = model_config.linear_num_key_heads * model_config.linear_key_head_dim * 2 + model_config.linear_num_value_heads * model_config.linear_value_head_dim
                 conv_state = torch.zeros(
                     [batch, conv_dim, model_config.conv_kernel_size - 1],
-                    device=device, dtype=execution_dtype
+                    device="meta", dtype=execution_dtype
                 )
                 kv = LinearKV(conv_state, recurrent_state, 0, None, None)
                 kv.qkv_buf, kv.proj_buf, kv.gates_buf, kv.sumsq_buf = comfy_kitchen.gated_delta_deferred_buffers(
-                    batch, conv_dim, model_config.linear_num_value_heads, model_config.linear_num_key_heads, execution_dtype, device)
+                    batch, conv_dim, model_config.linear_num_value_heads, model_config.linear_num_key_heads, execution_dtype, "meta")
                 kv.ctl, kv.ctl_tracker = tracker["ctl"], tracker
                 past_key_values.append(kv)
             else:
-                past_key_values.append(self.model.layers[i].self_attn.init_kv_cache(batch, max_cache_len, device, execution_dtype, shared))
+                past_key_values.append(layer.self_attn.init_kv_cache(batch, max_cache_len, device, execution_dtype, shared, storage_device="meta"))
         return past_key_values
 
 # Tokenizer and Text Encoder Wrappers
 
 class Qwen35Tokenizer(sd1_clip.SDTokenizer):
     def __init__(self, embedding_directory=None, tokenizer_data={}, embedding_size=2048, embedding_key="qwen35_2b"):
-        from transformers import Qwen2Tokenizer
         tokenizer_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qwen35_tokenizer")
         super().__init__(tokenizer_path, pad_with_end=False, embedding_directory=embedding_directory, embedding_size=embedding_size, embedding_key=embedding_key, tokenizer_class=Qwen2Tokenizer,
-            has_start_token=False, has_end_token=False, pad_to_max_length=False, max_length=99999999, min_length=1, pad_token=248044, tokenizer_data=tokenizer_data)
+            has_start_token=False, has_end_token=False, pad_to_max_length=False, max_length=99999999, min_length=1, tokenizer_data=tokenizer_data)
+        self.pad_token = self.tokenizer.get_vocab()["<|endoftext|>"]
 
 
 class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
@@ -1216,6 +1400,9 @@ class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
         embedding_size = QWEN35_MODELS.get(model_type, {}).get("hidden_size", 2048)
         tokenizer = lambda *a, **kw: Qwen35Tokenizer(*a, **kw, embedding_size=embedding_size, embedding_key=model_type)
         super().__init__(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data, name=model_type, tokenizer=tokenizer)
+        vocab = getattr(self, self.clip).tokenizer.get_vocab()
+        self.image_token_id = vocab["<|image_pad|>"]
+        self.video_token_id = vocab.get("<|video_pad|>")
         self.llama_template = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n"
         self.llama_template_images = "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>{}<|im_end|>\n<|im_start|>assistant\n"
 
@@ -1250,14 +1437,16 @@ class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
             video_text += t
             video_embeds += e
 
-        skip_template = False
-        if text.startswith('<|im_start|>'):
-            skip_template = True
         if prevent_empty_text and text == '':
             text = ' '
 
-        if skip_template:
+        vision_block = "<|vision_start|><|image_pad|><|vision_end|>"
+        if text.startswith('<|im_start|>'):
             llama_text = text
+        elif kwargs.get("skip_template", False):
+            image_prefix = "" if "<|image_pad|>" in text else vision_block * len(images)
+            video_prefix = "" if "<|video_pad|>" in text else video_text
+            llama_text = image_prefix + video_prefix + text
         else:
             if llama_template is not None:
                 template = llama_template
@@ -1265,7 +1454,6 @@ class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
                 template = self.llama_template
             else:
                 template = self.llama_template_images
-                vision_block = "<|vision_start|><|image_pad|><|vision_end|>"
                 template = template.replace(vision_block, vision_block * len(images) + video_text, 1)
             llama_text = template.format(text)
             if system_prompt:
@@ -1280,11 +1468,11 @@ class Qwen35ImageTokenizer(sd1_clip.SD1Tokenizer):
         qwen_tokens = tokens[key_name]
         for r in qwen_tokens:
             for i in range(len(r)):
-                if isinstance(r[i][0], (int, float)) and r[i][0] == 248056:  # <|image_pad|>
+                if isinstance(r[i][0], (int, float)) and r[i][0] == self.image_token_id:
                     if len(images) > embed_count:
                         r[i] = ({"type": "image", "data": images[embed_count], "original_type": "image"},) + r[i][1:]
                         embed_count += 1
-                elif isinstance(r[i][0], (int, float)) and r[i][0] == 248057:  # <|video_pad|>
+                elif isinstance(r[i][0], (int, float)) and r[i][0] == self.video_token_id:
                     if len(video_embeds) > video_count:
                         r[i] = (video_embeds[video_count],) + r[i][1:]
                         video_count += 1
@@ -1298,23 +1486,47 @@ class Qwen35ClipModel(sd1_clip.SDClipModel):
         Qwen35_.model_type = model_type
 
         super().__init__(device=device, layer=layer, layer_idx=layer_idx, textmodel_json_config={"mtp": True} if mtp else {},
-            dtype=dtype, special_tokens={"pad": 248044}, layer_norm_hidden_state=False,
+            dtype=dtype, special_tokens={}, layer_norm_hidden_state=False,
             model_class=Qwen35_, enable_attention_masks=attention_mask, return_attention_masks=attention_mask, model_options=model_options)
+        self.special_tokens = {"pad": self.transformer.model.config.stop_tokens[0]}
+
+    def set_clip_options(self, options):
+        super().set_clip_options(options)
+        self.transformer.generation_mode = options.get("mtp", self.transformer.generation_mode)
+
+    def reset_clip_options(self):
+        super().reset_clip_options()
+        self.transformer.generation_mode = False
 
     def generate(self, tokens, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed, presence_penalty=0.0, mtp=True):
         if isinstance(tokens, dict):
             tokens = next(iter(tokens.values()))
         tokens_only = [[t[0] for t in b] for b in tokens]
+        state = self.model_state.metadata
+        resume = "pending" in state
+        if resume:
+            if len(tokens_only) != 1:
+                raise ValueError("Continuing a saved generation supports one sequence")
+            tokens_only[0] = state["pending"] + tokens_only[0]
         embeds, _, _, embeds_info = self.process_tokens(tokens_only, self.execution_device)
         position_ids = comfy.text_encoders.qwen_vl.qwen2vl_mrope_position_ids(embeds_info, embeds.shape[1], embeds.device)
+        if resume:
+            if position_ids is None:
+                position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+            else:
+                position_ids += state["position"]
         return self.transformer.generate(embeds, do_sample, max_length, temperature, top_k, top_p, min_p, repetition_penalty, seed,
-                                         presence_penalty=presence_penalty, position_ids=position_ids, mtp=mtp)
+                                         presence_penalty=presence_penalty, position_ids=position_ids, mtp=mtp,
+                                         model_state=self.model_state)
 
 
 class Qwen35TEModel(sd1_clip.SD1ClipModel):
     def __init__(self, device="cpu", dtype=None, model_options={}, model_type="qwen35_2b", mtp=False):
         clip_model = lambda **kw: Qwen35ClipModel(**kw, model_type=model_type, mtp=mtp)
         super().__init__(device=device, dtype=dtype, name=model_type, clip_model=clip_model, model_options=model_options)
+
+    def get_dynamic_vram__modules(self):
+        return getattr(self, self.clip).transformer.get_dynamic_vram__modules()
 
 
 def tokenizer(model_type="qwen35_2b"):
@@ -1324,13 +1536,22 @@ def tokenizer(model_type="qwen35_2b"):
     return Qwen35ImageTokenizer_
 
 
-def te(dtype_llama=None, llama_quantization_metadata=None, model_type="qwen35_2b", mtp=False):
+def te(dtype_llama=None, llama_quantization_metadata=None, model_type="qwen35_2b", mtp=False, vocab_size=Qwen35Config.vocab_size, tokenizer_json=None, dflash_config=None):
+    config = {"vocab_size": vocab_size}
+    if dflash_config is not None:
+        config["dflash"] = json.loads(dflash_config.numpy().tobytes())
+    if tokenizer_json is not None:
+        vocab = tokenizer_from_json(tokenizer_json).get_vocab()
+        config["stop_tokens"] = [vocab["<|endoftext|>"], vocab["<|im_end|>"]]
+
     class Qwen35TEModel_(Qwen35TEModel):
         def __init__(self, device="cpu", dtype=None, model_options={}):
             if dtype_llama is not None:
                 dtype = dtype_llama
+            model_options = model_options.copy()
+            config_key = "{}_model_config".format(model_type)
+            model_options[config_key] = {**config, **model_options.get(config_key, {})}
             if llama_quantization_metadata is not None:
-                model_options = model_options.copy()
                 model_options["quantization_metadata"] = llama_quantization_metadata
             super().__init__(device=device, dtype=dtype, model_options=model_options, model_type=model_type, mtp=mtp)
     return Qwen35TEModel_

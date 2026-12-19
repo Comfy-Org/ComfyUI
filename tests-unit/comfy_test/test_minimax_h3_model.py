@@ -44,7 +44,9 @@ def test_refiner_attention_uses_activation_dtype(monkeypatch):
     assert output.dtype == torch.bfloat16
 
 
-def test_refiner_receives_sampling_transformer_options(monkeypatch):
+@pytest.mark.parametrize("in_training", [False, True])
+def test_refiner_receives_sampling_transformer_options(monkeypatch, in_training):
+    monkeypatch.setattr("comfy.model_management.in_training", in_training)
     diffusion_model = MiniMaxH3Model(
         hidden_size=8, num_layers=0, token_refiner_num_layers=0,
         num_attention_heads=1, attention_head_dim=8, ffn_hidden_size=8,

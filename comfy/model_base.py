@@ -23,6 +23,7 @@ import logging
 import comfy.ldm.lightricks.av_model
 import comfy.ldm.minimax.model
 import comfy.ldm.minimax.sampling
+import comfy.ldm.ace.music_flash
 import comfy.ldm.minimax_music.dit
 import comfy.ldm.yue2.model
 import comfy.nested_tensor
@@ -74,6 +75,7 @@ import comfy.ldm.krea2.model
 import comfy.ldm.kandinsky5.model
 import comfy.ldm.anima.model
 import comfy.ldm.trellis2.model
+import comfy.ldm.direct3d_v3.model
 import comfy.ldm.ace.ace_step15
 import comfy.ldm.cogvideo.model
 import comfy.ldm.rt_detr.rtdetr_v4
@@ -87,8 +89,10 @@ from comfy.ldm.sensenova.sampling import SenseNovaModelSampling, time_snr_shift
 import comfy.ldm.depth_anything_3.model
 import comfy.ldm.moss_image.model
 import comfy.ldm.fibo2.model
+import comfy.ldm.pan2.model
 
 import comfy.model_management
+import comfy.utils
 import comfy.patcher_extension
 import comfy.conds
 import comfy.ops
@@ -115,6 +119,7 @@ class ModelType(Enum):
     IMG_TO_IMG_FLOW = 11
     V_PREDICTION_DDPM = 12
     FLOW_AV = 13
+    FLOW_NOISY_LATENT = 14
 
 
 def model_sampling(model_config, model_type):
@@ -154,6 +159,9 @@ def model_sampling(model_config, model_type):
     elif model_type == ModelType.FLOW_AV:
         c = comfy.model_sampling.CONST
         s = comfy.model_sampling.ModelSamplingAV
+    elif model_type == ModelType.FLOW_NOISY_LATENT:
+        c = comfy.model_sampling.CONST_NOISY_LATENT
+        s = comfy.model_sampling.ModelSamplingDiscreteFlow
 
     class ModelSampling(s, c):
         pass
@@ -347,6 +355,10 @@ class BaseModel(torch.nn.Module):
     def context_window_modality_dims(self, latent_shapes, dim):
         """Temporal dim of each stream of a packed multimodal latent for context windows."""
         return [dim] * len(latent_shapes)
+
+    def denoise_mask_conds(self, denoise_mask, latent_shapes):
+        """Model conds derived from the sampling denoise mask, rebuilt when a sampler masks a sub-latent."""
+        return {}
 
     def extra_conds(self, **kwargs):
         out = {}
@@ -1239,6 +1251,9 @@ class LTXAV(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.lightricks.av_model.LTXAVModel) #TODO
 
+    def get_dynamic_vram__units(self):
+        return (list(self.diffusion_model.transformer_blocks), []) if self.diffusion_model.diffusion_graphs else ([], [])
+
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
         attention_mask = kwargs.get("attention_mask", None)
@@ -2015,6 +2030,23 @@ class Trellis2(BaseModel):
                 out[k] = comfy.conds.CONDConstant(v)
         return out
 
+class Direct3DV3(BaseModel):
+    def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
+        super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.direct3d_v3.model.Direct3DV3)
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        if "direct3d_coords" not in kwargs:
+            raise ValueError("Direct3D-V3 needs positive and negative conditioning from the Direct3D-V3 Conditioning node.")
+        for k in ("direct3d_coords", "direct3d_coord_counts", "direct3d_resolution"):
+            out[k] = comfy.conds.CONDConstant(kwargs[k])
+        if "direct3d_view_weights" in kwargs:
+            out["direct3d_view_weights"] = comfy.conds.CONDConstant(kwargs["direct3d_view_weights"])
+            out["direct3d_view_turns"] = comfy.conds.CONDConstant(kwargs["direct3d_view_turns"])
+        if "direct3d_view_context" in kwargs:
+            out["direct3d_view_context"] = comfy.conds.CONDRegular(kwargs["direct3d_view_context"])
+        return out
+
 class WAN21_FlowRVS(WAN21):
     def __init__(self, model_config, model_type=ModelType.IMG_TO_IMG_FLOW, image_to_video=False, device=None):
         model_config.unet_config["model_type"] = "t2v"
@@ -2223,6 +2255,12 @@ class Hunyuan3Dv2_1(BaseModel):
             out['guidance'] = comfy.conds.CONDRegular(torch.FloatTensor([guidance]))
         return out
 
+class MiniMaxH3Payload(comfy.conds.CONDConstant):
+    def can_concat(self, other):
+        # H3 packs one sample per forward, including when CFG branches share their references.
+        return False
+
+
 class MiniMaxH3(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW_AV, device=None, unet_model=comfy.ldm.minimax.model.MiniMaxH3Model):
         super().__init__(model_config, model_type, device=device, unet_model=unet_model)
@@ -2284,7 +2322,7 @@ class MiniMaxH3(BaseModel):
 
         denoise_mask = kwargs.get("denoise_mask", None)
         if denoise_mask is not None:
-            out.update(self._denoise_mask_conds(denoise_mask, latent_shapes))
+            out.update(self.denoise_mask_conds(denoise_mask, latent_shapes))
 
         if cross_attn is not None and latent_shapes is not None and len(latent_shapes) > 1:
             # packed layout built once per sampling run, h/w rounded up to the DiT's 2x2 patch
@@ -2293,7 +2331,7 @@ class MiniMaxH3(BaseModel):
                 cross_attn.shape[1], vs[2], (vs[3] + 1) // 2 * 2, (vs[4] + 1) // 2 * 2,
                 latent_shapes[1][-1], keyframes=payload.get("keyframes"),
                 refs=payload.get("refs"))
-        out['minimax_payload'] = comfy.conds.CONDConstant(payload)
+        out['minimax_payload'] = MiniMaxH3Payload(payload)
         return out
 
     @staticmethod
@@ -2332,7 +2370,7 @@ class MiniMaxH3(BaseModel):
         a0, a1 = audio_window.index_list[0], audio_window.index_list[-1] + 1
         rescale = comfy.ldm.minimax.model.FRAME_RESCALE
         keyframes = []
-        for kf in payload["keyframes"]:
+        for kf in payload.get("keyframes") or []:
             f = kf["resolved_frame_index"]
             latent = kf.get("latent")
             if latent is not None:
@@ -2352,15 +2390,27 @@ class MiniMaxH3(BaseModel):
                 j0, j1 = max(0, math.ceil(a0 - t)), min(audio.shape[-1], math.ceil(a1 - t))
                 if j1 > j0:
                     keyframes.append({"resolved_frame_index": (t + j0 - a0) / rescale, "audio_latent": audio[..., j0:j1]})
+        refs = []
+        for blk in payload.get("refs") or []:
+            # a reference video as long as the target, like the draft of an IC upscale, follows its timeline
+            if blk["kind"] in ("video", "video_audio") and blk["latent_t"] == window.total_frames:
+                latent = window.get_tensor(blk["latent"])
+                blk = dict(blk, latent=latent, latent_t=latent.shape[2])
+                if blk["ref_audio_t"]:
+                    audio = blk["audio_latent"][..., a0:a1]
+                    blk.update(audio_latent=audio if audio.shape[-1] else None, ref_audio_t=audio.shape[-1])
+            refs.append(blk)
         payload = {k: v for k, v in payload.items() if k != "layout"}  # forward rebuilds it for the window
         payload["keyframes"] = keyframes
-        payload.update(self._cond_latents(keyframes, payload.get("refs")))
+        payload["refs"] = refs
+        payload.update(self._cond_latents(keyframes, refs))
         return payload
 
     def resize_cond_for_context_window(self, cond_key, cond_value, window, x_in, device, retain_index_list=[]):
         if cond_key == "audio_denoise_mask":
             return cond_value._copy_with(window.get_window_for_modality(1).get_tensor(cond_value.cond, device))
-        if cond_key == "minimax_payload" and cond_value.cond.get("keyframes"):
+        if cond_key == "minimax_payload" and (cond_value.cond.get("keyframes") or any(
+                r["kind"] in ("video", "video_audio") and r["latent_t"] == window.total_frames for r in cond_value.cond.get("refs") or [])):
             return cond_value._copy_with(self._window_payload(cond_value.cond, window))
         return super().resize_cond_for_context_window(cond_key, cond_value, window, x_in, device, retain_index_list=retain_index_list)
 
@@ -2394,7 +2444,7 @@ class MiniMaxH3(BaseModel):
             out['audio_denoise_mask'] = masks[1][:1].amax(dim=1, keepdim=True)
         return out
 
-    def _denoise_mask_conds(self, denoise_mask, latent_shapes):
+    def denoise_mask_conds(self, denoise_mask, latent_shapes):
         return {name: comfy.conds.CONDRegular(value) for name, value in self._denoise_mask_values(denoise_mask, latent_shapes).items()}
 
     def scale_latent_inpaint(self, sigma, noise, latent_image, x=None, denoise_mask=None, **kwargs):
@@ -2520,12 +2570,12 @@ class SenseNovaSharedList(comfy.conds.CONDList):
         return self._copy_with(self.cond)
 
 class SenseNovaU15(BaseModel):
-    PATCH_SIZE = 32
-
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.sensenova.model.SenseNovaU15)
         self.model_sampling = SenseNovaModelSampling(model_config)
-        self.memory_usage_factor_conds = ("reference_images",)
+
+    def get_dynamic_vram__units(self):
+        return list(self.diffusion_model.layers), []
 
     def process_timestep(self, timestep, **kwargs):
         base_timestep = timestep / self.model_sampling.multiplier
@@ -2533,109 +2583,25 @@ class SenseNovaU15(BaseModel):
 
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
-        text_input_ids = kwargs.get("text_input_ids")
-        if text_input_ids is not None:
+        references = comfy.ldm.sensenova.conditioning.split_reference_batches(kwargs.get("reference_latents") or [])
+        if len(references) != kwargs.get("sensenova_reference_count", 0):
+            raise ValueError("Encode reference images with SenseNova Conditioning before sampling.")
+        if "prefix_keys" in kwargs:
             device = kwargs["device"]
-            reference_images = kwargs.get("reference_latents")
-            if reference_images is not None:
-                reference_images = comfy.ldm.sensenova.conditioning.preprocess_references(reference_images)
-            image_only = kwargs.get("prompt_type") == "negative"
-            indexes = None
-            prefix_mask = None
-            if reference_images:
-                reference_grids = [
-                    (
-                        max(1, math.ceil(image.shape[-2] / self.PATCH_SIZE)),
-                        max(1, math.ceil(image.shape[-1] / self.PATCH_SIZE)),
-                    )
-                    for image in reference_images
-                ]
-                text_input_ids = comfy.ldm.sensenova.conditioning.condition_input_ids(
-                    text_input_ids,
-                    reference_grids,
-                    image_only=image_only,
-                )
-                indexes = comfy.ldm.sensenova.conditioning.thw_indexes(text_input_ids, reference_grids)
-                prefix_mask = comfy.ldm.sensenova.conditioning.block_causal_mask(
-                    indexes, dtype=self.get_dtype_inference()
-                )
-
-            if kwargs.get("hooks") is None:
-                dtype = self.get_dtype_inference()
-                prefix_keys, prefix_values, prefix_time = (
-                    self.diffusion_model.preprocess_prefix(
-                        text_input_ids.to(device=device),
-                        [
-                            image.to(device=device, dtype=dtype)
-                            for image in reference_images
-                        ]
-                        if reference_images
-                        else None,
-                        indexes.to(device=device) if indexes is not None else None,
-                        prefix_mask.to(device=device)
-                        if prefix_mask is not None
-                        else None,
-                    )
-                )
-                out["prefix_keys"] = SenseNovaSharedList(prefix_keys)
-                out["prefix_values"] = SenseNovaSharedList(prefix_values)
-                out["prefix_time"] = SenseNovaSharedRegular(prefix_time)
-            else:
-                if reference_images:
-                    out["prefix_indexes"] = SenseNovaSharedRegular(indexes)
-                    out["prefix_mask"] = SenseNovaSharedRegular(prefix_mask)
-                    out["reference_images"] = SenseNovaSharedList(reference_images)
-                out["text_input_ids"] = SenseNovaSharedRegular(text_input_ids)
+            dtype = self.get_dtype_inference()
+            for key in ("prefix_keys", "prefix_values"):
+                out[key] = SenseNovaSharedList([value.to(device=device, dtype=dtype) for value in kwargs[key]])
+            out["prefix_time"] = SenseNovaSharedRegular(kwargs["prefix_time"].to(device=device))
         return out
 
     def extra_conds_shapes(self, **kwargs):
-        images = kwargs.get("reference_latents")
-        images = comfy.ldm.sensenova.conditioning.split_reference_batches(images) if images is not None else []
-        reference_grids = [
-            (
-                max(1, math.ceil(image.shape[-3] / self.PATCH_SIZE)),
-                max(1, math.ceil(image.shape[-2] / self.PATCH_SIZE)),
-            )
-            for image in images
-        ]
-        reference_pixels = sum(
-            height * width * self.PATCH_SIZE**2
-            for height, width in reference_grids
-        )
-        out = {}
-        if reference_pixels:
-            out["reference_images"] = [1, 3, reference_pixels]
-        text_input_ids = kwargs.get("text_input_ids")
-        if text_input_ids is not None:
-            if reference_grids:
-                length = comfy.ldm.sensenova.conditioning.conditioned_input_length(
-                    text_input_ids.shape[1],
-                    reference_grids,
-                    image_only=kwargs.get("prompt_type") == "negative",
-                )
-            else:
-                length = text_input_ids.shape[1]
-            out["prefix_mask"] = [1, 1, length, length]
-            if kwargs.get("hooks") is None:
-                prefix_shape = [
-                    1,
-                    comfy.ldm.sensenova.model.NUM_KV_HEADS,
-                    comfy.ldm.sensenova.model.NUM_LAYERS
-                    * length
-                    * comfy.ldm.sensenova.model.HEAD_DIM,
-                ]
-                out["prefix_keys"] = prefix_shape
-                out["prefix_values"] = prefix_shape
-        return out
+        return {key: [sum(value.numel() for value in kwargs[key])] for key in ("prefix_keys", "prefix_values") if key in kwargs}
 
     def memory_required(self, input_shape, cond_shapes={}):
         memory = super().memory_required(input_shape, cond_shapes)
         dtype_size = comfy.model_management.dtype_size(self.get_dtype_inference())
-        return memory + sum(
-            math.prod(shape) * dtype_size
-            for key in ("prefix_mask", "prefix_keys", "prefix_values")
-            for shape in cond_shapes.get(key, ())
-        )
+        return memory + sum(math.prod(shape) * dtype_size for key in ("prefix_keys", "prefix_values") for shape in cond_shapes.get(key, ()))
+
 
 class Chroma(Flux):
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None, unet_model=comfy.ldm.chroma.model.Chroma):
@@ -2732,6 +2698,25 @@ class YuE2(BaseModel):
     def memory_required(self, input_shape, cond_shapes={}):
         context_size = sum(math.prod(shape) for shape in cond_shapes.get("c_crossattn", []))
         return super().memory_required(input_shape, cond_shapes) + context_size * comfy.model_management.dtype_size(self.get_dtype_inference())
+
+
+class AceMusicFlash(BaseModel):
+    def __init__(self, model_config, device=None):
+        super().__init__(model_config, ModelType.FLOW, device=device, unet_model=comfy.ldm.ace.music_flash.AceMusicFlashDiT)
+
+    def get_dynamic_vram__units(self):
+        return list(self.diffusion_model.layers), []
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        device, dtype = kwargs["device"], self.get_dtype_inference()
+        text, fixed, music = self.diffusion_model.prepare(
+            kwargs["cross_attn"].to(device=device, dtype=dtype), kwargs["lyrics"].to(device=device, dtype=dtype),
+            kwargs["audio_codes"].to(device=device), kwargs["noise"].shape[-1])
+        out["c_crossattn"] = comfy.conds.CONDRegular(text)
+        out["fixed"] = comfy.conds.CONDRegular(fixed)
+        out["music"] = comfy.conds.CONDRegular(music)
+        return out
 
 
 class MiniMaxMusic3(BaseModel):
@@ -2843,7 +2828,7 @@ class QwenImage21(QwenImage):
         transformer_options = model_options.get("transformer_options", {})
         options = transformer_options.get("qwen_image21_cache", {})
         model = self.diffusion_model
-        if options.get("device", "auto") != "auto" or not model.can_cache_prefix(transformer_options):
+        if options.get("device", "auto") != "auto" or not self.current_patcher.is_dynamic() or not model.can_cache_prefix(transformer_options):
             return None
 
         heads = model.transformer_blocks[0].attn.heads
@@ -2900,6 +2885,7 @@ class JoyImage(BaseModel):
 class Ideogram4(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.ideogram4.model.Ideogram4Transformer2DModel)
+        self.memory_usage_factor_conds = ("ref_latents",)
 
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
@@ -2910,12 +2896,25 @@ class Ideogram4(BaseModel):
         cross_attn = kwargs.get("cross_attn", None)
         if cross_attn is not None:
             out['c_crossattn'] = comfy.conds.CONDRegular(cross_attn)
+        ref_latents = kwargs.get("reference_latents", None)
+        if ref_latents is not None:
+            out['ref_latents'] = comfy.conds.CONDList([self.process_latent_in(lat) for lat in ref_latents])
+        return out
+
+    def extra_conds_shapes(self, **kwargs):
+        out = {}
+        ref_latents = kwargs.get("reference_latents", None)
+        if ref_latents is not None:  # a reference token covers 2x2 latent cells, odd sizes are padded
+            out['ref_latents'] = list([1, 16, sum(map(lambda a: ((a.shape[-2] + 1) // 2) * ((a.shape[-1] + 1) // 2), ref_latents))])
         return out
 
 class Krea2(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.krea2.model.SingleStreamDiT)
         self.memory_usage_factor_conds = ("ref_latents",)
+
+    def get_dynamic_vram__units(self):
+        return list(self.diffusion_model.blocks), []
 
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
@@ -2989,6 +2988,30 @@ class MOSSImage(BaseModel):
             return noise.new_zeros((noise.shape[0], channels) + noise.shape[2:])
         image = utils.common_upscale(image.to(kwargs["device"]), noise.shape[-1], noise.shape[-2], "bilinear", "center")
         return utils.resize_to_batch_size(self.process_latent_in(image), noise.shape[0])
+
+class PAN2(BaseModel):
+    def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
+        super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.pan2.model.PAN2)
+        if "pdd_sigmas" in model_config.unet_config:
+            # a PDD student samples on the grid its heads were distilled for
+            self.model_sampling = comfy.ldm.minimax.sampling.MiniMaxH3ImageModelSampling(model_config)
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        cross_attn = kwargs.get("cross_attn", None)
+        # no repeat padding, the joint attention would weight repeated caption tokens: cond and uncond of different lengths run separately
+        if cross_attn is not None:
+            out['c_crossattn'] = comfy.conds.CONDRegular(cross_attn)
+        return out
+
+    def concat_cond(self, **kwargs):
+        # [clean latent of the known frames, their mask], zeros for text to video
+        noise = kwargs["noise"]
+        denoise_mask = kwargs.get("denoise_mask", None)
+        if denoise_mask is None:
+            return noise.new_zeros((noise.shape[0], noise.shape[1] + 1) + noise.shape[2:])
+        known = 1.0 - denoise_mask[:, :1]
+        return torch.cat((kwargs["latent_image"] * known, known), dim=1)
 
 class Fibo2(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
@@ -3195,6 +3218,13 @@ class Kandinsky5Image(Kandinsky5):
         super().__init__(model_config, model_type, device=device)
 
     def concat_cond(self, **kwargs):
+        return None
+
+class KandinskyImageSR(Kandinsky5Image):
+    def __init__(self, model_config, model_type=ModelType.FLOW_NOISY_LATENT, device=None):
+        super().__init__(model_config, model_type, device=device)
+
+    def encode_adm(self, **kwargs):
         return None
 
 class RT_DETR_v4(BaseModel):

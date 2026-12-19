@@ -128,6 +128,7 @@ class PH3ImageQwen3VL(MiniMaxQwen3VL):
 
     def forward(self, *args, **kwargs):
         x, hidden_states = super().forward(*args, **kwargs)
+        hidden_states[:, -1] = x  # The P-H3 connector expects the normalized final layer.
         return x, self.text_connector(hidden_states)
 
 
