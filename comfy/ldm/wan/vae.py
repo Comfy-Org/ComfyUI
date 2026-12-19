@@ -1,12 +1,14 @@
 # original version: https://github.com/Wan-Video/Wan2.1/blob/main/wan/modules/vae.py
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 
+import contextlib
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 from comfy.ldm.modules.diffusionmodules.model import vae_attention, torch_cat_if_needed
 
+import comfy.model_management
 import comfy.ops
 ops = comfy.ops.disable_weight_init
 
@@ -459,34 +461,40 @@ class WanVAE(nn.Module):
                                  attn_scales, self.temperal_upsample, dropout)
 
     def encode(self, x):
-        conv_idx = [0]
-        ## cache
-        t = x.shape[2]
-        t = 1 + ((t - 1) // 4) * 4
-        iter_ = 1 + (t - 1) // 2
-        feat_map = None
-        if iter_ > 1:
-            feat_map = [None] * count_cache_layers(self.encoder)
-        ## 对encode输入的x，按时间拆分为1、2、2、2....(总帧数先按4N+1向下取整)
-        for i in range(iter_):
+        ctx = (
+            torch.backends.cudnn.flags(enabled=False)
+            if x.ndim == 5 and comfy.model_management.should_disable_miopen_3d(x.device)
+            else contextlib.nullcontext()
+        )
+        with ctx:
             conv_idx = [0]
-            if i == 0:
-                out = self.encoder(
-                    x[:, :, :1, :, :],
-                    feat_cache=feat_map,
-                    feat_idx=conv_idx)
-            else:
-                out_ = self.encoder(
-                    x[:, :, 1 + 2 * (i - 1):1 + 2 * i, :, :],
-                    feat_cache=feat_map,
-                    feat_idx=conv_idx,
-                    final=(i == (iter_ - 1)))
-                if out_ is None:
-                    continue
-                out = torch.cat([out, out_], 2)
+            ## cache
+            t = x.shape[2]
+            t = 1 + ((t - 1) // 4) * 4
+            iter_ = 1 + (t - 1) // 2
+            feat_map = None
+            if iter_ > 1:
+                feat_map = [None] * count_cache_layers(self.encoder)
+            ## 对encode输入的x，按时间拆分为1、2、2、2....(总帧数先按4N+1向下取整)
+            for i in range(iter_):
+                conv_idx = [0]
+                if i == 0:
+                    out = self.encoder(
+                        x[:, :, :1, :, :],
+                        feat_cache=feat_map,
+                        feat_idx=conv_idx)
+                else:
+                    out_ = self.encoder(
+                        x[:, :, 1 + 2 * (i - 1):1 + 2 * i, :, :],
+                        feat_cache=feat_map,
+                        feat_idx=conv_idx,
+                        final=(i == (iter_ - 1)))
+                    if out_ is None:
+                        continue
+                    out = torch.cat([out, out_], 2)
 
-        mu, log_var = self.conv1(out).chunk(2, dim=1)
-        return mu
+            mu, log_var = self.conv1(out).chunk(2, dim=1)
+            return mu
 
     def decode(self, z):
         # z: [b,c,t,h,w]
