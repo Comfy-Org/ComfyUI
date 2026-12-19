@@ -332,6 +332,16 @@ def renders_safely_as_image(content_type: str | None, sec_fetch_dest: str | None
     return (content_type or '').split(';', 1)[0].strip().lower() == 'image/svg+xml'
 
 
+def _resolved_directory_path(path: str) -> str:
+    path = os.path.realpath(path)
+    # ntpath.commonpath treats a bare UNC share as drive-relative, unlike
+    # its children. Give both operands a root without changing drive-relative C:.
+    drive, tail = os.path.splitdrive(path)
+    if not tail and drive.startswith("\\\\"):
+        return drive + os.sep
+    return path
+
+
 def is_within_directory(directory: str, target: str) -> bool:
     """Return True if `target` resolves to a path inside `directory`.
 
@@ -339,8 +349,8 @@ def is_within_directory(directory: str, target: str) -> bool:
     that points elsewhere cannot escape the containment check at open time.
     """
     try:
-        directory = os.path.realpath(directory)
-        target = os.path.realpath(target)
+        directory = _resolved_directory_path(directory)
+        target = _resolved_directory_path(target)
         return os.path.commonpath((directory, target)) == directory
     except ValueError:
         # ValueError is raised by realpath() on a path with an embedded null
