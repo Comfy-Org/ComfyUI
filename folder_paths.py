@@ -68,6 +68,7 @@ folder_names_and_paths["detection"] = ([os.path.join(models_dir, "detection")], 
 
 output_directory = os.path.join(base_path, "output")
 temp_directory = os.path.join(base_path, "temp")
+previews_directory = os.path.join(base_path, "previews")
 input_directory = os.path.join(base_path, "input")
 user_directory = os.path.join(base_path, "user")
 
@@ -131,6 +132,10 @@ def set_input_directory(input_dir: str) -> None:
     global input_directory
     input_directory = input_dir
 
+def set_previews_directory(previews_dir: str) -> None:
+    global previews_directory
+    previews_directory = previews_dir
+
 def get_output_directory() -> str:
     global output_directory
     return output_directory
@@ -142,6 +147,10 @@ def get_temp_directory() -> str:
 def get_input_directory() -> str:
     global input_directory
     return input_directory
+
+def get_previews_directory() -> str:
+    """Where generated asset previews are stored. Not served by type through /view."""
+    return previews_directory
 
 def get_user_directory() -> str:
     return user_directory
@@ -323,6 +332,16 @@ def renders_safely_as_image(content_type: str | None, sec_fetch_dest: str | None
     return (content_type or '').split(';', 1)[0].strip().lower() == 'image/svg+xml'
 
 
+def _resolved_directory_path(path: str) -> str:
+    path = os.path.realpath(path)
+    # ntpath.commonpath treats a bare UNC share as drive-relative, unlike
+    # its children. Give both operands a root without changing drive-relative C:.
+    drive, tail = os.path.splitdrive(path)
+    if not tail and drive.startswith("\\\\"):
+        return drive + os.sep
+    return path
+
+
 def is_within_directory(directory: str, target: str) -> bool:
     """Return True if `target` resolves to a path inside `directory`.
 
@@ -330,25 +349,14 @@ def is_within_directory(directory: str, target: str) -> bool:
     that points elsewhere cannot escape the containment check at open time.
     """
     try:
-        directory = os.path.realpath(directory)
-        target = os.path.realpath(target)
+        directory = _resolved_directory_path(directory)
+        target = _resolved_directory_path(target)
+        return os.path.commonpath((directory, target)) == directory
     except ValueError:
         # ValueError is raised by realpath() on a path with an embedded null
-        # byte. The target is not safely within the directory.
+        # byte, and by commonpath() on Windows when the paths are on different
+        # drives. In either case the target is not safely within the directory.
         return False
-    # A prefix comparison rather than commonpath(): commonpath() raises
-    # ValueError on Windows both for paths on different drives and, more
-    # subtly, when `directory` is a bare UNC share root like `\\server\share`
-    # (no trailing separator) and `target` is a path inside it - the two are
-    # classified as having different "roots" by ntpath.splitroot(). Comparing
-    # against `directory` with a trailing separator added (unless it's a root
-    # like "/" or "C:\" that already ends in one) avoids that, while still
-    # rejecting a sibling directory with a shared prefix (e.g. `/a/b` vs `/a/bc`).
-    # normcase() is a no-op on POSIX; on Windows it lowercases so a target
-    # differing only in case from `directory` still compares as contained.
-    directory, target = os.path.normcase(directory), os.path.normcase(target)
-    directory_prefix = directory if directory.endswith(os.sep) else directory + os.sep
-    return target == directory or target.startswith(directory_prefix)
 
 
 def get_annotated_filepath(name: str, default_dir: str | None=None) -> str:

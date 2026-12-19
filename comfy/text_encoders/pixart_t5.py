@@ -5,7 +5,7 @@ import comfy.text_encoders.t5
 import comfy.text_encoders.sd3_clip
 from comfy.sd1_clip import gen_empty_tokens
 
-from transformers import T5TokenizerFast
+from .tokenizer import T5TokenizerFast
 
 class T5XXLModel(comfy.text_encoders.sd3_clip.T5XXLModel):
     def __init__(self, **kwargs):

@@ -1,6 +1,6 @@
 from comfy import sd1_clip
 from comfy import sdxl_clip
-from transformers import T5TokenizerFast
+from .tokenizer import T5TokenizerFast
 import comfy.text_encoders.t5
 import torch
 import os

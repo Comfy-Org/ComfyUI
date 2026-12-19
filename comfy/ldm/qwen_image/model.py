@@ -6,11 +6,12 @@ from typing import Optional, Tuple
 from einops import repeat
 
 from comfy.ldm.lightricks.model import TimestepEmbedding, Timesteps
-from comfy.ldm.modules.attention import optimized_attention_masked
+from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_masked
 from comfy.ldm.flux.layers import EmbedND
 import comfy.ldm.common_dit
 import comfy.patcher_extension
 from comfy.ldm.flux.math import apply_rope1
+from comfy.ldm.modules.torus import torus_layout
 
 class GELU(nn.Module):
     def __init__(self, dim_in: int, dim_out: int, approximate: str = "none", bias: bool = True, dtype=None, device=None, operations=None):
@@ -108,6 +109,7 @@ class Attention(nn.Module):
         operations=None
     ):
         super().__init__()
+        self.comfy_attention = ComfyAttention()
         self.inner_dim = out_dim if out_dim is not None else dim_head * heads
         self.inner_kv_dim = self.inner_dim
         self.heads = heads
@@ -172,6 +174,7 @@ class Attention(nn.Module):
         joint_query = torch.cat([txt_query, img_query], dim=2)
         joint_key = torch.cat([txt_key, img_key], dim=2)
         joint_value = torch.cat([txt_value, img_value], dim=2)
+        del img_query, img_key, img_value, txt_query, txt_key, txt_value
 
         if encoder_hidden_states_mask is not None:
             attn_mask = torch.zeros((batch_size, 1, seq_txt + seq_img), dtype=hidden_states.dtype, device=hidden_states.device)
@@ -179,7 +182,7 @@ class Attention(nn.Module):
         else:
             attn_mask = None
 
-        extra_options["img_slice"] = [txt_query.shape[2], joint_query.shape[2]]
+        extra_options["img_slice"] = [seq_txt, joint_query.shape[2]]
         if "attn1_patch" in transformer_patches:
             patch = transformer_patches["attn1_patch"]
             for p in patch:
@@ -188,10 +191,13 @@ class Attention(nn.Module):
 
         joint_query = apply_rope1(joint_query, image_rotary_emb)
         joint_key = apply_rope1(joint_key, image_rotary_emb)
+        joint_query = AttentionTensorContainer(joint_query)
+        joint_key = AttentionTensorContainer(joint_key)
+        joint_value = AttentionTensorContainer(joint_value)
 
         joint_hidden_states = optimized_attention_masked(joint_query, joint_key, joint_value, self.heads,
                                                          attn_mask, transformer_options=transformer_options,
-                                                         skip_reshape=True)
+                                                         skip_reshape=True, preferred_attention=self.comfy_attention)
 
         txt_attn_output = joint_hidden_states[:, :seq_txt, :]
         img_attn_output = joint_hidden_states[:, seq_txt:, :]
@@ -454,6 +460,7 @@ class QwenImageTransformer2DModel(nn.Module):
 
         hidden_states, img_ids, orig_shape = self.process_img(x)
         num_embeds = hidden_states.shape[1]
+        grids = [(0, orig_shape[-3])]  # target and same-size references, which wrap together
 
         timestep_zero_index = None
         if ref_latents is not None:
@@ -485,6 +492,8 @@ class QwenImageTransformer2DModel(nn.Module):
                     h = max(h, ref.shape[-2] + h_offset)
                     w = max(w, ref.shape[-1] + w_offset)
 
+                if ref.shape[-2:] == x.shape[-2:] and h_offset == 0 and w_offset == 0:
+                    grids.append((hidden_states.shape[1], ref.shape[-3]))
                 kontext, kontext_ids, _ = self.process_img(ref, index=index, h_offset=h_offset, w_offset=w_offset)
                 hidden_states = torch.cat([hidden_states, kontext], dim=1)
                 img_ids = torch.cat([img_ids, kontext_ids], dim=1)
@@ -516,6 +525,13 @@ class QwenImageTransformer2DModel(nn.Module):
                 encoder_hidden_states = out["txt"]
                 img_ids = out["img_ids"]
                 txt_ids = out["txt_ids"]
+
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # the keys are [text, image], one per position: a KV cache drops the reference tokens but keeps their keys
+            seq_txt = encoder_hidden_states.shape[1]
+            h_len, w_len = orig_shape[-2] // 2, orig_shape[-1] // 2
+            transformer_options = {**transformer_options, "torus": [torus_layout(seq_txt + img_ids.shape[1], [(seq_txt + s, f) for s, f in grids], [(0, seq_txt)], (orig_shape[-3], h_len, w_len), tiling, self.pe_embedder(img_ids[:1, :h_len * w_len])[0, 0])]}
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         image_rotary_emb = self.pe_embedder(ids).to(x.dtype).contiguous()

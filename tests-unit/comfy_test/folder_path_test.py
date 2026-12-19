@@ -1,8 +1,9 @@
 ### 🗻 This file is created through the spirit of Mount Fuji at its peak
 # TODO(yoland): clean up this after I get back down
-import sys
-import pytest
 import ntpath
+from types import SimpleNamespace
+
+import pytest
 import os
 import tempfile
 from unittest.mock import patch
@@ -10,8 +11,6 @@ from importlib import reload
 
 import folder_paths
 import comfy.cli_args
-from comfy.options import enable_args_parsing
-enable_args_parsing()
 
 
 @pytest.fixture()
@@ -27,17 +26,13 @@ def temp_dir():
 
 
 @pytest.fixture
-def set_base_dir():
+def set_base_dir(monkeypatch):
     def _set_base_dir(base_dir):
-        # Mock CLI args
-        with patch.object(sys, 'argv', ["main.py", "--base-directory", base_dir]):
-            reload(comfy.cli_args)
-            reload(folder_paths)
-    yield _set_base_dir
-    # Reload the modules after each test to ensure isolation
-    with patch.object(sys, 'argv', ["main.py"]):
-        reload(comfy.cli_args)
+        monkeypatch.setattr(comfy.cli_args.args, "base_directory", base_dir)
         reload(folder_paths)
+    yield _set_base_dir
+    monkeypatch.undo()
+    reload(folder_paths)
 
 
 def test_get_directory_by_type(clear_folder_paths):
@@ -166,52 +161,31 @@ def test_base_path_change_clears_old(set_base_dir):
         assert len(folder_paths.get_folder_paths(name)) == 2
 
 
-def test_models_directory_cli_and_getters(temp_dir):
+def test_models_directory_cli_and_getters(temp_dir, monkeypatch):
     try:
-        with patch.object(sys, 'argv', ["main.py", "--models-directory", temp_dir]):
-            reload(comfy.cli_args)
-            reload(folder_paths)
+        monkeypatch.setattr(comfy.cli_args.args, "models_directory", temp_dir)
+        reload(folder_paths)
 
         assert folder_paths.models_dir == os.path.abspath(temp_dir)
 
         with pytest.raises(Exception):
             comfy.cli_args.is_valid_directory(os.path.join(temp_dir, "non_existent_folder_path"))
     finally:
-        with patch.object(sys, 'argv', ["main.py"]):
-            reload(comfy.cli_args)
-            reload(folder_paths)
+        monkeypatch.undo()
+        reload(folder_paths)
 
 
-def test_is_within_directory_unc_share_root(monkeypatch):
-    # Regression test for #16086: --output-directory set to a bare UNC share
-    # root (e.g. r"\\nas\temp_fast", no trailing separator) made
-    # is_within_directory() reject every subfolder inside it. ntpath.splitroot()
-    # gives that bare root an empty "root" component while a subpath like
-    # r"\\nas\temp_fast\dataset" gets root="\\"; ntpath.commonpath() treats the
-    # mismatch as mixing an absolute and a relative path and raises ValueError,
-    # which was being swallowed into `False`.
-    #
-    # ntpath.realpath() has no OS-level effect on a non-Windows CI runner (the
-    # `nt` module it needs is unavailable, so it falls back to plain
-    # normalization), so patching it in here exercises the real Windows-only
-    # ntpath.commonpath() bug without needing an actual Windows host.
-    monkeypatch.setattr(os.path, "realpath", ntpath.realpath)
-    monkeypatch.setattr(os, "sep", "\\")
-
-    directory = r"\\nas\temp_fast"
-    target = r"\\nas\temp_fast\dataset"
-    assert folder_paths.is_within_directory(directory, target) is True
-
-
-def test_is_within_directory_case_insensitive_on_windows(monkeypatch):
-    # Windows paths are case-insensitive: a target that differs only in case
-    # from `directory` must still be reported as contained. posixpath.normcase
-    # is a no-op, so patch it to ntpath's lowercasing version too.
-    monkeypatch.setattr(os.path, "realpath", ntpath.realpath)
-    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
-    monkeypatch.setattr(os, "sep", "\\")
-
-    directory = r"C:\Output"
-    target = r"c:\output\dataset"
-    assert folder_paths.is_within_directory(directory, target) is True
-
+@pytest.mark.parametrize("target, expected", [
+    (r"\\nas\temp_fast", True),
+    ("\\\\nas\\temp_fast\\", True),
+    (r"\\nas\temp_fast\dataset", True),
+    (r"\\NAS\TEMP_FAST\dataset", True),
+    (r"\\nas\temp_faster\dataset", False),
+    (r"\\other\temp_fast\dataset", False),
+    (r"C:\temp_fast\dataset", False),
+])
+def test_is_within_directory_unc_share_root(monkeypatch, target, expected):
+    # Use Windows path semantics on all platforms without contacting a share.
+    path = SimpleNamespace(realpath=ntpath.normpath, splitdrive=ntpath.splitdrive, commonpath=ntpath.commonpath)
+    monkeypatch.setattr(folder_paths, "os", SimpleNamespace(path=path, sep="\\"))
+    assert folder_paths.is_within_directory(r"\\nas\temp_fast", target) is expected
