@@ -7,7 +7,6 @@ from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.pruna import (
     PrunaAvatarInput,
     PrunaPredictionRequest,
-    PrunaPredictionResponse,
     PrunaPredictionStatusResponse,
     PrunaReferenceVideoInput,
     PrunaUpscaleInput,
@@ -15,11 +14,9 @@ from comfy_api_nodes.apis.pruna import (
     PrunaVideoInput,
 )
 from comfy_api_nodes.util import (
-    ApiEndpoint,
     download_url_to_video_output,
     downscale_video_to_max_pixels,
-    poll_op,
-    sync_op,
+    router_op,
     upload_audio_to_comfyapi,
     upload_file_to_comfyapi,
     upload_image_to_comfyapi,
@@ -29,7 +26,6 @@ from comfy_api_nodes.util import (
     validate_string,
 )
 
-PREDICTIONS_PATH = "/proxy/pruna/v1/predictions"
 VIDEO_MODELS = ["p-video-2"]
 REFERENCE_VIDEO_MODELS = ["p-video-2-pro-reference"]
 ASPECT_RATIOS = ["16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "1:1"]
@@ -374,21 +370,7 @@ def _video_input(model: dict, **media: str | None) -> PrunaVideoInput:
 async def _generate_video(
     cls: type[IO.ComfyNode], model_id: str, request: PrunaPredictionRequest | PrunaUpscaleRequest
 ) -> IO.NodeOutput:
-    submitted = await sync_op(
-        cls,
-        ApiEndpoint(path=f"{PREDICTIONS_PATH}/{model_id}", method="POST"),
-        response_model=PrunaPredictionResponse,
-        data=request,
-    )
-    result = await poll_op(
-        cls,
-        ApiEndpoint(path=f"{PREDICTIONS_PATH}/status/{submitted.id}"),
-        response_model=PrunaPredictionStatusResponse,
-        status_extractor=lambda r: r.status,
-        completed_statuses=["succeeded"],
-        failed_statuses=["failed", "canceled"],
-        queued_statuses=["starting"],
-    )
+    result = await router_op(cls, f"pruna/{model_id}", response_model=PrunaPredictionStatusResponse, data=request)
     if not result.generation_url:
         raise Exception("The prediction succeeded but returned no video.")
     return IO.NodeOutput(await download_url_to_video_output(result.generation_url))
@@ -511,12 +493,12 @@ class PrunaPVideoUpscaleNode(IO.ComfyNode):
                     options=UPSCALE_FPS_OPTIONS,
                     default="source",
                     tooltip="Output frame rate. 'source' keeps the rate of the video, up to 60. "
-                    "A higher rate is interpolated. Output above 30 fps costs twice as much.",
+                    "A higher rate is interpolated. Output above 30 fps costs twice as much, except with turbo.",
                 ),
                 IO.Boolean.Input(
                     "turbo",
                     default=False,
-                    tooltip="Faster upscale with softer detail, at the same price.",
+                    tooltip="Faster upscale with softer detail, at a lower price.",
                 ),
             ],
             outputs=[
@@ -529,16 +511,19 @@ class PrunaPVideoUpscaleNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["target", "fps"]),
+                depends_on=IO.PriceBadgeDepends(widgets=["target", "fps", "turbo"]),
                 expr="""
                 (
-                  $rates := $now() < "2026-11-12T17:00:00.000Z"
-                    ? {"720p": 0.00715, "1080p": 0.0143, "2k": 0.0286, "4k": 0.0572}
+                  $turbo := widgets.turbo = true and $now() >= "2026-11-30T17:00:00.000Z";
+                  $rates := $turbo
+                    ? {"720p": 0.005005, "1080p": 0.01001, "2k": 0.02002, "4k": 0.04004}
                     : {"720p": 0.0143, "1080p": 0.0286, "2k": 0.0572, "4k": 0.1144};
                   $rate := $lookup($rates, $string(widgets.target));
-                  widgets.fps = "source"
-                    ? {"type":"range_usd","min_usd": $rate,"max_usd": $rate * 2,"format": {"suffix": "/s"}}
-                    : {"type":"usd","usd": $number(widgets.fps) > 30 ? $rate * 2 : $rate,"format": {"suffix": "/s"}}
+                  $turbo
+                    ? {"type":"usd","usd": $rate,"format": {"suffix": "/s"}}
+                    : widgets.fps = "source"
+                      ? {"type":"range_usd","min_usd": $rate,"max_usd": $rate * 2,"format": {"suffix": "/s"}}
+                      : {"type":"usd","usd": $number(widgets.fps) > 30 ? $rate * 2 : $rate,"format": {"suffix": "/s"}}
                 )
                 """,
             ),
