@@ -45,13 +45,14 @@ def _block(block, img, txt, vec, dims, pe, past, options):
         txt = _residual(txt, text_out, block.txt_attn.proj, block.txt_mlp, block.txt_norm2, txt1, txt2, None)
         del tq, tk, tv, text_out
 
-    if past is not None:
-        k = torch.cat((past[0], k), dim=2)
-        v = torch.cat((past[1], v), dim=2)
+    # Keep fixed-size chunks in the cache. Retaining progressively larger concatenations
+    # fragments VRAM long before the first history rebuild.
     kv = None
     if txt is None:
-        # The first V is a view into the entire QKV projection.
-        kv = (k, v.clone() if past is None else v)
+        kv = (k.contiguous(), v.clone(memory_format=torch.contiguous_format))
+    if past:
+        k = torch.cat([key for key, _ in past] + [k], dim=2)
+        v = torch.cat([value for _, value in past] + [v], dim=2)
     out = attention(q, k, v, **attn_opts)
     del q, k, v
     img = _residual(img, out, block.img_attn.proj, block.img_mlp, block.img_norm2, img1, img2, dims)
@@ -90,18 +91,18 @@ class MovieRoll(HunyuanVideo):
             comfy.model_prefetch.prefetch_queue_pop(queue, x.device, block, img.dtype)
             options["block_index"] = i
             past = history[i]
-            if txt is None and i >= FULL_HISTORY_BLOCKS and past is not None:
+            if txt is None and i >= FULL_HISTORY_BLOCKS:
                 # A clean write replaces the recent chunk. It attends to the sink and itself.
-                past = (past[0][:, :, :5 * h * w], past[1][:, :, :5 * h * w])
+                del past[1:]
             if i in (0, FULL_HISTORY_BLOCKS):
                 # Cached keys never move within a tier. Rebuilds rotate them again from zero.
-                offset = 0 if past is None else past[0].shape[2] // (h * w)
+                offset = sum(k.shape[2] for k, _ in past) // (h * w)
                 positions = ids.clone()
                 positions[:, :, 0] += offset
                 pe = self.pe_embedder(positions)
             img, txt, kv = _block(block, img, txt, vec, dims, pe, past, options)
             if kv is not None:
-                history[i] = kv
+                past.append(kv)
         comfy.model_prefetch.prefetch_queue_pop(queue, x.device, None)
 
         if txt is not None:
@@ -114,7 +115,7 @@ def rollout(dit, context, byt5, shape, sigmas, seed, options, progress):
     device, dtype = context.device, context.dtype
     generator = torch.Generator(device="cpu").manual_seed(seed)
     chunks = (frames - 1) // 4
-    history = [None] * len(dit.double_blocks)
+    history = [[] for _ in dit.double_blocks]
     cached = 0
     finished = []
     lengths = []
@@ -129,7 +130,7 @@ def rollout(dit, context, byt5, shape, sigmas, seed, options, progress):
             if cached >= REBUILD_AT:
                 # Replaying the selected chunks in order implements block-causal recomputation.
                 selected = [finished[0], finished[(len(finished) - 1) // 2], *finished[-3:]]
-                history = [None] * len(dit.double_blocks)
+                history = [[] for _ in dit.double_blocks]
                 cached = 0
             else:
                 selected = finished[-1:]

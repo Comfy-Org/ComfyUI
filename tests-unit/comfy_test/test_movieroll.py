@@ -37,31 +37,31 @@ def test_history_visibility_and_replacement():
     model = movieroll.MovieRoll(**config)
     reference = HunyuanVideo(**config)
     reference.load_state_dict(model.state_dict())
-    history = [None] * 7
+    history = [[] for _ in range(7)]
     x = torch.randn(1, 32, 5, 1, 2)
     text = torch.randn(1, 3, 16)
     t = torch.tensor([1000.])
     result = model(x, t, text, history=history, chunk_lengths=[5])
     expected = reference(torch.nn.functional.pad(x, (0, 0, 0, 0, 0, 0, 0, 33)), t, text)
     torch.testing.assert_close(result, expected, atol=1e-5, rtol=1e-5)
-    assert history == [None] * 7
+    assert not any(history)
 
     # Two different histories must change only the image output of one block.
     block = model.double_blocks[0]
     img, txt, vec = torch.randn(1, 2, 32), torch.randn(1, 3, 32), torch.randn(1, 1, 32)
     pe = model.pe_embedder(torch.zeros(1, 2, 3))
     past = torch.randn(2, 1, 2, 4, 16)
-    a, ta, _ = movieroll._block(block, img.clone(), txt.clone(), vec, None, pe, past, {})
-    b, tb, _ = movieroll._block(block, img, txt, vec, None, pe, -past, {})
+    a, ta, _ = movieroll._block(block, img.clone(), txt.clone(), vec, None, pe, [past], {})
+    b, tb, _ = movieroll._block(block, img, txt, vec, None, pe, [-past], {})
     torch.testing.assert_close(ta, tb)
     assert not torch.allclose(a, b)
 
     for n in (5, 4, 4):
         model(x[:, :, :n], torch.zeros(1), None, history=history)
-    assert [k.shape[2] for k, v in history] == [26] * 6 + [18]
-    before = list(history)
+    assert [sum(k.shape[2] for k, _ in layer) for layer in history] == [26] * 6 + [18]
+    before = [len(layer) for layer in history]
     model(x, torch.tensor([200., 500.]), text, history=history, chunk_lengths=[1, 4])
-    assert all(a is b for a, b in zip(before, history))
+    assert [len(layer) for layer in history] == before
 
 
 @pytest.mark.parametrize("chunks", [1, 2, 5, 19, 20])
@@ -75,8 +75,8 @@ def test_rollout(chunks):
         def __call__(self, x, t, context, history, transformer_options, **kwargs):
             if context is None:
                 assert t.item() == 0
-                writes.append((history[0], x.shape[2]))
-                history[0] = len(writes)
+                writes.append((len(history[0]), x.shape[2]))
+                history[0].append(len(writes))
                 return
             calls.append((x.clone(), t))
             return torch.ones_like(x)
@@ -86,7 +86,7 @@ def test_rollout(chunks):
     samples = movieroll.rollout(Denoiser(), torch.zeros(1), None, (1, 32, 4 * chunks + 1, 1, 1), sigmas, 42, {}, progress)
     assert len(calls) == chunks + 4
     assert len(writes) == (23 if chunks == 20 else chunks - 1)
-    assert [i for i, (prev, _) in enumerate(writes) if prev is None] == [i for i in (0, 18) if i < chunks - 1]
+    assert [i for i, (prev, _) in enumerate(writes) if prev == 0] == [i for i in (0, 18) if i < chunks - 1]
     assert samples.shape[2] == 4 * chunks + 1
     torch.testing.assert_close(samples[:, :, :5], calls[0][0] - 1)
     for r, (x, t) in enumerate(calls):

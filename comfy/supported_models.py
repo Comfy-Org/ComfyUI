@@ -2378,6 +2378,7 @@ class MovieRoll(HunyuanVideo15):
         "meanflow": False,
     }
 
+    supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]
     sampling_settings = {"shift": 5.0}
 
     def get_model(self, state_dict, prefix="", device=None):
