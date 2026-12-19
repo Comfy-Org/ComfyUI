@@ -411,6 +411,8 @@ class VAEEncodeTiled:
     CATEGORY = "model/latent"
 
     def encode(self, vae, pixels, tile_size, overlap, temporal_size=64, temporal_overlap=8):
+        if tile_size < overlap * 4:  # same limit as VAEDecodeTiled
+            overlap = tile_size // 4
         t = vae.encode_tiled(pixels, tile_x=tile_size, tile_y=tile_size, overlap=overlap, tile_t=temporal_size, overlap_t=temporal_overlap)
         return ({"samples": t}, )
 
