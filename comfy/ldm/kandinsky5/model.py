@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import torch
 from torch import nn
 import math
@@ -477,19 +478,21 @@ class Kandinsky5(nn.Module):
         transformer_options["total_blocks"] = len(self.visual_transformer_blocks)
         transformer_options["block_type"] = "double"
         queue = comfy.model_prefetch.make_prefetch_queue(list(self.visual_transformer_blocks), x.device, transformer_options)
-        for i, block in enumerate(self.visual_transformer_blocks):
-            comfy.model_prefetch.prefetch_queue_pop(queue, x.device, block, x.dtype)
-            if self.bridge is not None and i == FLASH_BRIDGE_BLOCK:
-                visual_embed = visual_embed + self.bridge(visual_embed.to(x.dtype)) + comfy.ops.cast_to_input(self.bridge_bias, visual_embed, copy=False)
-            transformer_options["block_index"] = i
-            if ("double_block", i) in blocks_replace:
-                def block_wrap(args):
-                    return block(args["x"], args["context"], args["time_embed"], args["freqs"], transformer_options=args.get("transformer_options", {}), **block_kwargs)
-                visual_embed = blocks_replace[("double_block", i)]({"x": visual_embed, "context": context, "time_embed": block_time, "freqs": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})["x"]
-            else:
-                visual_embed = block(visual_embed, context, block_time, freqs=freqs, transformer_options=transformer_options, **block_kwargs)
+        scope = "block" if self.baked_timesteps is not None else None
+        with comfy.model_prefetch.malloc_graph_scope(x.device) if scope is not None else nullcontext():
+            for i, block in enumerate(self.visual_transformer_blocks):
+                comfy.model_prefetch.prefetch_queue_pop(queue, x.device, block, x.dtype, malloc_scope=scope)
+                if self.bridge is not None and i == FLASH_BRIDGE_BLOCK:
+                    visual_embed = visual_embed + self.bridge(visual_embed.to(x.dtype)) + comfy.ops.cast_to_input(self.bridge_bias, visual_embed, copy=False)
+                transformer_options["block_index"] = i
+                if ("double_block", i) in blocks_replace:
+                    def block_wrap(args):
+                        return block(args["x"], args["context"], args["time_embed"], args["freqs"], transformer_options=args.get("transformer_options", {}), **block_kwargs)
+                    visual_embed = blocks_replace[("double_block", i)]({"x": visual_embed, "context": context, "time_embed": block_time, "freqs": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})["x"]
+                else:
+                    visual_embed = block(visual_embed, context, block_time, freqs=freqs, transformer_options=transformer_options, **block_kwargs)
 
-        comfy.model_prefetch.prefetch_queue_pop(queue, x.device, None)
+            comfy.model_prefetch.prefetch_queue_pop(queue, x.device, None, malloc_scope=scope)
         if self.baked_timesteps is not None:
             visual_embed = visual_embed.to(x.dtype)
         visual_embed = visual_embed.reshape(*visual_shape, -1)

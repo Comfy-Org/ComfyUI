@@ -2,8 +2,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+import comfy.model_prefetch
 import comfy.ops
-from comfy.ldm.kandinsky5.model import NeighborhoodAttention, TransformerDecoderBlock, apply_qk_norm_rope
+from comfy.ldm.kandinsky5.model import Kandinsky5, NeighborhoodAttention, TransformerDecoderBlock, apply_qk_norm_rope
 from comfy.model_detection import detect_unet_config
 
 
@@ -119,3 +120,35 @@ def test_imagesr_shared_offload_buffer(monkeypatch):
     q, k = apply_qk_norm_rope(x, x.clone(), freqs, query_norm, key_norm)
     torch.testing.assert_close(q, torch.full_like(q, 2))
     torch.testing.assert_close(k, torch.full_like(k, 3))
+
+
+@pytest.mark.parametrize("layout", [None, [(16, 32), (32, 48)]])
+def test_imagesr_memory_compiler_scope(monkeypatch, layout):
+    model = Kandinsky5(model_dim=16, ff_dim=32, time_dim=16, visual_embed_dim=64, axes_dims=(4, 6, 6),
+                       num_visual_blocks=2, baked_timesteps=(0.05, 0.244), flash_layout=layout,
+                       operations=comfy.ops.disable_weight_init, device="cpu", dtype=torch.float32)
+    model.load_state_dict({k: torch.zeros_like(v) for k, v in model.state_dict().items()})
+    events = []
+    prefetch = comfy.model_prefetch
+    monkeypatch.setattr(prefetch, "malloc_graph_begin", lambda device: events.append("begin"))
+    monkeypatch.setattr(prefetch, "malloc_graph_end", lambda: events.append("end"))
+    monkeypatch.setattr(prefetch, "cleanup_malloc_graph", lambda: events.append("abort"))
+    pop = prefetch.prefetch_queue_pop
+
+    def record(queue, device, block, *args, **kwargs):
+        events.append((block, kwargs["malloc_scope"]))
+        return pop(queue, device, block, *args, **kwargs)
+
+    monkeypatch.setattr(prefetch, "prefetch_queue_pop", record)
+    x, t = torch.zeros(1, 16, 8, 8), torch.tensor([244.])
+    model(x, t, transformer_options={})
+    first, second = model.visual_transformer_blocks
+    assert events == ["begin", (first, "block"), (second, "block"), (None, "block"), "end"]
+
+    def interrupt(*args):
+        raise RuntimeError("interrupted")
+
+    events.clear()
+    with pytest.raises(RuntimeError, match="interrupted"):
+        model(x, t, transformer_options={"patches_replace": {"dit": {("double_block", 0): interrupt}}})
+    assert events == ["begin", (first, "block"), "abort"]
