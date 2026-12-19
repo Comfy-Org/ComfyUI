@@ -264,6 +264,33 @@ class BoundingBox(IO.ComfyNode):
         return IO.NodeOutput({"x": x, "y": y, "width": width, "height": height})
 
 
+class UnpackBoundingBox(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="UnpackBoundingBox",
+            display_name="Unpack Bounding Box",
+            category="utilities/primitive",
+            inputs=[IO.BoundingBox.Input("bounding_box", force_input=True)],
+            outputs=[
+                IO.Int.Output(display_name="x"),
+                IO.Int.Output(display_name="y"),
+                IO.Int.Output(display_name="width"),
+                IO.Int.Output(display_name="height"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, bounding_box) -> IO.NodeOutput:
+        # Detectors and Create Bounding Boxes emit list[list[dict]]; a single detection is still one box.
+        box = bounding_box
+        while isinstance(box, list) and len(box) == 1:
+            box = box[0]
+        if not isinstance(box, dict):
+            raise ValueError("Unpack Bounding Box needs exactly one bounding box, but the input holds none or several.")
+        return IO.NodeOutput(*(round(box[key]) for key in ("x", "y", "width", "height")))
+
+
 class RepeatImageBatch(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -2300,6 +2327,7 @@ class ImagesExtension(ComfyExtension):
             ImageCropV2,
             ImageCropToMask,
             BoundingBox,
+            UnpackBoundingBox,
             RepeatImageBatch,
             ImageFromBatch,
             ImageAddNoise,
