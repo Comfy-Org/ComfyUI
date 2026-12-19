@@ -833,20 +833,39 @@ class VaceWanModel(WanModel):
                 context = torch.concat([context_clip, context], dim=1)
                 context_img_len = clip_fea.shape[-2]
 
-        # vace blocks are t2v pretrained, they attend over text tokens only
-        if context_img_len is None:
-            context_vace = context
+        if len(vace_strength) != vace_context.shape[1]:
+            raise ValueError(
+                f"vace_strength length ({len(vace_strength)}) must match vace_context count ({vace_context.shape[1]})"
+            )
+
+        active_vace = [
+            idx for idx, s in enumerate(vace_strength)
+            if (bool(torch.any(s != 0).item()) if isinstance(s, torch.Tensor) else s != 0)
+        ]
+
+        if active_vace:
+            # vace blocks are t2v pretrained, they attend over text tokens only
+            if context_img_len is None:
+                context_vace = context
+            else:
+                context_vace = context[:, context_img_len:]
+
+            if len(active_vace) < len(vace_strength):
+                vace_context = vace_context[:, active_vace]
+                active_strengths = [vace_strength[idx] for idx in active_vace]
+            else:
+                active_strengths = vace_strength
+
+            orig_shape = list(vace_context.shape)
+            vace_context = vace_context.movedim(0, 1).reshape([-1] + orig_shape[2:])
+            c = self.vace_patch_embedding(vace_context.float()).to(vace_context.dtype)
+            c = c.flatten(2).transpose(1, 2)
+            c = list(c.split(orig_shape[0], dim=0))
+
+            # arguments
+            x_orig = x
         else:
-            context_vace = context[:, context_img_len:]
-
-        orig_shape = list(vace_context.shape)
-        vace_context = vace_context.movedim(0, 1).reshape([-1] + orig_shape[2:])
-        c = self.vace_patch_embedding(vace_context.float()).to(vace_context.dtype)
-        c = c.flatten(2).transpose(1, 2)
-        c = list(c.split(orig_shape[0], dim=0))
-
-        # arguments
-        x_orig = x
+            c = None
 
         patches_replace = transformer_options.get("patches_replace", {})
         patches = transformer_options.get("patches", {})
@@ -871,10 +890,10 @@ class VaceWanModel(WanModel):
                     x = out["img"]
 
             ii = self.vace_layers_mapping.get(i, None)
-            if ii is not None:
+            if ii is not None and c is not None:
                 for iii in range(len(c)):
                     c_skip, c[iii] = self.vace_blocks[ii](c[iii], x=x_orig, e=e0, freqs=freqs, context=context_vace, context_img_len=None, transformer_options=transformer_options)
-                    x += c_skip * vace_strength[iii]
+                    x += c_skip * active_strengths[iii]
                 del c_skip
         # head
         x = self.head(x, e)
