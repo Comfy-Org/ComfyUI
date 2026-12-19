@@ -39,6 +39,7 @@ from api_server.routes.openai import (
     OpenAIModelManager,
     OpenAIRoutes,
     ToolCallGrammarFSM,
+    _ConstrainedSpans,
     _discover_mtp_sidecar,
     build_chat_prompt,
     build_tool_param_schemas,
@@ -1233,6 +1234,8 @@ async def test_batched_decode_b2_b4_b8_exact_parity_vs_b1_and_sse_streaming():
                             "messages": [{"role": "user", "content": prompts[i]}],
                             "temperature": 0.0,
                             "max_tokens": 6,
+                            "logprobs": True,
+                            "top_logprobs": 2,
                         },
                     )
                     for i in range(2)
@@ -1241,6 +1244,12 @@ async def test_batched_decode_b2_b4_b8_exact_parity_vs_b1_and_sse_streaming():
             b2_bodies = [await r.json() for r in r2]
             assert [b["choices"][0]["message"]["content"] for b in b2_bodies] == b1_outputs[:2]
             assert any(b["timings"]["batched"] for b in b2_bodies)
+
+            for body in b2_bodies:
+                choice = body["choices"][0]
+                entries = choice["logprobs"]["content"]
+                assert "".join(e["token"] for e in entries) == choice["message"]["content"]
+                assert entries and all(e["token"] == e["top_logprobs"][0]["token"] for e in entries)
 
             # B=4 with concurrent SSE streaming + continuous arrival/exit (different max_tokens)
             async def _fetch_sse(prompt_str: str, max_tok: int) -> str:
@@ -1698,10 +1707,10 @@ def test_build_chat_prompt_prefill_thinking_and_continue_final_message():
     assert prefill_ids[: len(normal_ids)] == normal_ids
     assert prefill_ids[len(normal_ids) :] == tok.encode("\nPlan: call tool X\n</think>\n")
 
-    # Empty string prefill_thinking="" emits <think>\n\n</think>\n
+    # Empty string prefill_thinking="" emits <think></think>
     empty_prompt, _, empty_opens, _ = build_chat_prompt(base_msgs, effort="high", prefill_thinking="")
     assert empty_opens is False
-    assert empty_prompt.endswith("<|im_start|>assistant\n<think>\n\n</think>\n")
+    assert empty_prompt.endswith("<|im_start|>assistant\n<think></think>")
 
     # continue_final_message=True with closed <think>...</think>\n -> post-thinking, no <|im_end|> or extra header
     closed_msgs = base_msgs + [{"role": "assistant", "content": "<think>\nPlan: call tool X\n</think>\n"}]
@@ -1864,17 +1873,18 @@ async def test_prefill_thinking_post_think_tool_call_non_streaming_and_sse_strea
                     "tools": tools,
                     "enable_thinking": True,
                     "chat_template_kwargs": {"prefill_thinking": "Plan: call tool X"},
+                    "logprobs": True,
                     "temperature": 0.0,
                     "max_tokens": 32,
                     "stream": True,
                 },
             )
             assert r_sse.status == 200
+            raw = await r_sse.text()
             assert any(
                 p.endswith("<|im_start|>assistant\n<think>\nPlan: call tool X\n</think>\n")
                 for p in captured_prompts
             )
-            raw = await r_sse.text()
             lines = [ln for ln in raw.splitlines() if ln.startswith("data: ")]
             assert lines[-1] == "data: [DONE]"
             chunks = [json.loads(ln[6:]) for ln in lines[:-1]]
@@ -1885,6 +1895,7 @@ async def test_prefill_thinking_post_think_tool_call_non_streaming_and_sse_strea
                 for tc in (c["choices"][0]["delta"].get("tool_calls") or [])
             ]
             assert len(tc_deltas) == 1
+            assert all("logprobs" not in c["choices"][0] for c in chunks if "tool_calls" in c["choices"][0]["delta"])
             assert tc_deltas[0]["function"]["name"] == "get_weather"
             assert json.loads(tc_deltas[0]["function"]["arguments"]) == {
                 "city": "Paris",
@@ -1907,7 +1918,7 @@ async def test_prefill_thinking_post_think_tool_call_non_streaming_and_sse_strea
                 },
             )
             assert r_empty.status == 200
-            assert any(p.endswith("<|im_start|>assistant\n<think>\n\n</think>\n") for p in captured_prompts)
+            assert any(p.endswith("<|im_start|>assistant\n<think></think>") for p in captured_prompts)
             d_empty = await r_empty.json()
             assert "reasoning_content" not in d_empty["choices"][0]["message"]
             assert d_empty["choices"][0]["message"]["content"] == "<think>Hello!"
@@ -2120,5 +2131,175 @@ async def test_continue_final_message_closed_partial_and_validation_errors():
                 assert r_bad.status == 400, f"Expected 400 for payload={payload}"
                 err = await r_bad.json()
                 assert err["error"]["type"] == "invalid_request_error"
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_empty_thinking_reuses_post_decode_snapshot():
+    clip, _, _ = _make_fake_qwen4_clip(["Hello", " world"])
+    manager = OpenAIModelManager(prefix_cache_slots=4, max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    app = web.Application()
+    OpenAIRoutes(manager=manager).register_routes(app)
+    messages = [{"role": "user", "content": "Hi"}]
+    request = {"model": "tiny-qwen4", "messages": messages, "temperature": 0, "prefill_thinking": ""}
+    try:
+        async with TestClient(TestServer(app)) as client:
+            first = await client.post("/v1/chat/completions", json={**request, "reasoning": {"max_tokens": 10}})
+            body = await first.json()
+            assert body["choices"][0]["logprobs"] is None
+            assert "constraint_telemetry" not in body
+            messages.extend([body["choices"][0]["message"], {"role": "user", "content": "Again"}])
+            second = await client.post("/v1/chat/completions", json={**request, "extra_body": {"thinking_max_tokens": 10}})
+            usage = (await second.json())["usage"]
+            assert usage["prompt_tokens_details"]["cached_tokens"] == body["usage"]["prompt_tokens"] + 2
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+async def test_content_logprobs_and_validation():
+    clip, model, tok = _make_fake_qwen4_clip(["thinking", "</think>", "Hello", " world", "!"])
+    manager = OpenAIModelManager(max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    app = web.Application()
+    OpenAIRoutes(manager=manager).register_routes(app)
+    url = "/v1/chat/completions"
+    req = {
+        "model": "tiny-qwen4", "messages": [{"role": "user", "content": "Hi"}],
+        "enable_thinking": True, "temperature": 0, "stop": "!",
+    }
+    options = {"logprobs": True, "top_logprobs": 5}
+    try:
+        async with TestClient(TestServer(app)) as client:
+            invalid = [{"top_logprobs": 0}, {"logprobs": 1}, {"constrained_spans": {"rules": []}}]
+            invalid.extend({**options, "top_logprobs": k} for k in (-1, 21, 2.5, True))
+            for bad in invalid:
+                assert (await client.post(url, json={**req, **bad})).status == 400
+
+            resp = await client.post(url, json={**req, **options})
+            choice = (await resp.json())["choices"][0]
+            entries = choice["logprobs"]["content"]
+            assert [e["token"] for e in entries] == ["Hello", " world"]
+            raw = torch.full((256,), -10.0)
+            raw[-1] = 5
+            for entry in entries:
+                tid = tok.get_vocab()[entry["token"]]
+                raw[tid] = 20
+                assert entry["logprob"] == pytest.approx(raw.log_softmax(0)[tid].item())
+                raw[tid] = -10
+                assert entry["bytes"] == list(entry["token"].encode())
+                assert len(entry["top_logprobs"]) == 5
+                assert entry["top_logprobs"][0] == {k: entry[k] for k in ("token", "logprob", "bytes")}
+
+            model.set_scripted_ids(model._scripted_ids)
+            resp = await client.post(url, json={**req, "extra_body": options, "stream": True})
+            streamed = []
+            async for line in resp.content:
+                if line.startswith(b"data: {"):
+                    chunk = json.loads(line[6:])["choices"][0]
+                    if chunk["delta"].get("content"):
+                        records = chunk["logprobs"]["content"]
+                        assert "".join(e["token"] for e in records) == chunk["delta"]["content"]
+                        streamed.extend(records)
+            assert streamed == entries
+    finally:
+        manager.close()
+
+
+def test_span_pooling_and_alternate_token_boundaries():
+    clip, _, tok = _make_fake_qwen4_clip([])
+    lower, canonical, other = [tok._add(p) for p in ("qwen", "Qwen", "other")]
+    first = tok._add("Qw")
+    rest = tok._add("en-Image.safetensors\n")
+    manager = OpenAIModelManager()
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    try:
+        rule = {"trigger": "name=", "allowed_values": ["Qwen-Image.safetensors"], "terminators": ["\n"]}
+        spans = _ConstrainedSpans({**rule, "min_allowed_prob": 0.87})
+        spans.advance("name=")
+        logits = torch.full((1, 256), -torch.inf)
+        logits[0, [lower, canonical, other]] = torch.tensor([0.85, 0.03, 0.12]).log()
+        masked = manager._mask_span(spans, logits)
+        assert masked.argmax().item() == canonical
+        assert masked.exp().sum().item() == pytest.approx(0.88)
+        assert not spans.telemetry["aborts"]
+        for tid in (first, rest):
+            alternate = torch.full_like(logits, -torch.inf)
+            alternate[0, tid] = 0
+            assert manager._mask_span(spans, alternate).argmax().item() == tid
+            assert not spans.telemetry["aborts"]
+            spans.advance(tok.decode([tid]))
+        assert not spans.active
+
+        spans = _ConstrainedSpans({**rule, "allowed_values": ["Qwen", "qwen"]})
+        spans.advance("name=")
+        assert manager._mask_span(spans, logits).exp().sum().item() == pytest.approx(0.88)
+        spans = _ConstrainedSpans({**rule, "case_insensitive_pool": False})
+        spans.advance("name=")
+        assert torch.equal(manager._mask_span(spans, logits), logits)
+        assert spans.telemetry["aborts"][0]["p_allowed"] == pytest.approx(0.03)
+    finally:
+        manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on_abort", ["release", "stop"])
+async def test_span_escape_and_unmasked_text(on_abort):
+    clip, model, tok = _make_fake_qwen4_clip([])
+    trigger = "<parameter=ckpt_name>\n"
+    term = "</parameter>"
+    missing = "flux2_klein_4b"
+    allowed = "flux2_klein_9b"
+    tok._add(allowed)
+    pieces = [
+        trigger, missing, "</think>", "Hello", trigger, allowed.upper(), term, missing,
+        trigger, missing, term, "!", "<|im_end|>",
+    ]
+    model.set_scripted_ids([tok._add(p) for p in pieces])
+    manager = OpenAIModelManager(max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    app = web.Application()
+    OpenAIRoutes(manager=manager).register_routes(app)
+    config = {
+        "on_abort": on_abort,
+        "rules": [{"name": "ckpt_name", "trigger": trigger, "allowed_values": [allowed], "terminators": [term]}],
+    }
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post("/v1/chat/completions", json={
+                "model": "tiny-qwen4", "messages": [{"role": "user", "content": "Choose"}],
+                "temperature": 0, "enable_thinking": True, "extra_body": {"constrained_spans": config},
+            })
+            body = await resp.json()
+            choice = body["choices"][0]
+            assert choice["message"]["reasoning_content"] == trigger + missing
+            expected = "Hello" + trigger + allowed + term + missing + trigger
+            if on_abort == "release":
+                expected += missing + term + "!"
+            assert choice["message"]["content"] == expected
+            assert choice["finish_reason"] == ("stop" if on_abort == "release" else "constraint_aborted")
+            telemetry = body["constraint_telemetry"]
+            assert telemetry["spans_entered"] == 2
+            abort, = telemetry["aborts"]
+            assert abort["rule"] == "ckpt_name" and abort["prefix"] == ""
+            assert abort["p_allowed"] < abort["threshold"] == 0.05
+            assert abort["top_rejected_tokens"][0]["token"] == missing
+            assert abort["top_rejected_tokens"][0]["prob"] > 0.99
+
+            model.set_scripted_ids(model._scripted_ids)
+            resp = await client.post("/v1/chat/completions", json={
+                "model": "tiny-qwen4", "messages": [{"role": "user", "content": "Choose"}],
+                "temperature": 0, "enable_thinking": True, "constrained_spans": config,
+                "logprobs": True, "stream": True, "stream_options": {"include_usage": False},
+            })
+            chunks = [json.loads(line[6:]) for line in (await resp.text()).splitlines() if line.startswith("data: {")]
+            assert chunks[-1]["constraint_telemetry"] == telemetry
+            assert chunks[-1]["choices"][0]["finish_reason"] == choice["finish_reason"]
+            assert "".join(
+                entry["token"] for chunk in chunks
+                for entry in chunk["choices"][0].get("logprobs", {}).get("content", [])
+            ) == expected
     finally:
         manager.close()

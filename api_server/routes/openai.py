@@ -32,6 +32,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -47,6 +48,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from aiohttp import web
 from PIL import Image
 
@@ -57,6 +59,7 @@ import comfy.sd
 import folder_paths
 from comfy.cli_args import args
 from comfy.text_encoders import qwen_vl
+from comfy.text_encoders.bpe_tokenizer import _bytes_to_unicode
 from comfy.text_encoders.llama import (
     FixedKVCache,
     KVCacheModel,
@@ -552,7 +555,7 @@ def build_chat_prompt(
       ``opens_thinking=True`` iff the trailing assistant text contains an unclosed ``<think>``.
     - ``prefill_thinking=<str>``: renders the normal prompt ending with
       ``<|im_start|>assistant\\n`` and appends ``<think>\\n{prefill_thinking}\\n</think>\\n``
-      (``<think>\\n\\n</think>\\n`` when empty) before tokenization, leaving everything up to
+      (``<think></think>`` when empty) before tokenization, leaving everything up to
       ``<|im_start|>assistant\\n`` compatible with the KV prefix cache. Returns
       ``opens_thinking=False`` so generated tokens are parsed strictly as post-thinking
       content / tool calls (following OpenAI/vLLM prefill conventions, prompt-prefilled
@@ -651,7 +654,7 @@ def build_chat_prompt(
 
     if prefill_thinking is not None:
         opens_thinking = False
-        think_prefix = f"<think>\n{prefill_thinking}\n</think>\n"
+        think_prefix = "<think></think>" if prefill_thinking == "" else f"<think>\n{prefill_thinking}\n</think>\n"
     else:
         opens_thinking = effort != "off"
         think_prefix = "<think>" if opens_thinking else "<think></think>"
@@ -875,6 +878,45 @@ def extract_tool_calls(
 # ---------------------------------------------------------------------------
 # Incremental Streaming Parser (<think>, <tool_call>, and stop sequences)
 # ---------------------------------------------------------------------------
+class _TokenLogprobs:
+    """Match target scores to the byte ranges released by the stream parser."""
+
+    def __init__(self, tokenizer, top_k: int, prefill: str):
+        self.tokenizer = tokenizer
+        self.top_k = top_k
+        self.offset = len(prefill.encode())
+        self.pending = deque()
+        self.content = []
+        self.byte_decoder = {ch: b for b, ch in _bytes_to_unicode().items()}
+
+    def _entry(self, tid, score):
+        token = self.tokenizer.decode([tid], skip_special_tokens=False)
+        data = token.encode()
+        if "\ufffd" in token and hasattr(self.tokenizer, "convert_ids_to_tokens"):
+            piece = self.tokenizer.convert_ids_to_tokens(tid)
+            if piece and all(ch in self.byte_decoder for ch in piece):
+                data = bytes(self.byte_decoder[ch] for ch in piece)
+        return {"token": token, "logprob": score if math.isfinite(score) else -9999.0, "bytes": list(data)}
+
+    def record(self, logits, token_id):
+        scores = F.log_softmax(logits.reshape(-1).float(), dim=-1)
+        values, ids = scores.topk(min(self.top_k, scores.numel()))
+        selected, *top = torch.cat((scores[token_id:token_id + 1], values)).tolist()
+        entry = self._entry(token_id, selected)
+        entry["top_logprobs"] = [self._entry(i, v) for i, v in zip(ids.tolist(), top) if math.isfinite(v)]
+        self.pending.append((self.offset, entry))
+        self.offset += len(entry["bytes"])
+
+    def take(self, start, end):
+        entries = []
+        while self.pending and self.pending[0][0] < end:
+            offset, entry = self.pending.popleft()
+            if offset >= start:
+                entries.append(entry)
+        self.content.extend(entries)
+        return {"content": entries}
+
+
 class IncrementalStreamParser:
     """Separates ``<think>`` reasoning, prose content, ``<tool_call>`` payloads, and stop sequences."""
 
@@ -898,6 +940,18 @@ class IncrementalStreamParser:
         self._consumed = 0
         self.stopped = False
         self.stop_matched: Optional[str] = None
+        self.logprobs: Optional[_TokenLogprobs] = None
+        self._byte_pos = self._char_pos = 0
+
+    def _text_event(self, full_text, text, end):
+        if self.in_thinking:
+            return "reasoning_content", text
+        if self.logprobs is None:
+            return "content", text
+        self._byte_pos += len(full_text[self._char_pos:end].encode())
+        self._char_pos = end
+        scores = self.logprobs.take(self._byte_pos - len(text.encode()), self._byte_pos)
+        return "content_logprobs", (text, scores)
 
     @staticmethod
     def _safe_prefix_len(text: str, markers: list[str]) -> int:
@@ -936,7 +990,7 @@ class IncrementalStreamParser:
                         self.tool_index += 1
                         events.append(("tool_call", tc_delta))
                     else:
-                        events.append(("content", f"<tool_call>{self.tool_buf}"))
+                        events.append(self._text_event(full_text, f"<tool_call>{self.tool_buf}", self._consumed))
                     self.tool_buf = ""
                     self.in_tool_call = False
                 break
@@ -977,7 +1031,7 @@ class IncrementalStreamParser:
                     if self.in_tool_call:
                         self.tool_buf += emit
                     else:
-                        events.append(("reasoning_content" if self.in_thinking else "content", emit))
+                        events.append(self._text_event(full_text, emit, self._consumed + len(emit)))
                 self._consumed += earliest_stop_idx + len(earliest_stop_str)
                 self.stopped = True
                 self.stop_matched = earliest_stop_str
@@ -989,7 +1043,7 @@ class IncrementalStreamParser:
                     if self.in_tool_call:
                         self.tool_buf += emit
                     else:
-                        events.append(("reasoning_content" if self.in_thinking else "content", emit))
+                        events.append(self._text_event(full_text, emit, self._consumed + len(emit)))
                 self._consumed += tag_idx + len(tag_str)
                 if tag_str == "</think>":
                     self.in_thinking = False
@@ -1014,7 +1068,7 @@ class IncrementalStreamParser:
                         self.tool_index += 1
                         events.append(("tool_call", tc_delta))
                     else:
-                        events.append(("content", f"<tool_call>{self.tool_buf}</tool_call>"))
+                        events.append(self._text_event(full_text, f"<tool_call>{self.tool_buf}</tool_call>", self._consumed))
                     self.tool_buf = ""
                 continue
 
@@ -1037,11 +1091,11 @@ class IncrementalStreamParser:
                         self.tool_index += 1
                         events.append(("tool_call", tc_delta))
                     elif self.tool_buf:
-                        events.append(("content", f"<tool_call>{self.tool_buf}"))
+                        events.append(self._text_event(full_text, f"<tool_call>{self.tool_buf}", self._consumed))
                     self.tool_buf = ""
                     self.in_tool_call = False
                 elif emit:
-                    events.append(("reasoning_content" if self.in_thinking else "content", emit))
+                    events.append(self._text_event(full_text, emit, self._consumed))
                 break
 
             markers = list(self.stop_seqs)
@@ -1062,7 +1116,7 @@ class IncrementalStreamParser:
                 if self.in_tool_call:
                     self.tool_buf += emit
                 else:
-                    events.append(("reasoning_content" if self.in_thinking else "content", emit))
+                    events.append(self._text_event(full_text, emit, self._consumed))
             break
 
         return events
@@ -1332,6 +1386,151 @@ class ToolCallGrammarFSM:
         idx = torch.tensor(valid, device=logits.device, dtype=torch.long)
         masked.index_copy_(-1, idx, logits.index_select(-1, idx))
         return masked
+
+
+class _SpanRule:
+    def __init__(self, rule, defaults):
+        if not isinstance(rule, dict):
+            raise OpenAIAPIError(400, "Each constrained span rule must be an object.")
+        self.trigger = rule.get("trigger")
+        self.name = rule.get("name", self.trigger)
+        self.threshold = rule.get("min_allowed_prob", defaults.get("min_allowed_prob", 0.05))
+        self.pool = rule.get("case_insensitive_pool", defaults.get("case_insensitive_pool", True))
+        self.terminators = rule.get("terminators", ["\n"])
+        values = rule.get("allowed_values")
+        if not isinstance(self.trigger, str) or not self.trigger or not isinstance(self.name, str):
+            raise OpenAIAPIError(400, "A constrained span requires a non-empty literal trigger and a string name.")
+        if type(self.threshold) not in (float, int) or not 0 <= self.threshold <= 1:
+            raise OpenAIAPIError(400, "min_allowed_prob must be between 0 and 1.")
+        if not isinstance(self.pool, bool):
+            raise OpenAIAPIError(400, "case_insensitive_pool must be a boolean.")
+        for items in (values, self.terminators):
+            if not isinstance(items, list) or not items or not all(isinstance(x, str) and x for x in items):
+                raise OpenAIAPIError(400, "allowed_values and terminators must be non-empty lists of non-empty strings.")
+
+        # Character edges allow every tokenization, including pieces crossing into the delimiter.
+        self.root = {}
+        for value in values:
+            node = self.root
+            for ch in value:
+                node = node.setdefault(ch, {})
+            for term in self.terminators:
+                end = node
+                for ch in term:
+                    end = end.setdefault(ch, {})
+                end[None] = True
+
+
+class _ConstrainedSpans:
+    def __init__(self, config, thinking=False):
+        if not isinstance(config, dict):
+            raise OpenAIAPIError(400, "constrained_spans must be an object.")
+        rules = config.get("rules", [config])
+        self.on_abort = config.get("on_abort", "release")
+        if self.on_abort not in ("release", "stop") or not isinstance(rules, list) or not rules:
+            raise OpenAIAPIError(400, "Expected non-empty rules and on_abort set to 'release' or 'stop'.")
+        self.rules = [_SpanRule(rule, config) for rule in rules]
+        self.tail_len = max(len("</think>"), max(len(r.trigger) for r in self.rules))
+        self.thinking = thinking
+        self.tail = ""
+        self.rule = None
+        self.prefix = ""
+        self.released = False
+        self.stopped = False
+        self.telemetry = {"spans_entered": 0, "aborts": []}
+
+    @property
+    def active(self):
+        return self.rule is not None and not self.released
+
+    def advance(self, piece):
+        if self.rule is not None:
+            self.prefix += piece
+            if self.released:
+                if not any(t in self.prefix for t in self.rule.terminators):
+                    self.prefix = self.prefix[-max(map(len, self.rule.terminators)):]
+                    return
+            else:
+                for ch in piece:
+                    self.node = self.node[ch]
+                if None not in self.node:
+                    return
+            self.rule = None
+            self.released = False
+            self.tail = ""
+            return
+
+        tail = self.tail + piece
+        opened, closed = tail.rfind("<think>"), tail.rfind("</think>")
+        if opened > closed:
+            self.thinking = True
+        elif closed >= 0:
+            self.thinking = False
+            tail = tail[closed + len("</think>"):]
+        self.tail = tail[-self.tail_len:]
+        if self.thinking:
+            return
+        for rule in self.rules:
+            if self.tail.endswith(rule.trigger):
+                self.rule = rule
+                self.node = rule.root
+                self.prefix = ""
+                self.telemetry["spans_entered"] += 1
+                break
+
+    def mask(self, logits, pieces, case_groups, max_piece):
+        rule = self.rule
+        groups = {}
+        stack = [(self.node, "")]
+        while stack:
+            node, prefix = stack.pop()
+            for ch, child in node.items():
+                if ch is None:
+                    continue
+                piece = prefix + ch
+                if len(piece) < max_piece:
+                    stack.append((child, piece))
+                key = piece.lower()
+                for tid in case_groups.get(key, ()):
+                    if pieces[tid] == piece and tid < logits.shape[-1]:
+                        groups.setdefault(key if rule.pool else tid, []).append(tid)
+
+        variants = [[i for i in case_groups[key] if i < logits.shape[-1]] if rule.pool else [key] for key in groups]
+        ids = torch.tensor([i for group in variants for i in group], device=logits.device, dtype=torch.long)
+        raw = logits.reshape(-1).float()
+        probs = raw.softmax(dim=-1)
+        mass = probs.index_select(0, ids).sum().item()
+        if not groups or mass < rule.threshold:
+            probs.index_fill_(0, ids, -1)
+            values, indices = probs.topk(min(5, probs.numel()))
+            self.telemetry["aborts"].append({
+                "rule": rule.name, "prefix": self.prefix, "p_allowed": mass, "threshold": rule.threshold,
+                "top_rejected_tokens": [
+                    {"token": pieces.get(i, ""), "prob": v}
+                    for i, v in zip(indices.tolist(), values.tolist()) if v > 0
+                ],
+            })
+            self.stopped = self.on_abort == "stop"
+            self.released = True
+            return logits.clone()
+
+        masked = torch.full_like(raw, -torch.inf)
+        if rule.pool:
+            # Group by width so all variants of the same size share one GPU reduction.
+            by_width = {}
+            for canonical, group in zip(groups.values(), variants):
+                by_width.setdefault(len(group), []).append((canonical, group))
+            for rows in by_width.values():
+                canonical, group_ids = zip(*rows)
+                scores = torch.logsumexp(raw[torch.tensor(group_ids, device=raw.device)], dim=-1)
+                if all(len(c) == 1 for c in canonical):
+                    masked[[c[0] for c in canonical]] = scores
+                else:
+                    for targets, score in zip(canonical, scores.unbind()):
+                        masked[targets] = score - math.log(len(targets))
+        else:
+            masked.index_copy_(0, ids, raw.index_select(0, ids))
+        return masked.view_as(logits).to(logits.dtype)
 
 
 # ---------------------------------------------------------------------------
@@ -1779,6 +1978,7 @@ class OpenAIModelManager:
         self._close_think_token_id: Optional[int] = None
         self._decode_skip_ids: frozenset[int] = frozenset()
         self._grammar_vocab: Optional[GrammarVocabIndex] = None
+        self._case_groups = None
         self._mtp_loaded: bool = False
         self._mtp_loaded_path: Optional[str] = None
         self._mtp_load_attempted_key: Optional[tuple[int, str]] = None
@@ -1878,6 +2078,7 @@ class OpenAIModelManager:
             self._loaded_model_id = model_id
             self._loaded_ckpt_path = ckpt_path
             self._grammar_vocab = None
+            self._case_groups = None
             self._mtp_loaded = getattr(transformer, "mtp", None) is not None
             self._mtp_loaded_path = None
             self._mtp_load_attempted_key = None
@@ -2145,7 +2346,7 @@ class OpenAIModelManager:
             return model_id
 
     def _is_comfy_prompt_running(self) -> bool:
-        if comfy.model_management.is_unloading_models():
+        if getattr(comfy.model_management, "is_unloading_models", lambda: False)():
             return True
         ps = self.prompt_server
         if ps is None or not hasattr(ps, "prompt_queue"):
@@ -2430,10 +2631,11 @@ class OpenAIModelManager:
         clean_ids = [t for t in sl.generated_token_ids if t not in self._stop_token_ids]
         full_decoded = sl.assistant_prefill + self._decode_ids(clean_ids)
 
-        if sl.on_event is not None and not sl.interrupted_by_client:
+        if (sl.on_event is not None or sl.parser.logprobs is not None) and not sl.interrupted_by_client:
             evs = sl.parser.feed(full_decoded, final=True)
-            for kind, payload in evs:
-                sl.on_event(kind, payload)
+            if sl.on_event is not None:
+                for kind, payload in evs:
+                    sl.on_event(kind, payload)
 
         final_parser = IncrementalStreamParser(
             started_in_thinking=sl.started_in_thinking,
@@ -2518,6 +2720,8 @@ class OpenAIModelManager:
                 "thinking_max_tokens": sl.thinking_max_tokens,
             },
         }
+        if sl.parser.logprobs is not None:
+            res["logprobs"] = {"content": sl.parser.logprobs.content if content_text else []}
         if not sl.req.future.done():
             sl.req.future.set_result((model_id, res))
 
@@ -2667,6 +2871,9 @@ class OpenAIModelManager:
             param_schemas=param_schemas,
         )
 
+        if kw.get("top_logprobs") is not None:
+            parser.logprobs = _TokenLogprobs(self._hf_tokenizer or self._clip, kw["top_logprobs"], assistant_prefill)
+
         if x_last is None:
             sl = _ActiveBatchSlot(
                 req=req,
@@ -2712,6 +2919,8 @@ class OpenAIModelManager:
             return None
 
         logits = qwen4.logits(x_last)[:, -1]
+        if parser.logprobs is not None:
+            target_logits = logits.clone() if do_sample and top_k <= 0 else logits
         if mask_tool_id is not None:
             logits = logits.clone()
             logits[:, mask_tool_id] = float("-inf")
@@ -2738,6 +2947,10 @@ class OpenAIModelManager:
         if grammar_fsm is not None:
             grammar_fsm.on_token(token_id)
         t_first = time.perf_counter()
+        if parser.logprobs is not None:
+            if token_id not in self._decode_skip_ids:
+                parser.logprobs.record(target_logits, token_id)
+            del target_logits
         del next_tok, logits, x_last
 
         interrupted_by_stop = False
@@ -2880,6 +3093,9 @@ class OpenAIModelManager:
                             if self._pending[0].resolved_model_id != model_id:
                                 break
                             req = self._pending.popleft()
+                        if req.kwargs.get("constrained_spans") is not None:
+                            self._deferred_single.append(req)
+                            break
                         try:
                             sl = self._prefill_into_batch_slot(
                                 req, free_idx, model_id, device, exec_dtype, batched_kv_model
@@ -3024,6 +3240,8 @@ class OpenAIModelManager:
                                     sl.penalty_mask.index_fill_(0, nt.reshape(-1), True)
                                 tok_id = int(nt.reshape(-1)[0].item())
 
+                            if sl.parser.logprobs is not None and tok_id not in self._decode_skip_ids:
+                                sl.parser.logprobs.record(logits_b[i], tok_id)
                             if sl.in_thinking:
                                 if tok_id == self._close_think_token_id:
                                     sl.in_thinking = False
@@ -3150,6 +3368,16 @@ class OpenAIModelManager:
         if self._hf_tokenizer is not None:
             return self._hf_tokenizer.decode(token_ids, skip_special_tokens=False)
         return self._clip.decode(token_ids, skip_special_tokens=False)
+
+    def _mask_span(self, spans, logits):
+        vocab = self._get_grammar_vocab()
+        if self._case_groups is None:
+            self._case_groups = {}
+            self._max_piece = 0
+            for tid, piece in vocab.id_to_piece.items():
+                self._case_groups.setdefault(piece.lower(), []).append(tid)
+                self._max_piece = max(self._max_piece, len(piece))
+        return spans.mask(logits, vocab.id_to_piece, self._case_groups, self._max_piece)
 
     def _get_grammar_vocab(self) -> Optional[GrammarVocabIndex]:
         if self._grammar_vocab is None and self._hf_tokenizer is not None:
@@ -3296,6 +3524,8 @@ class OpenAIModelManager:
         mtp_opt: Any = None,
         thinking_max_tokens: Optional[int] = None,
         trace_ctx: Optional[HotTraceContext] = None,
+        top_logprobs: Optional[int] = None,
+        constrained_spans: Optional[_ConstrainedSpans] = None,
     ) -> dict[str, Any]:
         if self._counters is not None:
             self._counters.reset()
@@ -3427,6 +3657,12 @@ class OpenAIModelManager:
                 stop_seqs=stop_seqs,
             )
 
+            spans = constrained_spans
+            if spans is not None and self._hf_tokenizer is None:
+                raise OpenAIAPIError(400, "Constrained spans require a tokenizer with a vocabulary.")
+            if top_logprobs is not None:
+                parser.logprobs = _TokenLogprobs(self._hf_tokenizer or self._clip, top_logprobs, assistant_prefill)
+
             # Chunked prefill of uncached suffix [cached_tokens : prompt_tokens]
             x_last: Optional[torch.Tensor] = None
             prev_res_hc_last = restored_last_hc
@@ -3557,6 +3793,8 @@ class OpenAIModelManager:
             else:
                 with trace_ctx.range("openai.first_token"):
                     logits = qwen4.logits(x_last)[:, -1]
+                    if parser.logprobs is not None:
+                        target_logits = logits.clone() if do_sample and top_k <= 0 else logits
                     if mask_tool_id is not None:
                         logits = logits.clone()
                         logits[:, mask_tool_id] = float("-inf")
@@ -3589,6 +3827,12 @@ class OpenAIModelManager:
                     if grammar_fsm is not None:
                         grammar_fsm.on_token(token_id)
                     t_first = time.perf_counter()
+                    if parser.logprobs is not None:
+                        if token_id not in self._decode_skip_ids:
+                            parser.logprobs.record(target_logits, token_id)
+                        del target_logits
+                    if spans is not None:
+                        spans.advance(self._decode_ids([token_id]))
                     del next_tok, logits, x_last
 
                 generated_token_ids.append(token_id)
@@ -3737,12 +3981,14 @@ class OpenAIModelManager:
                                     or (think_cap - thinking_tokens_seen) > verify_m
                                 )
                                 grammar_active = grammar_fsm is not None and grammar_fsm.active
+                                span_active = spans is not None and spans.active
                                 rem_tokens = eff_max_tokens - len(generated_token_ids)
 
                                 with trace_ctx.range(f"openai.decode_step_{step}"):
                                     # Path A: Adaptive Native Qwen4MTPHead Speculative Verify (M=K+1)
                                     if (
                                         mtp_active
+                                        and not span_active
                                         and mtp_ok_for_think_cap
                                         and not grammar_active
                                         and pending_graph_out is None
@@ -3880,8 +4126,9 @@ class OpenAIModelManager:
                                                 if j > 0 and tmp_pen is not None:
                                                     tmp_pen[cand_tokens[j]] = True
                                                 lg_j = v_logits[j]
-                                                if mask_tool_id is not None:
+                                                if mask_tool_id is not None or (parser.logprobs is not None and top_k <= 0):
                                                     lg_j = lg_j.clone()
+                                                if mask_tool_id is not None:
                                                     lg_j[mask_tool_id] = float("-inf")
                                                 p_j = qwen4._filtered_full_probs(
                                                     lg_j,
@@ -3916,8 +4163,9 @@ class OpenAIModelManager:
                                                 if tmp_pen is not None:
                                                     tmp_pen[cand_tokens[draft_k]] = True
                                                 lg_b = v_logits[draft_k]
-                                                if mask_tool_id is not None:
+                                                if mask_tool_id is not None or (parser.logprobs is not None and top_k <= 0):
                                                     lg_b = lg_b.clone()
+                                                if mask_tool_id is not None:
                                                     lg_b[mask_tool_id] = float("-inf")
                                                 p_bonus = qwen4._filtered_full_probs(
                                                     lg_b,
@@ -3940,10 +4188,16 @@ class OpenAIModelManager:
                                             if len(generated_token_ids) + len(kept_emit) >= eff_max_tokens:
                                                 step_stopped = True
                                                 break
+                                            if parser.logprobs is not None and tok not in self._decode_skip_ids:
+                                                parser.logprobs.record(v_logits[len(kept_emit)], tok)
                                             kept_emit.append(tok)
                                             if tok in self._stop_token_ids:
                                                 step_stopped = True
                                                 break
+                                            if spans is not None:
+                                                spans.advance(self._decode_ids([tok]))
+                                                if spans.active:
+                                                    break
                                         eff_n_acc = len(kept_emit)
 
                                         if eff_n_acc < verify_m:
@@ -4022,8 +4276,14 @@ class OpenAIModelManager:
                                         continue
 
                                     # Path B: M=1 Whole-Model CUDA Graph OR Duck-Typed 12 GB Split-Layer Slab Graph
-                                    mtp_aligned = False
-                                    mtp_active = False
+                                    sync_span = (
+                                        span_active and mtp_active and past_len >= min_graph_past
+                                        and past_len + 2 <= max_graph_past and mtp_graph_sig is not None
+                                        and mtp_kv.index < min(int(mtp_graph_sig[3]), indexer_dense_limit)
+                                    )
+                                    if not sync_span:
+                                        mtp_aligned = False
+                                        mtp_active = False
                                     if pending_graph_out is not None or (
                                         (whole_graph_sig is not None or slab_graph_sig is not None)
                                         and past_len >= min_graph_past
@@ -4036,7 +4296,27 @@ class OpenAIModelManager:
                                             pending_graph_out = None
                                             pending_committed_tok = None
                                         else:
-                                            if whole_graph_sig is not None:
+                                            if sync_span:
+                                                # Only the verify graph exposes the hidden state needed to resume drafting.
+                                                # Its minimum width is two. Commit just the first target position.
+                                                qwen4._run_mtp_kv_sync_graph_step(
+                                                    mtp_graph_sig, last_host_token_id, anchor_hc, mtp_kv.index,
+                                                    next_pos, mtp_kv, exec_dtype,
+                                                )
+                                                mtp_kv.advance(1)
+                                                v_logits, _, v_hc, _, _, rollback = qwen4.model._run_whole_verify_graph_step(
+                                                    whole_graph_sig, [last_host_token_id] * 2, past_len, next_pos,
+                                                    past_key_values, ple_state, exec_dtype, whole_graph_kv_cap,
+                                                    self._counters, sink_len=sink_len,
+                                                )
+                                                rollback(1)
+                                                if ple_state is not None:
+                                                    keep_hist = max(0, int(cfg.ngram_size) - 1)
+                                                    history = ple_state.token_history + [last_host_token_id]
+                                                    ple_state.token_history = history[-keep_hist:] if keep_hist else []
+                                                static_logits = v_logits[:1]
+                                                anchor_hc = v_hc[:, :1].clone()
+                                            elif whole_graph_sig is not None:
                                                 static_logits, static_next_tok = qwen4.model._run_whole_model_graph_step(
                                                     whole_graph_sig,
                                                     last_host_token_id,
@@ -4097,10 +4377,16 @@ class OpenAIModelManager:
                                             and not penalize
                                             and mask_tool_id is None
                                             and not grammar_active
+                                            and not span_active
                                         ):
                                             token_id = int(static_next_tok[0, 0].item())
                                         else:
-                                            step_logits = static_logits.clone()
+                                            if span_active:
+                                                step_logits = self._mask_span(spans, static_logits)
+                                                if spans.stopped:
+                                                    break
+                                            else:
+                                                step_logits = static_logits.clone()
                                             if mask_tool_id is not None:
                                                 step_logits[:, mask_tool_id] = float("-inf")
                                             if grammar_active and grammar_fsm is not None:
@@ -4125,10 +4411,14 @@ class OpenAIModelManager:
                                         if grammar_fsm is not None:
                                             grammar_fsm.on_token(token_id)
 
+                                        if parser.logprobs is not None and token_id not in self._decode_skip_ids:
+                                            parser.logprobs.record(static_logits, token_id)
+
                                         # Pipeline next step's captured whole-model graph before host decode/SSE flush
                                         next_step_past = int(past_key_values[0].index)
                                         if (
                                             token_id not in self._stop_token_ids
+                                            and not sync_span
                                             and (len(generated_token_ids) + 1) < eff_max_tokens
                                             and whole_graph_sig is not None
                                             and qwen4.model._whole_graph is not None
@@ -4182,9 +4472,17 @@ class OpenAIModelManager:
                                                 penalty_mask[token_id] = True
                                             if grammar_fsm is not None:
                                                 grammar_fsm.on_token(token_id)
+                                            if parser.logprobs is not None:
+                                                parser.logprobs.offset += len("</think>")
                                             del x_step, step_embeds, step_pos_ids
                                         else:
                                             step_logits = qwen4.logits(x_step)[:, -1]
+                                            if parser.logprobs is not None:
+                                                target_logits = step_logits.clone() if do_sample and top_k <= 0 else step_logits
+                                            if span_active:
+                                                step_logits = self._mask_span(spans, step_logits)
+                                                if spans.stopped:
+                                                    break
                                             if mask_tool_id is not None:
                                                 step_logits = step_logits.clone()
                                                 step_logits[:, mask_tool_id] = float("-inf")
@@ -4209,8 +4507,14 @@ class OpenAIModelManager:
                                             token_id = int(decode_tokens[0].item())
                                             if grammar_fsm is not None:
                                                 grammar_fsm.on_token(token_id)
+                                            if parser.logprobs is not None:
+                                                if token_id not in self._decode_skip_ids:
+                                                    parser.logprobs.record(target_logits, token_id)
+                                                del target_logits
                                             del next_tok, step_logits, x_step, step_embeds, step_pos_ids
 
+                                if spans is not None:
+                                    spans.advance(self._decode_ids([token_id]))
                                 _track_think(token_id)
                                 last_host_token_id = token_id
                                 next_pos += 1
@@ -4264,10 +4568,11 @@ class OpenAIModelManager:
         clean_ids = [t for t in generated_token_ids if t not in self._stop_token_ids]
         full_decoded = assistant_prefill + self._decode_ids(clean_ids)
 
-        if on_event is not None:
+        if on_event is not None or parser.logprobs is not None:
             evs = parser.feed(full_decoded, final=True)
-            for kind, payload in evs:
-                on_event(kind, payload)
+            if on_event is not None:
+                for kind, payload in evs:
+                    on_event(kind, payload)
 
         # Final structured extraction for non-streaming response & usage details
         final_parser = IncrementalStreamParser(
@@ -4308,7 +4613,9 @@ class OpenAIModelManager:
                 reasoning_tokens = 0
 
         n_comp = len(generated_token_ids)
-        if tool_calls:
+        if spans is not None and spans.stopped:
+            finish_reason = "constraint_aborted"
+        elif tool_calls:
             finish_reason = "tool_calls"
         elif interrupted_by_stop or hit_eos:
             finish_reason = "stop"
@@ -4324,6 +4631,8 @@ class OpenAIModelManager:
         cdict = self._counters.as_dict() if self._counters is not None else {}
 
         return {
+            **({"constraint_telemetry": spans.telemetry} if spans is not None else {}),
+            **({"logprobs": {"content": parser.logprobs.content if content_text else []}} if parser.logprobs is not None else {}),
             "content": content_text,
             "reasoning_content": reasoning_text,
             "tool_calls": tool_calls,
@@ -4498,6 +4807,8 @@ class OpenAIModelManager:
         if _is_qwen4_transformer(self._transformer):
             result = self._run_qwen4_sync(**kwargs)
         else:
+            if kwargs.get("top_logprobs") is not None or kwargs.get("constrained_spans") is not None:
+                raise OpenAIAPIError(400, "This model does not expose target logits for logprobs or constrained_spans.")
             generic_kwargs = {
                 k: v
                 for k, v in kwargs.items()
@@ -4742,6 +5053,14 @@ class OpenAIRoutes:
                 return chat_template_kwargs[key]
             return default
 
+        logprobs = _req_opt("logprobs", False)
+        top_logprobs = _req_opt("top_logprobs")
+        if not isinstance(logprobs, bool):
+            raise OpenAIAPIError(400, "logprobs must be a boolean.")
+        if top_logprobs is not None and (not logprobs or type(top_logprobs) is not int or not 0 <= top_logprobs <= 20):
+            raise OpenAIAPIError(400, "top_logprobs requires logprobs=true and an integer between 0 and 20.")
+        span_config = _req_opt("constrained_spans")
+
         reasoning_obj = (
             body.get("reasoning")
             if isinstance(body.get("reasoning"), dict)
@@ -4789,6 +5108,9 @@ class OpenAIRoutes:
         tools = body.get("tools")
         tool_choice = body.get("tool_choice")
 
+        if prefill_thinking is not None and reasoning_obj:
+            # A budget cannot open a completed thinking block or change its cached system prefix.
+            reasoning_obj = {k: v for k, v in reasoning_obj.items() if k != "max_tokens"}
         effort = resolve_effort(enable_thinking, reasoning_effort, reasoning_obj)
         parse_tools, disallow_tool_call, forced_fn = _resolve_tool_choice(tools, tool_choice)
         param_schemas = build_tool_param_schemas(tools)
@@ -4864,6 +5186,11 @@ class OpenAIRoutes:
             trace_ctx=trace_ctx,
         )
 
+        if logprobs:
+            gen_kwargs["top_logprobs"] = top_logprobs or 0
+        if span_config is not None:
+            gen_kwargs["constrained_spans"] = _ConstrainedSpans(span_config, opens_thinking)
+
         if not stream:
             cfut = self.manager.submit_request(**gen_kwargs)
             model_id, res = await asyncio.wrap_future(cfut)
@@ -4887,11 +5214,13 @@ class OpenAIRoutes:
                         {
                             "index": 0,
                             "message": message,
+                            "logprobs": res.get("logprobs"),
                             "finish_reason": res["finish_reason"],
                         }
                     ],
                     "usage": res["usage"],
                     "timings": res["timings"],
+                    **({"constraint_telemetry": res["constraint_telemetry"]} if span_config is not None else {}),
                 }
             )
 
@@ -4963,14 +5292,18 @@ class OpenAIRoutes:
                             ],
                         }
                     )
-                elif kind == "content":
+                elif kind in ("content", "content_logprobs"):
+                    choice = {"index": 0, "finish_reason": None}
+                    if kind == "content_logprobs":
+                        payload, choice["logprobs"] = payload
+                    choice["delta"] = {"content": payload}
                     await write_sse(
                         {
                             "id": comp_id,
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": response_model,
-                            "choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}],
+                            "choices": [choice],
                         }
                     )
                 elif kind == "tool_call":
@@ -4994,6 +5327,8 @@ class OpenAIRoutes:
                         "model": response_model,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": res["finish_reason"]}],
                     }
+                    if span_config is not None:
+                        end_chunk["constraint_telemetry"] = res["constraint_telemetry"]
                     if include_usage:
                         end_chunk["usage"] = res["usage"]
                         end_chunk["timings"] = res["timings"]
