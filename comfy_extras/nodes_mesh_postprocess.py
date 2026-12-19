@@ -2120,8 +2120,19 @@ def _fill_vertex_colors(lv, lf, col, known):
     return gcol[g], gk[g]
 
 
+def _view_exposure_gain(rgb, reference_rgb):
+    # Compare brightness at the same surface points. Dark and clipped samples are poor exposure references.
+    luma = rgb.new_tensor((0.2126, 0.7152, 0.0722))
+    current, reference = rgb @ luma, reference_rgb @ luma
+    usable = (current > 0.02) & (reference > 0.02) & (rgb.amax(dim=1) < 0.99) & (reference_rgb.amax(dim=1) < 0.99)
+    ratios = reference[usable] / current[usable]
+    if ratios.numel() < 16:
+        return None
+    return ratios.median().clamp(0.85, 1.15)
+
+
 def _bake_texture_from_views(lv, lf, uv, normals, base_texture, base_vcol, images, masks, cameras, resolution,
-                             blend_exponent, chunk=1 << 22, depth_res=2048):
+                             blend_exponent, chunk=1 << 22, depth_res=2048, match_exposure=False):
     """Back-project views into the UV atlas. Each texel's surface point samples every view that shows it (not
     from background-coloured gaps an edit left along edges), weighted by coverage * edge fade * cos(view angle)^blend_exponent * mask, and the blend is composited over
     the base colour (texture, else vertex colours) by the best view's coverage. Without a base, texels no view
@@ -2175,6 +2186,11 @@ def _bake_texture_from_views(lv, lf, uv, normals, base_texture, base_vcol, image
                       for d, (_, _, _, _, fov, oh) in zip(depth, views)])
     edges = _depth_edges(depth, px)
     fades = _edge_fade(edges, 12).clamp_min_(1e-3)
+    sample_ids = None
+    if match_exposure and len(views) > 1:
+        # Sample covered texels across the UV atlas, independently of projection chunk size.
+        sample_ids = torch.as_tensor(np.random.default_rng(0).choice(Kt, min(Kt, 8192), replace=False), device=dev)
+        sample_points, sample_normals = P[sample_ids], N[sample_ids]
     for i, (eye, f, r, u, fov, ortho_half) in enumerate(views):
         tn = math.tan(0.5 * fov)
         view = images[i, ..., :3].to(dev).float()
@@ -2183,21 +2199,20 @@ def _bake_texture_from_views(lv, lf, uv, normals, base_texture, base_vcol, image
             m = torch.nn.functional.interpolate(masks[i][None, None].to(dev).float(), size=(H, W), mode="bilinear")
             view = torch.cat([view, m[0, 0, :, :, None]], dim=-1)
 
-        for s in range(0, K, chunk):
-            e = min(s + chunk, K)
-            rel = P[s:e] - eye
+        def project(points, normals):
+            rel = points - eye
             z = rel @ f
             if ortho_half is None:
                 dist = rel.norm(dim=-1)
                 gx = (rel @ r) / (z * tn * W / H)
                 gy = (rel @ u) / (z * tn)
-                cos = -(N[s:e] * rel).sum(-1) / dist
+                cos = -(normals * rel).sum(-1) / dist
                 px_p = z * (2.0 * tn / Hd)
             else:
                 dist = z
                 gx = (rel @ r) / (ortho_half * W / H)
                 gy = (rel @ u) / ortho_half
-                cos = -(N[s:e] @ f)
+                cos = -(normals @ f)
                 px_p = torch.full_like(z, 2.0 * ortho_half / Hd)
             sel = ((z > 0) & (gx.abs() < 1.0) & (gy.abs() < 1.0) & (cos > 0)).nonzero(as_tuple=True)[0]
             cs = cos[sel]
@@ -2209,9 +2224,22 @@ def _bake_texture_from_views(lv, lf, uv, normals, base_texture, base_vcol, image
                 gate = gate * vals[:, 3].clamp(0.0, 1.0)
             faded = gate * torch.nn.functional.grid_sample(fades[i][None, None], torch.stack([gx[sel], -gy[sel]], dim=-1).view(1, 1, -1, 2),
                                                            mode="bilinear", align_corners=False, padding_mode="border")[0, 0, 0]
+            return sel, vals[:, :3], gate, faded, cs
+
+        gain = None
+        if sample_ids is not None and i > 0:
+            sel, rgb, _, faded, cs = project(sample_points, sample_normals)
+            idx = sample_ids[sel]
+            overlap = (faded * cs > 0.2) & (conf[idx] > 0.2)
+            idx = idx[overlap]
+            gain = _view_exposure_gain(rgb[overlap], num[idx] / den[idx, None])
+
+        for s in range(0, K, chunk):
+            sel, rgb, gate, faded, cs = project(P[s:s + chunk], N[s:s + chunk])
             w = faded * cs.pow(blend_exponent)
             idx = sel + s
-            num.index_add_(0, idx, w[:, None] * vals[:, :3])
+            color_w = w if gain is None else w * gain
+            num.index_add_(0, idx, color_w[:, None] * rgb)
             den.index_add_(0, idx, w)
             ramp = ((cs - 0.1) / 0.4).clamp(0.0, 1.0)     # grazing views fade back to the base
             alpha[idx] = torch.maximum(alpha[idx], gate * ramp * ramp * (3.0 - 2.0 * ramp))
@@ -2274,6 +2302,9 @@ class BakeTextureFromViews(IO.ComfyNode):
                 IO.Mask.Input("mask", optional=True,
                               tooltip="Edited areas per view; only masked pixels are projected. A single mask "
                                       "applies to every view."),
+                IO.Boolean.Input("match_exposure", default=False, optional=True, advanced=True,
+                                 tooltip="Adjust each view's brightness by up to 15% to match surfaces also visible "
+                                         "in earlier views. The first view keeps its original brightness."),
             ],
             outputs=[
                 IO.Image.Output(display_name="image"),
@@ -2284,7 +2315,7 @@ class BakeTextureFromViews(IO.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, mesh, images, resolution, blend_exponent, fill_unseen=False, camera_info=None, mask=None):
+    def execute(cls, mesh, images, resolution, blend_exponent, fill_unseen=False, camera_info=None, mask=None, match_exposure=False):
         if mesh.uvs is None:
             raise ValueError("BakeTextureFromViews: mesh has no UVs. Connect the UV-unwrapped mesh that was rendered.")
         if int(mesh.vertices.shape[0]) > 1:
@@ -2314,7 +2345,7 @@ class BakeTextureFromViews(IO.ComfyNode):
         base_vcol = colors_i[:, :3].to(dev).float().clamp(0.0, 1.0).pow(1.0 / 2.2) if colors_i is not None and not fill_unseen else None
 
         tex, conf = _bake_texture_from_views(lv, lf, uvs_i.to(dev).float(), normals, base_texture, base_vcol, images, mask,
-                                             views, int(resolution), float(blend_exponent))
+                                             views, int(resolution), float(blend_exponent), match_exposure=match_exposure)
         idev = comfy.model_management.intermediate_device()
         return IO.NodeOutput(tex[None].to(idev), conf[None].to(idev))
 
