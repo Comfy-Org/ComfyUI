@@ -197,7 +197,7 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
     dropped_groups = []
     for s in comfy_modules:
         group = s._combined_linear
-        if group is not None and group._v_weight is not None and len(comfy_modules) == 1:
+        if group is not None and group._v_weight is not None and (len(comfy_modules) == 1 or comfy.model_management.in_training):
             group._v_weight = None
             for m in group.linears:
                 m._v_signature = None
@@ -1142,7 +1142,7 @@ class CombinedLinear:
                     or s._full_precision_mm or s.comfy_force_forward or s.bias is not None):
                 return
             # Other formats may concatenate but cannot run the combined linear_input_act path.
-            if s.quant_format not in ("int8_tensorwise", "asym_w4a8_int8", "w6a8_int8"):
+            if s.quant_format != "int8_tensorwise" and s.quant_format not in _GROUPED_INT8_FORMATS:
                 return
             weights.append(s._v_weight)
         # Members are loaded back to back, so their VBAR allocations are consecutive in member order.
