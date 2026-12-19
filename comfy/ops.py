@@ -132,6 +132,11 @@ try:
 except:
     pass
 
+def _single_frame_as_2d_wanted(x):
+    """cuDNN can take gigabytes of scratch memory for some single-frame fp32 conv3d on GTX 16 series cards,
+    which run VAEs in fp32. Other cards and dtypes keep the conv3d path."""
+    return x.dtype == torch.float32 and comfy.model_management.is_nvidia_16_series(x.device)
+
 cast_to = comfy.model_management.cast_to #TODO: remove once no more references
 
 def cast_to_input(weight, input, non_blocking=False, copy=True):
@@ -708,6 +713,11 @@ class disable_weight_init:
         def _conv_forward(self, input, weight, bias, autopad=None, *args, **kwargs):
             if autopad == "causal_zero":
                 weight = weight[:, :, -input.shape[2]:, :, :]
+                # One frame against one temporal tap is a 2D convolution, see _single_frame_as_2d_wanted.
+                if (input.ndim == 5 and input.shape[2] == 1 and self.padding_mode == "zeros"
+                        and isinstance(self.padding, tuple) and self.padding[0] == 0 and _single_frame_as_2d_wanted(input)):
+                    return torch.nn.functional.conv2d(input.squeeze(2), weight.squeeze(2), bias, self.stride[1:],
+                                                      self.padding[1:], self.dilation[1:], self.groups).unsqueeze(2)
             if NVIDIA_MEMORY_CONV_BUG_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
                 out = torch.cudnn_convolution(input, weight, self.padding, self.stride, self.dilation, self.groups, benchmark=False, deterministic=False, allow_tf32=True)
                 if bias is not None:

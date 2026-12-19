@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import functools
 import psutil
 import logging
 from enum import Enum
@@ -2005,6 +2006,15 @@ def set_torch_device(device):
     elif is_device_xpu(device):
         torch.xpu.set_device(device)
 
+NVIDIA_16_SERIES = ["1660", "1650", "1630", "T500", "T550", "T600", "MX550", "MX450", "CMP 30HX", "T2000", "T1000", "T1200"]
+
+@functools.lru_cache(maxsize=None)
+def is_nvidia_16_series(device):
+    if torch.version.cuda is None or device.type != "cuda":
+        return False
+    name = torch.cuda.get_device_properties(device).name
+    return any(x in name for x in NVIDIA_16_SERIES)
+
 def should_use_fp16(device=None, model_params=0, prioritize_performance=True, manual_cast=False):
     if device is not None:
         if is_device_cpu(device):
@@ -2062,8 +2072,7 @@ def should_use_fp16(device=None, model_params=0, prioritize_performance=True, ma
         return False
 
     #FP16 is just broken on these cards
-    nvidia_16_series = ["1660", "1650", "1630", "T500", "T550", "T600", "MX550", "MX450", "CMP 30HX", "T2000", "T1000", "T1200"]
-    for x in nvidia_16_series:
+    for x in NVIDIA_16_SERIES:
         if x in props.name:
             return False
 
