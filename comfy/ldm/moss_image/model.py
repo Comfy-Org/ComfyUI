@@ -2,6 +2,7 @@ import torch
 from torch import nn
 
 import comfy.ldm.flux.math
+import comfy.ldm.modules.torus
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -249,6 +250,14 @@ class MOSSImage(nn.Module):
             mask = torch.nn.functional.pad(context_attention_bias, (H * W, sum(r.shape[-2] * r.shape[-1] for r in refs) + (0 if ref_kv is None else ref_kv.shape[3])))[:, None, None]
 
         txt = self.text_embedder(context, pe[:, H * W:H * W + text_len], transformer_options, text_mask)
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # references keep the trained rope, so they only wrap without Scale ROPE
+            grids = [(0, 1)]
+            if all(transformer_options.get("rope_options", {}).get(axis, 1.0) == 1.0 for axis in ("scale_y", "scale_x")):
+                grids += comfy.ldm.modules.torus.torus_refs(H * W + text_len, [r.shape[-2:] for r in refs], (H, W))
+            n = H * W + text_len + sum(r.shape[-2] * r.shape[-1] for r in refs) + (0 if ref_kv is None else ref_kv.shape[3])
+            transformer_options["torus"] = [comfy.ldm.modules.torus.torus_layout(n, grids, [(H * W, H * W + text_len)], (1, H, W), tiling, pe[0, :H * W, 0], split_half=True)]
         # allocated outside the memory compiler region, the blocks update it in place
         x = torch.cat([self.video_embedder(x.flatten(2).transpose(1, 2)), txt] + [self.video_embedder(r.flatten(2).transpose(1, 2)) for r in refs], dim=1)
         del txt, refs
