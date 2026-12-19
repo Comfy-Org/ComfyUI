@@ -2,7 +2,7 @@ import torch
 import torch.nn.functional as F
 
 import comfy.ops
-from comfy.ldm.kandinsky5.model import NeighborhoodAttention, TransformerDecoderBlock
+from comfy.ldm.kandinsky5.model import NeighborhoodAttention, TransformerDecoderBlock, apply_qk_norm_rope
 from comfy.model_detection import detect_unet_config
 
 
@@ -77,3 +77,20 @@ def test_imagesr_original_full_attention_and_residual():
     result = block(x, None, torch.tensor([[0., 1.]]), freqs, spatial_shape=(33, 33), compute_dtype=torch.bfloat16)
     expected = x + (x[:, -1:] / x.shape[1]).bfloat16().float() + 0.001
     torch.testing.assert_close(result, expected, rtol=0, atol=1e-5)
+
+
+def test_imagesr_shared_offload_buffer(monkeypatch):
+    query_norm = torch.nn.RMSNorm(16, device="meta")
+    key_norm = torch.nn.RMSNorm(16, device="meta")
+    buffer = torch.empty(16)
+
+    def cast(norm, x, offloadable):
+        buffer.fill_(2 if norm is query_norm else 3)
+        return buffer, None, (None, buffer, None)
+
+    monkeypatch.setattr(comfy.ops, "cast_bias_weight", cast)
+    x = torch.ones(1, 4, 1, 16)
+    freqs = torch.eye(2).expand(1, 4, 1, 8, 2, 2)
+    q, k = apply_qk_norm_rope(x, x.clone(), freqs, query_norm, key_norm)
+    torch.testing.assert_close(q, torch.full_like(q, 2))
+    torch.testing.assert_close(k, torch.full_like(k, 3))

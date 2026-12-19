@@ -107,15 +107,14 @@ class Modulation(nn.Module):
 
 def apply_qk_norm_rope(q, k, freqs, query_norm, key_norm):
     if comfy.model_management.in_training:
-        q = apply_rope1(query_norm(q), freqs)
-        k = apply_rope1(key_norm(k), freqs)
-    else:
-        q_scale, _, q_stream = comfy.ops.cast_bias_weight(query_norm, q, offloadable=True)
-        k_scale, _, k_stream = comfy.ops.cast_bias_weight(key_norm, k, offloadable=True)
-        q, k = comfy.quant_ops.ck.rms_rope(q, k, freqs, q_scale, k_scale, torch.finfo(torch.float32).eps)
-        comfy.ops.uncast_bias_weight(query_norm, q_scale, None, q_stream)
-        comfy.ops.uncast_bias_weight(key_norm, k_scale, None, k_stream)
-    return q, k
+        return apply_rope1(query_norm(q), freqs), apply_rope1(key_norm(k), freqs)
+
+    with comfy.ops.CastBiasWeightContext(query_norm, q, offloadable=True) as (q_scale, _):
+        # The key cast can reuse the same offload buffer on a single stream.
+        if query_norm.weight.device != q.device:
+            q_scale = q_scale.clone()
+    with comfy.ops.CastBiasWeightContext(key_norm, k, offloadable=True) as (k_scale, _):
+        return comfy.quant_ops.ck.rms_rope(q, k, freqs, q_scale, k_scale, torch.finfo(torch.float32).eps)
 
 
 class SelfAttention(nn.Module):
