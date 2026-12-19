@@ -1,0 +1,79 @@
+{
+  "name": "Qwen 2.1 - Phone Studio Image Edit",
+  "sha256": "qwen21-phone-edit-v1",
+  "graph": {
+    "1": {
+      "class_type": "DirectImageDiffusionLoader",
+      "inputs": {
+        "unet_name": "qwen-image-2.1-UC-BF16.gguf",
+        "weight_dtype": "default"
+      },
+      "_meta": {"title": "Qwen 2.1 모델"}
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+        "type": "qwen_image",
+        "device": "default"
+      },
+      "_meta": {"title": "Qwen 2.1 CLIP"}
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+      },
+      "_meta": {"title": "Qwen 2.1 VAE"}
+    },
+    "4": {
+      "class_type": "LoadImage",
+      "inputs": {"image": "example.png"},
+      "_meta": {"title": "편집할 이미지"}
+    },
+    "5": {
+      "class_type": "TextEncodeQwenImage21",
+      "inputs": {
+        "clip": ["2", 0],
+        "prompt": "Change her outfit to a red raincoat. Preserve the exact facial identity.",
+        "negative_prompt": "",
+        "resolution": 0,
+        "vae": ["3", 0],
+        "images.image_1": ["4", 0]
+      },
+      "_meta": {"title": "Qwen 편집 · 원본 참조"}
+    },
+    "6": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 0,
+        "steps": 8,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": ["1", 0],
+        "positive": ["5", 0],
+        "negative": ["5", 1],
+        "latent_image": ["5", 2]
+      },
+      "_meta": {"title": "Qwen 편집 · 8스텝"}
+    },
+    "7": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": ["6", 0],
+        "vae": ["3", 0]
+      },
+      "_meta": {"title": "디코드"}
+    },
+    "8": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "FrameStudio/EditQwen",
+        "images": ["7", 0]
+      },
+      "_meta": {"title": "저장"}
+    }
+  }
+}

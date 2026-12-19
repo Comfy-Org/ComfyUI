@@ -1,0 +1,195 @@
+{
+  "name": "MiniMax H3 Image - Phone Studio Sheet Reference",
+  "sha256": "8338c90bf44b97dcdee210257d4931960139897dbfd348da65d86e6dbd9df01f",
+  "graph": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_image_pruned_w4a8.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "H3 Image 모델"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "type": "minimax",
+        "device": "cpu"
+      },
+      "_meta": {
+        "title": "H3 CLIP"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_image_vae_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Image VAE"
+      }
+    },
+    "4": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "example.png"
+      },
+      "_meta": {
+        "title": "캐릭터 시트 · Picture 1"
+      }
+    },
+    "5": {
+      "class_type": "MiniMaxH3ImageConditioning",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "prompt": "A single finished photograph of the person shown in <Picture 1> in a real location. Preserve facial identity from the face close-up and clothing from the full-body views. Discard the character-sheet layout, grey studio backdrop and demonstration poses. One camera view.",
+        "width": 1024,
+        "height": 1536,
+        "images.image_1": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 조건 · 시트 참조"
+      }
+    },
+    "6": {
+      "class_type": "ConditioningZeroOut",
+      "inputs": {
+        "conditioning": [
+          "5",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "CFG1 부정"
+      }
+    },
+    "10": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_turbo_4step_ckpt850.safetensors",
+        "strength_model": 0,
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 1"
+      }
+    },
+    "11": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_image_character_swap_multiple_by_color_fro_v0.1.safetensors",
+        "strength_model": 0,
+        "model": [
+          "10",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 2"
+      }
+    },
+    "12": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_turbo_4step_ckpt850.safetensors",
+        "strength_model": 0,
+        "model": [
+          "11",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 3"
+      }
+    },
+    "13": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "minimax_h3_turbo_4step_ckpt850.safetensors",
+        "strength_model": 0,
+        "model": [
+          "12",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "H3 Image LoRA 4"
+      }
+    },
+    "7": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "13",
+          0
+        ],
+        "positive": [
+          "5",
+          0
+        ],
+        "negative": [
+          "6",
+          0
+        ],
+        "latent_image": [
+          "5",
+          1
+        ],
+        "seed": 0,
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0
+      },
+      "_meta": {
+        "title": "H3 샘플러"
+      }
+    },
+    "8": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "7",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "디코드"
+      }
+    },
+    "9": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "8",
+          0
+        ],
+        "filename_prefix": "FrameStudio/H3Image"
+      },
+      "_meta": {
+        "title": "저장"
+      }
+    }
+  }
+}

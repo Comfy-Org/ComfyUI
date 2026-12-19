@@ -1,0 +1,673 @@
+{
+  "name": "MiniMax H3 - Face Fix (PixelAI · MainPC)",
+  "sha256": "",
+  "graph": {
+    "147": {
+      "class_type": "BlockSparseAttention",
+      "inputs": {
+        "model": [
+          "148",
+          0
+        ],
+        "selection": "sol-attn",
+        "extra_tokens": 256,
+        "selection.tau": 1.3,
+        "dense_blocks": "",
+        "start_percent": 0.2,
+        "end_percent": 1,
+        "sink_conditioning": "exact_kv_and_rows",
+        "min_tokens": 12288,
+        "verbose": false
+      },
+      "_meta": {
+        "title": "BlockSparseAttention"
+      }
+    },
+    "30": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "weight_dtype": "default",
+        "unet_name": "Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors"
+      },
+      "_meta": {
+        "title": "H3 Singularity ref2va v2 int8"
+      }
+    },
+    "148": {
+      "class_type": "PathchSageAttentionKJ",
+      "inputs": {
+        "model": [
+          "30",
+          0
+        ],
+        "sage_attention": "auto"
+      },
+      "_meta": {
+        "title": "Sage Attention (KJ)"
+      }
+    },
+    "165": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 983546012546031
+      },
+      "_meta": {
+        "title": "RandomNoise"
+      }
+    },
+    "172": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "euler"
+      },
+      "_meta": {
+        "title": "KSamplerSelect"
+      }
+    },
+    "171": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "254",
+          0
+        ],
+        "conditioning": [
+          "164",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "BasicGuider"
+      }
+    },
+    "174": {
+      "class_type": "SamplerCustomAdvanced",
+      "inputs": {
+        "noise": [
+          "165",
+          0
+        ],
+        "guider": [
+          "171",
+          0
+        ],
+        "sampler": [
+          "172",
+          0
+        ],
+        "sigmas": [
+          "175",
+          0
+        ],
+        "latent_image": [
+          "247",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "SamplerCustomAdvanced"
+      }
+    },
+    "191": {
+      "class_type": "H3FaceStitch",
+      "inputs": {
+        "base_images": [
+          "260",
+          0
+        ],
+        "refined_crops": [
+          "187",
+          0
+        ],
+        "transform": [
+          "261",
+          0
+        ],
+        "masks": [
+          "236",
+          0
+        ],
+        "feather": 24,
+        "undetected_frames": "fade_out",
+        "blend": 1,
+        "mask_dilation": 24,
+        "feather_scales_with_crop": false,
+        "colour_match": 1,
+        "paste_region": "face_only"
+      },
+      "_meta": {
+        "title": "H3 Face Stitch (face only)"
+      }
+    },
+    "187": {
+      "class_type": "VOSR2Upscale",
+      "inputs": {
+        "model": [
+          "188",
+          0
+        ],
+        "image": [
+          "183",
+          0
+        ],
+        "vae_tile_overlap": 32,
+        "seed": 300831622214023,
+        "upscale": 1,
+        "vae_tile_size": 1024,
+        "tile_size": 512,
+        "color_alignment": "wavelet",
+        "tile_overlap": 32
+      },
+      "_meta": {
+        "title": "VOSR2 polish 1x"
+      }
+    },
+    "163": {
+      "class_type": "H3FaceTrackCrop",
+      "inputs": {
+        "images": [
+          "260",
+          0
+        ],
+        "select": "largest_face",
+        "select_index": 0,
+        "smooth_method": "gaussian",
+        "identity_track": true,
+        "confidence": 0.35,
+        "crop_factor": 2.5,
+        "identity_model": "insightface",
+        "cut_detection": "none",
+        "fallback_head_frac": 0.5,
+        "frame_index": 0,
+        "identity_threshold": 0.28,
+        "cut_threshold": 3,
+        "canvas_width": 768,
+        "fallback_detector": "none",
+        "size_smooth_window": 51,
+        "canvas_mode": "manual",
+        "smooth_window": 21,
+        "X": 0,
+        "canvas_height": 768,
+        "size_mode": "per_frame",
+        "Y": 0,
+        "absent_shots": "off",
+        "detector": "segm\\face_yolov8n.pt"
+      },
+      "_meta": {
+        "title": "H3 Face Track Crop (768 crop per frame)"
+      }
+    },
+    "188": {
+      "class_type": "VOSR2ModelLoader",
+      "inputs": {
+        "dtype": "default",
+        "model": "VOSR2"
+      },
+      "_meta": {
+        "title": "VOSR2 (downloads 7 GB on first run)"
+      }
+    },
+    "15": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        "type": "minimax",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "CLIPLoader"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+      },
+      "_meta": {
+        "title": "VAELoader"
+      }
+    },
+    "4": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      },
+      "_meta": {
+        "title": "VAELoader"
+      }
+    },
+    "121": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "147",
+          0
+        ],
+        "lora_name": "pika_h3_flex_turbo_8step_hd_ref2va.safetensors",
+        "strength_model": 1
+      },
+      "_meta": {
+        "title": "Pika Flex Turbo 8-step LoRA"
+      }
+    },
+    "164": {
+      "class_type": "MiniMaxH3ReferenceToVideo",
+      "inputs": {
+        "clip": [
+          "15",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "audio_vae": [
+          "4",
+          0
+        ],
+        "ref_images.ref_image_0": [
+          "259",
+          0
+        ],
+        "width": [
+          "163",
+          4
+        ],
+        "height": [
+          "163",
+          5
+        ],
+        "length": [
+          "163",
+          6
+        ],
+        "prompt": "",
+        "ref_image_size": "match"
+      },
+      "_meta": {
+        "title": "MiniMaxH3ReferenceToVideo"
+      }
+    },
+    "184": {
+      "class_type": "VHS_VideoCombine",
+      "inputs": {
+        "images": [
+          "183",
+          0
+        ],
+        "save_output": true,
+        "filename_prefix": "H3_FaceFix",
+        "loop_count": 0,
+        "pix_fmt": "yuv420p",
+        "save_metadata": true,
+        "crf": 19,
+        "trim_to_audio": false,
+        "format": "video/h264-mp4",
+        "no_preview": false,
+        "frame_rate": 24,
+        "pingpong": false
+      },
+      "_meta": {
+        "title": "Preview: face crops"
+      }
+    },
+    "183": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "174",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "VAEDecode"
+      }
+    },
+    "192": {
+      "class_type": "VHS_VideoCombine",
+      "inputs": {
+        "images": [
+          "191",
+          0
+        ],
+        "audio": [
+          "260",
+          2
+        ],
+        "save_output": true,
+        "filename_prefix": "H3_FaceFix",
+        "loop_count": 0,
+        "pix_fmt": "yuv420p",
+        "save_metadata": true,
+        "crf": 19,
+        "trim_to_audio": false,
+        "format": "video/h264-mp4",
+        "no_preview": false,
+        "frame_rate": 24,
+        "pingpong": false
+      },
+      "_meta": {
+        "title": "Save the fixed clip (with audio)"
+      }
+    },
+    "175": {
+      "class_type": "BasicScheduler",
+      "inputs": {
+        "model": [
+          "121",
+          0
+        ],
+        "scheduler": "beta",
+        "denoise": 0.5,
+        "steps": 8
+      },
+      "_meta": {
+        "title": "8 steps, denoise 0.5"
+      }
+    },
+    "233": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": "sam3.1_multiplex_fp16.safetensors"
+      },
+      "_meta": {
+        "title": "SAM 3.1"
+      }
+    },
+    "234": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "233",
+          1
+        ],
+        "text": "face"
+      },
+      "_meta": {
+        "title": "What SAM tracks: face"
+      }
+    },
+    "235": {
+      "class_type": "SAM3_VideoTrack",
+      "inputs": {
+        "images": [
+          "163",
+          0
+        ],
+        "model": [
+          "233",
+          0
+        ],
+        "conditioning": [
+          "234",
+          0
+        ],
+        "max_objects": 1,
+        "detection_threshold": 0.5,
+        "detect_interval": 1
+      },
+      "_meta": {
+        "title": "SAM3_VideoTrack"
+      }
+    },
+    "236": {
+      "class_type": "SAM3_TrackToMask",
+      "inputs": {
+        "track_data": [
+          "235",
+          0
+        ],
+        "object_indices": "0"
+      },
+      "_meta": {
+        "title": "SAM3_TrackToMask"
+      }
+    },
+    "237": {
+      "class_type": "SAM3_TrackPreview",
+      "inputs": {
+        "track_data": [
+          "235",
+          0
+        ],
+        "images": [
+          "163",
+          0
+        ],
+        "fps": 25,
+        "opacity": 0.5
+      },
+      "_meta": {
+        "title": "SAM3_TrackPreview"
+      }
+    },
+    "240": {
+      "class_type": "MVEx_MaskCleanup",
+      "inputs": {
+        "masks": [
+          "236",
+          0
+        ],
+        "method": "shrink_grow",
+        "method.shrink": 12,
+        "threshold": 0.3,
+        "method.min_frames": 4,
+        "edge_grow": 16
+      },
+      "_meta": {
+        "title": "MVEx_MaskCleanup"
+      }
+    },
+    "241": {
+      "class_type": "MVEx_MaskToLatentSpace",
+      "inputs": {
+        "masks": [
+          "240",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "temporal_method": "max",
+        "grow_spatial": 36,
+        "grow_temp_mode": "both",
+        "spatial_method": "max",
+        "compression": "auto",
+        "grow_temporal": 1
+      },
+      "_meta": {
+        "title": "MVEx_MaskToLatentSpace"
+      }
+    },
+    "242": {
+      "class_type": "SetLatentNoiseMask",
+      "inputs": {
+        "samples": [
+          "244",
+          0
+        ],
+        "mask": [
+          "241",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "SetLatentNoiseMask"
+      }
+    },
+    "244": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "163",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "VAEEncode"
+      }
+    },
+    "247": {
+      "class_type": "LTXVConcatAVLatent",
+      "inputs": {
+        "video_latent": [
+          "242",
+          0
+        ],
+        "audio_latent": [
+          "252",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "LTXVConcatAVLatent"
+      }
+    },
+    "250": {
+      "class_type": "VAEEncodeAudio",
+      "inputs": {
+        "audio": [
+          "260",
+          2
+        ],
+        "vae": [
+          "4",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "VAEEncodeAudio"
+      }
+    },
+    "251": {
+      "class_type": "SolidMask",
+      "inputs": {
+        "width": 32,
+        "value": 0,
+        "height": 32
+      },
+      "_meta": {
+        "title": "SolidMask"
+      }
+    },
+    "252": {
+      "class_type": "SetLatentNoiseMask",
+      "inputs": {
+        "samples": [
+          "250",
+          0
+        ],
+        "mask": [
+          "251",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "SetLatentNoiseMask"
+      }
+    },
+    "254": {
+      "class_type": "DifferentialDiffusion",
+      "inputs": {
+        "model": [
+          "121",
+          0
+        ],
+        "strength": 1
+      },
+      "_meta": {
+        "title": "DifferentialDiffusion"
+      }
+    },
+    "257": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "facefix_smoke_face.png"
+      },
+      "_meta": {
+        "title": "Face picture (character sheet)"
+      }
+    },
+    "258": {
+      "class_type": "ResizeImageMaskNode",
+      "inputs": {
+        "input": [
+          "257",
+          0
+        ],
+        "resize_type": "scale total pixels",
+        "resize_type.megapixels": 2,
+        "scale_method": "area"
+      },
+      "_meta": {
+        "title": "ResizeImageMaskNode"
+      }
+    },
+    "259": {
+      "class_type": "ResizeImageMaskNode",
+      "inputs": {
+        "input": [
+          "258",
+          0
+        ],
+        "resize_type": "scale to multiple",
+        "resize_type.multiple": 32,
+        "scale_method": "area"
+      },
+      "_meta": {
+        "title": "ResizeImageMaskNode"
+      }
+    },
+    "260": {
+      "class_type": "VHS_LoadVideo",
+      "inputs": {
+        "video": "facefix_smoke_clip.mp4",
+        "force_rate": 0,
+        "custom_width": 0,
+        "custom_height": 0,
+        "frame_load_cap": 0,
+        "skip_first_frames": 0,
+        "select_every_nth": 1,
+        "format": "AnimateDiff"
+      },
+      "_meta": {
+        "title": "Load the clip to fix (video + audio)"
+      }
+    },
+    "261": {
+      "class_type": "PixelAIH3FaceSizeFade",
+      "inputs": {
+        "transform": [
+          "163",
+          1
+        ],
+        "full_fix_below_px": 110,
+        "no_fix_above_px": 180,
+        "crop_factor": 2.5,
+        "reference_height": 1080
+      },
+      "_meta": {
+        "title": "H3 Face Size Fade (PixelAI Labs)"
+      }
+    }
+  },
+  "face_fix": {
+    "video_node": "260",
+    "face_node": "257",
+    "track_node": "163",
+    "resize_a": "258",
+    "resize_b": "259",
+    "h3_node": "164",
+    "save_node": "192",
+    "crop_preview_node": "184"
+  }
+}
