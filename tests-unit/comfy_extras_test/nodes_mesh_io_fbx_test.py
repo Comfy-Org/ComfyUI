@@ -30,7 +30,7 @@ GlobalSettings:  {
 		P: "FrontAxisSign", "int", "Integer", "",1
 		P: "CoordAxis", "int", "Integer", "",0
 		P: "CoordAxisSign", "int", "Integer", "",1
-		P: "UnitScaleFactor", "double", "Number", "",1
+		P: "UnitScaleFactor", "double", "Number", "",UNIT_SCALE
 	}
 }
 Objects:  {
@@ -90,8 +90,9 @@ Connections:  {
 """
 
 
-def fbx_text(texture_file: str = "missing.png") -> bytes:
-    return TEXTURED_QUAD.replace("TEXTURE_FILE", texture_file).encode()
+def fbx_text(texture_file: str = "missing.png", centimeters_per_unit: int = 100) -> bytes:
+    return (TEXTURED_QUAD.replace("TEXTURE_FILE", texture_file)
+            .replace("UNIT_SCALE", str(centimeters_per_unit)).encode())
 
 
 def mesh_from_stream(data: bytes, file_format: str = "fbx"):
@@ -109,6 +110,12 @@ def test_quad_becomes_two_triangles_with_the_node_transform_applied():
     assert mesh.faces.shape == (1, 2, 3)
     assert vertices.min(0).tolist() == [10.0, 0.0, 0.0]
     assert vertices.max(0).tolist() == [11.0, 2.0, 0.0]
+
+
+def test_centimeter_file_is_converted_to_meters():
+    vertices = mesh_from_stream(fbx_text(centimeters_per_unit=1)).vertices[0].numpy()
+
+    assert vertices.max(0).tolist() == pytest.approx([0.11, 0.02, 0.0])
 
 
 def test_uv_origin_moves_to_the_top_left():

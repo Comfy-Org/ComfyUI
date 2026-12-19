@@ -27,7 +27,7 @@ def _linear_colors(colors: np.ndarray) -> np.ndarray:
 def load_fbx(data: bytes):
     reader = _reader()
     try:
-        scene = reader.load(data, max_memory_bytes=MAX_PARSE_MEMORY_BYTES)
+        scene = reader.load(data, target_unit_meters=1.0, max_memory_bytes=MAX_PARSE_MEMORY_BYTES)
     except reader.FbxError as e:
         if "memory limit exceeded" in str(e).lower():
             limit_gb = MAX_PARSE_MEMORY_BYTES / 1024 ** 3
