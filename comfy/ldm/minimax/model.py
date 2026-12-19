@@ -20,8 +20,10 @@ import math
 
 import torch
 import torch.nn as nn
+from comfy_kitchen.backends import eager
 
 import comfy.ldm.common_dit
+import comfy.ldm.modules.torus
 import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
@@ -33,6 +35,8 @@ FRAME_PER_TOKEN = (1, 4, 4, 4, 4)
 FRAME_RESCALE = 5.0 / 3.0
 VISUAL_COND_TIMESTEP = 0.999
 AUDIO_COND_TIMESTEP = 1.0
+# token count above which the DiTBlock MLP runs in two halves
+MLP_CHUNK_TOKENS = 8192
 
 
 def time_shift_sigma(sigma, from_shift, to_shift):
@@ -186,13 +190,13 @@ class Attention(nn.Module):
             # fused per-head RMSNorm + partial split-half rope, in place on the qkv buffer
             q = q.view(1, s, self.heads, self.head_dim)
             k = k.view(1, s, self.heads, self.head_dim)
-            qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
-            kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
             rot = rope_freqs.shape[-3] * 2
             if comfy.model_management.in_training:
-                q, k = comfy.quant_ops.ck.rms_rope_split_half(
-                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
+                with self.q_norm.cast_weight(q) as (qw, _), self.k_norm.cast_weight(k) as (kw, _):
+                    q, k = eager.rms_rope_split_half(q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
             else:
+                qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
+                kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
                 comfy.quant_ops.ck.rms_rope_split_half_(
                     q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
             q = q[0]
@@ -265,6 +269,8 @@ def _mod_scale_shift(h, shift, scale, segments):
 
 def _mod_gate(x, gate, other, segments):
     # other is the fresh attn/mlp output: accumulate the gated residual into the stream in place, one fused kernel per segment
+    if comfy.model_management.in_training:
+        x = x.clone()
     for a, b, row in segments:
         x[a:b].addcmul_(other[a:b], _mod_row(gate, row, x.dtype))
     return x
@@ -318,7 +324,12 @@ class DiTBlock(nn.Module):
         h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
         x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
         h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        if h.shape[0] <= MLP_CHUNK_TOKENS or comfy.model_management.in_training:
+            return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
+        # halves the [tokens, 2 * ffn] fc1 buffer
+        for hs in h.tensor_split(2):
+            hs.copy_(self.mlp(hs))
+        return _mod_gate(x, gate_mlp, h, mod_segments)
 
 
 class FinalLayer(nn.Module):
@@ -648,8 +659,22 @@ class MiniMaxH3Model(nn.Module):
 
     def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
         device = h.device
+        angles = self.rope_freqs(layout.position_ids, device)
         # rotation table computed once per forward, consumed by the kitchen split-half rope
-        rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), h.dtype)
+        rope_freqs = rope_rotation_table(angles, h.dtype)
+
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # image rows on the target's grid wrap with it, text and audio move with each block
+            _, latent_t, lat_h, lat_w, _ = layout.signature
+            va, vb, _ = layout.segments[-1]
+            n = (vb - va) // latent_t
+            frame = layout.position_ids[va:va + n, 1:]
+            grids = [(va, latent_t)] + [(a, (b - a) // n) for a, b, k in layout.segments[:-1]
+                                        if k in ("cond", "ref_img") and (b - a) % n == 0 and torch.equal(layout.position_ids[a:b, 1:], frame.repeat((b - a) // n, 1))]
+            texts = [(a, b) for a, b, k in layout.segments if k in ("text", "audio", "cond_audio", "ref_audio")]
+            frame_pe = rope_rotation_table(angles[va:va + n], torch.float32)[0, :, 0]
+            transformer_options = {**transformer_options, "torus": [comfy.ldm.modules.torus.torus_layout(layout.seq_len, grids, texts, (latent_t, lat_h // self.patch_size[1], lat_w // self.patch_size[2]), tiling, frame_pe, split_half=True)]}
 
         patches_replace = transformer_options.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})

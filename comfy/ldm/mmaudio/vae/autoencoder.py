@@ -3,7 +3,7 @@ from typing import Literal
 import torch
 import torch.nn as nn
 
-from .distributions import DiagonalGaussianDistribution
+from comfy.ldm.modules.distributions.distributions import DiagonalGaussianDistribution
 from .vae import VAE_16k
 from .bigvgan import BigVGANVocoder
 import comfy.audio
