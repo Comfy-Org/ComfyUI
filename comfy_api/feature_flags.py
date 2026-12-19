@@ -123,6 +123,7 @@ _CORE_FEATURE_FLAGS: dict[str, Any] = {
     "supports_preview_metadata": True,
     "supports_progress_text_metadata": True,
     "supports_model_type_tags": True,
+    "view_image_resize": True,
     "max_upload_size": args.max_upload_size * 1024 * 1024, # Convert MB to bytes
     "extension": {"manager": {"supports_v4": True}},
     "node_replacements": True,
