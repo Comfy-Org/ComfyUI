@@ -4,6 +4,7 @@ import string
 from typing_extensions import override
 
 from comfy_api.latest import ComfyExtension, io
+from utils.json_util import extract_first_json_object
 
 
 class StringFormat(io.ComfyNode):
@@ -314,12 +315,14 @@ class RegexExtract(io.ComfyNode):
             ],
             outputs=[
                 io.String.Output(),
+                io.String.Output(display_name="matches", is_output_list=True),
             ]
         )
 
     @classmethod
     def execute(cls, string, regex_pattern, mode, case_insensitive, multiline, dotall, group_index):
         join_delimiter = "\n"
+        results = []
 
         flags = 0
         if case_insensitive:
@@ -334,6 +337,7 @@ class RegexExtract(io.ComfyNode):
                 match = re.search(regex_pattern, string, flags)
                 if match:
                     result = match.group(0)
+                    results = [result]
                 else:
                     result = ""
 
@@ -341,9 +345,10 @@ class RegexExtract(io.ComfyNode):
                 matches = re.findall(regex_pattern, string, flags)
                 if matches:
                     if isinstance(matches[0], tuple):
-                        result = join_delimiter.join([m[0] for m in matches])
+                        results = [m[0] for m in matches]
                     else:
-                        result = join_delimiter.join(matches)
+                        results = matches
+                    result = join_delimiter.join(results)
                 else:
                     result = ""
 
@@ -351,6 +356,7 @@ class RegexExtract(io.ComfyNode):
                 match = re.search(regex_pattern, string, flags)
                 if match and len(match.groups()) >= group_index:
                     result = match.group(group_index)
+                    results = [result]
                 else:
                     result = ""
 
@@ -367,7 +373,7 @@ class RegexExtract(io.ComfyNode):
         except re.error:
             result = ""
 
-        return io.NodeOutput(result)
+        return io.NodeOutput(result, results)
 
 
 class RegexReplace(io.ComfyNode):
@@ -415,6 +421,7 @@ class JsonExtractString(io.ComfyNode):
             display_name="Extract Text from JSON",
             category="text",
             search_aliases=["json", "extract json", "parse json", "json value", "read json"],
+            description="Extract a key's value from the first valid JSON object in the text, including Markdown code blocks.",
             inputs=[
                 io.String.Input("json_string", multiline=True),
                 io.String.Input("key", multiline=False),
@@ -426,19 +433,9 @@ class JsonExtractString(io.ComfyNode):
 
     @classmethod
     def execute(cls, json_string, key):
-        try:
-            data = json.loads(json_string)
-            if isinstance(data, dict) and key in data:
-                value = data[key]
-                if value is None:
-                    return io.NodeOutput("")
-
-                return io.NodeOutput(str(value))
-
-            return io.NodeOutput("")
-
-        except (json.JSONDecodeError, TypeError):
-            return io.NodeOutput("")
+        data = extract_first_json_object(json_string)
+        value = data.get(key) if data is not None else None
+        return io.NodeOutput("" if value is None else str(value))
 
 
 def _dump_json(value, indent):

@@ -73,6 +73,7 @@ def test_fill_holes_selects_device_before_weld(monkeypatch):
     real_compute_device = nodes_mesh_postprocess._mesh_postprocess_compute_device
 
     def tracking_weld(*args, **kwargs):
+        assert args[0].device == args[1].device == torch.device("cpu")
         call_order.append("weld")
         return real_weld(*args, **kwargs)
 
@@ -136,6 +137,11 @@ def test_unwrap_mesh_pec_uses_guarded_device_on_mps(monkeypatch):
 
     seen = {}
 
+    def record_prepare(device, memory_required):
+        seen["prepared"] = device
+
+    monkeypatch.setattr(nodes_mesh_postprocess, "_prepare_gpu_mesh_processing", record_prepare)
+
     def fake_uv_unwrap(positions, indices, segmenter, resolution, padding, weld_distance, device=None):
         seen["positions_device"] = positions.device
         seen["indices_device"] = indices.device
@@ -152,6 +158,7 @@ def test_unwrap_mesh_pec_uses_guarded_device_on_mps(monkeypatch):
 
     UnwrapMesh.execute(mesh, "pec", 1024, 1, 0.0)
 
+    assert seen["prepared"] == seen["device_arg"]
     assert seen["positions_device"] == torch.device("cpu")
     assert seen["indices_device"] == torch.device("cpu")
     assert seen["device_arg"] == torch.device("cpu")
@@ -168,6 +175,11 @@ def test_unwrap_mesh_adaptive_keeps_compute_device_for_lscm(monkeypatch):
 
     seen = {}
 
+    def record_prepare(device, memory_required):
+        seen["prepared"] = device
+
+    monkeypatch.setattr(nodes_mesh_postprocess, "_prepare_gpu_mesh_processing", record_prepare)
+
     def fake_uv_unwrap(positions, indices, segmenter, resolution, padding, weld_distance, device=None):
         seen["positions_device"] = positions.device
         seen["device_arg"] = device
@@ -183,6 +195,7 @@ def test_unwrap_mesh_adaptive_keeps_compute_device_for_lscm(monkeypatch):
 
     UnwrapMesh.execute(mesh, "adaptive", 1024, 1, 0.0)
 
+    assert seen["prepared"] == seen["device_arg"]
     assert seen["positions_device"] == torch.device("cpu")
     assert seen["device_arg"] == torch.device("cuda")
 
@@ -196,16 +209,8 @@ def test_uv_unwrap_lscm_uses_passed_device_not_raw_get_torch_device(monkeypatch)
         comfy.model_management, "get_torch_device", lambda: torch.device("mps")
     )
 
-    # The later atlas-packing step (unrelated to this LSCM check) also calls
-    # get_torch_device() directly with no MPS guard; stub it out so the mocked
-    # "mps" above doesn't make this test try to allocate a real MPS tensor.
-    def fake_pack_bitmap_concat(uvs_cat, uv_offsets, faces_cat, face_offsets,
-                                 chart_3d_areas, chart_uv_areas, **kwargs):
-        n = len(chart_3d_areas)
-        zeros, ones = np.zeros(n, dtype=np.float64), np.ones(n, dtype=np.float64)
-        return zeros, zeros, np.zeros(n, dtype=bool), zeros, ones, ones, 1, 1
-
-    monkeypatch.setattr(nodes_mesh_postprocess._uv_pack, "pack_bitmap_concat", fake_pack_bitmap_concat)
+    # Exercise the torch scatter path even when numba is installed.
+    monkeypatch.setattr(nodes_mesh_postprocess._uv_pack, "_HAVE_NUMBA_PACK", False)
 
     seen = {}
     real_lscm = nodes_mesh_postprocess._uv_param.lscm_charts_batch
@@ -219,6 +224,33 @@ def test_uv_unwrap_lscm_uses_passed_device_not_raw_get_torch_device(monkeypatch)
     verts = torch.tensor([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     faces = torch.tensor([[0, 1, 2]], dtype=torch.long)
 
-    _uv_unwrap(verts, faces, "pec", 1024, 1, 0.0, device=torch.device("cpu"))
+    _uv_unwrap(verts, faces, "pec", 32, 1, 0.0, device=torch.device("cpu"))
 
     assert seen["device"] == torch.device("cpu")
+
+
+def test_decimate_and_remesh_route_kernels_to_cpu_on_mps(monkeypatch):
+    nodes = nodes_mesh_postprocess
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: torch.device("mps"))
+    verts = torch.tensor([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]])
+    faces = torch.tensor([[0, 1, 2], [1, 3, 2]], dtype=torch.long)
+    mesh = MESH(vertices=verts, faces=faces)
+    devices = []
+
+    def kernel(v, f, *args, **kwargs):
+        devices.append((v.device.type, f.device.type))
+        return v, f, kwargs["colors"]
+
+    prepared = []
+    monkeypatch.setattr(nodes, "_prepare_gpu_mesh_processing", lambda dev, size: prepared.append((dev.type, size)))
+    monkeypatch.setattr(nodes, "_process_mesh_batch", lambda mesh, fn: fn(mesh.vertices, mesh.faces, None))
+    monkeypatch.setattr(nodes, "qem_simplify", kernel)
+    monkeypatch.setattr(nodes, "remesh_narrow_band_dc", kernel)
+    for node in (nodes.DecimateMesh, nodes.RemeshMesh):
+        monkeypatch.setattr(node, "hidden", types.SimpleNamespace(unique_id=None), raising=False)
+
+    nodes.DecimateMesh.execute(mesh, 1, {})
+    nodes.RemeshMesh.execute(mesh, 32, {}, 1, 0, False, 0, 0, 0)
+
+    assert devices == [("cpu", "cpu"), ("cpu", "cpu")]
+    assert prepared == [("cpu", 32 ** 3 * 64)]
