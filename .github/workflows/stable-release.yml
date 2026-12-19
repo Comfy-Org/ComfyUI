@@ -123,7 +123,7 @@ jobs:
           cd ..
           cp -r ComfyUI ComfyUI_copy
           curl https://www.python.org/ftp/python/3.${{ inputs.python_minor }}.${{ inputs.python_patch }}/python-3.${{ inputs.python_minor }}.${{ inputs.python_patch }}-embed-${{ inputs.python_arch }}.zip -o python_embeded.zip
-          unzip python_embeded.zip -d python_embeded
+          "C:\Program Files\7-Zip\7z.exe" x python_embeded.zip -opython_embeded -y
           cd python_embeded
           echo ${{ env.MINOR_VERSION }}
           echo 'import site' >> ./python3${{ inputs.python_minor }}._pth

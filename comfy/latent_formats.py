@@ -727,6 +727,12 @@ class MiniMaxH3AV(MiniMaxH3Video):
         audio = latent.new_zeros((latent.shape[0], audio_latent_channels, audio_channels, audio_t))
         return comfy.nested_tensor.NestedTensor((video, audio))
 
+class KandinskyImageSR(Flux):
+    # FLUX.1 VAE latents scaled without the shift
+    def __init__(self):
+        super().__init__()
+        self.shift_factor = 0.0
+
 class HunyuanVideo(LatentFormat):
     latent_channels = 16
     latent_dimensions = 3

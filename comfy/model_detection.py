@@ -826,8 +826,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["guidance_embed"] = "{}guidance_in.in_layer.weight".format(key_prefix) in state_dict_keys
         return dit_config
 
-    if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
-        return {"image_model": "direct3d_v3"}
+    if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys and f"{key_prefix}decoder.input_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
+        return {"image_model": "direct3d_v3", "depth": count_blocks(state_dict_keys, f"{key_prefix}blocks.{{}}."),
+                "decoder_channels": state_dict[f"{key_prefix}decoder.input_proj.weight"].shape[0]}
 
     if f"{key_prefix}t_embedder.mlp.2.weight" in state_dict_keys and f"{key_prefix}blocks.0.attn1.k_norm.weight" in state_dict_keys:  # Hunyuan 3D 2.1
         dit_config = {}
@@ -1112,6 +1113,16 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
         dit_config["visual_embed_dim"] = state_dict['{}visual_embeddings.in_layer.weight'.format(key_prefix)].shape[1]
         dit_config["num_text_blocks"] = count_blocks(state_dict_keys, '{}text_transformer_blocks.'.format(key_prefix) + '{}.')
+        dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        return dit_config
+
+    kandinsky_imagesr_keys = ('visual_embeddings.in_layer.bias', 'visual_transformer_blocks.0.feed_forward.in_layer.weight', 'visual_transformer_blocks.0.visual_modulation_table')
+    if all('{}{}'.format(key_prefix, k) in state_dict_keys for k in kandinsky_imagesr_keys): # text-free Kandinsky 5 with baked modulation
+        dit_config = {}
+        dit_config["image_model"] = "kandinsky5"
+        dit_config["use_text"] = False
+        dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
         dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
         return dit_config
 

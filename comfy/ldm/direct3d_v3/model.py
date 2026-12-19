@@ -225,13 +225,14 @@ class Direct3DV3(nn.Module):
         t_emb = self.t_embedder.mlp(self.t_embedder.time_embed(1000.0 - timestep).to(x.dtype)).unsqueeze(1)
 
         h = self.x_embedder(x)
-        num_skips = len(self.blocks) // 2
-        skips = h.new_empty((num_skips, *h.shape))  # outside the compiler graph, they span blocks
+        # the blocks after the middle one take the outputs of the ones before it in reverse (with an even depth block 0's is unused)
+        mid = len(self.blocks) // 2
+        skips = h.new_empty((len(self.blocks) - 1 - mid, *h.shape))  # outside the compiler graph, they span blocks
         decoder = self.decoder
         chunks = [slice(i, i + DECODER_CHUNK) for i in range(0, x.shape[1], DECODER_CHUNK)]
         comfy.model_prefetch.malloc_graph_begin(x.device)
         # one compiler scope per differently allocating part, so the head reuses the blocks' compiler memory
-        for first, modules, scope in ((0, list(self.blocks[:num_skips + 1]), "block"), (num_skips + 1, list(self.blocks[num_skips + 1:]), "skip_block"),
+        for first, modules, scope in ((0, list(self.blocks[:mid + 1]), "block"), (mid + 1, list(self.blocks[mid + 1:]), "skip_block"),
                                       (0, [decoder.input_proj], "head_in"), (0, list(decoder.res_blocks), "head_block"), (0, [decoder.final_layer], "head_out")):
             if scope == "head_in":
                 # the head's state spans its scopes: allocated outside the graph, in the skips' place
@@ -251,21 +252,22 @@ class Direct3DV3(nn.Module):
                     for part in chunks:
                         out[:, part] = module(voxels[:, part]).flatten(2)
                 else:
-                    h = module(h, t_emb, context, freqs_cis, partitions, skip=skips[len(self.blocks) - 1 - i] if i > num_skips else None,
+                    h = module(h, t_emb, context, freqs_cis, partitions, skip=skips[i - mid - 1] if i > mid else None,
                                transformer_options=transformer_options)
-                    if i < num_skips:
-                        skips[i].copy_(h)
+                    if mid - len(skips) <= i < mid:
+                        skips[mid - 1 - i].copy_(h)
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope=scope)
         comfy.model_prefetch.malloc_graph_end()
         del voxels
         return out.clamp_(-1.0, 1.0)
 
-    def turn(self, x, coords, turns, grid):
-        """Patches x [..., N, patch^3] and coords [N, 3] turned `turns` quarter turns about +y (+x to +z), exact on the sample grid."""
-        for _ in range(turns % 4):
-            coords = torch.stack([grid - 1 - coords[:, 2], coords[:, 1], coords[:, 0]], 1)
-            x = x.unflatten(-1, (self.patch_size,) * 3).transpose(-3, -1).flip(-3).flatten(-3)
-        return x, coords
+    def turn(self, x, coords, axes, flips, grid):
+        """Patches x [..., N, patch^3] and coords [N, 3] rotated on the sample grid: new axis i is old axis axes[i], mirrored
+        where flips[i]."""
+        coords = torch.stack([grid - 1 - coords[:, a] if f else coords[:, a] for a, f in zip(axes, flips)], 1)
+        x = x.unflatten(-1, (self.patch_size,) * 3)
+        x = x.permute(*range(x.ndim - 3), *(x.ndim - 3 + a for a in axes)).flip([i - 3 for i, f in enumerate(flips) if f])
+        return x.flatten(-3), coords
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
         return comfy.patcher_extension.WrapperExecutor.new_class_executor(
@@ -279,7 +281,7 @@ class Direct3DV3(nn.Module):
         # x [B, patch_voxels, tokens, 1] is zero padded to the longest mesh, and rows cycle through the meshes of direct3d_coords.
         # Uncond rows have an all-zero context, whose cross-attention is out_proj(0), so they skip it.
         items = direct3d_coords.split(direct3d_coord_counts)
-        # each side view also predicts x0 with the mesh turned to face it, blended in per patch by the view weights
+        # each extra view also predicts x0 with the mesh turned to face it, blended in per patch by the view weights
         view_weights = direct3d_view_weights.split(direct3d_coord_counts, 1) if direct3d_view_weights is not None else None
         grid = direct3d_resolution // self.patch_size
         has_context = context.flatten(1).any(1).tolist()
@@ -302,10 +304,11 @@ class Direct3DV3(nn.Module):
                 if view_weights is not None:
                     weights = view_weights[i].unsqueeze(-1)
                     x0 = x0 * (1 - weights.sum(0))
-                    for v, turns in enumerate(direct3d_view_turns):
-                        xv, cv = self.turn(xi, coords, turns, grid)
+                    for v, (axes, flips) in enumerate(direct3d_view_turns):
+                        xv, cv = self.turn(xi, coords, axes, flips, grid)
                         pred = self.forward_orig(xv, timestep[rows], direct3d_view_context[rows, v] if conditioned else None, cv, direct3d_resolution, transformer_options)
-                        x0.addcmul_(self.turn(pred, cv, -turns, grid)[0], weights[v])
+                        back = sorted(range(3), key=axes.__getitem__)
+                        x0.addcmul_(self.turn(pred, cv, back, [flips[a] for a in back], grid)[0], weights[v])
                 # the model predicts x0; the sampler takes the flow velocity, subtracted in fp32
                 parts.append((rows, n, ((xi.float() - x0.float()) / sigma[rows]).transpose(1, 2)))
         if len(parts) == 1 and parts[0][0] == slice(None) and parts[0][1] == x.shape[2]:  # one mesh, every row in one pass

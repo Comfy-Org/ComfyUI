@@ -70,6 +70,14 @@ class GeminiToolCall(BaseModel):
     args: dict[str, Any] | None = Field(None)
 
 
+class GeminiImageMetadata(BaseModel):
+    referenceType: str = Field(...)
+
+
+class GeminiMediaResolution(BaseModel):
+    level: str = Field(...)
+
+
 class GeminiPart(BaseModel):
     inlineData: GeminiInlineData | None = Field(None)
     fileData: GeminiFileData | None = Field(None)
@@ -77,6 +85,8 @@ class GeminiPart(BaseModel):
     thought: bool | None = Field(None)
     mediaProcessing: str | None = Field(None)
     toolCall: GeminiToolCall | None = Field(None)
+    imageMetadata: GeminiImageMetadata | None = Field(None)
+    mediaResolution: GeminiMediaResolution | None = Field(None)
 
 
 class GeminiTextPart(BaseModel):
