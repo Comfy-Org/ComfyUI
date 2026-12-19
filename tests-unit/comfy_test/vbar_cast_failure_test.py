@@ -17,6 +17,9 @@ import comfy.ops  # noqa: E402
 
 
 class _Group:
+    def requires_forward(self):
+        return False
+
     def __init__(self, linears):
         self.linears = linears
         self._v_weight = object()
@@ -655,7 +658,7 @@ def _quantized_linear(quant_format="int8_tensorwise", bias=True):
     return layer
 
 
-def test_linear_input_act_preserves_requantizing_weight_hook():
+def test_linear_input_act_preserves_requantizing_weight_hook(monkeypatch):
     layer = _quantized_linear()
 
     def patch(weight):
@@ -663,8 +666,11 @@ def test_linear_input_act_preserves_requantizing_weight_hook():
         return comfy.ops.QuantizedTensor.from_float(torch.ones_like(weight), layer.layout_type)
 
     layer.weight_function = [patch]
-    layer.register_forward_pre_hook(lambda *args: pytest.fail("requantized weight should use the fused op"))
+    fused = Mock(wraps=comfy.ops._try_quantized_linear_input_act)
+    monkeypatch.setattr(comfy.ops, "_try_quantized_linear_input_act", fused)
+    monkeypatch.setattr(layer, "_forward", lambda *args: pytest.fail("requantized weight should use the fused op"))
     out = comfy.ops.linear_input_act(layer, torch.ones(1, 256), None)
+    fused.assert_called_once()
     torch.testing.assert_close(out, torch.full((1, 32), 257.0))
 
 
@@ -679,7 +685,7 @@ def test_linear_input_act_preserves_bias_hook_order():
     layer.bias_function = [patch]
     layer.register_forward_pre_hook(lambda *args: calls.append("forward"))
     out = comfy.ops.linear_input_act(layer, torch.zeros(1, 256), None)
-    assert calls == ["bias", "forward", "bias"]
+    assert calls == ["forward", "bias"]
     torch.testing.assert_close(out, torch.full((1, 32), 2.0))
 
 
@@ -703,16 +709,19 @@ def test_linear_input_act_patches_once_and_reuses_resident_weight(monkeypatch):
         return torch.ones_like(weight)
 
     layer.weight_lowvram_function = lora
-    layer.register_forward_pre_hook(lambda *args: calls.append("forward"))
+    forward = Mock(wraps=layer._forward)
+    monkeypatch.setattr(layer, "_forward", forward)
     x = torch.ones(1, 256)
     first = comfy.ops.linear_input_act(layer, x, None)
     assert layer._prefetch["resident"] and layer._v_signature == "new"
+    forward.assert_not_called()
     assert calls == [torch.float32]
     torch.testing.assert_close(first, torch.full((1, 32), 257.0))
 
     monkeypatch.setattr(comfy.ops.QuantizedTensor, "dequantize", lambda *a: pytest.fail("unused resident weight conversion"))
     second = comfy.ops.linear_input_act(layer, x, None)
-    assert calls == [torch.float32, "forward"]
+    forward.assert_called_once()
+    assert calls == [torch.float32]
     torch.testing.assert_close(second, first)
 
 
