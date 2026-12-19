@@ -2360,6 +2360,33 @@ class HunyuanVideo15(HunyuanVideo):
         return supported_models_base.ClipTarget(comfy.text_encoders.hunyuan_video.HunyuanVideo15Tokenizer, comfy.text_encoders.hunyuan_image.te(**hunyuan_detect))
 
 
+class MovieRoll(HunyuanVideo15):
+    # Base and both distilled variants have the same tensor layout.
+    unet_config = {
+        "image_model": "hunyuan_video",
+        "in_channels": 65,
+        "out_channels": 32,
+        "patch_size": [1, 1, 1],
+        "depth": 54,
+        "depth_single_blocks": 0,
+        "hidden_size": 2048,
+        "context_in_dim": 3584,
+        "vec_in_dim": None,
+        "vision_in_dim": None,
+        "byt5": True,
+        "use_cond_type_embedding": True,
+        "meanflow": False,
+    }
+
+    supported_inference_dtypes = [torch.bfloat16, torch.float16, torch.float32]
+    sampling_settings = {"shift": 5.0}
+
+    def get_model(self, state_dict, prefix="", device=None):
+        if prefix + "adaln_basis" in state_dict or any(k.startswith(prefix + "double_blocks.") and k.endswith(".weight_scale") for k in state_dict):
+            raise ValueError("Use the original MovieRoll distilled/t2v checkpoint without INT8 or folded AdaLN.")
+        return model_base.MovieRoll(self, device=device)
+
+
 class HunyuanVideo15_SR_Distilled(HunyuanVideo):
     unet_config = {
         "image_model": "hunyuan_video",
@@ -2822,6 +2849,7 @@ models = [
     MiniMaxH3Image,
     HunyuanVideo15_SR_Distilled,
     HunyuanVideo15,
+    MovieRoll,
     HunyuanImage21Refiner,
     HunyuanImage21,
     HunyuanVideoSkyreelsI2V,
