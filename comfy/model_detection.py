@@ -1124,6 +1124,19 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
         dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
         dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        if '{}visual_transformer_blocks.0.self_attention.qkv.weight'.format(key_prefix) in state_dict_keys:
+            if '{}bridge.weight'.format(key_prefix) not in state_dict_keys or '{}bridge_bias'.format(key_prefix) not in state_dict_keys:
+                return None
+            # ImageSR Flash prunes attention heads and FFN channels independently per block.
+            layout = []
+            for i in range(dit_config["num_visual_blocks"]):
+                block = '{}visual_transformer_blocks.{}.'.format(key_prefix, i)
+                qkv = block + 'self_attention.qkv.weight'
+                ff = block + 'feed_forward.in_layer.weight'
+                if qkv not in state_dict_keys or ff not in state_dict_keys:
+                    return None
+                layout.append((state_dict[qkv].shape[0] // 3, state_dict[ff].shape[0]))
+            dit_config["flash_layout"] = layout
         return dit_config
 
     if '{}encoder.lyric_encoder.layers.0.input_layernorm.weight'.format(key_prefix) in state_dict_keys:
