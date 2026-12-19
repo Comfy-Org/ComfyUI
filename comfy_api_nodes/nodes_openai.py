@@ -1,5 +1,6 @@
 import base64
 import os
+import uuid
 from enum import Enum
 from io import BytesIO
 
@@ -33,9 +34,12 @@ from comfy_api_nodes.util import (
     downscale_image_tensor,
     get_number_of_images,
     poll_op,
+    router_op,
     sync_op,
     tensor_to_base64_string,
     text_filepath_to_data_uri,
+    upload_file_to_comfyapi,
+    upload_images_to_comfyapi,
     validate_string,
 )
 
@@ -44,6 +48,7 @@ STARTING_POINT_ID_PATTERN = r"<starting_point_id:(.*)>"
 
 
 class SupportedOpenAIModel(str, Enum):
+    gpt_6_3_astra = "gpt-6.3-astra"
     gpt_6_2_astra = "gpt-6.2-astra"
     gpt_6_2_sol = "gpt-6.2-sol"
     gpt_6_astra = "gpt-6-astra"
@@ -69,6 +74,7 @@ _O_SERIES_EFFORTS = ("low", "medium", "high")
 _GPT_5_EFFORTS = ("minimal", "low", "medium", "high")
 _GPT_5_6_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 SUPPORTED_REASONING_EFFORTS: dict[str, tuple[str, ...]] = {
+    SupportedOpenAIModel.gpt_6_3_astra: ("low", "medium", "high", "xhigh", "max"),
     SupportedOpenAIModel.gpt_6_2_astra: ("low", "medium", "high", "xhigh", "max"),
     SupportedOpenAIModel.gpt_6_2_sol: ("low", "medium", "high", "xhigh", "max"),
     SupportedOpenAIModel.gpt_6_astra: ("low", "medium", "high", "xhigh", "max"),
@@ -400,6 +406,7 @@ class OpenAIGPTImage1(IO.ComfyNode):
         return IO.NodeOutput(await validate_and_cast_response(response, cls=cls))
 
 
+GPT_IMAGE_MAX_PROMPT_LENGTH = 32000
 GPT_IMAGE_QUALITIES = ("low", "medium", "high")
 GPT_IMAGE_25_QUALITIES = ("low", "medium", "high", "xhigh", "max")
 GPT_IMAGE_26_MODELS = ("gpt-image-2.6-flare", "gpt-image-2.6-sunburst")
@@ -525,31 +532,13 @@ def _gpt_image_resolve_size(size: str, custom_width: int, custom_height: int) ->
     return f"{custom_width}x{custom_height}"
 
 
-def _gpt_image_flatten_references(image_tensors: list[torch.Tensor]) -> list[torch.Tensor]:
-    flat: list[torch.Tensor] = []
-    for tensor in image_tensors:
-        if len(tensor.shape) == 4:
-            flat.extend(tensor[i : i + 1] for i in range(tensor.shape[0]))
-        else:
-            flat.append(tensor.unsqueeze(0))
-    return flat
-
-
-def _gpt_image_reference_files(flat: list[torch.Tensor]) -> list:
-    files = []
-    for i, single_image in enumerate(flat):
-        scaled_image = downscale_image_tensor(single_image, total_pixels=2048 * 2048).squeeze()
-        image_np = (scaled_image.numpy() * 255).astype(np.uint8)
-        img = Image.fromarray(image_np)
-        img_byte_arr = BytesIO()
-        img.save(img_byte_arr, format="PNG")
-        img_byte_arr.seek(0)
-
-        if len(flat) == 1:
-            files.append(("image", (f"image_{i}.png", img_byte_arr, "image/png")))
-        else:
-            files.append(("image[]", (f"image_{i}.png", img_byte_arr, "image/png")))
-    return files
+async def _gpt_image_upload_references(cls: type[IO.ComfyNode], image_tensors: list[torch.Tensor]) -> list[str]:
+    n_images = sum(get_number_of_images(t) for t in image_tensors)
+    if n_images > 16:
+        raise ValueError(f"Up to 16 reference images are supported, got {n_images}.")
+    return await upload_images_to_comfyapi(
+        cls, image_tensors, max_images=16, mime_type="image/png", wait_label="Uploading reference images"
+    )
 
 
 class OpenAIGPTImageNodeV2(IO.ComfyNode):
@@ -716,7 +705,7 @@ class OpenAIGPTImageNodeV2(IO.ComfyNode):
         n: int,
         seed: int,
     ) -> IO.NodeOutput:
-        validate_string(prompt, strip_whitespace=False)
+        validate_string(prompt, strip_whitespace=False, max_length=GPT_IMAGE_MAX_PROMPT_LENGTH)
 
         model_id = model["model"]
         size = model["size"]
@@ -740,14 +729,11 @@ class OpenAIGPTImageNodeV2(IO.ComfyNode):
             raise ValueError(f"Unknown model: {model_id}")
 
         if image_tensors:
-            flat = _gpt_image_flatten_references(image_tensors)
-            files = _gpt_image_reference_files(flat)
-
+            mask_url = None
             if mask is not None:
-                if len(flat) != 1:
+                if n_images != 1:
                     raise Exception("Cannot use a mask with multiple image")
-                ref_image = flat[0]
-                if mask.shape[1:] != ref_image.shape[1:-1]:
+                if mask.shape[1:] != image_tensors[0].shape[1:-1]:
                     raise Exception("Mask and Image must be the same size")
                 _, height, width = mask.shape
                 rgba_mask = torch.zeros(height, width, 4, device="cpu")
@@ -760,13 +746,14 @@ class OpenAIGPTImageNodeV2(IO.ComfyNode):
                 mask_img_byte_arr = BytesIO()
                 mask_img.save(mask_img_byte_arr, format="PNG")
                 mask_img_byte_arr.seek(0)
-                files.append(("mask", ("mask.png", mask_img_byte_arr, "image/png")))
+                mask_url = await upload_file_to_comfyapi(
+                    cls, mask_img_byte_arr, f"{uuid.uuid4()}.png", "image/png", wait_label="Uploading mask"
+                )
 
-            response = await sync_op(
+            response = await router_op(
                 cls,
-                ApiEndpoint(path="/proxy/openai/images/edits", method="POST"),
+                f"openai/{model_id}",
                 response_model=OpenAIImageGenerationResponse,
-                asset_urls=True,
                 data=OpenAIImageEditRequest(
                     model=model_id,
                     prompt=prompt,
@@ -776,16 +763,15 @@ class OpenAIGPTImageNodeV2(IO.ComfyNode):
                     size=size,
                     moderation="low",
                     complexity=complexity,
+                    image=await _gpt_image_upload_references(cls, image_tensors),
+                    mask=mask_url,
                 ),
-                content_type="multipart/form-data",
-                files=files,
             )
         else:
-            response = await sync_op(
+            response = await router_op(
                 cls,
-                ApiEndpoint(path="/proxy/openai/images/generations", method="POST"),
+                f"openai/{model_id}",
                 response_model=OpenAIImageGenerationResponse,
-                asset_urls=True,
                 data=OpenAIImageGenerationRequest(
                     model=model_id,
                     prompt=prompt,
@@ -849,16 +835,14 @@ def _gpt_image_v3_inputs(has_complexity: bool):
     ]
 
 
-def _gpt_image_markup_file(markup: torch.Tensor, markup_alpha: torch.Tensor):
-    if markup.shape[1:3] != markup_alpha.shape[-2:]:
-        raise ValueError("markup and markup_alpha must be the same size")
+async def _gpt_image_upload_markup(cls: type[IO.ComfyNode], markup: torch.Tensor, markup_alpha: torch.Tensor) -> str:
     alpha = markup_alpha.reshape(-1, *markup_alpha.shape[-2:])[:1].unsqueeze(-1)
     layer = torch.cat((markup[:1, ..., :3].cpu(), alpha.cpu()), dim=-1)
     scaled = downscale_image_tensor(layer, total_pixels=2048 * 2048).squeeze(0).clamp(0.0, 1.0)
     buffer = BytesIO()
     Image.fromarray((scaled.numpy() * 255).astype(np.uint8)).save(buffer, format="PNG")
     buffer.seek(0)
-    return "markup", ("markup.png", buffer, "image/png")
+    return await upload_file_to_comfyapi(cls, buffer, f"{uuid.uuid4()}.png", "image/png", wait_label="Uploading markup")
 
 
 class OpenAIGPTImageNodeV3(IO.ComfyNode):
@@ -949,7 +933,7 @@ class OpenAIGPTImageNodeV3(IO.ComfyNode):
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_string(model["prompt"], strip_whitespace=False)
+        validate_string(model["prompt"], strip_whitespace=False, max_length=GPT_IMAGE_MAX_PROMPT_LENGTH)
         size = _gpt_image_resolve_size(model["size"], model["custom_width"], model["custom_height"])
         image_tensors = [t for t in (model.get("images") or {}).values() if t is not None]
         markup = model.get("markup")
@@ -960,16 +944,14 @@ class OpenAIGPTImageNodeV3(IO.ComfyNode):
             markup = None
         if markup is not None and not image_tensors:
             raise ValueError("Cannot use markup without an input image")
+        if markup is not None and markup.shape[1:3] != markup_alpha.shape[-2:]:
+            raise ValueError("markup and markup_alpha must be the same size")
 
         if image_tensors:
-            files = _gpt_image_reference_files(_gpt_image_flatten_references(image_tensors))
-            if markup is not None:
-                files.append(_gpt_image_markup_file(markup, markup_alpha))
-            response = await sync_op(
+            response = await router_op(
                 cls,
-                ApiEndpoint(path="/proxy/openai/images/edits", method="POST"),
+                f"openai/{model['model']}",
                 response_model=OpenAIImageGenerationResponse,
-                asset_urls=True,
                 data=OpenAIImageEditRequest(
                     model=model["model"],
                     prompt=model["prompt"],
@@ -979,16 +961,15 @@ class OpenAIGPTImageNodeV3(IO.ComfyNode):
                     size=size,
                     moderation="low",
                     complexity=model.get("complexity"),
+                    image=await _gpt_image_upload_references(cls, image_tensors),
+                    markup=None if markup is None else await _gpt_image_upload_markup(cls, markup, markup_alpha),
                 ),
-                content_type="multipart/form-data",
-                files=files,
             )
         else:
-            response = await sync_op(
+            response = await router_op(
                 cls,
-                ApiEndpoint(path="/proxy/openai/images/generations", method="POST"),
+                f"openai/{model['model']}",
                 response_model=OpenAIImageGenerationResponse,
-                asset_urls=True,
                 data=OpenAIImageGenerationRequest(
                     model=model["model"],
                     prompt=model["prompt"],
@@ -1184,12 +1165,11 @@ class OpenAIGPTImageGIFNode(IO.ComfyNode):
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_string(model["prompt"], strip_whitespace=False)
-        response = await sync_op(
+        validate_string(model["prompt"], strip_whitespace=False, max_length=GPT_IMAGE_MAX_PROMPT_LENGTH)
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/openai/images/generations", method="POST"),
+            f"openai/{model['model']}",
             response_model=OpenAIImageGenerationResponse,
-            asset_urls=True,
             data=OpenAIImageGenerationRequest(
                 model=model["model"],
                 prompt=model["prompt"],
@@ -1290,10 +1270,10 @@ class OpenAIGPTImageSVGNode(IO.ComfyNode):
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_string(model["prompt"], strip_whitespace=False)
-        response = await sync_op(
+        validate_string(model["prompt"], strip_whitespace=False, max_length=GPT_IMAGE_MAX_PROMPT_LENGTH)
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/openai/images/generations", method="POST"),
+            f"openai/{model['model']}",
             response_model=OpenAIImageGenerationResponse,
             data=OpenAIImageGenerationRequest(
                 model=model["model"],
@@ -1371,7 +1351,12 @@ class OpenAIChatNode(IO.ComfyNode):
                 expr="""
                 (
                   $m := widgets.model;
-                  $contains($m, "gpt-6.2-astra") ? {
+                  $contains($m, "gpt-6.3-astra") ? {
+                    "type": "list_usd",
+                    "usd": [0.01144, 0.0572],
+                    "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
+                  }
+                  : $contains($m, "gpt-6.2-astra") ? {
                     "type": "list_usd",
                     "usd": [0.01144, 0.0572],
                     "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
@@ -1572,6 +1557,7 @@ class OpenAIChatNode(IO.ComfyNode):
 
 OPENAI_CHAT_V2_DEFAULT_EFFORT: dict[str, str] = {
     "gpt-6.2-sol": "medium",
+    "gpt-6.3-astra": "medium",
     "gpt-6.2-astra": "medium",
     "gpt-6-astra": "medium",
     "gpt-6.1-sol": "medium",
@@ -1677,6 +1663,7 @@ class OpenAIChatNodeV2(IO.ComfyNode):
                 expr="""
                 (
                   $rates := {
+                    "gpt-6.3-astra": [0.01144, 0.0572],
                     "gpt-6.2-astra": [0.01144, 0.0572],
                     "gpt-6.2-sol": [0.00286, 0.0143],
                     "gpt-6-astra": [0.0143, 0.0715],
@@ -1720,9 +1707,9 @@ class OpenAIChatNodeV2(IO.ComfyNode):
         if model.get("files"):
             content.extend(model["files"])
 
-        create_response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=RESPONSES_ENDPOINT, method="POST"),
+            f"openai/{model['model']}",
             response_model=OpenAIResponse,
             data=OpenAICreateResponse(
                 input=[InputMessage(content=content, role="user")],
@@ -1733,13 +1720,6 @@ class OpenAIChatNodeV2(IO.ComfyNode):
                 max_output_tokens=model["max_output_tokens"],
                 reasoning=Reasoning(effort=model["reasoning_effort"]),
             ),
-        )
-        response = await poll_op(
-            cls,
-            ApiEndpoint(path=f"{RESPONSES_ENDPOINT}/{create_response.id}"),
-            response_model=OpenAIResponse,
-            status_extractor=lambda r: r.status,
-            completed_statuses=["incomplete", "completed"],
         )
         text = "\n".join(
             item.text
@@ -1816,6 +1796,8 @@ class OpenAIInputFiles(IO.ComfyNode):
         Loads and formats input files for OpenAI API.
         """
         file_path = folder_paths.get_annotated_filepath(file)
+        if os.path.getsize(file_path) == 0:
+            raise ValueError(f"File '{file}' is empty.")
         input_file_content = cls.create_input_file_content(file_path)
         files = [input_file_content] + OPENAI_INPUT_FILES
         return IO.NodeOutput(files)

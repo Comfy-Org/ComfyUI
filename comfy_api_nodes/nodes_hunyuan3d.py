@@ -127,8 +127,9 @@ class TencentTextToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentTextToModelNode",
-            display_name="Hunyuan3D: Text to Model",
+            display_name="Hy3D: Text to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             essentials_category="3D",
             inputs=[
                 IO.Combo.Input(
@@ -226,18 +227,14 @@ class TencentTextToModelNode(IO.ComfyNode):
             response_model=To3DProTaskResultResponse,
             status_extractor=lambda r: r.Status,
         )
+        glb = await download_url_to_file_3d(
+            get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
+        )
         obj_file_response = get_file_from_response(result.ResultFile3Ds, "obj", raise_if_not_found=False)
-        obj_result = None
         if obj_file_response:
             obj_result = await download_and_extract_obj_zip(obj_file_response.Url)
-        return IO.NodeOutput(
-            f"{task_id}.glb",
-            await download_url_to_file_3d(
-                get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
-            ),
-            obj_result.obj if obj_result else None,
-            obj_result.texture if obj_result else None,
-        )
+            return IO.NodeOutput(f"{task_id}.glb", glb, obj_result.obj, obj_result.texture)
+        return IO.NodeOutput(f"{task_id}.glb", glb, glb, None)
 
 
 class TencentImageToModelNode(IO.ComfyNode):
@@ -246,8 +243,9 @@ class TencentImageToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentImageToModelNode",
-            display_name="Hunyuan3D: Image(s) to Model",
+            display_name="Hy3D: Image(s) to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             essentials_category="3D",
             inputs=[
                 IO.Combo.Input(
@@ -386,31 +384,22 @@ class TencentImageToModelNode(IO.ComfyNode):
             response_model=To3DProTaskResultResponse,
             status_extractor=lambda r: r.Status,
         )
+        glb = await download_url_to_file_3d(
+            get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
+        )
         obj_file_response = get_file_from_response(result.ResultFile3Ds, "obj", raise_if_not_found=False)
         if obj_file_response:
             obj_result = await download_and_extract_obj_zip(obj_file_response.Url)
             return IO.NodeOutput(
                 f"{task_id}.glb",
-                await download_url_to_file_3d(
-                    get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
-                ),
+                glb,
                 obj_result.obj,
                 obj_result.texture,
                 obj_result.metallic if obj_result.metallic is not None else torch.zeros(1, 1, 1, 3),
                 obj_result.normal if obj_result.normal is not None else torch.zeros(1, 1, 1, 3),
                 obj_result.roughness if obj_result.roughness is not None else torch.zeros(1, 1, 1, 3),
             )
-        return IO.NodeOutput(
-            f"{task_id}.glb",
-            await download_url_to_file_3d(
-                get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb", task_id=task_id
-            ),
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
+        return IO.NodeOutput(f"{task_id}.glb", glb, glb, None, None, None, None)
 
 
 def _hy3d36_generate_type_input() -> IO.DynamicCombo.Input:
@@ -432,7 +421,7 @@ def _hy3d36_generate_type_input() -> IO.DynamicCombo.Input:
             ),
             IO.DynamicCombo.Option("Geometry", []),
         ],
-        tooltip="Geometry returns an untextured mesh as GLB only.",
+        tooltip="Geometry returns an untextured mesh as GLB only, which the OBJ output then carries too.",
     )
 
 
@@ -440,7 +429,7 @@ async def _hy3d36_node_output(result: Hunyuan3D36Result) -> IO.NodeOutput:
     urls = {f.type.lower(): f.url for f in result.data}
     glb = await download_url_to_file_3d(urls["glb"], "glb")
     if "obj" not in urls:
-        return IO.NodeOutput(glb, None, None, None, None, None)
+        return IO.NodeOutput(glb, glb, None, None, None, None)
     obj = await download_and_extract_obj_zip(urls["obj"])
     empty = torch.zeros(1, 1, 1, 3)
     return IO.NodeOutput(
@@ -459,8 +448,9 @@ class TencentHunyuan3D36TextToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentHunyuan3D36TextToModelNode",
-            display_name="Hunyuan3D 3.6: Text to Model",
+            display_name="Hy3D 3.6: Text to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             inputs=[
                 IO.String.Input("prompt", multiline=True, default="", tooltip="Up to 1024 characters."),
                 IO.Combo.Input(
@@ -504,11 +494,11 @@ class TencentHunyuan3D36TextToModelNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["generate_type"]),
+                depends_on=IO.PriceBadgeDepends(widgets=["generate_type", "generate_type.texture_resolution"]),
                 expr="""
                 widgets.generate_type = "geometry"
-                  ? {"type":"usd","usd":1.144}
-                  : {"type":"usd","usd":2.86}
+                  ? {"type":"usd","usd":0.858}
+                  : {"type":"usd","usd": $lookup(widgets, "generate_type.texture_resolution") = "8k" ? 2.145 : 2.002}
                 """,
             ),
         )
@@ -547,8 +537,9 @@ class TencentHunyuan3D36ImageToModelNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentHunyuan3D36ImageToModelNode",
-            display_name="Hunyuan3D 3.6: Image(s) to Model",
+            display_name="Hy3D 3.6: Image(s) to Model",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             inputs=[
                 IO.Image.Input("image", tooltip="Front view."),
                 IO.Image.Input("image_left", optional=True),
@@ -590,16 +581,17 @@ class TencentHunyuan3D36ImageToModelNode(IO.ComfyNode):
             is_output_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(
-                    widgets=["generate_type"],
+                    widgets=["generate_type", "generate_type.texture_resolution"],
                     inputs=["image_left", "image_right", "image_back"],
                 ),
                 expr="""
                 (
                   $multiview := inputs.image_left.connected or inputs.image_right.connected
                     or inputs.image_back.connected;
+                  $tex8k := $lookup(widgets, "generate_type.texture_resolution") = "8k";
                   widgets.generate_type = "geometry"
-                    ? {"type":"usd","usd": $multiview ? 1.144 : 0.858}
-                    : {"type":"usd","usd": $multiview ? 2.86 : 2.002}
+                    ? {"type":"usd","usd":0.715}
+                    : {"type":"usd","usd": $multiview ? ($tex8k ? 2.574 : 2.431) : ($tex8k ? 2.002 : 1.859)}
                 )
                 """,
             ),
@@ -654,8 +646,9 @@ class TencentModelTo3DUVNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentModelTo3DUVNode",
-            display_name="Hunyuan3D: Model to UV",
+            display_name="Hy3D: Model to UV",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="Perform UV unfolding on a 3D model to generate UV texture. "
             "Input model must have less than 30000 faces.",
             inputs=[
@@ -744,8 +737,9 @@ class Tencent3DTextureEditNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="Tencent3DTextureEditNode",
-            display_name="Hunyuan3D: 3D Texture Edit",
+            display_name="Hy3D: 3D Texture Edit",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="After inputting the 3D model, perform 3D model texture redrawing.",
             inputs=[
                 IO.MultiType.Input(
@@ -833,8 +827,9 @@ class Tencent3DPartNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="Tencent3DPartNode",
-            display_name="Hunyuan3D: 3D Part",
+            display_name="Hy3D: 3D Part",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="Automatically perform component identification and generation based on the model structure.",
             inputs=[
                 IO.MultiType.Input(
@@ -906,8 +901,9 @@ class TencentSmartTopologyNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TencentSmartTopologyNode",
-            display_name="Hunyuan3D: Smart Topology",
+            display_name="Hy3D: Smart Topology",
             category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D"],
             description="Perform smart retopology on a 3D model. "
             "Supports GLB/OBJ formats; max 200MB; recommended for high-poly models.",
             inputs=[

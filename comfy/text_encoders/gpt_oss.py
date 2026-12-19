@@ -14,6 +14,7 @@ import comfy.ops
 from comfy import sd1_clip
 from comfy.ldm.modules.attention import optimized_attention_for_device
 from comfy.text_encoders.llama import RMSNorm, apply_rope, moe_experts_forward
+from comfy.text_encoders.tokenizer import tokenizer_from_json
 
 
 @dataclass
@@ -400,7 +401,6 @@ class _GptOssRawTokenizer:
     """
 
     def __init__(self, tokenizer_json_bytes=None, **kwargs):
-        from tokenizers import Tokenizer
         if isinstance(tokenizer_json_bytes, torch.Tensor):
             tokenizer_json_bytes = bytes(tokenizer_json_bytes.tolist())
         if tokenizer_json_bytes is None:
@@ -409,7 +409,7 @@ class _GptOssRawTokenizer:
                 "encoder state dict. Re-bundle the encoder via bundle_te.py so it "
                 "embeds the tokenizer."
             )
-        self.tokenizer = Tokenizer.from_str(tokenizer_json_bytes.decode("utf-8"))
+        self.tokenizer = tokenizer_from_json(tokenizer_json_bytes)
 
     @classmethod
     def from_pretrained(cls, tokenizer_data, **kwargs):
