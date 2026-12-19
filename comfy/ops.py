@@ -197,7 +197,7 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
     dropped_groups = []
     for s in comfy_modules:
         group = s._combined_linear
-        if group is not None and group._v_weight is not None and len(comfy_modules) == 1:
+        if group is not None and group._v_weight is not None and (len(comfy_modules) == 1 or comfy.model_management.in_training):
             group._v_weight = None
             for m in group.linears:
                 m._v_signature = None

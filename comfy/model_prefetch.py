@@ -166,7 +166,8 @@ def pin_modules(comfy_modules, device, dtype=None):
         return offload_stream, fully_faulted
     relayout = []
     for s in comfy_modules:
-        if s._v_relayout:
+        # Training uses the split forward. Keep canonical members available for the next inference pin.
+        if s._v_relayout or (comfy.model_management.in_training and s._combined_linear is not None):
             continue
         s._v_relayout = True
         group = s._combined_linear

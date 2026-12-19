@@ -225,6 +225,54 @@ def test_combined_linear_declines_unprefetched_vbar():
     assert torch.equal(combined.forward(x), torch.nn.functional.linear(x, combined._v_weight.dequantize()))
 
 
+@pytest.mark.parametrize("quant_format", ["int8_tensorwise", *comfy.ops._GROUPED_INT8_FORMATS])
+def test_training_prefetch_preserves_split_weights(monkeypatch, quant_format):
+    torch.manual_seed(7)
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32)
+    linears = (ops.Linear(256, 32, bias=False), ops.Linear(256, 64, bias=False))
+    combined = comfy.ops.CombinedLinear(linears)
+    layout = QUANT_ALGOS[quant_format]["comfy_tensor_layout"]
+    kwargs = {"per_channel": True} if quant_format == "int8_tensorwise" else {"bits": comfy.ops._GROUPED_INT8_FORMATS[quant_format]}
+    weights, views, host = _gathered(layout, (32, 64), 256, **kwargs)
+    resident = torch.empty_like(host)
+    for s, weight, view in zip(linears, weights, views):
+        s.weight = torch.nn.Parameter(weight.to("meta"), requires_grad=False)
+        s.quant_format = quant_format
+        s.layout_type = layout
+        start = view._qdata.data_ptr() - host.data_ptr()
+        size = comfy.memory_management.vram_aligned_size(view)
+        s._v = (None, start, size)
+        s._v_signature = None
+        s._pin_state = {"fast_disk": False}
+        s._pins = {"weights": {"pin": host[start:start + size], "registered": True}}
+
+    # Emulate a stable VBAR allocation on CPU, with canonical weights in the host pins.
+    monkeypatch.setattr(comfy.model_management, "is_device_cpu", lambda device: False)
+    monkeypatch.setattr(comfy.model_management, "get_offload_stream", lambda device: None)
+    monkeypatch.setattr(comfy.ops, "materialize_meta_param", lambda *args: None)
+    monkeypatch.setattr(comfy.ops.comfy_aimdo.model_vbar, "vbar_fault", lambda v: b"resident")
+    monkeypatch.setattr(comfy.ops.comfy_aimdo.model_vbar, "vbar_unpin", lambda v: None)
+    monkeypatch.setattr(comfy.ops.comfy_aimdo.torch, "aimdo_to_tensor", lambda v, device: resident[v[1]:v[1] + v[2]])
+    x = torch.randn(3, 256)
+    expected = torch.cat([torch.nn.functional.linear(x, w) for w in weights], dim=-1)
+
+    # Cover a cold training pin, then training on a group left resident by inference.
+    for training in (True, False, True):
+        monkeypatch.setattr(comfy.model_management, "in_training", training)
+        comfy.model_prefetch.pin_modules(linears, x.device, x.dtype)
+        try:
+            out = combined.forward(x)
+            if training:
+                assert out is NotImplemented
+                out = torch.cat([s(x) for s in linears], dim=-1)
+            else:
+                assert out is not NotImplemented
+                assert all(s._v_weight is None for s in linears)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+        finally:
+            comfy.model_prefetch.cleanup_prefetched_modules(None, linears)
+
+
 def test_single_module_cast_reloads_combined_members(monkeypatch):
     ops = comfy.ops.mixed_precision_ops()
     linears = (ops.Linear(512, 128, bias=False), ops.Linear(512, 256, bias=False))
