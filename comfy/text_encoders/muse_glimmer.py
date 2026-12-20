@@ -116,18 +116,6 @@ class MuseRingKV(FixedKVCache):
         t["last_written"].fill_(self.index + num_tokens - 1)
 
 
-class MuseNorm(nn.Module):
-    def __init__(self, size, eps, device=None, dtype=None):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(size, device=device, dtype=dtype))
-        self.eps = eps
-
-    def forward(self, x):
-        # Centered RMSNorm (1 + w) keeps FP32 scale to preserve BF16 precision near 1.0.
-        w_eff = comfy.model_management.cast_to(self.weight, dtype=torch.float32, device=x.device) + 1.0
-        return rms_norm(x.float(), w_eff, self.eps).to(x.dtype)
-
-
 def _normed_embedding(ops, config, device, dtype):
     class NormedEmbedding(ops.Embedding):
         def forward(self, input_ids, out_dtype=None):
@@ -266,7 +254,7 @@ class MuseGlimmerLayer(nn.Module):
         self.mlp = MLP(config, device=device, dtype=dtype, ops=operations)
         for name, eps in (("input_layernorm", config.rms_norm_eps), ("post_attention_layernorm", config.post_norm_eps),
                           ("pre_feedforward_layernorm", config.rms_norm_eps), ("post_feedforward_layernorm", config.post_norm_eps)):
-            setattr(self, name, MuseNorm(config.hidden_size, eps, device=device, dtype=dtype))
+            setattr(self, name, operations.CenteredRMSNorm(config.hidden_size, eps=eps, device=device, dtype=dtype))
 
     def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
         h, present_kv = self.self_attn(self.input_layernorm(x), freqs_cis, attention_mask, cache, enable_graph=enable_graph, spec_decode=spec_decode)
