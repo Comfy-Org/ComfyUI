@@ -367,7 +367,7 @@ class MuseGlimmerModel(nn.Module):
         return x, intermediate
 
 
-class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
+class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
         config_dict = config_dict.copy()
@@ -411,13 +411,10 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             modules.append(self.dflash)
         return modules
 
-    def _apply_logit_post(self, logits):
+    def _logits(self, input):
         c = self.model.config
-        logits = logits * c.output_multiplier
+        logits = super()._logits(input) * c.output_multiplier
         return torch.tanh(logits / c.final_logit_softcapping) * c.final_logit_softcapping
-
-    def _logits(self, x):
-        return self._apply_logit_post(super()._logits(x))
 
     def cache_capacity(self, needed, state):
         capacity = state.get("capacity", (needed + 4095) // 4096 * 4096)
@@ -437,14 +434,10 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         super().save_generation_state(state, cache, ids, generator, capacity, position)
         state["ring_extra"] = self._ring_extra
 
-    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
-        inter_tail = kwargs.pop("intermediate_tail", None)
+    def prefill(self, embeds, past_key_values, position_ids=None, intermediate_tail=None, **kwargs):
         seq_len = embeds.shape[1]
         if seq_len <= PREFILL_CHUNK_SIZE:
-            x, inter, pkv = super().prefill(embeds, past_key_values, position_ids=position_ids, **kwargs)
-            if inter is not None and inter_tail is not None and inter.shape[2] > inter_tail:
-                inter = inter[:, :, -inter_tail:]
-            return x, inter, pkv
+            return super().prefill(embeds, past_key_values, position_ids=position_ids, intermediate_tail=intermediate_tail, **kwargs)
         kwargs.pop("decode_buffers", None)
         collected = [] if kwargs.get("intermediate_output") is not None else None
         result = None
@@ -452,7 +445,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             end = min(start + PREFILL_CHUNK_SIZE, seq_len)
             chunk_pos = position_ids[..., start:end] if position_ids is not None else None
             chunk_kwargs = kwargs
-            if collected is not None and inter_tail is not None and end <= seq_len - inter_tail:
+            if collected is not None and intermediate_tail is not None and end <= seq_len - intermediate_tail:
                 chunk_kwargs = {
                     k: v for k, v in kwargs.items()
                     if k not in ("intermediate_output", "final_layer_norm_intermediate")
@@ -465,8 +458,8 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             result = (x_chunk, inter_chunk, past_key_values)
         if collected is not None:
             inter = torch.cat(collected, dim=2)
-            if inter_tail is not None and inter.shape[2] > inter_tail:
-                inter = inter[:, :, -inter_tail:]
+            if intermediate_tail is not None and inter.shape[2] > intermediate_tail:
+                inter = inter[:, :, -intermediate_tail:].clone()
             return result[0], inter, result[2]
         return result
 
@@ -512,26 +505,32 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         try:
             if not dflash_ok:
                 self._ring_extra = state.get("ring_extra", 0)
-                try:
-                    return super().generate(
-                        embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
-                        top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
-                        seed=seed, stop_tokens=stop_tokens, **kwargs,
-                    )
-                finally:
-                    self._ring_extra = 0
+                return super().generate(
+                    embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
+                    top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
+                    seed=seed, stop_tokens=stop_tokens, **kwargs,
+                )
+            cfg = self.model.config
+            max_rows = 16 if mtp == "dflash16" or mtp == "dflash auto" and SPEC_ROWS >= 16 else 8
+            ring_extra = state.get("ring_extra", 0 if "caches" in state else SPEC_ROWS)
+            if ring_extra < max_rows and state.get("length", 0) + embeds.shape[-2] + max_length + max_rows - 1 > cfg.sliding_window:
+                raise ValueError(
+                    f"The saved cache was created without speculative ring headroom (ring_extra={ring_extra}); "
+                    f"start a fresh state or disable DFlash for sequences exceeding sliding_window={cfg.sliding_window}"
+                )
+            self._ring_extra = ring_extra
             sampling = None
             if do_sample and temperature != 0.0:
                 sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
                             "seed": seed if seed is not None else 42}
-            return self._generate_dflash(
-                embeds, max_length, stop_tokens, mtp, sampling=sampling,
+            return generate_dflash(
+                self, drafter, embeds, max_length, stop_tokens, mtp, sampling=sampling,
                 position_ids=kwargs.get("position_ids"),
                 initial_tokens=merged_penalty,
                 execution_dtype=execution_dtype,
                 repetition_penalty=repetition_penalty,
                 presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
-                model_state=model_state, drafter=drafter,
+                model_state=model_state, enable_graph=self.model.graph_dynamic_vbar_blocks,
             )
         except Exception:
             if had_penalty:
@@ -539,36 +538,13 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             else:
                 state.pop("penalty_tokens", None)
             raise
-
-    def _generate_dflash(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
-                         initial_tokens=(), execution_dtype=None, repetition_penalty=1.0, presence_penalty=0.0,
-                         model_state=None, drafter=None):
-        cfg = self.model.config
-        max_rows = 16 if mtp == "dflash16" or mtp == "dflash auto" and SPEC_ROWS >= 16 else 8
-        state = model_state.metadata
-        past_length = state.get("length", 0)
-        has_saved_cache = "caches" in state
-        ring_extra = state.get("ring_extra", 0 if has_saved_cache else SPEC_ROWS)
-        if ring_extra < max_rows and past_length + embeds.shape[-2] + max_length + max_rows - 1 > cfg.sliding_window:
-            raise ValueError(
-                f"The saved cache was created without speculative ring headroom (ring_extra={ring_extra}); "
-                f"start a fresh state or disable DFlash for sequences exceeding sliding_window={cfg.sliding_window}"
-            )
-        self._ring_extra = ring_extra
-        try:
-            return generate_dflash(
-                self, drafter, embeds, max_length, stop_tokens, mtp, sampling=sampling,
-                position_ids=position_ids, initial_tokens=initial_tokens, execution_dtype=execution_dtype,
-                repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
-                model_state=model_state, enable_graph=self.model.graph_dynamic_vbar_blocks)
         finally:
             self._ring_extra = 0
 
 
-class _MuseTokenizer:
+class _MuseTokenizer(FastTokenizer):
     @classmethod
     def from_pretrained(cls, data, **kwargs):
-        obj = cls()
         if isinstance(data, torch.Tensor):
             raw = bytes(data.tolist()).decode("utf-8")
         elif isinstance(data, bytes):
@@ -578,17 +554,10 @@ class _MuseTokenizer:
             if path.is_dir():
                 path = path / "tokenizer.json"
             raw = path.read_text(encoding="utf-8")
-        obj.tokenizer = FastTokenizer.from_str(raw)
-        return obj
+        return cls.from_str(raw)
 
     def __call__(self, text, add_special_tokens=False):
-        return self.tokenizer(text, add_special_tokens=add_special_tokens)
-
-    def get_vocab(self):
-        return self.tokenizer.get_vocab()
-
-    def decode(self, ids, **kwargs):
-        return self.tokenizer.decode(ids, skip_special_tokens=kwargs.get("skip_special_tokens", False))
+        return super().__call__(text, add_special_tokens=add_special_tokens)
 
 
 class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
@@ -603,7 +572,6 @@ class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
                          tokenizer_class=_MuseTokenizer, has_start_token=False, has_end_token=False, pad_with_end=False,
                          pad_to_max_length=False, max_length=99999999, min_length=1, pad_token=200018,
                          disable_weights=True, tokenizer_data=tokenizer_data)
-        self.stop_token = self.tokenizer.get_vocab()["<|eot|>"]
 
     def state_dict(self):
         if isinstance(self.tokenizer_json_data, torch.Tensor):
@@ -619,7 +587,7 @@ class MuseGlimmerTokenizer(sd1_clip.SD1Tokenizer):
 class MuseGlimmerClipModel(sd1_clip.SDClipModel):
     def __init__(self, device="cpu", dtype=None, model_options={}):
         super().__init__(device=device, dtype=dtype, layer="last", textmodel_json_config=model_options.get("muse_glimmer_config", {}),
-                         special_tokens={"pad": 200018}, layer_norm_hidden_state=False, model_class=MuseGlimmer30B,
+                         special_tokens={"pad": 200018}, layer_norm_hidden_state=False, model_class=MuseGlimmer,
                          enable_attention_masks=True, return_attention_masks=True, model_options=model_options)
         self.dtypes = {dtype}
 
@@ -685,8 +653,6 @@ def normalize_state_dict(sd):
     for key, value in sd.items():
         if key.startswith("model.language_model."):
             key = "model." + key[len("model.language_model."):]
-        elif key.startswith("lm_head."):
-            key = "model." + key
         out[key] = value
     return out
 
