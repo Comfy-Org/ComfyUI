@@ -46,14 +46,15 @@ async def test_get_model_folders_includes_registered_extensions(aiohttp_client, 
         # Match-all registrations are exposed honestly, not substituted.
         assert folders['test_match_all']['extensions'] == []
 
-async def test_get_model_preview_safetensors(aiohttp_client, app, tmp_path):
+@pytest.mark.parametrize("model_name", ["test_model.safetensors", "test_model.sft", "test_model.SAFETENSORS"])
+async def test_get_model_preview_safetensors(aiohttp_client, app, tmp_path, model_name):
     img = Image.new('RGB', (100, 100), 'white')
     img_byte_arr = BytesIO()
     img.save(img_byte_arr, format='PNG')
     img_byte_arr.seek(0)
     img_b64 = base64.b64encode(img_byte_arr.getvalue()).decode('utf-8')
 
-    safetensors_file = tmp_path / "test_model.safetensors"
+    safetensors_file = tmp_path / model_name
     header_bytes = json.dumps({
         "__metadata__": {
             "ssmd_cover_images": json.dumps([img_b64])
@@ -68,7 +69,7 @@ async def test_get_model_preview_safetensors(aiohttp_client, app, tmp_path):
         'test_folder': ([str(tmp_path)], None)
     }):
         client = await aiohttp_client(app)
-        response = await client.get('/experiment/models/preview/test_folder/0/test_model.safetensors')
+        response = await client.get(f'/experiment/models/preview/test_folder/0/{model_name}')
 
         # Verify response
         assert response.status == 200
@@ -82,3 +83,23 @@ async def test_get_model_preview_safetensors(aiohttp_client, app, tmp_path):
 
         # Clean up
         img.close()
+
+
+async def test_preview_ignores_other_model_variants(model_manager, tmp_path):
+    model = tmp_path / "model.ckpt"
+    model.touch()
+    (tmp_path / "model.fp16.safetensors").touch()
+
+    with patch("comfy.utils.safetensors_header", return_value=None) as read_header:
+        assert model_manager.get_model_previews(str(model)) == []
+        read_header.assert_not_called()
+
+
+@pytest.mark.parametrize("contents", [b"", struct.pack("<Q", 10) + b'{"partial'])
+async def test_preview_keeps_sidecar_during_model_download(model_manager, tmp_path, contents):
+    model = tmp_path / "model.sft"
+    model.write_bytes(contents)
+    preview = tmp_path / "model.preview.png"
+    Image.new("RGB", (1, 1)).save(preview)
+
+    assert model_manager.get_model_previews(str(model)) == [str(preview)]

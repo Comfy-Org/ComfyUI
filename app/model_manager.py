@@ -1,6 +1,7 @@
 import os
 import base64
 import json
+import struct
 import time
 import logging
 import folder_paths
@@ -189,11 +190,9 @@ class ModelFileManager:
         if not os.path.exists(dirname):
             return []
 
-        basename = os.path.splitext(filepath)[0]
+        basename, extension = os.path.splitext(filepath)
         match_files = glob.glob(f"{basename}.*", recursive=False)
         image_files = filter_files_content_types(match_files, "image")
-        safetensors_file = next(filter(lambda x: x.endswith(".safetensors"), match_files), None)
-        safetensors_metadata = {}
 
         result: list[str | BytesIO] = []
 
@@ -204,11 +203,17 @@ class ModelFileManager:
             if _basename == f"{basename}.preview":
                 result.append(filename)
 
-        if safetensors_file:
-            safetensors_filepath = os.path.join(dirname, safetensors_file)
-            header = comfy.utils.safetensors_header(safetensors_filepath, max_size=8*1024*1024)
-            if header:
-                safetensors_metadata = json.loads(header)
+        if extension.lower() not in (".safetensors", ".sft") or not os.path.isfile(filepath):
+            return result
+
+        try:
+            header = comfy.utils.safetensors_header(filepath, max_size=8*1024*1024)
+            if not header:
+                return result
+            safetensors_metadata = json.loads(header)
+        except (OSError, struct.error, UnicodeDecodeError, json.JSONDecodeError):
+            # A partially downloaded model can already have a valid preview next to it.
+            return result
         safetensors_images = safetensors_metadata.get("__metadata__", {}).get("ssmd_cover_images", None)
         if safetensors_images:
             safetensors_images = json.loads(safetensors_images)
