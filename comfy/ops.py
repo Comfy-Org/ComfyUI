@@ -707,6 +707,8 @@ class disable_weight_init:
 
         def _conv_forward(self, input, weight, bias, autopad=None, *args, **kwargs):
             if autopad == "causal_zero":
+                if input.ndim == 5 and input.shape[2] == 1 and self.padding[0] == 0 and self.padding_mode == "zeros":
+                    return torch.nn.functional.conv2d(input.squeeze(2), weight[:, :, -1], bias, self.stride[1:], self.padding[1:], self.dilation[1:], self.groups).unsqueeze(2)
                 weight = weight[:, :, -input.shape[2]:, :, :]
             if NVIDIA_MEMORY_CONV_BUG_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
                 out = torch.cudnn_convolution(input, weight, self.padding, self.stride, self.dilation, self.groups, benchmark=False, deterministic=False, allow_tf32=True)
