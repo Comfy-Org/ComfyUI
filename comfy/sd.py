@@ -283,8 +283,6 @@ class CLIP:
         te_disable_dynamic = disable_dynamic or getattr(self.cond_stage_model, "disable_offload", False)
         ModelPatcher = comfy.model_patcher.ModelPatcher if te_disable_dynamic else comfy.model_patcher.CoreModelPatcher
         self.patcher = ModelPatcher(self.cond_stage_model, load_device=load_device, offload_device=offload_device, fast_disk=comfy.storage.state_dict_fast_disk(state_dict))
-        if hasattr(self.cond_stage_model, "register_patcher_callbacks"):
-            self.cond_stage_model.register_patcher_callbacks(self.patcher)
         #Match torch.float32 hardcode upcast in TE implemention
         self.patcher.set_model_compute_dtype(torch.float32)
         self.patcher.hook_mode = comfy.hooks.EnumHookMode.MinVram
@@ -1995,7 +1993,7 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         elif te_model == TEModel.MUSE_GLIMMER_30B:
             tokenizer_data["tokenizer_json"] = clip_data[0].pop("tokenizer_json", tokenizer_data.get("tokenizer_json"))
             config = comfy.text_encoders.muse_glimmer.checkpoint_config(clip_data[0])
-            clip_target.clip = comfy.text_encoders.muse_glimmer.muse_glimmer_te(**llama_detect(clip_data), config=config)
+            clip_target.clip = comfy.text_encoders.muse_glimmer.muse_glimmer_te(**llama_detect(clip_data), config=config, dflash_config=clip_data[0].get("dflash.config"))
             clip_target.tokenizer = comfy.text_encoders.muse_glimmer.MuseGlimmerTokenizer
         elif te_model == TEModel.CLIP_G:
             if clip_type == CLIPType.STABLE_CASCADE:
