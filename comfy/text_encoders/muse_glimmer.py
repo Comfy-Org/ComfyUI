@@ -75,18 +75,26 @@ class MuseRingKV(FixedKVCache):
     """
     window: int = 0
 
-    @staticmethod
-    def shared(batch, device):
-        position, seqlen, tracker = FixedKVCache.shared(batch, device)
-        tracker["last_written"] = torch.empty((1,), device=device, dtype=torch.int64)
-        return position, seqlen, tracker
-
     def can_write_in_place(self, seq_len):
         cap = self.key.shape[2]
-        return seq_len <= cap and (self.index + seq_len <= cap or cap >= self.window + seq_len)
+        return cap >= min(self.window, cap) + seq_len - 1
 
-    def _attention_length(self, num_tokens):
-        return min(self.index + num_tokens, self.key.shape[2])
+    def append(self, xk, xv):
+        cap = self.key.shape[2]
+        seq = xk.shape[2]
+        valid = min(self.index, self.window, cap)
+        slots = torch.arange(self.index - valid, self.index, device=xk.device).remainder(cap)
+        k = torch.cat((self.key.index_select(2, slots), xk), 2)
+        v = torch.cat((self.value.index_select(2, slots), xv), 2)
+        keep = min(seq, cap)
+        slots = torch.arange(self.index + seq - keep, self.index + seq, device=xk.device).remainder(cap)
+        self.key.index_copy_(2, slots, xk[:, :, -keep:])
+        self.value.index_copy_(2, slots, xv[:, :, -keep:])
+        return k, v
+
+    def attend(self, xq, xk, xv):
+        return comfy_kitchen.flash_attention_decode_gqa(
+            xq, self.key, self.value, self.seqlen, window=min(self.window, self.key.shape[2]))
 
     def _mask_visible(self, seq):
         t = self.tracker
@@ -95,7 +103,7 @@ class MuseRingKV(FixedKVCache):
         slots = t.get("slots")
         if slots is None:
             slots = torch.arange(cap, device=device)
-        last = t["last_written"]
+        last = self.seqlen[:1] - 1
         query_pos = last - torch.arange(seq - 1, -1, -1, device=device)
         slot_pos = last - (last - slots).remainder(cap)
         visible = (
@@ -113,7 +121,8 @@ class MuseRingKV(FixedKVCache):
             return
         cap = self.key.shape[2]
         self.position.remainder_(cap)
-        t["last_written"].fill_(self.index + num_tokens - 1)
+        # DFlash's verification chain still needs the absolute ring end.
+        self.seqlen.fill_(self.index + num_tokens)
 
 
 def _normed_embedding(ops, config, device, dtype):
@@ -162,14 +171,7 @@ class MuseGlimmerAttention(nn.Module):
     def output(self, x, gate):
         return self.o_proj(x * gate.sigmoid())
 
-    def _can_use_flash_decode(self, x, cache):
-        if x.dtype != torch.bfloat16 or self.comfy_attention.method is not None:
-            return False
-        if isinstance(cache, MuseRingKV) and cache.key.shape[2] > self.sliding_window:
-            return False
-        return comfy_kitchen.flash_attention_decode_is_available(x.device)
-
-    def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
+    def forward(self, x, freqs_cis, attention_mask=None, cache=None, spec_decode=False):
         batch_size, length, _ = x.shape
         qkvg = self.combined_qkvg.forward(x)
         q, k, v, gate = (
@@ -182,58 +184,15 @@ class MuseGlimmerAttention(nn.Module):
         q, k = self.normalize(q, k, freqs_cis)
         past = cache.index if cache is not None else 0
 
-        if cache is not None and past > 0 and attention_mask is None:
-            if length == 1:
-                cache.write(k, v)
-                if self._can_use_flash_decode(x, cache):
-                    out = comfy_kitchen.flash_attention_decode(
-                        q.transpose(1, 2),
-                        cache.key.transpose(1, 2),
-                        cache.value.transpose(1, 2),
-                        cache.seqlen,
-                    ).reshape(batch_size, 1, self.inner)
-                    return self.output(out, gate), cache
-                exact_prefix = (not isinstance(cache, MuseRingKV)) or (cache.key.shape[2] <= self.sliding_window) or (past + 1 <= self.sliding_window)
-                if not enable_graph and exact_prefix:
-                    valid = min(past + 1, cache.key.shape[2])
-                    return self.output(self.attend(q, cache.key[:, :, :valid], cache.value[:, :, :valid], None), gate), cache
-                mask = cache.get_mask(1, x.dtype)
-                return self.output(self.attend(q, cache.key, cache.value, mask), gate), cache
-            if spec_decode:
-                cache.write(k, v)
-                mask = cache.get_mask(length, x.dtype)
-                return self.output(self.attend(q, cache.key, cache.value, mask), gate), cache
+        if cache is not None and past > 0 and attention_mask is None and (length == 1 or spec_decode):
+            cache.write(k, v)
+            out = (cache.attend(q, k, v) if self.comfy_attention.method is None
+                   else self.attend(q, cache.key, cache.value, cache.get_mask(length, x.dtype)))
+            return self.output(out, gate), cache
 
-        # Prefill / chunked prefill / masked / uncached path uses chronological keys.
         if cache is not None:
-            capacity = cache.key.shape[2]
-            if length == 1:
-                cache.write(k, v)
-                valid = min(past + 1, self.sliding_window if isinstance(cache, MuseRingKV) else capacity)
-                if isinstance(cache, MuseRingKV) and past + 1 > valid:
-                    slots = torch.arange(past + 1 - valid, past + 1, device=x.device) % capacity
-                    k, v = cache.key.index_select(2, slots), cache.value.index_select(2, slots)
-                    key_positions = torch.arange(past + 1 - valid, past + 1, device=x.device)
-                else:
-                    k, v = cache.key[:, :, :valid], cache.value[:, :, :valid]
-                    key_positions = torch.arange(valid, device=x.device)
-            else:
-                valid = min(past, self.sliding_window if isinstance(cache, MuseRingKV) else capacity)
-                old_positions = torch.arange(past - valid, past, device=x.device)
-                slots = old_positions % capacity if isinstance(cache, MuseRingKV) else old_positions
-                old_k = cache.key.index_select(2, slots)
-                old_v = cache.value.index_select(2, slots)
-                current_k, current_v = k, v
-                k, v = torch.cat((old_k, k), 2), torch.cat((old_v, v), 2)
-                key_positions = torch.arange(past - valid, past + length, device=x.device)
-                keep = min(length, capacity)
-                write_slots = torch.arange(past + length - keep, past + length, device=x.device)
-                if isinstance(cache, MuseRingKV):
-                    write_slots = write_slots % capacity
-                cache.key.index_copy_(2, write_slots, current_k[:, :, -keep:])
-                cache.value.index_copy_(2, write_slots, current_v[:, :, -keep:])
-        else:
-            key_positions = torch.arange(length, device=x.device)
+            k, v = cache.append(k, v)
+        key_positions = torch.arange(past + length - k.shape[2], past + length, device=x.device)
 
         mask = None
         if length > 1 or attention_mask is not None:
@@ -257,8 +216,8 @@ class MuseGlimmerLayer(nn.Module):
                           ("pre_feedforward_layernorm", config.rms_norm_eps), ("post_feedforward_layernorm", config.post_norm_eps)):
             setattr(self, name, operations.CenteredRMSNorm(config.hidden_size, eps=eps, device=device, dtype=dtype))
 
-    def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
-        h, present_kv = self.self_attn(self.input_layernorm(x), freqs_cis, attention_mask, cache, enable_graph=enable_graph, spec_decode=spec_decode)
+    def forward(self, x, freqs_cis, attention_mask=None, cache=None, spec_decode=False):
+        h, present_kv = self.self_attn(self.input_layernorm(x), freqs_cis, attention_mask, cache, spec_decode=spec_decode)
         h = self.post_attention_layernorm(h)
         x = torch.add(x, h, out=x)
         x = torch.add(x, self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x))), out=x)
@@ -371,8 +330,6 @@ class MuseGlimmerModel(nn.Module):
             prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None}
         )
 
-        flash_decode_avail = fixed_kv_decode and x.dtype == torch.bfloat16 and comfy_kitchen.flash_attention_decode_is_available(x.device)
-
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None and (only_layers is None or i in only_layers):
                 with comfy.model_prefetch.pause_malloc_graph():
@@ -380,23 +337,13 @@ class MuseGlimmerModel(nn.Module):
 
             past_kv = past_key_values[i] if past_key_values is not None else None
             if fixed_kv:
-                need_mask = False
-                if spec_decode:
-                    need_mask = True
-                elif fixed_kv_decode:
-                    is_ring = isinstance(past_kv, MuseRingKV)
-                    oversized_ring = is_ring and past_kv.key.shape[2] > past_kv.window
-                    if oversized_ring and (enable_graph or past_len + 1 > past_kv.window):
-                        need_mask = True
-                    elif enable_graph and not (flash_decode_avail and layer.self_attn.comfy_attention.method is None):
-                        need_mask = True
                 past_kv.prepare(seq_len)
-                if need_mask:
+                if (spec_decode or fixed_kv_decode) and layer.self_attn.comfy_attention.method is not None:
                     past_kv.prepare_mask(seq_len, x.dtype)
 
             def core():
                 with past_kv.cast(x.device) if fixed_kv else contextlib.nullcontext():
-                    output, _ = layer(x, freqs_cis, attention_mask, past_kv, enable_graph=enable_graph, spec_decode=spec_decode)
+                    output, _ = layer(x, freqs_cis, attention_mask, past_kv, spec_decode=spec_decode)
                 if output is not x:
                     x.copy_(output)
 
