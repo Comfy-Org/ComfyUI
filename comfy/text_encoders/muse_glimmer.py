@@ -1,7 +1,6 @@
 """Muse Glimmer text LM with bundled DFlash2 speculative decoding."""
 import contextlib
 import json
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +8,6 @@ from types import SimpleNamespace
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from tokenizers import Tokenizer
 from tqdm import tqdm
 
 from comfy import sd1_clip
@@ -23,6 +21,7 @@ from comfy.rmsnorm import rms_norm
 from comfy.text_encoders.dflash import DFlash
 from comfy.text_encoders.gemma4 import RingKV
 from comfy.text_encoders.llama import (
+    MLP,
     SPEC_ROWS,
     BaseGenerate,
     BaseLlama,
@@ -37,9 +36,11 @@ from comfy.text_encoders.llama import (
     rope_matrix,
 )
 from comfy.text_encoders.token_stream import report_generated_tokens
+from comfy.text_encoders.tokenizer import FastTokenizer
 
 
 DFLASH_MODES = ("dflash8", "dflash16", "dflash auto")
+PREFILL_CHUNK_SIZE = 2048
 
 
 @dataclass
@@ -59,12 +60,8 @@ class MuseGlimmerConfig:
     output_multiplier: float = 0.19611613513818404
     final_logit_softcapping: float = 20.0
     max_position_embeddings: int = 1048576
+    mlp_activation: str = "silu"
     stop_tokens: list = field(default_factory=lambda: [200001, 200008])
-
-
-@dataclass
-class MuseGlimmer30BConfig(MuseGlimmerConfig):
-    pass
 
 
 def _shared_kv_state(batch, device):
@@ -207,52 +204,16 @@ class MuseNorm(nn.Module):
         self.weight = nn.Parameter(torch.empty(size, device=device, dtype=dtype))
         self.eps = eps
         self.centered = centered
-        self._w_cache = None
-
-    def _apply(self, fn):
-        self._w_cache = None
-        return super()._apply(fn)
-
-    def _load_from_state_dict(self, *args, **kwargs):
-        self._w_cache = None
-        return super()._load_from_state_dict(*args, **kwargs)
-
-    def clear_cache(self):
-        self._w_cache = None
-
-    def _effective_weight(self, x):
-        w = self.weight
-        if not self.centered:
-            if w.device == x.device and w.dtype == x.dtype:
-                return w
-            return comfy.model_management.cast_to(w, dtype=x.dtype, device=x.device)
-        # Centered RMSNorm (1 + w) keeps FP32 scale to preserve BF16 precision near 1.0.
-        # Guard cached w_eff by (data_ptr, device, _version, dtype, tensor identity) and never cache off-device weights.
-        can_cache = not w.is_inference() and w.device == x.device
-        if can_cache:
-            w_ver = int(w._version)
-            cache = self._w_cache
-            if (cache is not None
-                    and cache[0] == w.data_ptr()
-                    and cache[1] == w.device
-                    and cache[2] == w_ver
-                    and cache[3].device == x.device
-                    and cache[4] == w.dtype
-                    and cache[5] is w):
-                return cache[3]
-        elif self._w_cache is not None:
-            self._w_cache = None
-        capturing = x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
-        if can_cache and not capturing:
-            with comfy.model_prefetch.pause_malloc_graph():
-                w_eff = comfy.model_management.cast_to(w, dtype=torch.float32, device=x.device) + 1.0
-            self._w_cache = (w.data_ptr(), w.device, int(w._version), w_eff, w.dtype, w)
-            return w_eff
-        return comfy.model_management.cast_to(w, dtype=torch.float32, device=x.device) + 1.0
 
     def forward(self, x):
-        w_eff = self._effective_weight(x)
-        if not self.centered or x.dtype == torch.float32:
+        if not self.centered:
+            w = self.weight
+            if w.device != x.device or w.dtype != x.dtype:
+                w = comfy.model_management.cast_to(w, dtype=x.dtype, device=x.device)
+            return rms_norm(x, w, self.eps)
+        # Centered RMSNorm (1 + w) keeps FP32 scale to preserve BF16 precision near 1.0.
+        w_eff = comfy.model_management.cast_to(self.weight, dtype=torch.float32, device=x.device) + 1.0
+        if x.dtype == torch.float32:
             return rms_norm(x, w_eff, self.eps)
         return rms_norm(x.float(), w_eff, self.eps).to(x.dtype)
 
@@ -306,7 +267,7 @@ class MuseGlimmerAttention(nn.Module):
         return q, k
 
     def attend(self, q, k, v, mask):
-        attention = optimized_attention_for_device(q.device, mask=mask is not None, small_input=True)
+        attention = optimized_attention_for_device(q.device, mask=mask is not None, small_input=q.shape[2] <= SPEC_ROWS)
         q, k, v = map(AttentionTensorContainer, (q, k, v))
         return attention(
             q, k, v, self.config.num_attention_heads, mask=mask, skip_reshape=True,
@@ -356,7 +317,7 @@ class MuseGlimmerAttention(nn.Module):
             if length == 1:
                 cache.write(k, v)
                 valid = min(past + 1, self.sliding_window if isinstance(cache, RingKV) else capacity)
-                if isinstance(cache, RingKV) and past + 1 > capacity:
+                if isinstance(cache, RingKV) and past + 1 > valid:
                     slots = torch.arange(past + 1 - valid, past + 1, device=x.device) % capacity
                     k, v = cache.key.index_select(2, slots), cache.value.index_select(2, slots)
                     key_positions = torch.arange(past + 1 - valid, past + 1, device=x.device)
@@ -394,26 +355,11 @@ class MuseGlimmerAttention(nn.Module):
         return self.output(self.attend(q, k, v, mask), gate), cache
 
 
-class MuseMLP(nn.Module):
-    def __init__(self, config, device, dtype, operations):
-        super().__init__()
-        self.gate_proj = operations.Linear(config.hidden_size, config.intermediate_size, bias=False, device=device, dtype=dtype)
-        self.up_proj = operations.Linear(config.hidden_size, config.intermediate_size, bias=False, device=device, dtype=dtype)
-        self.combined_gate_up = comfy.ops.CombinedLinear((self.gate_proj, self.up_proj))
-        self.down_proj = operations.Linear(config.intermediate_size, config.hidden_size, bias=False, device=device, dtype=dtype)
-
-    def forward(self, x):
-        gate_up = self.combined_gate_up.forward(x)
-        if gate_up is not NotImplemented:
-            return comfy.ops.linear_input_act(self.down_proj, gate_up, "swiglu")
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
-
-
 class MuseGlimmerLayer(nn.Module):
     def __init__(self, config, index, device=None, dtype=None, operations=None):
         super().__init__()
         self.self_attn = MuseGlimmerAttention(config, index, device, dtype, operations)
-        self.mlp = MuseMLP(config, device, dtype, operations)
+        self.mlp = MLP(config, device=device, dtype=dtype, ops=operations)
         for name, eps in (("input_layernorm", config.rms_norm_eps), ("post_attention_layernorm", config.post_norm_eps),
                           ("pre_feedforward_layernorm", config.rms_norm_eps), ("post_feedforward_layernorm", config.post_norm_eps)):
             setattr(self, name, MuseNorm(config.hidden_size, eps, centered=True, device=device, dtype=dtype))
@@ -608,7 +554,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         super().__init__()
         config_dict = config_dict.copy()
         dflash_config = config_dict.pop("dflash", None)
-        config = MuseGlimmer30BConfig(**config_dict)
+        config = MuseGlimmerConfig(**config_dict)
         self.model = MuseGlimmerModel(config, device, dtype, operations)
         self.num_layers = config.num_hidden_layers
         self.dtype = dtype
@@ -686,6 +632,55 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             return embed.host_rows(tokens, out_dtype=dt)
         return embed(tokens).to(dt)
 
+    def save_generation_state(self, state, cache, ids, generator, capacity, position):
+        super().save_generation_state(state, cache, ids, generator, capacity, position)
+        state["ring_extra"] = self._kv_opts[1]
+
+    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
+        inter_tail = kwargs.pop("intermediate_tail", None)
+        seq_len = embeds.shape[1]
+        if seq_len <= PREFILL_CHUNK_SIZE:
+            x, inter, pkv = super().prefill(embeds, past_key_values, position_ids=position_ids, **kwargs)
+            if inter is not None and inter_tail is not None and inter.shape[2] > inter_tail:
+                inter = inter[:, :, -inter_tail:]
+            return x, inter, pkv
+        kwargs.pop("decode_buffers", None)
+        collected = [] if kwargs.get("intermediate_output") is not None else None
+        result = None
+        for start in range(0, seq_len, PREFILL_CHUNK_SIZE):
+            end = min(start + PREFILL_CHUNK_SIZE, seq_len)
+            chunk_pos = position_ids[..., start:end] if position_ids is not None else None
+            chunk_kwargs = kwargs
+            if collected is not None and inter_tail is not None and end <= seq_len - inter_tail:
+                chunk_kwargs = {
+                    k: v for k, v in kwargs.items()
+                    if k not in ("intermediate_output", "final_layer_norm_intermediate")
+                }
+            x_chunk, inter_chunk, past_key_values = super().prefill(
+                embeds[:, start:end], past_key_values, position_ids=chunk_pos, **chunk_kwargs
+            )
+            if collected is not None and inter_chunk is not None:
+                collected.append(inter_chunk)
+            result = (x_chunk, inter_chunk, past_key_values)
+        if collected is not None:
+            inter = torch.cat(collected, dim=2)
+            if inter_tail is not None and inter.shape[2] > inter_tail:
+                inter = inter[:, :, -inter_tail:]
+            return result[0], inter, result[2]
+        return result
+
+    @staticmethod
+    def _dflash_dtype_compatible(drafter, dt):
+        selector = getattr(drafter, "candidate_selector", None)
+        if selector is None:
+            return True
+        for attr in ("predecessor_codebook", "successor_codebook"):
+            mod = getattr(selector, attr, None)
+            weight = getattr(mod, "weight", None)
+            if isinstance(weight, torch.Tensor) and weight.dtype.is_floating_point and weight.dtype != dt:
+                return False
+        return True
+
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
                  min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = kwargs.pop("mtp", True)
@@ -694,31 +689,61 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             raise ValueError("This checkpoint has no DFlash drafter")
         if mtp == "dflash16" and SPEC_ROWS < 16:
             raise ValueError("DFlash M16 requires a backend with sixteen-row verification support")
+        if max_length <= 0:
+            return []
         model_state = kwargs.get("model_state")
-        if drafter is None or kwargs.get("initial_input_ids") is not None:
-            ring_extra = model_state.metadata.get("ring_extra", 0) if model_state is not None else 0
-            self._kv_opts = (model_state is not None, ring_extra)
-            try:
-                return super().generate(
-                    embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
-                    top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
-                    seed=seed, stop_tokens=stop_tokens, **kwargs,
-                )
-            finally:
-                self._kv_opts = (False, 0)
-        sampling = None
-        if do_sample and temperature != 0.0:
-            sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
-                        "seed": seed if seed is not None else 42}
-        return self._generate_dflash(
-            embeds, max_length, stop_tokens, mtp, sampling=sampling,
-            position_ids=kwargs.get("position_ids"),
-            initial_tokens=kwargs.get("initial_tokens", []),
-            execution_dtype=kwargs.get("execution_dtype"),
-            repetition_penalty=repetition_penalty,
-            presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
-            model_state=model_state, drafter=drafter,
+        state = model_state.metadata if model_state is not None else None
+        initial_tokens = kwargs.get("initial_tokens", [])
+        merged_penalty = None
+        had_penalty = False
+        prev_penalty = None
+        if state is not None:
+            had_penalty = "penalty_tokens" in state
+            prev_penalty = state.get("penalty_tokens")
+            merged_penalty = sorted(set(prev_penalty or ()) | set(initial_tokens or ()))
+            if merged_penalty:
+                state["penalty_tokens"] = merged_penalty
+        batch_size = embeds.shape[0] if embeds is not None and embeds.ndim == 3 else 1
+        execution_dtype = kwargs.get("execution_dtype")
+        dt = execution_dtype if execution_dtype is not None else (generate_dtype(embeds.device) if embeds is not None else None)
+        dflash_ok = (
+            drafter is not None
+            and kwargs.get("initial_input_ids") is None
+            and batch_size == 1
+            and (dt is None or self._dflash_dtype_compatible(drafter, dt))
         )
+        try:
+            if not dflash_ok:
+                ring_extra = state.get("ring_extra", 0) if state is not None else 0
+                self._kv_opts = (model_state is not None, ring_extra)
+                try:
+                    return super().generate(
+                        embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
+                        top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty,
+                        seed=seed, stop_tokens=stop_tokens, **kwargs,
+                    )
+                finally:
+                    self._kv_opts = (False, 0)
+            sampling = None
+            if do_sample and temperature != 0.0:
+                sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
+                            "seed": seed if seed is not None else 42}
+            return self._generate_dflash(
+                embeds, max_length, stop_tokens, mtp, sampling=sampling,
+                position_ids=kwargs.get("position_ids"),
+                initial_tokens=merged_penalty if merged_penalty is not None else initial_tokens,
+                execution_dtype=execution_dtype,
+                repetition_penalty=repetition_penalty,
+                presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
+                model_state=model_state, drafter=drafter,
+            )
+        except Exception:
+            if state is not None:
+                if had_penalty:
+                    state["penalty_tokens"] = prev_penalty
+                else:
+                    state.pop("penalty_tokens", None)
+            raise
 
     def _generate_dflash(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
                          initial_tokens=(), execution_dtype=None, repetition_penalty=1.0, presence_penalty=0.0,
@@ -730,10 +755,6 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         if stop_tokens is None:
             stop_tokens = cfg.stop_tokens
         dt = execution_dtype if execution_dtype is not None else generate_dtype(device)
-        if execution_dtype is None and hasattr(drafter, "candidate_selector"):
-            cb_dtype = drafter.candidate_selector.successor_codebook.weight.dtype
-            if cb_dtype.is_floating_point and dt != cb_dtype:
-                dt = cb_dtype
         embeds = embeds.to(dt)
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
@@ -746,7 +767,8 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         managed = model_state is not None
         state = model_state.metadata if managed else {}
         past_length = state.get("length", 0)
-        ring_extra = state.get("ring_extra", SPEC_ROWS)
+        has_saved_cache = "caches" in state
+        ring_extra = state.get("ring_extra", 0 if has_saved_cache else SPEC_ROWS)
         if ring_extra < max_rows and past_length + embeds.shape[1] + max_length + max_rows - 1 > cfg.sliding_window:
             raise ValueError(
                 f"The saved cache was created without speculative ring headroom (ring_extra={ring_extra}); "
@@ -785,7 +807,9 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
 
         nt_buf = torch.empty((embeds.shape[0], 1), device=device, dtype=torch.long)
         feature_args = {"intermediate_output": drafter.target_layers, "final_layer_norm_intermediate": False}
-        x, features, _ = self.prefill(embeds, pkv, position_ids, **feature_args)
+        x, features, _ = self.prefill(
+            embeds, pkv, position_ids, intermediate_tail=drafter.window - 1, **feature_args
+        )
 
         context_length = min(features.shape[2], drafter.window - 1)
         context = torch.empty((embeds.shape[0], max(max_rows, context_length), cfg.hidden_size * len(drafter.target_layers)), device=device, dtype=dt)
@@ -805,9 +829,9 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         lg0 = self.logits(x)[:, -1]
         pen_mask = torch.zeros((lg0.shape[-1],), device=device, dtype=torch.bool) if penalized else None
         if penalized:
-            seed_tokens = state.get("penalty_tokens", initial_tokens)
+            seed_tokens = sorted(set(state.get("penalty_tokens", ())) | set(initial_tokens or ()))
             if seed_tokens:
-                pen_mask.index_fill_(0, torch.tensor(list(seed_tokens), device=device, dtype=torch.long), True)
+                pen_mask.index_fill_(0, torch.tensor(seed_tokens, device=device, dtype=torch.long), True)
         if sampling is None:
             if penalized:
                 lg0 = torch.where(pen_mask, apply_penalty(lg0, repetition_penalty, presence_penalty), lg0)
@@ -968,18 +992,19 @@ class _MuseTokenizer:
     def from_pretrained(cls, data, **kwargs):
         obj = cls()
         if isinstance(data, torch.Tensor):
-            data = bytes(data.tolist())
-        if isinstance(data, bytes):
-            obj.tokenizer = Tokenizer.from_str(data.decode())
+            raw = bytes(data.tolist()).decode("utf-8")
+        elif isinstance(data, bytes):
+            raw = data.decode("utf-8")
         else:
             path = Path(data)
             if path.is_dir():
                 path = path / "tokenizer.json"
-            obj.tokenizer = Tokenizer.from_file(str(path))
+            raw = path.read_text(encoding="utf-8")
+        obj.tokenizer = FastTokenizer.from_str(raw)
         return obj
 
-    def __call__(self, text):
-        return {"input_ids": self.tokenizer.encode(text, add_special_tokens=False).ids}
+    def __call__(self, text, add_special_tokens=False):
+        return self.tokenizer(text, add_special_tokens=add_special_tokens)
 
     def get_vocab(self):
         return self.tokenizer.get_vocab()
