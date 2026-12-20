@@ -138,10 +138,11 @@ class MuseGlimmerAttention(nn.Module):
         kv = config.num_key_value_heads * config.head_dim
         self.inner = inner
         self.kv = kv
-        for name, n, k in (("q_proj", inner, config.hidden_size), ("k_proj", kv, config.hidden_size),
-                           ("v_proj", kv, config.hidden_size), ("gate_proj", inner, config.hidden_size),
-                           ("o_proj", config.hidden_size, inner)):
-            setattr(self, name, operations.Linear(k, n, bias=False, device=device, dtype=dtype))
+        self.q_proj = operations.Linear(config.hidden_size, inner, bias=False, device=device, dtype=dtype)
+        self.k_proj = operations.Linear(config.hidden_size, kv, bias=False, device=device, dtype=dtype)
+        self.v_proj = operations.Linear(config.hidden_size, kv, bias=False, device=device, dtype=dtype)
+        self.gate_proj = operations.Linear(config.hidden_size, inner, bias=False, device=device, dtype=dtype)
+        self.o_proj = operations.Linear(inner, config.hidden_size, bias=False, device=device, dtype=dtype)
         self.combined_qkvg = comfy.ops.CombinedLinear((self.q_proj, self.k_proj, self.v_proj, self.gate_proj))
 
     def normalize(self, q, k, freqs_cis):
