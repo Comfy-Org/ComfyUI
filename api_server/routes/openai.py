@@ -3478,10 +3478,23 @@ class OpenAIModelManager:
             if not text_run:
                 return
             ids_t = torch.tensor([text_run], dtype=torch.long, device=device)
-            try:
-                emb = self._transformer.model.embed_tokens(ids_t, out_dtype=exec_dtype)
-            except TypeError:
-                emb = self._transformer.model.embed_tokens(ids_t).to(exec_dtype)
+            embed = self._transformer.model.embed_tokens
+            if (
+                hasattr(embed, "_v")
+                and getattr(embed, "weight_lowvram_function", None) is None
+                and len(getattr(embed, "weight_function", ())) == 0
+                and callable(getattr(embed, "host_rows", None))
+                and (
+                    comfy.ops.vbar_above_watermark(embed)
+                    or getattr(comfy.memory_management, "aimdo_enabled", False)
+                )
+            ):
+                emb = embed.host_rows(ids_t, out_dtype=exec_dtype)
+            else:
+                try:
+                    emb = embed(ids_t, out_dtype=exec_dtype)
+                except TypeError:
+                    emb = embed(ids_t).to(exec_dtype)
             embed_parts.append(emb)
             prefix_keys.extend(text_run)
             if need_ple:
@@ -3586,6 +3599,13 @@ class OpenAIModelManager:
             qwen4.model.graph_block_group_size = 4
 
         c_pre = self._counters.as_dict() if self._counters is not None else {}
+
+        if (
+            device.type == "cuda"
+            and getattr(comfy.memory_management, "aimdo_enabled", False)
+            and torch.cuda.mem_get_info(device)[0] < (384 << 20)
+        ):
+            torch.cuda.empty_cache()
 
         with (
             trace_ctx.range("openai.request"),
