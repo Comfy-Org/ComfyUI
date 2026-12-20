@@ -2386,3 +2386,69 @@ def test_ensure_model_loaded_preserves_dynamic_vram_model(monkeypatch):
         assert load_calls == [], f"DynamicVRAM model should not be re-staged: {load_calls}"
     finally:
         manager.close()
+
+
+def test_ensure_model_loaded_evicts_resident_diffusion_models_under_dynamic_vram(monkeypatch):
+    import comfy.model_management as mm
+
+    clip, _model, _tok = _make_fake_qwen4_clip(["Hello"])
+    manager = OpenAIModelManager(max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+
+    class _FakePatcher:
+        model = None
+
+        def __init__(self, dynamic: bool):
+            self._dynamic = dynamic
+
+        def is_dynamic(self):
+            return self._dynamic
+
+    class _FakeDiffusionLoaded:
+        def __init__(self):
+            self.model = object()
+            self.unloaded = 0
+
+        def model_unload(self):
+            self.unloaded += 1
+
+        def model_offloaded_memory(self):
+            return 0
+
+        def model_loaded_memory(self):
+            return 13 * 1024**3
+
+    try:
+        # 1) Under DynamicVRAM (is_dynamic() == True): resident diffusion model must be evicted + cache freed.
+        dyn_patcher = _FakePatcher(dynamic=True)
+        clip.patcher = dyn_patcher
+        unet = _FakeDiffusionLoaded()
+        loaded_list = [unet]
+        monkeypatch.setattr(mm, "current_loaded_models", loaded_list)
+        soft_clears = []
+        load_calls = []
+        monkeypatch.setattr(mm, "soft_empty_cache", lambda *a, **kw: soft_clears.append(1))
+        monkeypatch.setattr(mm, "load_models_gpu", lambda models, **kw: load_calls.append(models))
+
+        manager.ensure_model_loaded("tiny-qwen4")
+        assert unet.unloaded == 1
+        assert unet not in loaded_list
+        assert len(soft_clears) == 1
+        assert load_calls == [[dyn_patcher]]
+
+        # 2) Non-DynamicVRAM (is_dynamic() == False, e.g. 96 GB co-resident): do not prematurely evict UNET.
+        static_patcher = _FakePatcher(dynamic=False)
+        clip.patcher = static_patcher
+        unet2 = _FakeDiffusionLoaded()
+        loaded_list2 = [unet2]
+        monkeypatch.setattr(mm, "current_loaded_models", loaded_list2)
+        soft_clears.clear()
+        load_calls.clear()
+
+        manager.ensure_model_loaded("tiny-qwen4")
+        assert unet2.unloaded == 0
+        assert unet2 in loaded_list2
+        assert soft_clears == []
+        assert load_calls == [[static_patcher]]
+    finally:
+        manager.close()

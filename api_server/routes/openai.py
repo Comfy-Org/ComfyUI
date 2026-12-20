@@ -2360,6 +2360,30 @@ class OpenAIModelManager:
             if patcher is not None:
                 already_loaded = False
                 is_dyn = bool(callable(getattr(patcher, "is_dynamic", None)) and patcher.is_dynamic())
+                if is_dyn:
+                    # Reclaim VRAM from any non-LLM (diffusion/VAE/CLIP) models left resident after
+                    # a workflow run: DynamicVRAM reports near-zero static model_size(), so
+                    # load_models_gpu([patcher]) will not evict them and Qwen4's CLOCK expert slabs
+                    # can starve with negative available memory.
+                    other_loaded = [
+                        m for m in list(comfy.model_management.current_loaded_models)
+                        if m.model is not patcher
+                    ]
+                    if other_loaded:
+                        self._loading_self = True
+                        try:
+                            for m in other_loaded:
+                                try:
+                                    m.model_unload()
+                                except Exception:
+                                    pass
+                                try:
+                                    comfy.model_management.current_loaded_models.remove(m)
+                                except ValueError:
+                                    pass
+                            comfy.model_management.soft_empty_cache()
+                        finally:
+                            self._loading_self = False
                 for loaded in comfy.model_management.current_loaded_models:
                     if loaded.model is patcher and (
                         loaded.model_offloaded_memory() == 0
