@@ -259,14 +259,8 @@ class MuseGlimmerLayer(nn.Module):
     def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
         h, present_kv = self.self_attn(self.input_layernorm(x), freqs_cis, attention_mask, cache, enable_graph=enable_graph, spec_decode=spec_decode)
         h = self.post_attention_layernorm(h)
-        if enable_graph:
-            # in-place into the static buffer so CUDA-graph replays land in x
-            output = x
-            x = torch.add(x, h, out=output)
-            x = torch.add(x, self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x))), out=output)
-        else:
-            x = x + h
-            x = x + self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x)))
+        x = torch.add(x, h, out=x)
+        x = torch.add(x, self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x))), out=x)
         return x, present_kv
 
 
@@ -352,6 +346,8 @@ class MuseGlimmerModel(nn.Module):
                 x = hidden_buffer
                 rotary_buffer.copy_(rope_matrix(freqs_cis))
                 freqs_cis = rotary_buffer
+        elif embeds is not None:
+            x = x.clone()
 
         intermediate = None
         all_intermediate = None
@@ -398,14 +394,10 @@ class MuseGlimmerModel(nn.Module):
                     past_kv.prepare_mask(seq_len, x.dtype)
 
             def core():
-                nonlocal x
                 with past_kv.cast(x.device) if fixed_kv else contextlib.nullcontext():
                     output, _ = layer(x, freqs_cis, attention_mask, past_kv, enable_graph=enable_graph, spec_decode=spec_decode)
-                if enable_graph:
-                    if output is not x:
-                        x.copy_(output)
-                else:
-                    x = output
+                if output is not x:
+                    x.copy_(output)
 
             comfy.model_prefetch.prefetch_queue_pop(
                 prefetch_queue, x.device, get_graph_owner(layer, graph_owners), x.dtype,
