@@ -547,7 +547,7 @@ class SaveImageTextDataSetToFolderNode(io.ComfyNode):
         # Save captions
         if texts:
             for idx, (filename, caption) in enumerate(zip(saved_files, texts)):
-                caption_filename = filename.replace(".png", ".txt")
+                caption_filename = os.path.splitext(filename)[0] + ".txt"
                 caption_path = os.path.join(output_dir, caption_filename)
                 with open(caption_path, "w", encoding="utf-8") as f:
                     f.write(caption)
