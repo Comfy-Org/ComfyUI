@@ -7,18 +7,14 @@ from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from tqdm import tqdm
 
 from comfy import sd1_clip
-import comfy.model_management
 import comfy.model_prefetch
 import comfy.ops
-import comfy.utils
 import comfy_kitchen
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_for_device
 from comfy.rmsnorm import rms_norm
-from comfy.text_encoders.dflash import DFlash
+from comfy.text_encoders.dflash import DFLASH_MODES, DFlash, generate_dflash
 from comfy.text_encoders.llama import (
     MLP,
     SPEC_ROWS,
@@ -27,19 +23,15 @@ from comfy.text_encoders.llama import (
     FixedKV,
     FixedKVCache,
     KVCacheModel,
-    apply_penalty,
     apply_rope,
     generate_dtype,
     get_graph_owner,
-    penalty_active,
     precompute_freqs_cis,
     rope_matrix,
 )
-from comfy.text_encoders.token_stream import report_generated_tokens
 from comfy.text_encoders.tokenizer import FastTokenizer
 
 
-DFLASH_MODES = ("dflash8", "dflash16", "dflash auto")
 PREFILL_CHUNK_SIZE = 2048
 
 
@@ -424,8 +416,8 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         logits = logits * c.output_multiplier
         return torch.tanh(logits / c.final_logit_softcapping) * c.final_logit_softcapping
 
-    def logits(self, x):
-        return self._apply_logit_post(super().logits(x))
+    def _logits(self, x):
+        return self._apply_logit_post(super()._logits(x))
 
     def cache_capacity(self, needed, state):
         capacity = state.get("capacity", (needed + 4095) // 4096 * 4096)
@@ -440,15 +432,6 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             ring_extra=extra,
         )
         return KVCacheModel(caches)
-
-    def _embed_tokens(self, tokens, dt):
-        embed = self.model.embed_tokens
-        if (hasattr(embed, "_v")
-                and embed.weight_lowvram_function is None
-                and len(embed.weight_function) == 0
-                and comfy.ops.vbar_above_watermark(embed)):
-            return embed.host_rows(tokens, out_dtype=dt)
-        return embed(tokens).to(dt)
 
     def save_generation_state(self, state, cache, ids, generator, capacity, position):
         super().save_generation_state(state, cache, ids, generator, capacity, position)
@@ -560,233 +543,26 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
     def _generate_dflash(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
                          initial_tokens=(), execution_dtype=None, repetition_penalty=1.0, presence_penalty=0.0,
                          model_state=None, drafter=None):
-        if max_length <= 0:
-            return []
-        device = embeds.device
         cfg = self.model.config
-        if stop_tokens is None:
-            stop_tokens = cfg.stop_tokens
-        dt = execution_dtype if execution_dtype is not None else generate_dtype(device)
-        embeds = embeds.to(dt)
-        if embeds.ndim == 2:
-            embeds = embeds.unsqueeze(0)
-
-        capacity = 16 if mtp == "dflash16" else 8
-        depth_adaptive = mtp == "dflash auto" and SPEC_ROWS >= 16
-        verify_widths = (8, 16) if depth_adaptive else (capacity,)
-        max_rows = 16 if depth_adaptive else max(8, capacity)
-
+        max_rows = 16 if mtp == "dflash16" or mtp == "dflash auto" and SPEC_ROWS >= 16 else 8
         state = model_state.metadata
         past_length = state.get("length", 0)
         has_saved_cache = "caches" in state
         ring_extra = state.get("ring_extra", 0 if has_saved_cache else SPEC_ROWS)
-        if ring_extra < max_rows and past_length + embeds.shape[1] + max_length + max_rows - 1 > cfg.sliding_window:
+        if ring_extra < max_rows and past_length + embeds.shape[-2] + max_length + max_rows - 1 > cfg.sliding_window:
             raise ValueError(
                 f"The saved cache was created without speculative ring headroom (ring_extra={ring_extra}); "
                 f"start a fresh state or disable DFlash for sequences exceeding sliding_window={cfg.sliding_window}"
             )
-        cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + max_rows - 1, state)
-        generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
-        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, ring_extra=ring_extra).load(model_state, device)
-        self.restore_generation_state(state, cache, generator)
-        pkv = cache.caches
-
-        head = self.model.lm_head
-
-        def verify_logits(x):
-            if not head.comfy_cast_weights:
-                lg = F.linear(x, head.weight.to(x), None)
-            else:
-                with comfy.ops.CastBiasWeightContext(head, x, offloadable=True) as (w, _bias):
-                    lg = F.linear(x, w)
-            return self._apply_logit_post(lg)
-
-        penalized = penalty_active(repetition_penalty, presence_penalty)
-        rope_offset = 0 if position_ids is None else int(position_ids[:, -1].max()) + 1 - past_length - embeds.shape[1]
-        ftab = rope_matrix(self.model.compute_freqs_cis(torch.arange(rope_offset, cap + rope_offset, device=device, dtype=torch.float).unsqueeze(0), device))
-
-        def freqs_at(p, n=1):
-            return ftab[:, :, p:p + n]
-
-        nt_buf = torch.empty((embeds.shape[0], 1), device=device, dtype=torch.long)
-        feature_args = {"intermediate_output": drafter.target_layers, "final_layer_norm_intermediate": False}
-        x, features, _ = self.prefill(
-            embeds, pkv, position_ids, intermediate_tail=drafter.window - 1, **feature_args
-        )
-
-        context_length = min(features.shape[2], drafter.window - 1)
-        context = torch.empty((embeds.shape[0], max(max_rows, context_length), cfg.hidden_size * len(drafter.target_layers)), device=device, dtype=dt)
-        context[:, :context_length].copy_(features[:, :, -context_length:].transpose(1, 2).flatten(2))
-        del features
-
-        draft_states = {
-            rows: (
-                drafter.init_cache(embeds.shape[0], device, dt, rows),
-                torch.full((embeds.shape[0], rows), drafter.mask_token_id, device=device, dtype=torch.long),
-                torch.empty((embeds.shape[0], rows, cfg.hidden_size), device=device, dtype=dt),
-            )
-            for rows in verify_widths
-        }
-        draft_cache, block_tokens, block_embeds = draft_states[capacity]
-
-        lg0 = self.logits(x)[:, -1]
-        pen_mask = torch.zeros((lg0.shape[-1],), device=device, dtype=torch.bool) if penalized else None
-        if penalized:
-            seed_tokens = sorted(set(state.get("penalty_tokens", ())) | set(initial_tokens or ()))
-            if seed_tokens:
-                pen_mask.index_fill_(0, torch.tensor(seed_tokens, device=device, dtype=torch.long), True)
-        if sampling is None:
-            if penalized:
-                lg0 = torch.where(pen_mask, apply_penalty(lg0, repetition_penalty, presence_penalty), lg0)
-            nt_buf.copy_(lg0.argmax(dim=-1, keepdim=True))
-        else:
-            nt_buf.copy_(self.sample_token(
-                lg0, sampling["temperature"], sampling["top_k"], sampling["top_p"], sampling["min_p"],
-                repetition_penalty, [], generator, presence_penalty=presence_penalty, penalty_mask=pen_mask,
-            ))
-        del x, lg0
-        if hasattr(self.model.embed_tokens, "_v"):
-            vbar = self.model.embed_tokens._v[0]
-            comfy.model_management.reset_cast_buffers()
-            vbar.set_watermark(vbar.max_size)
-
-        ids = [nt_buf[0].item()]
-        if penalized:
-            pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
-        pos = pkv[0].index
-        prefill_end = past_length + embeds.shape[1]
-
-        progress = comfy.utils.ProgressBar(max_length)
-        console = tqdm(total=max_length, desc="Generating tokens", initial=1)
-
-        def update_progress(n):
-            progress.update(n)
-            console.update(n)
-
-        verify_states = {
-            rows: (
-                torch.zeros((embeds.shape[0], rows), device=device, dtype=torch.long),
-                (torch.empty((embeds.shape[0], rows, cfg.hidden_size), device=device, dtype=dt), freqs_at(pos, rows).clone()),
-                {} if depth_adaptive else None,
-            )
-            for rows in verify_widths
-        }
-        verify_tokens, verify_buffers, graph_owners = verify_states[capacity]
-
-        streaming_vbars = (
-            hasattr(self.model.embed_tokens, "_v")
-            and comfy.ops.vbar_above_watermark(self.model.embed_tokens)
-        )
-        use_graph = self.model.graph_dynamic_vbar_blocks and not streaming_vbars
-        compile_allocations = use_graph and comfy.model_prefetch.malloc_graph_enabled(device)
-        depth_hits = []
-        visited_m16 = False
-
-        def verify_sample(lg, rows):
-            s = sampling
-            row_logits = lg[0] if s is None else lg[0].float()
-            if penalized:
-                mask = pen_mask.unsqueeze(0).repeat(rows, 1)
-                for r in range(1, rows):
-                    mask[r].copy_(mask[r - 1])
-                    mask[r].index_fill_(0, verify_tokens[:, r], True)
-                row_logits = torch.where(mask, apply_penalty(row_logits, repetition_penalty, presence_penalty), row_logits)
-            if s is None:
-                return row_logits.argmax(dim=-1).unsqueeze(0)
-            return self.sample_token(
-                row_logits, s["temperature"], s["top_k"], s["top_p"], s["min_p"],
-                1.0, [], generator,
-            ).transpose(0, 1)
-
-        def step():
-            nonlocal pos, context_length
-            rows = capacity
-            verify_tokens[:, :1].copy_(nt_buf)
-            block_tokens[:, :1].copy_(nt_buf)
-            block_embeds.copy_(self._embed_tokens(block_tokens, dt))
-            prefill = pos == prefill_end
-            feature_rows = context_length if prefill else rows
-            verify_tokens[:, 1:].copy_(drafter(
-                block_embeds, context[:, :feature_rows], pos, context_length, draft_cache,
-                head, nt_buf, enable_graph=use_graph and not prefill, graph_owners=graph_owners,
-            ))
-
-            ev = self._embed_tokens(verify_tokens, dt)
-            x, features, _ = self.model.forward(
-                None, embeds=ev, attention_mask=None, past_key_values=pkv,
-                freqs_cis=freqs_at(pos, rows), decode_buffers=verify_buffers,
-                graph_owners=graph_owners, **feature_args,
-            )
-            lg = verify_logits(x)
-            toks = lg.argmax(dim=-1) if sampling is None and not penalized else verify_sample(lg, rows)
-            vals = torch.cat((toks[0], verify_tokens[0, 1:])).tolist()
-            t, dr = vals[:rows], vals[rows:]
-
-            accepted_drafts = 0
-            while accepted_drafts < rows - 1 and dr[accepted_drafts] == t[accepted_drafts]:
-                accepted_drafts += 1
-            keep_rows = accepted_drafts + 1
-            commit = tuple(dr[:accepted_drafts]) + (t[accepted_drafts],)
-
-            if keep_rows < rows:
-                for kv in pkv:
-                    kv.rollback(rows - keep_rows)
-
-            context_length = keep_rows
-            context[:, :max_rows].zero_()
-            context[:, :context_length].copy_(features[:, :, :context_length].transpose(1, 2).flatten(2))
-            nt_buf.copy_(toks[:, accepted_drafts:accepted_drafts + 1])
-            if penalized:
-                for r in range(1, keep_rows):
-                    pen_mask.index_fill_(0, verify_tokens[:, r], True)
-                pen_mask.index_fill_(0, nt_buf.reshape(-1), True)
-            pos += keep_rows
-            return commit
-
+        self._ring_extra = ring_extra
         try:
-            report_generated_tokens(ids)
-            while len(ids) < max_length and ids[-1] not in stop_tokens:
-                with (comfy.model_prefetch.malloc_graph_scope(device) if compile_allocations else contextlib.nullcontext()):
-                    commit = step()
-                if depth_adaptive:
-                    depth_hits.append(len(commit))
-                    if len(depth_hits) == 16:
-                        full = sum(n >= 8 for n in depth_hits)
-                        next_rows = capacity
-                        if capacity == 8 and full >= 3 and (visited_m16 or max_length - len(ids) - len(commit) >= 1024):
-                            next_rows = 16
-                        elif capacity == 16 and context_length <= 8 and (full <= 1 or sum(depth_hits) / 16 < 4.5):
-                            next_rows = 8
-                        depth_hits.clear()
-                        if next_rows != capacity:
-                            cached_end = pos - context_length
-                            cached_positions = torch.arange(max(0, cached_end - drafter.window + 1), cached_end, device=device)
-                            old_slots = cached_positions.remainder(drafter.window + capacity)
-                            new_slots = cached_positions.remainder(drafter.window + next_rows)
-                            next_cache, block_tokens, block_embeds = draft_states[next_rows]
-                            for previous, following in zip(draft_cache, next_cache):
-                                following.index_copy_(3, new_slots, previous.index_select(3, old_slots))
-                            draft_cache = next_cache
-                            capacity = next_rows
-                            visited_m16 |= capacity == 16
-                            verify_tokens, verify_buffers, graph_owners = verify_states[capacity]
-                accepted = len(commit)
-                commit = list(commit[:max_length - len(ids)])
-                stop = next((i for i, tok in enumerate(commit) if tok in stop_tokens), None)
-                if stop is not None:
-                    del commit[stop + 1:]
-                if accepted > len(commit):
-                    for kv in pkv:
-                        kv.rollback(accepted - len(commit))
-                ids.extend(commit)
-                report_generated_tokens(ids)
-                update_progress(len(commit))
+            return generate_dflash(
+                self, drafter, embeds, max_length, stop_tokens, mtp, sampling=sampling,
+                position_ids=position_ids, initial_tokens=initial_tokens, execution_dtype=execution_dtype,
+                repetition_penalty=repetition_penalty, presence_penalty=presence_penalty,
+                model_state=model_state, enable_graph=self.model.graph_dynamic_vbar_blocks)
         finally:
-            console.close()
-            comfy.model_prefetch.cleanup_prefetch_queues()
-        self.save_generation_state(state, cache, ids, generator, cap, pkv[0].index + rope_offset)
-        state["ring_extra"] = ring_extra
-        return ids
+            self._ring_extra = 0
 
 
 class _MuseTokenizer:

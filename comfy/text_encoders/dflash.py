@@ -300,6 +300,8 @@ def generate_dflash(model, drafter, embeds, max_length, stop_tokens, mode, *, sa
             {} if depth_adaptive else None)
     tree, verify_tokens, verify_buffers, graph_owners = verify_states[capacity]
     cache.set_verification_tree(tree)
+    if hasattr(embed, "_v") and comfy.ops.vbar_above_watermark(embed):
+        enable_graph = False
     compile_allocations = enable_graph and comfy.model_prefetch.malloc_graph_enabled(device)
     depth_hits = []
     visited_m16 = False
