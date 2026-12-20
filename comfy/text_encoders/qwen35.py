@@ -631,6 +631,7 @@ class Qwen35VisionPatchEmbed(nn.Module):
         # convolution is a linear layer over the flattened patch. This avoids the
         # native Conv3d path used when cudnn is disabled, which crashes on ROCm.
         x = x.view(-1, self.in_channels * self.temporal_patch_size * self.patch_size * self.patch_size)
+        comfy.ops.run_every_op()  # keep the cancellation point the Conv3d forward had
         with comfy.ops.CastBiasWeightContext(self.proj, x, offloadable=True) as (weight, bias):
             return F.linear(x, weight.flatten(1), bias)
 
