@@ -23,6 +23,7 @@ import logging
 import comfy.ldm.lightricks.av_model
 import comfy.ldm.minimax.model
 import comfy.ldm.minimax.sampling
+import comfy.ldm.ace.music_flash
 import comfy.ldm.minimax_music.dit
 import comfy.ldm.yue2.model
 import comfy.nested_tensor
@@ -118,6 +119,7 @@ class ModelType(Enum):
     IMG_TO_IMG_FLOW = 11
     V_PREDICTION_DDPM = 12
     FLOW_AV = 13
+    FLOW_NOISY_LATENT = 14
 
 
 def model_sampling(model_config, model_type):
@@ -157,6 +159,9 @@ def model_sampling(model_config, model_type):
     elif model_type == ModelType.FLOW_AV:
         c = comfy.model_sampling.CONST
         s = comfy.model_sampling.ModelSamplingAV
+    elif model_type == ModelType.FLOW_NOISY_LATENT:
+        c = comfy.model_sampling.CONST_NOISY_LATENT
+        s = comfy.model_sampling.ModelSamplingDiscreteFlow
 
     class ModelSampling(s, c):
         pass
@@ -1246,6 +1251,9 @@ class LTXAV(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.lightricks.av_model.LTXAVModel) #TODO
 
+    def get_dynamic_vram__units(self):
+        return (list(self.diffusion_model.transformer_blocks), []) if self.diffusion_model.diffusion_graphs else ([], [])
+
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
         attention_mask = kwargs.get("attention_mask", None)
@@ -2286,8 +2294,9 @@ class MiniMaxH3(BaseModel):
         cross_attn = kwargs.get("cross_attn", None)
         if cross_attn is not None:
             # run condition_proj + token refiner once per sampling instead of per step
-            cross_attn = self.diffusion_model.preprocess_text_embeds(
-                cross_attn.to(device=kwargs["device"], dtype=self.get_dtype_inference()))
+            if not comfy.model_management.in_training:
+                cross_attn = self.diffusion_model.preprocess_text_embeds(
+                    cross_attn.to(device=kwargs["device"], dtype=self.get_dtype_inference()))
             out['c_crossattn'] = comfy.conds.CONDRegular(cross_attn)
 
         latent_shapes = kwargs.get("latent_shapes", None)
@@ -2695,6 +2704,25 @@ class YuE2(BaseModel):
         return super().memory_required(input_shape, cond_shapes) + context_size * comfy.model_management.dtype_size(self.get_dtype_inference())
 
 
+class AceMusicFlash(BaseModel):
+    def __init__(self, model_config, device=None):
+        super().__init__(model_config, ModelType.FLOW, device=device, unet_model=comfy.ldm.ace.music_flash.AceMusicFlashDiT)
+
+    def get_dynamic_vram__units(self):
+        return list(self.diffusion_model.layers), []
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        device, dtype = kwargs["device"], self.get_dtype_inference()
+        text, fixed, music = self.diffusion_model.prepare(
+            kwargs["cross_attn"].to(device=device, dtype=dtype), kwargs["lyrics"].to(device=device, dtype=dtype),
+            kwargs["audio_codes"].to(device=device), kwargs["noise"].shape[-1])
+        out["c_crossattn"] = comfy.conds.CONDRegular(text)
+        out["fixed"] = comfy.conds.CONDRegular(fixed)
+        out["music"] = comfy.conds.CONDRegular(music)
+        return out
+
+
 class MiniMaxMusic3(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.minimax_music.dit.MiniMaxMusic3DiT)
@@ -2888,6 +2916,9 @@ class Krea2(BaseModel):
     def __init__(self, model_config, model_type=ModelType.FLUX, device=None):
         super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.krea2.model.SingleStreamDiT)
         self.memory_usage_factor_conds = ("ref_latents",)
+
+    def get_dynamic_vram__units(self):
+        return list(self.diffusion_model.blocks), []
 
     def extra_conds(self, **kwargs):
         out = super().extra_conds(**kwargs)
@@ -3191,6 +3222,13 @@ class Kandinsky5Image(Kandinsky5):
         super().__init__(model_config, model_type, device=device)
 
     def concat_cond(self, **kwargs):
+        return None
+
+class KandinskyImageSR(Kandinsky5Image):
+    def __init__(self, model_config, model_type=ModelType.FLOW_NOISY_LATENT, device=None):
+        super().__init__(model_config, model_type, device=device)
+
+    def encode_adm(self, **kwargs):
         return None
 
 class RT_DETR_v4(BaseModel):

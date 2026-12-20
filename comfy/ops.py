@@ -73,6 +73,16 @@ try:
                 SDPBackend.EFFICIENT_ATTENTION,
                 SDPBackend.MATH,
             ]
+            SDPA_PRIORITY_OVERRIDES = {}
+            if comfy.model_management.WINDOWS and comfy.model_management.is_nvidia():
+                for device in comfy.model_management.get_all_torch_devices():
+                    capability = torch.cuda.get_device_capability(device)
+                    if capability == (9, 0) or capability[0] == 10:
+                        SDPA_PRIORITY_OVERRIDES[device] = [
+                            SDPBackend.CUDNN_ATTENTION,
+                            SDPBackend.FLASH_ATTENTION,
+                            *SDPA_BACKEND_PRIORITY[2:],
+                        ]
 
             SDPA_CONTIGUOUS_KV_L2_SIZE = 0
             if comfy.model_management.is_amd():
@@ -89,7 +99,10 @@ try:
                     kwargs["enable_gqa"] = False
                 if SDPA_CONTIGUOUS_KV_L2_SIZE and sum(t.shape[-2] * t.shape[-1] for t in (k, v) if not t.is_contiguous()) * k.element_size() > SDPA_CONTIGUOUS_KV_L2_SIZE:
                     k, v = k.contiguous(), v.contiguous()
-                with sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True):
+                priority = SDPA_BACKEND_PRIORITY
+                if SDPA_PRIORITY_OVERRIDES:
+                    priority = SDPA_PRIORITY_OVERRIDES.get(q.device, priority)
+                with sdpa_kernel(priority, set_priority=True):
                     if kwargs.get("enable_gqa", False) and attn_mask is not None and q.shape[-3] != k.shape[-3]:
                         dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
                         is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
@@ -694,6 +707,8 @@ class disable_weight_init:
 
         def _conv_forward(self, input, weight, bias, autopad=None, *args, **kwargs):
             if autopad == "causal_zero":
+                if input.ndim == 5 and input.shape[2] == 1 and self.padding[0] == 0 and self.padding_mode == "zeros":
+                    return torch.nn.functional.conv2d(input.squeeze(2), weight[:, :, -1], bias, self.stride[1:], self.padding[1:], self.dilation[1:], self.groups).unsqueeze(2)
                 weight = weight[:, :, -input.shape[2]:, :, :]
             if NVIDIA_MEMORY_CONV_BUG_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
                 out = torch.cudnn_convolution(input, weight, self.padding, self.stride, self.dilation, self.groups, benchmark=False, deterministic=False, allow_tf32=True)
@@ -1158,6 +1173,16 @@ class CombinedLinear:
                                                residual, residual_scale)
 
 
+def _has_linear_cast_hooks(linear):
+    if linear.weight_function or linear.bias_function:
+        return True
+    # Low-VRAM patches have already been applied to resident weights.
+    if hasattr(linear, "_prefetch") and linear._prefetch["resident"]:
+        return False
+    return (getattr(linear, "weight_lowvram_function", None) is not None
+            or getattr(linear, "bias_lowvram_function", None) is not None)
+
+
 def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                      residual=None, residual_scale=None):
     if isinstance(linear, CombinedLinear):
@@ -1165,7 +1190,10 @@ def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
     run_every_op()
     weight = linear.weight
     quantized = isinstance(weight, QuantizedTensor)
+    # A plain dtype change would dequantize the weight, fail the fused op's
+    # layout check and repeat the cast in the module's forward.
     if (comfy.model_management.in_training or getattr(linear, "comfy_force_forward", False) or getattr(linear, "_full_precision_mm", False)
+            or (quantized and weight.dtype != x.dtype and not _has_linear_cast_hooks(linear))
             or not (quantized or _fp16_linear_wanted(x))):
         out = linear(_eager_input_act(x, input_act, act_weight, act_eps))
         return _linear_residual(out, residual, residual_scale)
