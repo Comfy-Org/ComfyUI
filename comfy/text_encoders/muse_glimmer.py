@@ -117,22 +117,14 @@ class MuseRingKV(FixedKVCache):
 
 
 class MuseNorm(nn.Module):
-    def __init__(self, size, eps, centered=False, device=None, dtype=None):
+    def __init__(self, size, eps, device=None, dtype=None):
         super().__init__()
         self.weight = nn.Parameter(torch.empty(size, device=device, dtype=dtype))
         self.eps = eps
-        self.centered = centered
 
     def forward(self, x):
-        if not self.centered:
-            w = self.weight
-            if w.device != x.device or w.dtype != x.dtype:
-                w = comfy.model_management.cast_to(w, dtype=x.dtype, device=x.device)
-            return rms_norm(x, w, self.eps)
         # Centered RMSNorm (1 + w) keeps FP32 scale to preserve BF16 precision near 1.0.
         w_eff = comfy.model_management.cast_to(self.weight, dtype=torch.float32, device=x.device) + 1.0
-        if x.dtype == torch.float32:
-            return rms_norm(x, w_eff, self.eps)
         return rms_norm(x.float(), w_eff, self.eps).to(x.dtype)
 
 
@@ -274,7 +266,7 @@ class MuseGlimmerLayer(nn.Module):
         self.mlp = MLP(config, device=device, dtype=dtype, ops=operations)
         for name, eps in (("input_layernorm", config.rms_norm_eps), ("post_attention_layernorm", config.post_norm_eps),
                           ("pre_feedforward_layernorm", config.rms_norm_eps), ("post_feedforward_layernorm", config.post_norm_eps)):
-            setattr(self, name, MuseNorm(config.hidden_size, eps, centered=True, device=device, dtype=dtype))
+            setattr(self, name, MuseNorm(config.hidden_size, eps, device=device, dtype=dtype))
 
     def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
         h, present_kv = self.self_attn(self.input_layernorm(x), freqs_cis, attention_mask, cache, enable_graph=enable_graph, spec_decode=spec_decode)
@@ -301,7 +293,7 @@ class MuseGlimmerModel(nn.Module):
         self.vocab_size = config.vocab_size
         self.embed_tokens = _normed_embedding(operations, config, device, dtype)
         self.layers = nn.ModuleList([MuseGlimmerLayer(config, i, device, dtype, operations) for i in range(config.num_hidden_layers)])
-        self.norm = MuseNorm(config.hidden_size, config.rms_norm_eps, device=device, dtype=dtype)
+        self.norm = operations.RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
         self.lm_head = operations.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
 
     def get_dynamic_vram__units(self):
