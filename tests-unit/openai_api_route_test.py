@@ -2303,3 +2303,86 @@ async def test_span_escape_and_unmasked_text(on_abort):
             ) == expected
     finally:
         manager.close()
+
+
+def test_prefix_cache_offloads_snapshots_to_cpu_under_aimdo(monkeypatch):
+    import comfy.memory_management as cmm
+    from api_server.routes.openai import HybridPrefixCache
+    from comfy.text_encoders.llama import FixedKVCache
+
+    class _KVWrap:
+        def __init__(self, caches):
+            self.caches = caches
+            self.extra_caches = []
+
+    kv = FixedKVCache.zeros(
+        1, 2, 12, 4, torch.device("cpu"), torch.float32, FixedKVCache.shared(1, torch.device("cpu"))
+    )
+    kv.key[:, :, :8].fill_(1.5)
+    kv.value[:, :, :8].fill_(2.5)
+    kv.index = 8
+    wrap = _KVWrap([kv])
+
+    called = []
+    orig_snap = HybridPrefixCache._snap_tensor
+
+    def _spy_snap(t, *, offload_cpu):
+        called.append(bool(offload_cpu))
+        return orig_snap(t, offload_cpu=offload_cpu)
+
+    monkeypatch.setattr(HybridPrefixCache, "_snap_tensor", staticmethod(_spy_snap))
+    monkeypatch.setattr(cmm, "aimdo_enabled", True, raising=False)
+
+    cache = HybridPrefixCache(max_slots=2)
+    keys = tuple(range(8))
+    cache.save(keys, wrap)
+    assert called and all(called), f"Expected offload_cpu=True under aimdo_enabled, got {called}"
+
+    snap = cache.lookup(keys + (99,))
+    assert snap is not None and snap.seq_len == 8
+    kv.key.zero_()
+    kv.value.zero_()
+    kv.index = 0
+    restored_len, _ = cache.restore_into(snap, wrap)
+    assert restored_len == 8
+    assert torch.allclose(kv.key[:, :, :8], torch.full((1, 2, 8, 4), 1.5))
+    assert torch.allclose(kv.value[:, :, :8], torch.full((1, 2, 8, 4), 2.5))
+
+
+def test_ensure_model_loaded_preserves_dynamic_vram_model(monkeypatch):
+    import comfy.model_management as mm
+
+    clip, _model, _tok = _make_fake_qwen4_clip(["Hello"])
+    manager = OpenAIModelManager(max_batch_size=1)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+
+    class _FakeDynamicPatcher:
+        model = None
+
+        def is_dynamic(self):
+            return True
+
+    class _FakeLoaded:
+        def __init__(self, model):
+            self.model = model
+            self.currently_used = False
+
+        def model_offloaded_memory(self):
+            return 8 * 1024**3  # Partially offloaded under DynamicVRAM
+
+        def model_loaded_memory(self):
+            return 10 * 1024**3  # Hot spine + CLOCK slabs resident
+
+    patcher = _FakeDynamicPatcher()
+    clip.patcher = patcher
+    loaded_entry = _FakeLoaded(patcher)
+    monkeypatch.setattr(mm, "current_loaded_models", [loaded_entry])
+
+    load_calls = []
+    monkeypatch.setattr(mm, "load_models_gpu", lambda models, **kw: load_calls.append(models))
+    try:
+        manager.ensure_model_loaded("tiny-qwen4")
+        assert loaded_entry.currently_used is True
+        assert load_calls == [], f"DynamicVRAM model should not be re-staged: {load_calls}"
+    finally:
+        manager.close()

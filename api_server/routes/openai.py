@@ -1599,27 +1599,48 @@ class HybridPrefixCache:
         return None
 
     @staticmethod
-    def _clone_qsa_state(kv: QSAKVCache, slen: int, slot_idx: Optional[int] = None) -> tuple[Any, ...]:
+    def _snap_tensor(t: torch.Tensor, *, offload_cpu: bool) -> torch.Tensor:
+        if offload_cpu and t.device.type != "cpu":
+            return t.detach().to(device="cpu", copy=True)
+        return t.detach().clone()
+
+    @classmethod
+    def _clone_qsa_state(
+        cls,
+        kv: QSAKVCache,
+        slen: int,
+        slot_idx: Optional[int] = None,
+        *,
+        offload_cpu: bool = False,
+    ) -> tuple[Any, ...]:
         if slot_idx is None:
-            k_slice = kv.key[:, :, :slen].detach().clone()
-            v_slice = kv.value[:, :, :slen].detach().clone()
-            k_raw_s = kv.k_raw[:, :slen].detach().clone() if kv.k_raw is not None else None
-            pos_raw_s = kv.pos_raw[:, :slen].detach().clone() if kv.pos_raw is not None else None
-            n_pools = slen // kv.compress_ratio if (kv.k_pool is not None and kv.compress_ratio > 1) else 0
-            k_pool_s = kv.k_pool[:, :n_pools].detach().clone() if (kv.k_pool is not None and n_pools > 0) else None
-        else:
-            b = int(slot_idx)
-            k_slice = kv.key[b : b + 1, :, :slen].detach().clone()
-            v_slice = kv.value[b : b + 1, :, :slen].detach().clone()
-            k_raw_s = kv.k_raw[b : b + 1, :slen].detach().clone() if kv.k_raw is not None else None
+            k_slice = cls._snap_tensor(kv.key[:, :, :slen], offload_cpu=offload_cpu)
+            v_slice = cls._snap_tensor(kv.value[:, :, :slen], offload_cpu=offload_cpu)
+            k_raw_s = cls._snap_tensor(kv.k_raw[:, :slen], offload_cpu=offload_cpu) if kv.k_raw is not None else None
             pos_raw_s = (
-                kv.pos_raw[b, :, :slen].detach().clone()
-                if (kv.pos_raw is not None and kv.pos_raw.ndim == 3)
-                else (kv.pos_raw[:, :slen].detach().clone() if kv.pos_raw is not None else None)
+                cls._snap_tensor(kv.pos_raw[..., :slen], offload_cpu=offload_cpu) if kv.pos_raw is not None else None
             )
             n_pools = slen // kv.compress_ratio if (kv.k_pool is not None and kv.compress_ratio > 1) else 0
             k_pool_s = (
-                kv.k_pool[b : b + 1, :n_pools].detach().clone()
+                cls._snap_tensor(kv.k_pool[:, :n_pools], offload_cpu=offload_cpu)
+                if (kv.k_pool is not None and n_pools > 0)
+                else None
+            )
+        else:
+            b = int(slot_idx)
+            k_slice = cls._snap_tensor(kv.key[b : b + 1, :, :slen], offload_cpu=offload_cpu)
+            v_slice = cls._snap_tensor(kv.value[b : b + 1, :, :slen], offload_cpu=offload_cpu)
+            k_raw_s = (
+                cls._snap_tensor(kv.k_raw[b : b + 1, :slen], offload_cpu=offload_cpu) if kv.k_raw is not None else None
+            )
+            pos_raw_s = (
+                cls._snap_tensor(kv.pos_raw[b, :, :slen], offload_cpu=offload_cpu)
+                if (kv.pos_raw is not None and kv.pos_raw.ndim == 3)
+                else (cls._snap_tensor(kv.pos_raw[:, :slen], offload_cpu=offload_cpu) if kv.pos_raw is not None else None)
+            )
+            n_pools = slen // kv.compress_ratio if (kv.k_pool is not None and kv.compress_ratio > 1) else 0
+            k_pool_s = (
+                cls._snap_tensor(kv.k_pool[b : b + 1, :n_pools], offload_cpu=offload_cpu)
                 if (kv.k_pool is not None and n_pools > 0)
                 else None
             )
@@ -1664,27 +1685,30 @@ class HybridPrefixCache:
             pool.move_to_end(keys)
             return
 
+        # Under DynamicVRAM (e.g. 12 GB with CLOCK slabs), keep prefix snapshots in CPU RAM
+        # so multi-turn 10K+ KV snapshots never steal VRAM from CLOCK slabs or evict lm_head / tail CUDA graphs.
+        offload_cpu = bool(getattr(comfy.memory_management, "aimdo_enabled", False))
         layer_states: list[Any] = []
         for kv in kv_model.caches:
             if isinstance(kv, Qwen4LinearKV):
                 if slot_idx is None:
-                    cs = kv.conv_state.detach().clone()
-                    rs = kv.recurrent_state.detach().clone()
+                    cs = self._snap_tensor(kv.conv_state, offload_cpu=offload_cpu)
+                    rs = self._snap_tensor(kv.recurrent_state, offload_cpu=offload_cpu)
                 else:
                     b = int(slot_idx)
-                    cs = kv.conv_state[b : b + 1].detach().clone()
-                    rs = kv.recurrent_state[b : b + 1].detach().clone()
+                    cs = self._snap_tensor(kv.conv_state[b : b + 1], offload_cpu=offload_cpu)
+                    rs = self._snap_tensor(kv.recurrent_state[b : b + 1], offload_cpu=offload_cpu)
                 layer_states.append(("gdn", cs, rs))
             elif isinstance(kv, QSAKVCache):
-                layer_states.append(self._clone_qsa_state(kv, seq_len, slot_idx=slot_idx))
+                layer_states.append(self._clone_qsa_state(kv, seq_len, slot_idx=slot_idx, offload_cpu=offload_cpu))
             elif isinstance(kv, FixedKVCache):
                 if slot_idx is None:
-                    ks = kv.key[:, :, :seq_len].detach().clone()
-                    vs = kv.value[:, :, :seq_len].detach().clone()
+                    ks = self._snap_tensor(kv.key[:, :, :seq_len], offload_cpu=offload_cpu)
+                    vs = self._snap_tensor(kv.value[:, :, :seq_len], offload_cpu=offload_cpu)
                 else:
                     b = int(slot_idx)
-                    ks = kv.key[b : b + 1, :, :seq_len].detach().clone()
-                    vs = kv.value[b : b + 1, :, :seq_len].detach().clone()
+                    ks = self._snap_tensor(kv.key[b : b + 1, :, :seq_len], offload_cpu=offload_cpu)
+                    vs = self._snap_tensor(kv.value[b : b + 1, :, :seq_len], offload_cpu=offload_cpu)
                 layer_states.append(("fixed_kv", ks, vs))
             else:
                 return
@@ -1694,17 +1718,17 @@ class HybridPrefixCache:
             ple = kv_model.extra_caches[0]
             if isinstance(ple, PLEState):
                 if slot_idx is None:
-                    ple_snap = (ple.conv_state.detach().clone(), list(ple.token_history))
+                    ple_snap = (self._snap_tensor(ple.conv_state, offload_cpu=offload_cpu), list(ple.token_history))
                 else:
                     b = int(slot_idx)
                     hist_b = ple.token_histories[b] if b < len(ple.token_histories) else []
-                    ple_snap = (ple.conv_state[b : b + 1].detach().clone(), list(hist_b))
+                    ple_snap = (self._snap_tensor(ple.conv_state[b : b + 1], offload_cpu=offload_cpu), list(hist_b))
 
         mtp_snap: Optional[tuple[Any, torch.Tensor]] = None
         if slot_idx is None and mtp_kv is not None and last_res_hc is not None and seq_len >= 1:
             mtp_snap = (
-                self._clone_qsa_state(mtp_kv, max(0, seq_len - 1)),
-                last_res_hc.detach().clone(),
+                self._clone_qsa_state(mtp_kv, max(0, seq_len - 1), offload_cpu=offload_cpu),
+                self._snap_tensor(last_res_hc, offload_cpu=offload_cpu),
             )
 
         snap = HybridPrefixSnapshot(
@@ -1755,7 +1779,8 @@ class HybridPrefixCache:
         if mtp_kv is not None and snap.mtp_state is not None:
             mtp_qsa_st, saved_hc = snap.mtp_state
             self._restore_qsa_state(mtp_kv, mtp_qsa_st, max(0, slen - 1))
-            restored_last_hc = saved_hc.clone()
+            dst_dev = mtp_kv.key.device if mtp_kv.key is not None else saved_hc.device
+            restored_last_hc = saved_hc.to(device=dst_dev, copy=True)
         return slen, restored_last_hc
 
     def stats(self) -> dict[str, Any]:
@@ -2320,10 +2345,12 @@ class OpenAIModelManager:
                     if "qwen4" in os.path.basename(ckpt_path).lower()
                     else comfy.sd.CLIPType.STABLE_DIFFUSION
                 )
+                load_opts = {"graph_block_group_size": 4} if clip_type == comfy.sd.CLIPType.QWEN4 else {}
                 clip = comfy.sd.load_clip(
                     ckpt_paths=[ckpt_path],
                     embedding_directory=folder_paths.get_folder_paths("embeddings"),
                     clip_type=clip_type,
+                    model_options=load_opts,
                 )
                 self.attach_loaded_clip(model_id, clip, ckpt_path=ckpt_path)
                 logger.info("OpenAI API loaded %s in %.2fs", model_id, time.perf_counter() - t0)
@@ -2332,8 +2359,12 @@ class OpenAIModelManager:
             patcher = getattr(clip, "patcher", None)
             if patcher is not None:
                 already_loaded = False
+                is_dyn = bool(callable(getattr(patcher, "is_dynamic", None)) and patcher.is_dynamic())
                 for loaded in comfy.model_management.current_loaded_models:
-                    if loaded.model is patcher and loaded.model_offloaded_memory() == 0:
+                    if loaded.model is patcher and (
+                        loaded.model_offloaded_memory() == 0
+                        or (is_dyn and loaded.model_loaded_memory() > 0)
+                    ):
                         loaded.currently_used = True
                         already_loaded = True
                         break
@@ -3547,12 +3578,21 @@ class OpenAIModelManager:
             qwen4.persist_cuda_graphs = True
         if hasattr(qwen4.model, "persist_cuda_graphs"):
             qwen4.model.persist_cuda_graphs = True
+        if (
+            device.type == "cuda"
+            and hasattr(qwen4.model, "graph_block_group_size")
+            and int(getattr(qwen4.model, "graph_block_group_size", 1)) == 1
+        ):
+            qwen4.model.graph_block_group_size = 4
+
+        c_pre = self._counters.as_dict() if self._counters is not None else {}
 
         with (
             trace_ctx.range("openai.request"),
             torch.inference_mode(),
             comfy.model_management.cuda_device_context(device),
             comfy.ops.use_quantized_matmul(self._clip.cond_stage_model, device),
+            contextlib.ExitStack() as req_stack,
         ):
             embeds, position_ids, initial_input_ids, prompt_keys, embeds_info = self._prepare_qwen4_inputs(
                 prompt_text, images, device, exec_dtype
@@ -3584,7 +3624,7 @@ class OpenAIModelManager:
             past_key_values = cache.caches
             ple_state = cache.extra_caches[0] if (cfg.ple_layer_idx >= 0 and cache.extra_caches) else None
 
-            # Native Qwen4MTPHead request resolution & KV cache
+            # Native Qwen4MTPHead request resolution & KV cache (works on both whole-graph and DynamicVRAM CLOCK slab)
             draft_k, mtp_adaptive, mtp_mode_label = self._resolve_mtp_request(mtp_opt)
             mtp_capable = (
                 draft_k > 0
@@ -3592,12 +3632,25 @@ class OpenAIModelManager:
                 and device.type == "cuda"
                 and exec_dtype == torch.bfloat16
                 and hasattr(qwen4, "_borrow_mtp_kv_cache")
-                and hasattr(qwen4, "_validate_mtp_draft_graph_eligibility")
-                and hasattr(qwen4.model, "_run_whole_verify_graph_step")
-                and not (callable(getattr(qwen4.model, "_has_st16_slab_layers", None)) and qwen4.model._has_st16_slab_layers())
+                and (
+                    hasattr(qwen4.model, "_run_whole_verify_graph_step")
+                    or hasattr(qwen4.model, "_run_eager_verify_step")
+                )
             )
             mtp_kv = qwen4._borrow_mtp_kv_cache(self.max_seq_len, device, exec_dtype) if mtp_capable else None
             mtp_aligned = bool(mtp_capable and mtp_kv is not None)
+
+            dynamic_vram = bool(
+                getattr(comfy.memory_management, "aimdo_enabled", False)
+                and not comfy.model_management.is_device_cpu(device)
+            )
+            slab_banks = (
+                qwen4._slab_banks()
+                if (dynamic_vram and callable(getattr(qwen4, "_slab_banks", None)))
+                else []
+            )
+            if slab_banks and callable(getattr(qwen4, "_reserve_slab_weights", None)):
+                req_stack.enter_context(qwen4._reserve_slab_weights(slab_banks, device))
 
             # Prefix cache lookup (session + pinned root pools)
             snap = self.prefix_cache.lookup(prompt_keys) if self.prefix_cache.max_slots > 0 else None
@@ -3934,6 +3987,11 @@ class OpenAIModelManager:
                 mtp_breakeven = MTP_BREAKEVEN_TAU.get(draft_k, 2.25)
                 mtp_ewma_tau = float(verify_m)
                 mtp_active = bool(mtp_aligned and draft_k > 0)
+                can_mtp_verify_block = bool(
+                    hasattr(qwen4.model, "_run_eager_verify_step")
+                    and hasattr(qwen4, "_mtp_tail")
+                    and hasattr(qwen4, "_run_mtp_graph")
+                )
 
                 if (
                     not interrupted_by_stop
@@ -3941,7 +3999,10 @@ class OpenAIModelManager:
                     and eff_max_tokens > 1
                 ):
                     _validate_graph_paths()
-                    if mtp_active and (whole_graph_sig is None or mtp_graph_sig is None):
+                    if mtp_active and not (
+                        (whole_graph_sig is not None and mtp_graph_sig is not None)
+                        or can_mtp_verify_block
+                    ):
                         mtp_active = False
 
                     max_graph_past = min(whole_graph_kv_cap, indexer_dense_limit)
@@ -3965,7 +4026,10 @@ class OpenAIModelManager:
                                             qwen4.model.persist_cuda_graphs = True
                                     _validate_graph_paths()
                                     max_graph_past = min(whole_graph_kv_cap, indexer_dense_limit)
-                                    if mtp_active and (whole_graph_sig is None or mtp_graph_sig is None):
+                                    if mtp_active and not (
+                                        (whole_graph_sig is not None and mtp_graph_sig is not None)
+                                        or can_mtp_verify_block
+                                    ):
                                         mtp_active = False
 
                                 past_len = int(past_key_values[0].index)
@@ -3986,20 +4050,32 @@ class OpenAIModelManager:
 
                                 with trace_ctx.range(f"openai.decode_step_{step}"):
                                     # Path A: Adaptive Native Qwen4MTPHead Speculative Verify (M=K+1)
+                                    # Supports BOTH whole-model CUDA graphs (24 GB) AND DynamicVRAM CLOCK-slab block CUDA graphs (12 GB)
+                                    use_whole_verify = bool(
+                                        whole_graph_sig is not None
+                                        and mtp_graph_sig is not None
+                                        and mtp_kv is not None
+                                        and (past_len + verify_m) <= max_graph_past
+                                        and (int(mtp_kv.index) + draft_k + 1) <= min(int(mtp_graph_sig[3]), indexer_dense_limit)
+                                    )
+                                    use_block_verify = bool(
+                                        not use_whole_verify
+                                        and can_mtp_verify_block
+                                        and mtp_kv is not None
+                                        and (past_len + verify_m) <= self.max_seq_len
+                                        and (int(mtp_kv.index) + draft_k + 1) <= int(mtp_kv.capacity)
+                                    )
                                     if (
                                         mtp_active
                                         and not span_active
                                         and mtp_ok_for_think_cap
                                         and not grammar_active
                                         and pending_graph_out is None
-                                        and whole_graph_sig is not None
-                                        and mtp_graph_sig is not None
                                         and mtp_kv is not None
                                         and anchor_hc is not None
                                         and rem_tokens >= 2
                                         and past_len >= min_graph_past
-                                        and (past_len + verify_m) <= max_graph_past
-                                        and (int(mtp_kv.index) + draft_k + 1) <= min(int(mtp_graph_sig[3]), indexer_dense_limit)
+                                        and (use_whole_verify or use_block_verify)
                                     ):
                                         mtp_pos_start = int(mtp_kv.index)
                                         draft_tokens: list[int] = []
@@ -4009,75 +4085,180 @@ class OpenAIModelManager:
                                         draft_pen_mask = (
                                             penalty_mask.clone() if (penalize and penalty_mask is not None) else None
                                         )
-                                        for k_idx in range(draft_k):
-                                            d_kv_pos = int(mtp_kv.index)
-                                            d_rope_pos = next_pos + k_idx
-                                            d_lg, d_argmax, next_hc = qwen4._run_mtp_draft_graph_step(
-                                                mtp_graph_sig,
-                                                cur_d_tok,
-                                                cur_d_hc,
-                                                d_kv_pos,
-                                                d_rope_pos,
-                                                mtp_kv,
-                                                exec_dtype,
-                                                self._counters,
-                                            )
-                                            mtp_kv.advance(1)
-                                            d_lg_1d = d_lg[0]
-                                            cur_d_hc = next_hc.clone() if (k_idx + 1 < draft_k) else next_hc
-
+                                        if use_block_verify:
+                                            _exit_whole_graph_stack()
                                             if is_greedy and not penalize and mask_tool_id is None:
-                                                d_id = int(d_argmax[0, 0].item())
-                                            elif is_greedy:
-                                                lg_adj = d_lg_1d.clone().unsqueeze(0)
-                                                if mask_tool_id is not None:
-                                                    lg_adj[:, mask_tool_id] = float("-inf")
-                                                if draft_pen_mask is not None:
-                                                    lg_adj = torch.where(
-                                                        draft_pen_mask.unsqueeze(0),
-                                                        apply_penalty(lg_adj, rep_pen, presence_penalty),
-                                                        lg_adj,
-                                                    )
-                                                d_id = int(torch.argmax(lg_adj[0], dim=-1).item())
+                                                with qwen4._mtp_tail(cur_d_hc, mtp_kv) as mtp_sig:
+                                                    if mtp_sig is not None:
+                                                        decode_tokens.fill_(cur_d_tok)
+                                                        _, ids, _ = qwen4._run_mtp_graph(
+                                                            mtp_sig,
+                                                            decode_tokens,
+                                                            cur_d_hc,
+                                                            next_pos,
+                                                            mtp_kv,
+                                                            draft_k,
+                                                            self._counters,
+                                                        )
+                                                        draft_tokens = [int(x) for x in ids[1 : verify_m].tolist()]
+                                                    else:
+                                                        for k_idx in range(draft_k):
+                                                            tok_t = torch.tensor([[cur_d_tok]], dtype=torch.long, device=device)
+                                                            _, d_argmax, next_hc = qwen4._run_eager_mtp_draft_step(
+                                                                tok_t,
+                                                                cur_d_hc,
+                                                                next_pos + k_idx,
+                                                                mtp_kv,
+                                                                device,
+                                                                exec_dtype,
+                                                            )
+                                                            cur_d_hc = next_hc
+                                                            d_id = int(d_argmax[0, 0].item())
+                                                            draft_tokens.append(d_id)
+                                                            cur_d_tok = d_id
                                             else:
-                                                lg_in = d_lg_1d
-                                                if mask_tool_id is not None:
-                                                    lg_in = d_lg_1d.clone()
-                                                    lg_in[mask_tool_id] = float("-inf")
-                                                q_p = qwen4._filtered_full_probs(
-                                                    lg_in,
-                                                    eff_temp,
-                                                    top_k,
-                                                    top_p,
-                                                    min_p,
-                                                    rep_pen,
-                                                    presence_penalty,
-                                                    draft_pen_mask,
+                                                with qwen4._mtp_tail(cur_d_hc, mtp_kv) as mtp_sig:
+                                                    for k_idx in range(draft_k):
+                                                        tok_t = torch.tensor([[cur_d_tok]], dtype=torch.long, device=device)
+                                                        d_rope_pos = next_pos + k_idx
+                                                        if mtp_sig is not None and qwen4.model._screened_head is None:
+                                                            d_lg, ids, next_hc = qwen4._run_mtp_graph(
+                                                                mtp_sig,
+                                                                tok_t,
+                                                                cur_d_hc,
+                                                                d_rope_pos,
+                                                                mtp_kv,
+                                                                1,
+                                                                self._counters,
+                                                            )
+                                                            d_argmax = ids[1:].view(1, 1)
+                                                        else:
+                                                            d_lg, d_argmax, next_hc = qwen4._run_eager_mtp_draft_step(
+                                                                tok_t,
+                                                                cur_d_hc,
+                                                                d_rope_pos,
+                                                                mtp_kv,
+                                                                device,
+                                                                exec_dtype,
+                                                            )
+                                                        d_lg_1d = d_lg[0]
+                                                        cur_d_hc = next_hc.clone() if (k_idx + 1 < draft_k) else next_hc
+                                                        if is_greedy:
+                                                            lg_adj = d_lg_1d.clone().unsqueeze(0)
+                                                            if mask_tool_id is not None:
+                                                                lg_adj[:, mask_tool_id] = float("-inf")
+                                                            if draft_pen_mask is not None:
+                                                                lg_adj = torch.where(
+                                                                    draft_pen_mask.unsqueeze(0),
+                                                                    apply_penalty(lg_adj, rep_pen, presence_penalty),
+                                                                    lg_adj,
+                                                                )
+                                                            d_id = int(torch.argmax(lg_adj[0], dim=-1).item())
+                                                        else:
+                                                            lg_in = d_lg_1d
+                                                            if mask_tool_id is not None:
+                                                                lg_in = d_lg_1d.clone()
+                                                                lg_in[mask_tool_id] = float("-inf")
+                                                            q_p = qwen4._filtered_full_probs(
+                                                                lg_in,
+                                                                eff_temp,
+                                                                top_k,
+                                                                top_p,
+                                                                min_p,
+                                                                rep_pen,
+                                                                presence_penalty,
+                                                                draft_pen_mask,
+                                                            )
+                                                            draft_q_probs.append(q_p)
+                                                            d_id = int(
+                                                                torch.multinomial(q_p, num_samples=1, generator=generator).item()
+                                                            )
+                                                        draft_tokens.append(d_id)
+                                                        cur_d_tok = d_id
+                                                        if draft_pen_mask is not None:
+                                                            draft_pen_mask[d_id] = True
+                                        else:
+                                            for k_idx in range(draft_k):
+                                                d_kv_pos = int(mtp_kv.index)
+                                                d_rope_pos = next_pos + k_idx
+                                                d_lg, d_argmax, next_hc = qwen4._run_mtp_draft_graph_step(
+                                                    mtp_graph_sig,
+                                                    cur_d_tok,
+                                                    cur_d_hc,
+                                                    d_kv_pos,
+                                                    d_rope_pos,
+                                                    mtp_kv,
+                                                    exec_dtype,
+                                                    self._counters,
                                                 )
-                                                draft_q_probs.append(q_p)
-                                                d_id = int(
-                                                    torch.multinomial(q_p, num_samples=1, generator=generator).item()
-                                                )
+                                                mtp_kv.advance(1)
+                                                d_lg_1d = d_lg[0]
+                                                cur_d_hc = next_hc.clone() if (k_idx + 1 < draft_k) else next_hc
 
-                                            draft_tokens.append(d_id)
-                                            cur_d_tok = d_id
-                                            if draft_pen_mask is not None:
-                                                draft_pen_mask[d_id] = True
+                                                if is_greedy and not penalize and mask_tool_id is None:
+                                                    d_id = int(d_argmax[0, 0].item())
+                                                elif is_greedy:
+                                                    lg_adj = d_lg_1d.clone().unsqueeze(0)
+                                                    if mask_tool_id is not None:
+                                                        lg_adj[:, mask_tool_id] = float("-inf")
+                                                    if draft_pen_mask is not None:
+                                                        lg_adj = torch.where(
+                                                            draft_pen_mask.unsqueeze(0),
+                                                            apply_penalty(lg_adj, rep_pen, presence_penalty),
+                                                            lg_adj,
+                                                        )
+                                                    d_id = int(torch.argmax(lg_adj[0], dim=-1).item())
+                                                else:
+                                                    lg_in = d_lg_1d
+                                                    if mask_tool_id is not None:
+                                                        lg_in = d_lg_1d.clone()
+                                                        lg_in[mask_tool_id] = float("-inf")
+                                                    q_p = qwen4._filtered_full_probs(
+                                                        lg_in,
+                                                        eff_temp,
+                                                        top_k,
+                                                        top_p,
+                                                        min_p,
+                                                        rep_pen,
+                                                        presence_penalty,
+                                                        draft_pen_mask,
+                                                    )
+                                                    draft_q_probs.append(q_p)
+                                                    d_id = int(
+                                                        torch.multinomial(q_p, num_samples=1, generator=generator).item()
+                                                    )
+
+                                                draft_tokens.append(d_id)
+                                                cur_d_tok = d_id
+                                                if draft_pen_mask is not None:
+                                                    draft_pen_mask[d_id] = True
 
                                         cand_tokens = [last_host_token_id] + draft_tokens
                                         orig_ple_hist = list(ple_state.token_history) if ple_state is not None else []
-                                        v_logits, v_argmax, v_hc, _, _, v_rollback_fn = qwen4.model._run_whole_verify_graph_step(
-                                            whole_graph_sig,
-                                            cand_tokens,
-                                            past_len,
-                                            next_pos,
-                                            past_key_values,
-                                            ple_state,
-                                            exec_dtype,
-                                            whole_graph_kv_cap,
-                                            self._counters,
-                                            sink_len=sink_len,
-                                        )
+                                        before_kv_idx = int(past_key_values[0].index)
+                                        if use_whole_verify:
+                                            v_logits, v_argmax, v_hc, _, _, v_commit_fn = qwen4.model._run_whole_verify_graph_step(
+                                                whole_graph_sig,
+                                                cand_tokens,
+                                                past_len,
+                                                next_pos,
+                                                past_key_values,
+                                                ple_state,
+                                                exec_dtype,
+                                                whole_graph_kv_cap,
+                                                self._counters,
+                                                sink_len=sink_len,
+                                            )
+                                        else:
+                                            v_logits, v_argmax, v_hc, v_commit_fn = qwen4.model._run_eager_verify_step(
+                                                cand_tokens,
+                                                past_key_values,
+                                                ple_state,
+                                                device,
+                                                exec_dtype,
+                                                next_pos=next_pos,
+                                                counters=self._counters,
+                                            )
 
                                         n_acc = 1
                                         emitted_this_step: list[int] = []
@@ -4202,17 +4383,25 @@ class OpenAIModelManager:
 
                                         if eff_n_acc < verify_m:
                                             mtp_rollbacks += 1
-                                            v_rollback_fn(eff_n_acc)
-                                        for kv_item in past_key_values:
-                                            kv_item.advance(eff_n_acc)
-                                        if ple_state is not None:
-                                            ple_state.advance(eff_n_acc)
-                                            keep_hist = max(0, int(cfg.ngram_size) - 1)
-                                            ple_state.token_history = (
-                                                (orig_ple_hist + cand_tokens[:eff_n_acc])[-keep_hist:]
-                                                if keep_hist > 0
-                                                else []
-                                            )
+                                        # Handle both PR #18529 (_rollback: rollback-only) and PR #18554 (_commit: rollback+advance).
+                                        if (
+                                            use_block_verify
+                                            or eff_n_acc < verify_m
+                                            or getattr(v_commit_fn, "__name__", "") != "_rollback"
+                                        ):
+                                            v_commit_fn(eff_n_acc)
+                                        del v_commit_fn
+                                        if int(past_key_values[0].index) == before_kv_idx:
+                                            for kv_item in past_key_values:
+                                                kv_item.advance(eff_n_acc)
+                                            if ple_state is not None:
+                                                ple_state.advance(eff_n_acc)
+                                                keep_hist = max(0, int(cfg.ngram_size) - 1)
+                                                ple_state.token_history = (
+                                                    (orig_ple_hist + cand_tokens[:eff_n_acc])[-keep_hist:]
+                                                    if keep_hist > 0
+                                                    else []
+                                                )
                                         committed_token_ids.extend(cand_tokens[:eff_n_acc])
 
                                         mtp_kept = min(eff_n_acc, draft_k)
@@ -4220,18 +4409,46 @@ class OpenAIModelManager:
                                         if eff_n_acc == verify_m and not step_stopped:
                                             sync_kv_pos = int(mtp_kv.index)
                                             sync_rope_pos = next_pos + draft_k
-                                            if sync_kv_pos < min(int(mtp_graph_sig[3]), indexer_dense_limit):
+                                            sync_limit = (
+                                                min(int(mtp_graph_sig[3]), indexer_dense_limit)
+                                                if (use_whole_verify and mtp_graph_sig is not None)
+                                                else int(mtp_kv.capacity)
+                                            )
+                                            if sync_kv_pos < sync_limit:
                                                 sync_hc = v_hc[:, draft_k - 1 : draft_k, :, :].contiguous()
-                                                qwen4._run_mtp_kv_sync_graph_step(
-                                                    mtp_graph_sig,
-                                                    cand_tokens[draft_k],
-                                                    sync_hc,
-                                                    sync_kv_pos,
-                                                    sync_rope_pos,
-                                                    mtp_kv,
-                                                    exec_dtype,
-                                                )
-                                                mtp_kv.advance(1)
+                                                if use_whole_verify and mtp_graph_sig is not None:
+                                                    qwen4._run_mtp_kv_sync_graph_step(
+                                                        mtp_graph_sig,
+                                                        cand_tokens[draft_k],
+                                                        sync_hc,
+                                                        sync_kv_pos,
+                                                        sync_rope_pos,
+                                                        mtp_kv,
+                                                        exec_dtype,
+                                                    )
+                                                    mtp_kv.advance(1)
+                                                else:
+                                                    sync_tok = torch.tensor([cand_tokens[draft_k]], dtype=torch.long, device=device)
+                                                    with qwen4._mtp_tail(sync_hc, mtp_kv) as sync_sig:
+                                                        if sync_sig is not None:
+                                                            qwen4._run_mtp_graph(
+                                                                sync_sig,
+                                                                sync_tok,
+                                                                sync_hc,
+                                                                sync_rope_pos,
+                                                                mtp_kv,
+                                                                0,
+                                                                self._counters,
+                                                            )
+                                                        else:
+                                                            qwen4._run_eager_mtp_kv_sync_step(
+                                                                cand_tokens[draft_k],
+                                                                sync_hc,
+                                                                sync_rope_pos,
+                                                                mtp_kv,
+                                                                device,
+                                                                exec_dtype,
+                                                            )
                                             else:
                                                 mtp_active = False
 
@@ -4304,16 +4521,22 @@ class OpenAIModelManager:
                                                     next_pos, mtp_kv, exec_dtype,
                                                 )
                                                 mtp_kv.advance(1)
-                                                v_logits, _, v_hc, _, _, rollback = qwen4.model._run_whole_verify_graph_step(
+                                                before_span_idx = int(past_key_values[0].index)
+                                                v_logits, _, v_hc, _, _, v_commit = qwen4.model._run_whole_verify_graph_step(
                                                     whole_graph_sig, [last_host_token_id] * 2, past_len, next_pos,
                                                     past_key_values, ple_state, exec_dtype, whole_graph_kv_cap,
                                                     self._counters, sink_len=sink_len,
                                                 )
-                                                rollback(1)
-                                                if ple_state is not None:
-                                                    keep_hist = max(0, int(cfg.ngram_size) - 1)
-                                                    history = ple_state.token_history + [last_host_token_id]
-                                                    ple_state.token_history = history[-keep_hist:] if keep_hist else []
+                                                v_commit(1)
+                                                del v_commit
+                                                if int(past_key_values[0].index) == before_span_idx:
+                                                    for kv_item in past_key_values:
+                                                        kv_item.advance(1)
+                                                    if ple_state is not None:
+                                                        ple_state.advance(1)
+                                                        keep_hist = max(0, int(cfg.ngram_size) - 1)
+                                                        history = ple_state.token_history + [last_host_token_id]
+                                                        ple_state.token_history = history[-keep_hist:] if keep_hist else []
                                                 static_logits = v_logits[:1]
                                                 anchor_hc = v_hc[:, :1].clone()
                                             elif whole_graph_sig is not None:
@@ -4329,7 +4552,7 @@ class OpenAIModelManager:
                                                     whole_graph_kv_cap,
                                                     self._counters,
                                                     sink_len=sink_len,
-                                                )
+                                                )[:2]
                                             else:
                                                 assert slab_graph_sig is not None
                                                 slab_graph_used = True
@@ -4346,7 +4569,7 @@ class OpenAIModelManager:
                                                         whole_graph_kv_cap,
                                                         self._counters,
                                                         sink_len=sink_len,
-                                                    )
+                                                    )[:2]
                                                 except TypeError:
                                                     static_logits, static_next_tok = qwen4.model._run_slab_graph_step(
                                                         slab_graph_sig,
@@ -4359,11 +4582,12 @@ class OpenAIModelManager:
                                                         exec_dtype,
                                                         whole_graph_kv_cap,
                                                         self._counters,
-                                                    )
-                                            for kv_item in past_key_values:
-                                                kv_item.advance(1)
-                                            if ple_state is not None:
-                                                ple_state.advance(1)
+                                                    )[:2]
+                                            if not sync_span:
+                                                for kv_item in past_key_values:
+                                                    kv_item.advance(1)
+                                                if ple_state is not None:
+                                                    ple_state.advance(1)
                                             committed_token_ids.append(last_host_token_id)
 
                                         if force_close_think and self._close_think_token_id is not None:
@@ -4438,31 +4662,96 @@ class OpenAIModelManager:
                                                 whole_graph_kv_cap,
                                                 self._counters,
                                                 sink_len=sink_len,
-                                            )
+                                            )[:2]
                                             for kv_item in past_key_values:
                                                 kv_item.advance(1)
                                             if ple_state is not None:
                                                 ple_state.advance(1)
                                             pending_committed_tok = token_id
                                     else:
-                                        # Path C: Eager / Sparse QSA (> indexer_budget)
+                                        # Path C: DynamicVRAM Block CUDA Graphs + CLOCK Slab OR Sparse QSA (> indexer_budget)
                                         _exit_whole_graph_stack()
                                         decode_tokens.fill_(last_host_token_id)
-                                        try:
-                                            step_embeds = qwen4.model.embed_tokens(decode_tokens, out_dtype=exec_dtype)
-                                        except TypeError:
-                                            step_embeds = qwen4.model.embed_tokens(decode_tokens).to(exec_dtype)
+                                        embed = qwen4.model.embed_tokens
+                                        if (
+                                            hasattr(embed, "_v")
+                                            and getattr(embed, "weight_lowvram_function", None) is None
+                                            and len(getattr(embed, "weight_function", ())) == 0
+                                            and callable(getattr(embed, "host_rows", None))
+                                            and comfy.ops.vbar_above_watermark(embed)
+                                        ):
+                                            step_embeds = embed.host_rows(decode_tokens, out_dtype=exec_dtype)
+                                        else:
+                                            try:
+                                                step_embeds = embed(decode_tokens, out_dtype=exec_dtype)
+                                            except TypeError:
+                                                step_embeds = embed(decode_tokens).to(exec_dtype)
                                         step_pos_ids = torch.tensor([[next_pos]], device=device)
-                                        x_step, _, past_key_values = qwen4.model.forward(
-                                            None,
-                                            embeds=step_embeds,
-                                            attention_mask=None,
-                                            past_key_values=past_key_values,
-                                            position_ids=step_pos_ids,
-                                            input_ids=decode_tokens if cfg.ple_layer_idx >= 0 else None,
-                                            ple_state=ple_state,
-                                            host_token_ids=[last_host_token_id],
+                                        use_tail_graph = bool(
+                                            device.type == "cuda"
+                                            and getattr(qwen4.model, "enable_block_cuda_graphs", False)
+                                            and not comfy.model_management.args.disable_cuda_graphs
+                                            and hasattr(qwen4.model, "_run_tail_step")
                                         )
+                                        greedy_fast_tail = bool(
+                                            is_greedy
+                                            and not penalize
+                                            and mask_tool_id is None
+                                            and not grammar_active
+                                            and not span_active
+                                            and parser.logprobs is None
+                                        )
+                                        tail_out = None
+                                        if use_tail_graph:
+                                            fwd_tag, res_hc_out, past_key_values = qwen4.model.forward(
+                                                None,
+                                                embeds=step_embeds,
+                                                attention_mask=None,
+                                                past_key_values=past_key_values,
+                                                position_ids=step_pos_ids,
+                                                input_ids=decode_tokens if cfg.ple_layer_idx >= 0 else None,
+                                                ple_state=ple_state,
+                                                host_token_ids=[last_host_token_id],
+                                                skip_final_pre_mix=True,
+                                                run_fast_tail=True,
+                                                tail_greedy_only=greedy_fast_tail,
+                                            )
+                                            if fwd_tag == "fast_tail":
+                                                tail_out = res_hc_out
+                                            else:
+                                                tail_ctx = getattr(qwen4.model, "_last_decode_tail_ctx", None)
+                                                if tail_ctx is not None:
+                                                    t_slot, t_key, t_shared = tail_ctx
+                                                    tail_out = qwen4.model._run_tail_step(
+                                                        res_hc_out,
+                                                        greedy_only=greedy_fast_tail,
+                                                        counters=self._counters,
+                                                        tail_slot=t_slot,
+                                                        shared_key=t_key,
+                                                        shared=t_shared,
+                                                    )
+                                                else:
+                                                    tail_out = qwen4.model._run_tail_step(
+                                                        res_hc_out,
+                                                        greedy_only=greedy_fast_tail,
+                                                        counters=self._counters,
+                                                    )
+                                            if tail_out is None:
+                                                x_step, _ = qwen4.model.hyper_connection_mixer.pre_mix(res_hc_out)
+                                            else:
+                                                x_step = None
+                                            del res_hc_out
+                                        else:
+                                            x_step, _, past_key_values = qwen4.model.forward(
+                                                None,
+                                                embeds=step_embeds,
+                                                attention_mask=None,
+                                                past_key_values=past_key_values,
+                                                position_ids=step_pos_ids,
+                                                input_ids=decode_tokens if cfg.ple_layer_idx >= 0 else None,
+                                                ple_state=ple_state,
+                                                host_token_ids=[last_host_token_id],
+                                            )
                                         committed_token_ids.append(last_host_token_id)
                                         if force_close_think and self._close_think_token_id is not None:
                                             token_id = int(self._close_think_token_id)
@@ -4475,8 +4764,17 @@ class OpenAIModelManager:
                                             if parser.logprobs is not None:
                                                 parser.logprobs.offset += len("</think>")
                                             del x_step, step_embeds, step_pos_ids
+                                        elif tail_out is not None and greedy_fast_tail:
+                                            token_id = int(tail_out[1].reshape(-1)[0].item())
+                                            if grammar_fsm is not None:
+                                                grammar_fsm.on_token(token_id)
+                                            del tail_out, x_step, step_embeds, step_pos_ids
                                         else:
-                                            step_logits = qwen4.logits(x_step)[:, -1]
+                                            step_logits = (
+                                                tail_out[0]
+                                                if (tail_out is not None and tail_out[0].numel() > 0)
+                                                else qwen4.logits(x_step)[:, -1]
+                                            )
                                             if parser.logprobs is not None:
                                                 target_logits = step_logits.clone() if do_sample and top_k <= 0 else step_logits
                                             if span_active:
@@ -4629,6 +4927,15 @@ class OpenAIModelManager:
         total_s = max(t_end - t0, 1e-6)
         decode_tok_s = ((n_comp - 1) / decode_s) if n_comp > 1 else (n_comp / total_s)
         cdict = self._counters.as_dict() if self._counters is not None else {}
+        slab_hits_d = int(cdict.get("expert_slab_hits", 0)) - int(c_pre.get("expert_slab_hits", 0))
+        slab_misses_d = int(cdict.get("expert_slab_misses", 0)) - int(c_pre.get("expert_slab_misses", 0))
+        slab_evictions_d = int(cdict.get("expert_slab_evictions", 0)) - int(c_pre.get("expert_slab_evictions", 0))
+        slab_total_d = slab_hits_d + slab_misses_d
+        block_captures_d = int(cdict.get("graph_block_captures", 0)) - int(c_pre.get("graph_block_captures", 0))
+        block_replays_d = int(cdict.get("graph_block_replays", 0)) - int(c_pre.get("graph_block_replays", 0))
+        tail_replays_d = int(cdict.get("tail_graph_replays", 0)) - int(c_pre.get("tail_graph_replays", 0))
+        slab_banks_now = qwen4._slab_banks() if callable(getattr(qwen4, "_slab_banks", None)) else []
+        slab_slots_total = sum(int(getattr(b, "capacity", 0)) for b in slab_banks_now)
 
         return {
             **({"constraint_telemetry": spans.telemetry} if spans is not None else {}),
@@ -4658,7 +4965,16 @@ class OpenAIModelManager:
                 "root_prefix_tokens": root_prefix_len,
                 "whole_graph_replays": int(cdict.get("whole_graph_replays", 0)),
                 "whole_graph_captures": int(cdict.get("whole_graph_captures", 0)),
-                "slab_graph_used": slab_graph_used,
+                "block_graph_captures": block_captures_d,
+                "block_graph_replays": block_replays_d,
+                "tail_graph_replays": tail_replays_d,
+                "slab_graph_used": slab_graph_used or bool(slab_slots_total > 0 and block_replays_d > 0),
+                "slab_layers": len(slab_banks_now),
+                "slab_slots_total": slab_slots_total,
+                "expert_slab_hits": slab_hits_d,
+                "expert_slab_misses": slab_misses_d,
+                "expert_slab_evictions": slab_evictions_d,
+                "expert_slab_hit_rate": round(slab_hits_d / slab_total_d, 4) if slab_total_d > 0 else 0.0,
                 "batched": False,
                 "batch_size_peak": 1,
                 "mtp_mode": mtp_mode_label if mtp_capable else "off",
