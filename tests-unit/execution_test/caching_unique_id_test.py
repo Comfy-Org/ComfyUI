@@ -16,65 +16,77 @@ import pytest
 # torch / CUDA / the full ComfyUI boot sequence.
 #
 # Strategy:
-#  1. Inject stubs for every *leaf* sub-module that caching.py imports
-#     directly (nodes, torch, comfy.*, comfy_execution.graph, …) into
-#     sys.modules BEFORE the real caching module is imported.
-#  2. Never overwrite a top-level package that Python already resolved —
-#     only replace its problematic sub-modules.
+#  1. Record which keys are absent from sys.modules before we start.
+#  2. Inject stubs only for those absent keys.
+#  3. Import the symbols under test.
+#  4. Remove exactly the keys we added so later test modules in the same
+#     pytest session resolve to the real packages (fixes the CodeRabbit
+#     observation that module-level stubs leak into later test modules).
 # ---------------------------------------------------------------------------
 
-def _inject(name, **attrs):
-    """Inject a stub module into sys.modules only if not already present."""
+import importlib.util  # noqa: E401
+
+def _inject(name, _added: list, **attrs):
+    """Insert a stub into sys.modules only if the key is not yet present.
+
+    Appends *name* to *_added* when a new entry is created so the caller
+    can remove it after the import-under-test completes.
+    """
     if name not in sys.modules:
         mod = types.ModuleType(name)
         for k, v in attrs.items():
             setattr(mod, k, v)
         sys.modules[name] = mod
+        _added.append(name)
     else:
-        # Module exists; just patch missing attributes.
+        # Already present — patch only missing attrs, don't record for removal.
         for k, v in attrs.items():
             if not hasattr(sys.modules[name], k):
                 setattr(sys.modules[name], k, v)
     return sys.modules[name]
 
+_injected: list = []  # names added solely by this module
+
 # --- 'nodes' stub ---
-_nodes_stub = _inject("nodes", NODE_CLASS_MAPPINGS={})
+_nodes_stub = _inject("nodes", _injected, NODE_CLASS_MAPPINGS={})
 
 # --- 'torch' stub ---
-# caching.py uses torch.Tensor; replace only if torch isn't installed.
-_torch_stub = _inject("torch")
+_torch_stub = _inject("torch", _injected)
 if not hasattr(_torch_stub, "Tensor"):
     _torch_stub.Tensor = type("Tensor", (), {})
 
 # --- comfy sub-modules ---
-# Inject fake parent first so Python treats it as a package.
-_inject("comfy")
-_inject("comfy.model_patcher", is_model_patcher_output=lambda _: False)
-_inject("comfy.system_memory", virtual_memory_available=lambda: float("inf"))
+_inject("comfy", _injected)
+_inject("comfy.model_patcher", _injected, is_model_patcher_output=lambda _: False)
+_inject("comfy.system_memory", _injected, virtual_memory_available=lambda: float("inf"))
 
 # --- comfy_execution sub-modules ---
-# Import the real top-level package first (its __init__.py is clean),
-# then inject stubs for the sub-modules whose transitive imports would fail.
-import importlib, importlib.util  # noqa: E401
+# Seed the real package object (clean __init__) so Python can find caching.py
+# on disk, then stub only the two sub-modules whose transitive imports fail.
 _ce_spec = importlib.util.find_spec("comfy_execution")
 if _ce_spec and "comfy_execution" not in sys.modules:
-    # Load the package object without executing __init__ side-effects
     _ce_pkg = types.ModuleType("comfy_execution")
     _ce_pkg.__path__ = list(_ce_spec.submodule_search_locations or [])
     _ce_pkg.__package__ = "comfy_execution"
     sys.modules["comfy_execution"] = _ce_pkg
+    _injected.append("comfy_execution")
 
-# Now stub the two sub-modules caching.py imports from comfy_execution
-_inject("comfy_execution.graph", DynamicPrompt=object)
-_inject("comfy_execution.graph_utils",
+_inject("comfy_execution.graph", _injected, DynamicPrompt=object)
+_inject("comfy_execution.graph_utils", _injected,
         is_link=lambda v: isinstance(v, list) and len(v) == 2)
 
-# Now it is safe to import the symbols under test.
+# --- Import the symbols under test ---
 from comfy_execution.caching import (  # noqa: E402
     _is_unique_id_value,
     include_unique_id_in_input,
     NODE_CLASS_CONTAINS_UNIQUE_ID,
 )
+
+# --- Clean up: remove only the stubs WE added so later test modules see
+#     the real packages when collected in the same pytest session. ---
+for _name in _injected:
+    sys.modules.pop(_name, None)
+del _injected
 
 
 # ---------------------------------------------------------------------------
