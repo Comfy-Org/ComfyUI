@@ -156,7 +156,10 @@ class FixedKVState(FixedKV):
         self.tracker["step"] = (self.index, num_tokens, tree)
         torch.arange(self.index, self.index + self.position.shape[0], out=self.position)
         # A tree verify attends the committed prefix, then folds in its own rows.
-        self.seqlen.fill_(self.index if tree is not None else self.index + num_tokens)
+        self.seqlen.fill_(self.index if tree is not None else self._attention_length(num_tokens))
+
+    def _attention_length(self, num_tokens):
+        return self.index + num_tokens
 
     def commit_path(self, base, path):
         # the accepted tree rows path[1:] become tokens base + 1, ...; a row never sits above its
@@ -195,6 +198,9 @@ class FixedKVCache(FixedKVState):
         self.key.index_copy_(2, position, xk)
         self.value.index_copy_(2, position, xv)
 
+    def can_write_in_place(self, seq_len):
+        return self.index + seq_len <= self.key.shape[2]
+
     def attend(self, xq, xk, xv):
         tree = self.tracker["tree"]
         if tree is not None:
@@ -203,16 +209,45 @@ class FixedKVCache(FixedKVState):
             return comfy_kitchen.flash_attention_decode_tree_merge(out, lse, xq, xk, xv, tree.mask, torch.empty_like(out))
         return comfy_kitchen.flash_attention_decode_gqa(xq, self.key, self.value, self.seqlen)
 
-    def mask(self, seq):
-        # additive [B, 1, seq, capacity] mask with attend()'s visibility, for a generic attention over the
+    def _mask_visible(self, seq):
+        # [B, 1, seq, capacity] visibility for generic attention over the
         # whole cache: a chain row sees slots up to its own, a tree row the prefix plus its ancestors and itself
-        rel = torch.arange(self.key.shape[2], device=self.key.device) - self.seqlen.view(-1, 1, 1, 1)
+        slots = self.tracker.get("slots")
+        if slots is None:
+            slots = torch.arange(self.key.shape[2], device=self.position.device)
+        rel = slots - self.seqlen.view(-1, 1, 1, 1)
         tree = self.tracker["tree"]
         if tree is not None:
             visible = (rel < 0) | ((rel < seq) & ((tree.mask.view(seq, 1) >> rel.clamp(0, seq - 1)) & 1).bool())
         else:
-            visible = rel < torch.arange(1 - seq, 1, device=self.key.device).view(seq, 1)
-        return torch.zeros(visible.shape, device=self.key.device, dtype=self.key.dtype).masked_fill_(~visible, float("-inf"))
+            visible = rel < torch.arange(1 - seq, 1, device=self.position.device).view(seq, 1)
+        return visible
+
+    def mask(self, seq, out=None):
+        visible = self._mask_visible(seq)
+        if out is None:
+            out = torch.empty(visible.shape, device=self.position.device, dtype=self.key.dtype)
+        return out.zero_().masked_fill_(~visible, float("-inf"))
+
+    def prepare_mask(self, seq, dtype):
+        # Eager preparation keeps one stable mask per geometry/width for graphed layers.
+        t = self.tracker
+        previous = t.get("mask_step")
+        if previous is not None and previous[0] is t["step"] and previous[1] == dtype:
+            return
+        masks = t.setdefault("masks", {})
+        key = (seq, dtype)
+        if "slots" not in t or key not in masks:
+            with comfy.model_prefetch.pause_malloc_graph():
+                if "slots" not in t:
+                    t["slots"] = torch.arange(self.key.shape[2], device=self.position.device)
+                if key not in masks:
+                    masks[key] = torch.empty((self.seqlen.shape[0], 1, seq, self.key.shape[2]), device=self.position.device, dtype=dtype)
+        self.mask(seq, out=masks[key])
+        t["mask_step"] = (t["step"], dtype)
+
+    def get_mask(self, seq, dtype):
+        return self.tracker["masks"][(seq, dtype)]
 
 
 class Int8FixedKVCache(FixedKVState):
