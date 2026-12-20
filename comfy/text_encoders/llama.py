@@ -34,12 +34,7 @@ def get_graph_owner(module, graph_owners):
 
 
 class VerifyTree:
-    """Shape of one MTP verify step: draft tokens in a tree rooted at the committed next token.
-
-    Built from nested child lists. A node's first child is the MTP argmax, later children its
-    runner-ups, and only argmax-chain nodes have children. Rows are numbered depth-first, first
-    child first, so the chain is rows 0..chain and no row sits above its depth.
-    """
+    """Verification rows and their root-to-row attention paths."""
 
     def __init__(self, spec, capacity, device):
         self.device = device
@@ -63,14 +58,14 @@ class VerifyTree:
 
         add(spec, -1)
         count = len(self.parent)
-        self.chain = 0  # drafts on the argmax chain
+        self.chain = 0
         while self.children[self.chain]:
             self.chain = self.children[self.chain][0]
         self.fanout = max(len(c) for c in self.children)
         self.parent.extend([-1] * (self.rows - count))
         self.children.extend([] for _ in range(self.rows - count))
         self.depth.extend([0] * (self.rows - count))
-        # kitchen flash_attention_decode_tree_merge: bit t of row r's mask lets it attend row t
+        # Bit t of row r's mask lets it attend row t.
         mask = []
         for r in range(self.rows):
             bits, a = 0, r
@@ -83,8 +78,7 @@ class VerifyTree:
             self.mask = mask
         else:
             self.mask.copy_(mask)
-        # kitchen gated_delta_decode_deferred program: a chain row commits (bit 5) after its
-        # children's leaves ran against its state without committing
+        # Deferred DeltaNet commits a chain row (bit 5) after its child leaves.
         prog = []
         for r in range(self.chain + 1):
             prog.append(r | (32 if self.children[r] else 0))
@@ -147,6 +141,9 @@ class FixedKV:
 @dataclass
 class FixedKVState(FixedKV):
     tracker: dict = None
+
+    def set_verification_tree(self, tree):
+        self.tracker["tree"] = tree
 
     def restore_state(self, state):
         super().restore_state(state)
@@ -289,6 +286,10 @@ class KVCacheModel(nn.Module):
     def restore_state(self, state):
         for cache, saved in zip(self.caches + self.extra_caches, state, strict=True):
             cache.restore_state(saved)
+
+    def set_verification_tree(self, tree):
+        for cache in self.caches:
+            cache.set_verification_tree(tree)
 
 @dataclass
 class Llama2Config:
@@ -1346,22 +1347,27 @@ def generate_dtype(device):
 
 class BaseGenerate:
     def logits(self, x):
-        input = x[:, -1:]
+        return self._logits(x[:, -1:])
+
+    def _logits(self, input):
         if hasattr(self.model, "lm_head"):
             module = self.model.lm_head
         else:
             module = self.model.embed_tokens
 
         if not module.comfy_cast_weights:
-            return torch.nn.functional.linear(input, module.weight.to(x), None)
+            return torch.nn.functional.linear(input, module.weight.to(input), None)
         with comfy.ops.CastBiasWeightContext(module, input, offloadable=True) as (weight, _bias):
             return torch.nn.functional.linear(input, weight, None)
 
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype):
         return self.model.init_kv_cache(batch, max_cache_len, device, execution_dtype)
 
-    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
-        return self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+    def prefill(self, embeds, past_key_values, position_ids=None, intermediate_tail=None, **kwargs):
+        x, intermediate, caches = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+        if intermediate is not None and intermediate_tail is not None and intermediate.shape[2] > intermediate_tail:
+            intermediate = intermediate[:, :, -intermediate_tail:].clone()
+        return x, intermediate, caches
 
     def cache_capacity(self, needed, state):
         """The cache length for a generation that needs this many tokens on top of the state's."""
