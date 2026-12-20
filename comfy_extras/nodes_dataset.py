@@ -1008,6 +1008,7 @@ class CenterCropImagesNode(ImageProcessingNode):
     display_name="Crop Image (Center)"
     category="image/transform"
     description = "Center crop an image to the specified dimensions."
+    per_frame_process = False
     extra_inputs = [
         io.Int.Input("width", default=512, min=1, max=8192, tooltip="Crop width."),
         io.Int.Input("height", default=512, min=1, max=8192, tooltip="Crop height."),
@@ -1015,13 +1016,9 @@ class CenterCropImagesNode(ImageProcessingNode):
 
     @classmethod
     def _process(cls, image, width, height):
-        img = tensor_to_pil(image)
-        left = max(0, (img.width - width) // 2)
-        top = max(0, (img.height - height) // 2)
-        right = min(img.width, left + width)
-        bottom = min(img.height, top + height)
-        img = img.crop((left, top, right, bottom))
-        return pil_to_tensor(img)
+        left = max(0, (image.shape[2] - width) // 2)
+        top = max(0, (image.shape[1] - height) // 2)
+        return image[:, top:top + height, left:left + width, :].clone(memory_format=torch.contiguous_format)
 
 
 class RandomCropImagesNode(ImageProcessingNode):
@@ -1030,6 +1027,7 @@ class RandomCropImagesNode(ImageProcessingNode):
     display_name = "Crop Image (Random)"
     category="image/transform"
     description = "Randomly crop an image to the specified dimensions."
+    per_frame_process = False
 
     extra_inputs = [
         io.Int.Input("width", default=512, min=1, max=8192, tooltip="Crop width."),
@@ -1041,16 +1039,12 @@ class RandomCropImagesNode(ImageProcessingNode):
 
     @classmethod
     def _process(cls, image, width, height, seed):
-        np.random.seed(seed % (2**32 - 1))
-        img = tensor_to_pil(image)
-        max_left = max(0, img.width - width)
-        max_top = max(0, img.height - height)
-        left = np.random.randint(0, max_left + 1) if max_left > 0 else 0
-        top = np.random.randint(0, max_top + 1) if max_top > 0 else 0
-        right = min(img.width, left + width)
-        bottom = min(img.height, top + height)
-        img = img.crop((left, top, right, bottom))
-        return pil_to_tensor(img)
+        rng = np.random.RandomState(seed % (2**32 - 1))
+        max_left = image.shape[2] - width
+        max_top = image.shape[1] - height
+        left = rng.randint(0, max_left + 1) if max_left > 0 else 0
+        top = rng.randint(0, max_top + 1) if max_top > 0 else 0
+        return image[:, top:top + height, left:left + width, :].clone(memory_format=torch.contiguous_format)
 
 
 class NormalizeImagesNode(ImageProcessingNode):
