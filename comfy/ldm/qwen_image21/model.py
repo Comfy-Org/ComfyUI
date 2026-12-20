@@ -11,6 +11,7 @@ import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 import comfy.rmsnorm
+from comfy.configurable import ConfigurableModule
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.lightricks.model import TimestepEmbedding
@@ -167,6 +168,35 @@ class LastLayer(nn.Module):
         return comfy.quant_ops.ck.adaln(x, scale, torch.zeros_like(scale[:1]), self.norm.eps)
 
 
+class TargetEmbeddings(ConfigurableModule):
+    # latent offset per jointly generated target so the model can tell aligned outputs apart; none in the base model,
+    # a LoRA brings the (targets, channels) table under its "diffusion_model.target_embeddings.config" key
+    def __init__(self):
+        super().__init__()
+        self.weight = None
+
+    def with_config(self, encoded_config):
+        embeddings = TargetEmbeddings()
+        embeddings.load_state_dict({"config": encoded_config})
+        return embeddings
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        self.weight = state_dict.pop(prefix + "config", None)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.weight is not None:
+            destination[prefix + "config"] = self.weight
+
+    def forward(self, targets):
+        if self.weight is None:
+            return targets
+        weight = comfy.model_management.cast_to(self.weight, dtype=targets[0].dtype, device=targets[0].device)
+        # targets beyond the table pass through unchanged
+        return [t + weight[i, :, None, None] if i < weight.shape[0] else t for i, t in enumerate(targets)]
+
+
 class QwenImage21FunControlBlock(QwenImage21TransformerBlock):
     def __init__(self, dim, num_attention_heads, attention_head_dim, mlp_ratio=3, eps=1e-6, fused_mlp=True, first=False, dtype=None, device=None, operations=None):
         super().__init__(dim, num_attention_heads, attention_head_dim, mlp_ratio, eps, fused_mlp, dtype=dtype, device=device, operations=operations)
@@ -186,9 +216,10 @@ class QwenImage21FunControl(nn.Module):
         ])
 
     def init_stream(self, x, control, prefix_len):
-        # control latents fill the target rows, text and reference rows stay zero
+        # control latents fill the rows of every target, text and reference rows stay zero
         joint = torch.zeros_like(x)
-        joint[:, prefix_len:] = self.control_img_in(control)
+        control = self.control_img_in(control)
+        joint[:, prefix_len:] = control.repeat(1, (x.shape[1] - prefix_len) // control.shape[1], 1)
         return self.control_blocks[0].before_proj(joint) + x
 
     def step(self, index, c, mod, pe, attn_fn, prefix_len, transformer_options={}):
@@ -331,6 +362,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         self.time_text_embed = TimestepProjEmbeddings(self.inner_dim, dtype=dtype, device=device, operations=operations)
         self.txt_in = TextProjection(context_in_dim, self.inner_dim, eps=eps, dtype=dtype, device=device, operations=operations)
         self.img_in = operations.Linear(in_channels, self.inner_dim, bias=False, dtype=dtype, device=device)
+        self.target_embeddings = TargetEmbeddings()
 
         # one modulation shared by every block
         self.modulation = nn.Sequential(nn.SiLU(), operations.Linear(self.inner_dim, 4 * self.inner_dim, bias=False, dtype=dtype, device=device))
@@ -389,14 +421,16 @@ class QwenImage21Transformer2DModel(nn.Module):
         return cache, False
 
     def build_sequence(self, x, context, ref_latents, image_slots):
-        # text with each reference image spliced in at its slot, target image last
+        # text with each reference image spliced in at its slot, target image(s) last; several targets (x with an
+        # image dim before height) take consecutive rope frames and denoise as one jointly attending suffix
         txt = self.txt_in(context)
         slots = (image_slots + [txt.shape[1]] * len(ref_latents))[:len(ref_latents)]
         bounds = [0] + slots + [txt.shape[1]]
+        targets = self.target_embeddings(list(x.unbind(2)) if x.ndim == 5 else [x])
 
         parts, ids, segments = [], [], []
         pos, length = 0, 0
-        for (start, end), img in zip(zip(bounds[:-1], bounds[1:]), ref_latents + [x]):
+        for (start, end), imgs in zip(zip(bounds[:-1], bounds[1:]), [[r] for r in ref_latents] + [targets]):
             n = end - start
             if n > 0:
                 parts.append(txt[:, start:end])
@@ -404,15 +438,17 @@ class QwenImage21Transformer2DModel(nn.Module):
                 segments.append((length, length + n, torch.ones((n, length + n), dtype=torch.bool, device=x.device).tril(length)))
                 pos += n
                 length += n
-            h, w = img.shape[-2:]
-            parts.append(self.img_in(img.flatten(2).transpose(1, 2)))
-            # half a token where a reference grid has the other parity, so it centres on the target
-            hh = torch.arange(h, device=x.device, dtype=torch.float32) - (h - h // 2) + 0.5 * (h % 2 - x.shape[-2] % 2)
-            ww = torch.arange(w, device=x.device, dtype=torch.float32) - (w - w // 2) + 0.5 * (w % 2 - x.shape[-1] % 2)
-            ids.append(torch.stack([torch.full((h, w), pos, device=x.device, dtype=torch.float32), hh[:, None].expand(h, w), ww[None, :].expand(h, w)], dim=-1).flatten(0, 1))
-            segments.append((length, length + h * w, None))
-            pos += max(h, w)
-            length += h * w
+            segment_start = length
+            for img in imgs:
+                h, w = img.shape[-2:]
+                parts.append(self.img_in(img.flatten(2).transpose(1, 2)))
+                # half a token where a reference grid has the other parity, so it centres on the target
+                hh = torch.arange(h, device=x.device, dtype=torch.float32) - (h - h // 2) + 0.5 * (h % 2 - x.shape[-2] % 2)
+                ww = torch.arange(w, device=x.device, dtype=torch.float32) - (w - w // 2) + 0.5 * (w % 2 - x.shape[-1] % 2)
+                ids.append(torch.stack([torch.full((h, w), pos, device=x.device, dtype=torch.float32), hh[:, None].expand(h, w), ww[None, :].expand(h, w)], dim=-1).flatten(0, 1))
+                pos += max(h, w)
+                length += h * w
+            segments.append((segment_start, length, None))
 
         # (1, N, 1, ...): the layout the fused rms_rope wants for (B, N, H, D) queries
         pe = self.pe_embedder(torch.cat(ids, dim=0).unsqueeze(0)).transpose(1, 2).contiguous()
@@ -430,13 +466,14 @@ class QwenImage21Transformer2DModel(nn.Module):
             ).execute(x, timestep, context, ref_latents, image_slots, transformer_options, **kwargs)
 
     def _forward(self, x, timesteps, context, ref_latents=None, image_slots=None, transformer_options={}, prefix_cache=None, **kwargs):
-        B, C, H, W = x.shape
+        B, C = x.shape[:2]
+        H, W = x.shape[-2:]
         dtype = x.dtype
         ref_latents = list(ref_latents or [])
         image_slots = list(image_slots or [])
 
         hidden_states, pe, segments = self.build_sequence(x, context, ref_latents, image_slots)
-        prefix_len = hidden_states.shape[1] - H * W
+        prefix_len = hidden_states.shape[1] - H * W * (x.shape[2] if x.ndim == 5 else 1)
         patches = transformer_options.get("patches", {})
         for p in patches.get("post_input", []):
             out = p({"img": hidden_states, "pe": pe, "transformer_options": transformer_options})
@@ -452,10 +489,11 @@ class QwenImage21Transformer2DModel(nn.Module):
         if tiling:
             # only the target segment has every key and matches the layout
             image_starts = [start for start, _, mask in segments if mask is None]
-            grids = [(prefix_len, 1)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (H, W)]
+            targets = x.shape[2] if x.ndim == 5 else 1
+            grids = [(prefix_len, targets)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (H, W)]
             texts = [(start, end) for start, end, mask in segments if mask is not None]
             # a copy: layout tensors left in the caller's dict would outlive the memory compiler region
-            transformer_options = {**transformer_options, "torus": [torus_layout(hidden_states.shape[1], grids, texts, (1, H, W), tiling, pe[0, -H * W:, 0], q_start=prefix_len)]}
+            transformer_options = {**transformer_options, "torus": [torus_layout(hidden_states.shape[1], grids, texts, (targets, H, W), tiling, pe[0, prefix_len:prefix_len + H * W, 0], q_start=prefix_len)]}
 
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         cache, cached = None, False
@@ -519,5 +557,5 @@ class QwenImage21Transformer2DModel(nn.Module):
         with comfy.model_prefetch.pause_malloc_graph():
             output = self.norm_out(hidden_states[:, prefix_len:], temb[:-1])
             output = self.proj_out(output)
-            output = output.transpose(1, 2).reshape(B, self.out_channels, H, W)
+            output = output.transpose(1, 2).reshape(B, self.out_channels, *x.shape[2:])
         return output
