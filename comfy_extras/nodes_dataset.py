@@ -263,12 +263,9 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
                     * repeat
                 )
 
-        caption_file_path = [
-            f.replace(os.path.splitext(f)[1], ".txt") for f in image_files
-        ]
         captions = []
-        for caption_file in caption_file_path:
-            caption_path = os.path.join(sub_input_dir, caption_file)
+        for image_file in image_files:
+            caption_path = os.path.splitext(image_file)[0] + ".txt"
             if os.path.exists(caption_path):
                 with open(caption_path, "r", encoding="utf-8") as f:
                     caption = f.read().strip()
