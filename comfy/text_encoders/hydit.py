@@ -1,5 +1,5 @@
 from comfy import sd1_clip
-from transformers import BertTokenizer
+from .tokenizer import BertTokenizer
 from .spiece_tokenizer import SPieceTokenizer
 from .bert import BertModel
 import comfy.text_encoders.t5
