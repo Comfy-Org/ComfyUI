@@ -1,6 +1,7 @@
 import logging
 import os
 import json
+from collections import Counter
 
 import av
 import numpy as np
@@ -263,9 +264,23 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
                     * repeat
                 )
 
+        # Older PNG exports replaced every ".png" in the filename. Only use
+        # the old name if no other image could claim it, ignoring dataset repeats.
+        def legacy_key(path):
+            folder, name = os.path.split(path)
+            stem = os.path.splitext(name)[0].casefold().replace(".png", ".txt")
+            return folder, stem
+
+        legacy_counts = None
         captions = []
         for image_file in image_files:
             caption_path = os.path.splitext(image_file)[0] + ".txt"
+            folder, name = os.path.split(image_file)
+            if name.endswith(".png") and name.count(".png") > 1 and not os.path.exists(caption_path):
+                if legacy_counts is None:
+                    legacy_counts = Counter(legacy_key(path) for path in set(image_files))
+                if legacy_counts[legacy_key(image_file)] == 1:
+                    caption_path = os.path.join(folder, name.replace(".png", ".txt"))
             if os.path.exists(caption_path):
                 with open(caption_path, "r", encoding="utf-8") as f:
                     caption = f.read().strip()

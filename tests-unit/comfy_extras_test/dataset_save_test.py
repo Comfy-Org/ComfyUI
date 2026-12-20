@@ -1,4 +1,5 @@
 import torch
+from PIL import Image
 
 from comfy_extras import nodes_dataset
 
@@ -21,3 +22,29 @@ def test_dataset_captions_round_trip_with_extensions_in_prefix(tmp_path, monkeyp
         (0.0, "first"),
         (1.0, "second"),
     ]
+
+
+def test_legacy_caption_only_used_for_unambiguous_images(tmp_path, monkeypatch):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    folder = tmp_path / "dataset.png" / "2_examples"
+    folder.mkdir(parents=True)
+    Image.new("RGB", (8, 8)).save(folder / "cat.png_00000.png")
+    (folder / "cat.txt_00000.txt").write_text("legacy")
+
+    def load_captions():
+        return nodes_dataset.LoadImageTextDataSetFromFolderNode.execute("dataset.png").result[1]
+
+    assert load_captions() == ["legacy", "legacy"]
+    (folder / "cat.png_00000.txt").write_text("current")
+    assert load_captions() == ["current", "current"]
+
+
+def test_skip_ambiguous_legacy_captions(tmp_path, monkeypatch):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    for name in ("cat.png_00000.png", "cat.txt_00000.jpg", "dog.png.txt_00000.png", "dog.txt.png_00000.png"):
+        Image.new("RGB", (8, 8)).save(tmp_path / name)
+    (tmp_path / "cat.txt_00000.txt").write_text("cat")
+    (tmp_path / "dog.txt.txt_00000.txt").write_text("ambiguous")
+
+    _, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
+    assert sorted(captions) == ["", "", "", "cat"]
