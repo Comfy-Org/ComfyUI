@@ -164,19 +164,6 @@ class MuseGlimmerAttention(nn.Module):
             setattr(self, name, operations.Linear(k, n, bias=False, device=device, dtype=dtype))
         self.combined_qkvg = comfy.ops.CombinedLinear((self.q_proj, self.k_proj, self.v_proj, self.gate_proj))
 
-    def project(self, x):
-        c = self.config
-        shape = (*x.shape[:2], -1, c.head_dim)
-        qkvg = self.combined_qkvg.forward(x)
-        if qkvg is not NotImplemented:
-            q, k, v, gate = qkvg.split((self.inner, self.kv, self.kv, self.inner), dim=-1)
-            return (q.view(shape).transpose(1, 2),
-                    k.view(shape).transpose(1, 2),
-                    v.view(shape).transpose(1, 2), gate)
-        return (self.q_proj(x).view(shape).transpose(1, 2),
-                self.k_proj(x).view(shape).transpose(1, 2),
-                self.v_proj(x).view(shape).transpose(1, 2), self.gate_proj(x))
-
     def normalize(self, q, k, freqs_cis):
         q = rms_norm(q, eps=self.config.rms_norm_eps) * self.config.qk_scale_factor
         k = rms_norm(k, eps=self.config.rms_norm_eps)
@@ -203,7 +190,14 @@ class MuseGlimmerAttention(nn.Module):
 
     def forward(self, x, freqs_cis, attention_mask=None, cache=None, enable_graph=False, spec_decode=False):
         batch_size, length, _ = x.shape
-        q, k, v, gate = self.project(x)
+        qkvg = self.combined_qkvg.forward(x)
+        q, k, v, gate = (
+            qkvg.split((self.inner, self.kv, self.kv, self.inner), dim=-1)
+            if qkvg is not NotImplemented
+            else (self.q_proj(x), self.k_proj(x), self.v_proj(x), self.gate_proj(x))
+        )
+        shape = (batch_size, length, -1, self.config.head_dim)
+        q, k, v = (t.view(shape).transpose(1, 2) for t in (q, k, v))
         q, k = self.normalize(q, k, freqs_cis)
         past = cache.index if cache is not None else 0
 
