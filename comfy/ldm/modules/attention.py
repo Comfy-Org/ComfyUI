@@ -15,6 +15,7 @@ import comfy_kitchen
 
 from .diffusionmodules.util import AlphaBlender, timestep_embedding
 from .sub_quadratic_attention import efficient_dot_product_attention
+from .torus import torus_match, torus_joint_attention
 
 from comfy import model_management
 from comfy.configurable import ConfigurableModule
@@ -232,6 +233,15 @@ def wrap_attn(func):
         try:
             if "_inside_attn_wrapper" not in kwargs:
                 transformer_options = kwargs.get("transformer_options", None)
+                if transformer_options is not None and transformer_options.get("torus"):
+                    # seamless tiling
+                    q, k = (arg.peek() if containers is not None else arg for arg in args[:2])
+                    dim = 2 if kwargs.get("skip_reshape", False) else 1
+                    layout = torus_match(transformer_options["torus"], q.shape[dim], k.shape[dim])
+                    if layout is not None:
+                        if containers is not None:
+                            args = tuple(container.take() for container in containers) + args[3:]
+                        return torus_joint_attention(func, wrapper, layout, *args, **kwargs)
                 remove_attn_wrapper_key = True
                 kwargs["_inside_attn_wrapper"] = True
                 if transformer_options is not None:
@@ -242,7 +252,8 @@ def wrap_attn(func):
                                 return optimized_attention_override.container_function(*args, **kwargs)
                             args = tuple(container.take() for container in containers) + args[3:]
                         return optimized_attention_override(func, *args, **kwargs)
-                if preferred_attention is not None:
+                # Checkpoint-selected low precision kernels are inference only.
+                if preferred_attention is not None and not model_management.in_training:
                     attention = preferred_attention.function
                     if attention is not None:
                         return attention(*args, **kwargs)
