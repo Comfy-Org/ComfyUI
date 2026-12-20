@@ -407,10 +407,9 @@ class MuseGlimmerModel(nn.Module):
         return hidden, rope_matrix(self.compute_freqs_cis(positions, device))
 
     @staticmethod
-    def init_layer_caches(config, layers, batch, max_cache_len, device, execution_dtype, *, ring_extra=0, storage_device=None):
+    def init_layer_caches(config, layers, batch, max_cache_len, device, execution_dtype, *, ring_extra=0):
         caches = []
         shared = {}
-        kv_device = device if storage_device is None else storage_device
         for layer in layers:
             window = layer.self_attn.sliding_window
             if window:
@@ -425,16 +424,13 @@ class MuseGlimmerModel(nn.Module):
                 shared[geom] = _shared_kv_state(batch, device)
             pos, seqlen, last_written, tracker = shared[geom]
             shape = (batch, config.num_key_value_heads, capacity, config.head_dim)
-            key = torch.zeros(shape, device=kv_device, dtype=execution_dtype)
+            key = torch.zeros(shape, device="meta", dtype=execution_dtype)
             val = torch.zeros_like(key)
             if window:
                 caches.append(cls(key, val, 0, pos, seqlen, window=window, last_written=last_written, tracker=tracker))
             else:
                 caches.append(cls(key, val, 0, pos, seqlen, last_written=last_written, tracker=tracker))
         return caches
-
-    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, *, ring_extra=0):
-        return self.init_layer_caches(self.config, self.layers, batch, max_cache_len, device, execution_dtype, ring_extra=ring_extra)
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None,
                 final_layer_norm_intermediate=True, dtype=None, position_ids=None, embeds_info=None,
@@ -483,7 +479,7 @@ class MuseGlimmerModel(nn.Module):
                 intermediate_output = len(self.layers) + intermediate_output
 
         prefetch_modules = (
-            [(layer, kv.storage) if kv.storage is not None else layer for layer, kv in zip(self.layers, past_key_values)]
+            [(layer, kv.storage) for layer, kv in zip(self.layers, past_key_values)]
             if fixed_kv else list(self.layers)
         )
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
@@ -560,7 +556,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         self.dtype = dtype
         self.dflash = None
         self.generation_mode = False
-        self._kv_opts = (False, 0)
+        self._ring_extra = 0
         if dflash_config is not None:
             dflash_config = dict(dflash_config)
             dflash_config.setdefault("mlp_activation", dflash_config.get("hidden_act", "silu"))
@@ -602,26 +598,18 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         return self._apply_logit_post(super().logits(x))
 
     def cache_capacity(self, needed, state):
-        managed, _ = self._kv_opts
-        if not managed:
-            return needed
         capacity = state.get("capacity", (needed + 4095) // 4096 * 4096)
         if needed > capacity:
             raise ValueError(f"The saved cache holds {capacity} tokens but this generation needs {needed}")
         return capacity
 
-    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, *, ring_extra=None, managed=None):
-        default_managed, default_extra = self._kv_opts
-        use_managed = default_managed if managed is None else managed
-        extra = default_extra if ring_extra is None else ring_extra
-        storage_device = "meta" if use_managed else None
+    def init_kv_cache(self, batch, max_cache_len, device, execution_dtype, *, ring_extra=None):
+        extra = self._ring_extra if ring_extra is None else ring_extra
         caches = self.model.init_layer_caches(
             self.model.config, self.model.layers, batch, max_cache_len, device, execution_dtype,
-            ring_extra=extra, storage_device=storage_device,
+            ring_extra=extra,
         )
-        if use_managed:
-            return KVCacheModel(caches)
-        return caches
+        return KVCacheModel(caches)
 
     def _embed_tokens(self, tokens, dt):
         embed = self.model.embed_tokens
@@ -634,7 +622,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
 
     def save_generation_state(self, state, cache, ids, generator, capacity, position):
         super().save_generation_state(state, cache, ids, generator, capacity, position)
-        state["ring_extra"] = self._kv_opts[1]
+        state["ring_extra"] = self._ring_extra
 
     def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
         inter_tail = kwargs.pop("intermediate_tail", None)
@@ -691,18 +679,14 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             raise ValueError("DFlash M16 requires a backend with sixteen-row verification support")
         if max_length <= 0:
             return []
-        model_state = kwargs.get("model_state")
-        state = model_state.metadata if model_state is not None else None
+        model_state = kwargs["model_state"]
+        state = model_state.metadata
         initial_tokens = kwargs.get("initial_tokens", [])
-        merged_penalty = None
-        had_penalty = False
-        prev_penalty = None
-        if state is not None:
-            had_penalty = "penalty_tokens" in state
-            prev_penalty = state.get("penalty_tokens")
-            merged_penalty = sorted(set(prev_penalty or ()) | set(initial_tokens or ()))
-            if merged_penalty:
-                state["penalty_tokens"] = merged_penalty
+        had_penalty = "penalty_tokens" in state
+        prev_penalty = state.get("penalty_tokens")
+        merged_penalty = sorted(set(prev_penalty or ()) | set(initial_tokens or ()))
+        if merged_penalty:
+            state["penalty_tokens"] = merged_penalty
         batch_size = embeds.shape[0] if embeds is not None and embeds.ndim == 3 else 1
         execution_dtype = kwargs.get("execution_dtype")
         dt = execution_dtype if execution_dtype is not None else (generate_dtype(embeds.device) if embeds is not None else None)
@@ -714,8 +698,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         )
         try:
             if not dflash_ok:
-                ring_extra = state.get("ring_extra", 0) if state is not None else 0
-                self._kv_opts = (model_state is not None, ring_extra)
+                self._ring_extra = state.get("ring_extra", 0)
                 try:
                     return super().generate(
                         embeds=embeds, do_sample=do_sample, max_length=max_length, temperature=temperature,
@@ -723,7 +706,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                         seed=seed, stop_tokens=stop_tokens, **kwargs,
                     )
                 finally:
-                    self._kv_opts = (False, 0)
+                    self._ring_extra = 0
             sampling = None
             if do_sample and temperature != 0.0:
                 sampling = {"temperature": temperature, "top_k": top_k, "top_p": top_p, "min_p": min_p,
@@ -731,18 +714,17 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
             return self._generate_dflash(
                 embeds, max_length, stop_tokens, mtp, sampling=sampling,
                 position_ids=kwargs.get("position_ids"),
-                initial_tokens=merged_penalty if merged_penalty is not None else initial_tokens,
+                initial_tokens=merged_penalty,
                 execution_dtype=execution_dtype,
                 repetition_penalty=repetition_penalty,
                 presence_penalty=kwargs.get("presence_penalty", 0.0) or 0.0,
                 model_state=model_state, drafter=drafter,
             )
         except Exception:
-            if state is not None:
-                if had_penalty:
-                    state["penalty_tokens"] = prev_penalty
-                else:
-                    state.pop("penalty_tokens", None)
+            if had_penalty:
+                state["penalty_tokens"] = prev_penalty
+            else:
+                state.pop("penalty_tokens", None)
             raise
 
     def _generate_dflash(self, embeds, max_length, stop_tokens, mtp, sampling=None, position_ids=None,
@@ -764,8 +746,7 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         verify_widths = (8, 16) if depth_adaptive else (capacity,)
         max_rows = 16 if depth_adaptive else max(8, capacity)
 
-        managed = model_state is not None
-        state = model_state.metadata if managed else {}
+        state = model_state.metadata
         past_length = state.get("length", 0)
         has_saved_cache = "caches" in state
         ring_extra = state.get("ring_extra", 0 if has_saved_cache else SPEC_ROWS)
@@ -774,19 +755,11 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
                 f"The saved cache was created without speculative ring headroom (ring_extra={ring_extra}); "
                 f"start a fresh state or disable DFlash for sequences exceeding sliding_window={cfg.sliding_window}"
             )
-        self._kv_opts = (managed, ring_extra)
-        try:
-            cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + max_rows - 1, state)
-            generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
-            cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, ring_extra=ring_extra, managed=managed)
-            if isinstance(cache, KVCacheModel):
-                cache = cache.load(model_state, device)
-                self.restore_generation_state(state, cache, generator)
-                pkv = cache.caches
-            else:
-                pkv = cache
-        finally:
-            self._kv_opts = (False, 0)
+        cap = self.cache_capacity(past_length + embeds.shape[1] + max_length + max_rows - 1, state)
+        generator = torch.Generator(device=device).manual_seed(sampling["seed"]) if sampling is not None else None
+        cache = self.init_kv_cache(embeds.shape[0], cap, device, dt, ring_extra=ring_extra).load(model_state, device)
+        self.restore_generation_state(state, cache, generator)
+        pkv = cache.caches
 
         head = self.model.lm_head
 
@@ -981,9 +954,8 @@ class MuseGlimmer30B(BaseLlama, BaseGenerate, nn.Module):
         finally:
             console.close()
             comfy.model_prefetch.cleanup_prefetch_queues()
-        if isinstance(cache, KVCacheModel):
-            self.save_generation_state(state, cache, ids, generator, cap, pkv[0].index + rope_offset)
-            state["ring_extra"] = ring_extra
+        self.save_generation_state(state, cache, ids, generator, cap, pkv[0].index + rope_offset)
+        state["ring_extra"] = ring_extra
         return ids
 
 
