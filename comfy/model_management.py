@@ -643,13 +643,162 @@ REGISTERABLE_PIN_HYSTERESIS = 2048 * 1024 * 1024
 WINDOWS_PIN_EVICTION_SWAP_PERCENT = 5.0
 WINDOWS_PIN_EVICTION_EMERGENCY_AVAILABLE = 512 * 1024 ** 2
 
-def module_size(module):
-    module_mem = 0
-    sd = module.state_dict()
-    for k in sd:
-        t = sd[k]
-        module_mem += t.nbytes
-    return module_mem
+def _tensor_physical_entries(tensor):
+    """Yield physical underlying tensors for byte accounting (unwrapping QuantizedTensor once)."""
+    if isinstance(tensor, comfy.quant_ops.QuantizedTensor):
+        qdata = getattr(tensor, "_qdata", None)
+        if torch.is_tensor(qdata):
+            yield qdata
+        params = getattr(tensor, "_params", None)
+        if params is not None:
+            for val in vars(params).values():
+                if torch.is_tensor(val):
+                    yield val
+    elif torch.is_tensor(tensor):
+        yield tensor
+
+
+def _iter_module_physical_tensors(module, *, exclude_host_only: bool = False):
+    """Yield deduplicated physical tensors owned by ``module`` (parameters + buffers)."""
+    seen = set()
+
+    def _walk(mod):
+        if exclude_host_only and getattr(mod, "_comfy_host_only", False):
+            return
+        for param in mod._parameters.values():
+            if param is None:
+                continue
+            for t in _tensor_physical_entries(param):
+                key = ("id", id(t)) if (t.is_meta or t.nbytes == 0) else ("ptr", t.device.type, t.device.index, int(t.data_ptr()), int(t.nbytes))
+                if key not in seen:
+                    seen.add(key)
+                    yield t
+        for buf in mod._buffers.values():
+            if buf is None:
+                continue
+            for t in _tensor_physical_entries(buf):
+                key = ("id", id(t)) if (t.is_meta or t.nbytes == 0) else ("ptr", t.device.type, t.device.index, int(t.data_ptr()), int(t.nbytes))
+                if key not in seen:
+                    seen.add(key)
+                    yield t
+        for child in mod._modules.values():
+            if child is not None:
+                yield from _walk(child)
+
+    yield from _walk(module)
+
+
+def module_physical_bytes(module, *, exclude_host_only: bool = False) -> int:
+    """Compute exact deduplicated physical storage bytes for a module tree."""
+    if not hasattr(module, "_parameters") or not hasattr(module, "_buffers"):
+        module_mem = 0
+        sd = module.state_dict()
+        for k in sd:
+            t = sd[k]
+            module_mem += t.nbytes
+        return module_mem
+    return sum(int(t.nbytes) for t in _iter_module_physical_tensors(module, exclude_host_only=exclude_host_only))
+
+
+def estimate_dynamic_vram_resident_bytes(module) -> dict[str, int]:
+    """Preflight helper reporting exact physical bytes staged vs eagerly moved under dynamic VRAM.
+
+    Separates VBAR-staged primary weights/biases from eagerly transferred auxiliary buffers
+    (e.g. ST16 tiles, W4 block/global scales, G32 scales) and host-only PLE tables so
+    callers get an honest minimum resident-VRAM floor before loading.
+    """
+    staged_vbar_bytes = 0
+    forced_param_bytes = 0
+    st16_tile_bytes = 0
+    w4_scale_bytes = 0
+    g32_scale_bytes = 0
+    other_buffer_bytes = 0
+    host_only_bytes = 0
+    seen_device = set()
+    seen_host = set()
+
+    def _key(t):
+        if t.is_meta or t.nbytes == 0:
+            return ("id", id(t))
+        return ("ptr", t.device.type, t.device.index, int(t.data_ptr()), int(t.nbytes))
+
+    def _walk(mod, in_host_only: bool):
+        nonlocal staged_vbar_bytes, forced_param_bytes
+        nonlocal st16_tile_bytes, w4_scale_bytes, g32_scale_bytes, other_buffer_bytes, host_only_bytes
+        host_only = in_host_only or bool(getattr(mod, "_comfy_host_only", False))
+        has_cast = hasattr(mod, "comfy_cast_weights")
+        # Determine if this module is small enough to be force-loaded (matches ModelPatcherDynamic 16 KiB rule).
+        mod_bytes = 0
+        if has_cast and not host_only:
+            for p in mod._parameters.values():
+                if p is not None:
+                    for t in _tensor_physical_entries(p):
+                        mod_bytes += int(t.nbytes)
+        is_staged_leaf = has_cast and not host_only and mod_bytes > 16 * 1024
+
+        for pname, param in mod._parameters.items():
+            if param is None:
+                continue
+            for t in _tensor_physical_entries(param):
+                k = _key(t)
+                if host_only:
+                    if k not in seen_host:
+                        seen_host.add(k)
+                        host_only_bytes += int(t.nbytes)
+                else:
+                    if k not in seen_device:
+                        seen_device.add(k)
+                        if is_staged_leaf and pname in ("weight", "bias"):
+                            staged_vbar_bytes += int(t.nbytes)
+                        else:
+                            forced_param_bytes += int(t.nbytes)
+
+        for bname, buf in mod._buffers.items():
+            if buf is None:
+                continue
+            for t in _tensor_physical_entries(buf):
+                k = _key(t)
+                if host_only:
+                    if k not in seen_host:
+                        seen_host.add(k)
+                        host_only_bytes += int(t.nbytes)
+                else:
+                    if k not in seen_device:
+                        seen_device.add(k)
+                        nb = int(t.nbytes)
+                        if bname == "_dyn_st16_tiles":
+                            st16_tile_bytes += nb
+                        elif bname in ("_nvfp4_block_scale", "_nvfp4_global_scale"):
+                            w4_scale_bytes += nb
+                        elif bname == "_dp4a_w_amax":
+                            g32_scale_bytes += nb
+                        else:
+                            other_buffer_bytes += nb
+
+        for child in mod._modules.values():
+            if child is not None:
+                _walk(child, host_only)
+
+    _walk(module, False)
+    eager_aux_buffer_bytes = st16_tile_bytes + w4_scale_bytes + g32_scale_bytes + other_buffer_bytes
+    minimum_resident_vram_bytes = eager_aux_buffer_bytes + forced_param_bytes
+    return {
+        "staged_vbar_bytes": staged_vbar_bytes,
+        "forced_param_bytes": forced_param_bytes,
+        "eager_aux_buffer_bytes": eager_aux_buffer_bytes,
+        "st16_tile_bytes": st16_tile_bytes,
+        "w4_scale_bytes": w4_scale_bytes,
+        "g32_scale_bytes": g32_scale_bytes,
+        "other_buffer_bytes": other_buffer_bytes,
+        "host_only_bytes": host_only_bytes,
+        "minimum_resident_vram_bytes": minimum_resident_vram_bytes,
+        "total_device_eligible_bytes": staged_vbar_bytes + minimum_resident_vram_bytes,
+        "total_physical_model_bytes": staged_vbar_bytes + minimum_resident_vram_bytes + host_only_bytes,
+    }
+
+
+def module_size(module, exclude_host_only: bool = False):
+    return module_physical_bytes(module, exclude_host_only=exclude_host_only)
 
 def mark_mmap_dirty(storage):
     mmap_refs = getattr(storage, "_comfy_tensor_mmap_refs", None)
@@ -917,8 +1066,15 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
             if current_loaded_models[i].model.is_dynamic() and for_dynamic:
                 #don't actually unload dynamic models for the sake of other dynamic models
                 #as that works on-demand.
+                if memory_to_free > 0 and invalidate_model_cuda_graphs(current_loaded_models[i].model) > 0:
+                    soft_empty_cache()
                 memory_required -= current_loaded_models[i].model.loaded_size()
                 memory_to_free = 0
+        if memory_to_free > 0:
+            if invalidate_model_cuda_graphs(current_loaded_models[i].model) > 0:
+                soft_empty_cache()
+                if not DISABLE_SMART_MEMORY and device is not None:
+                    memory_to_free = memory_required - get_free_memory(device)
         if memory_to_free > 0 and current_loaded_models[i].model_unload(memory_to_free):
             logging.debug(f"Unloading {current_loaded_models[i].model.model.__class__.__name__}")
             unloaded_model.append(i)
@@ -999,6 +1155,20 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         if not loaded_model.model.is_dynamic():
             total_pins_required[device] = total_pins_required.get(device, 0) + loaded_model.model_memory()
 
+    models_to_load_ids = {id(loaded_model.model) for loaded_model in models_to_load}
+    graphs_invalidated = False
+    for device, req_mem in total_memory_required.items():
+        if device == torch.device("cpu"):
+            continue
+        if req_mem * 1.1 + extra_mem <= get_free_memory(device):
+            continue
+        for loaded in current_loaded_models:
+            if id(loaded.model) not in models_to_load_ids and loaded.device == device:
+                if invalidate_model_cuda_graphs(loaded.model) > 0:
+                    graphs_invalidated = True
+    if graphs_invalidated:
+        soft_empty_cache()
+
     for device in total_memory_required:
         if device != torch.device("cpu"):
             free_memory(total_memory_required[device] * 1.1 + extra_mem,
@@ -1055,15 +1225,37 @@ def loaded_models(only_currently_used=False):
     return output
 
 
+def invalidate_model_cuda_graphs(model) -> int:
+    """Invoke ``invalidate_cuda_graphs()`` on any module inside ``model`` that supports it."""
+    if model is None:
+        return 0
+    target = getattr(model, "model", model) if not hasattr(model, "modules") else model
+    if target is None or not hasattr(target, "modules"):
+        fn = getattr(model, "invalidate_cuda_graphs", None)
+        if callable(fn):
+            res = fn()
+            return int(res) if isinstance(res, int) else 0
+        return 0
+    invalidated = 0
+    for mod in target.modules():
+        fn = getattr(mod, "invalidate_cuda_graphs", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, int):
+                invalidated += res
+    return invalidated
+
+
 def cleanup_models_gc():
     do_gc = False
 
     for i in range(len(current_loaded_models)):
         cur = current_loaded_models[i]
         if cur.is_dead():
-            logging.info("Potential memory leak detected with model {}, doing a full garbage collect, for maximum performance avoid circular references in the model code.".format(cur.real_model().__class__.__name__))
+            invalidate_model_cuda_graphs(cur.real_model())
+            if not do_gc:
+                logging.info("Potential memory leak detected with model {}, doing a full garbage collect, for maximum performance avoid circular references in the model code.".format(cur.real_model().__class__.__name__))
             do_gc = True
-            break
 
     if do_gc:
         gc.collect()
@@ -2265,6 +2457,8 @@ def soft_empty_cache(force=False):
 def unload_all_models():
     for device in get_all_torch_devices():
         free_memory(1e30, device)
+    if torch.cuda.is_available() and hasattr(torch, "accelerator") and hasattr(torch.accelerator, "empty_host_cache"):
+        torch.accelerator.empty_host_cache()
 
 def unload_model_and_clones(model: ModelPatcher, unload_additional_models=True, all_devices=False):
     'Unload only model and its clones - primarily for multigpu cloning purposes.'
