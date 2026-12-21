@@ -159,14 +159,21 @@ class CandidateSelector(nn.Module):
         self.predecessor_codebook = ops.Embedding(config.vocab_size, rank, device=device, dtype=dtype)
         self.successor_codebook = ops.Embedding(config.vocab_size, rank, device=device, dtype=dtype)
 
+    @staticmethod
+    def _embed_codebook(codebook, indices, dtype):
+        out = codebook(indices, out_dtype=dtype)
+        return out.to(dtype) if out.dtype != dtype else out
+
     def forward(self, hidden, logits, anchor):
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=False)
         hidden = self.hidden_projection(hidden)
-        successor = self.successor_codebook(candidates)
+        dtype = hidden.dtype
+        unary = unary.to(dtype)
+        successor = self._embed_codebook(self.successor_codebook, candidates, dtype)
         path = []
         predecessor = anchor[:, 0]
         for i in range(hidden.shape[1]):
-            query = self.predecessor_codebook(predecessor) * hidden[:, i]
+            query = self._embed_codebook(self.predecessor_codebook, predecessor, dtype) * hidden[:, i]
             scores = unary[:, i] + torch.bmm(successor[:, i], query.unsqueeze(-1)).squeeze(-1)
             predecessor = candidates[:, i].gather(-1, scores.argmax(-1, keepdim=True)).squeeze(-1)
             path.append(predecessor)

@@ -536,18 +536,6 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
             return result[0], inter, result[2]
         return result
 
-    @staticmethod
-    def _dflash_dtype_compatible(drafter, dt):
-        selector = getattr(drafter, "candidate_selector", None)
-        if selector is None:
-            return True
-        for attr in ("predecessor_codebook", "successor_codebook"):
-            mod = getattr(selector, attr, None)
-            weight = getattr(mod, "weight", None)
-            if isinstance(weight, torch.Tensor) and weight.dtype.is_floating_point and weight.dtype != dt:
-                return False
-        return True
-
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
                  min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = resolve_generation_mode(kwargs.pop("mtp", True), False, self.dflash is not None)
@@ -568,12 +556,10 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
             state["penalty_tokens"] = merged_penalty
         batch_size = embeds.shape[0] if embeds is not None and embeds.ndim == 3 else 1
         execution_dtype = kwargs.get("execution_dtype")
-        dt = execution_dtype if execution_dtype is not None else (generate_dtype(embeds.device) if embeds is not None else None)
         dflash_ok = (
             drafter is not None
             and kwargs.get("initial_input_ids") is None
             and batch_size == 1
-            and (dt is None or self._dflash_dtype_compatible(drafter, dt))
         )
         try:
             if not dflash_ok:

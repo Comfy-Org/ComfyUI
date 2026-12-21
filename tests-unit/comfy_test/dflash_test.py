@@ -469,3 +469,20 @@ def test_gqa_folded_attention_matches_sdpa(heads, kv_heads, length, cap):
     ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
     ref = ref.transpose(1, 2).reshape(2, length, heads * 64)
     torch.testing.assert_close(dflash.gqa_folded_attention(q, k, v, mask), ref, rtol=1e-5, atol=1e-5)
+
+
+def test_candidate_selector_casts_fp32_codebooks_to_bf16():
+    cfg = SimpleNamespace(
+        hidden_size=16, vocab_size=32,
+        dflash_config={"selector_rank": 8, "selector_top_k": 4},
+    )
+    sel = CandidateSelector(cfg, device="cpu", dtype=torch.bfloat16, ops=comfy.ops.disable_weight_init)
+    with torch.no_grad():
+        sel.hidden_projection.weight.normal_(std=0.1)
+        sel.predecessor_codebook.weight = torch.nn.Parameter(torch.randn(32, 8, dtype=torch.float32))
+        sel.successor_codebook.weight = torch.nn.Parameter(torch.randn(32, 8, dtype=torch.float32))
+    hidden = torch.randn(1, 4, 16, dtype=torch.bfloat16)
+    logits = torch.randn(1, 4, 32, dtype=torch.bfloat16)
+    anchor = torch.tensor([[3]], dtype=torch.long)
+    out = sel(hidden, logits, anchor)
+    assert out.shape == (1, 4) and out.dtype == torch.long
