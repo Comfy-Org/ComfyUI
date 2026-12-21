@@ -207,7 +207,11 @@ class Flux3(nn.Module):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
             img = block(img, [(0, H * W, early)], pe[:, :H * W], transformer_options)
 
-        torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1, out=x)
+        if comfy.model_management.in_training:
+            # out= has no autograd support, so training builds the joint sequence with a plain cat
+            x = torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1)
+        else:
+            torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1, out=x)
         del img, parts
         transformer_options["total_blocks"] = len(self.single_blocks)
         transformer_options["block_type"] = "single"
