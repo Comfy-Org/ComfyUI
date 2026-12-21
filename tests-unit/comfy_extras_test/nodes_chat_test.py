@@ -64,6 +64,7 @@ class Clip:
 
     def generate(self, tokens, state, **kwargs):
         assert "chat history" not in state.metadata
+        assert "user_metadata" not in state.metadata
         turn = state.metadata.get("turn", 0) + 1
         self.turns.append(turn)
         state.metadata.update(turn=turn, pending=[self.reply])
@@ -253,6 +254,7 @@ def test_native_generation_saves_two_turns_and_streams_before_terminal_output(se
     filename = saved_filename(server)
     state = ModelState.open(chat.state_path(filename))
     assert state.metadata["turn"] == 2 and state.tensors["counter"].item() == 2
+    assert state.metadata["user_metadata"] == {}
     assert Loader.clip.turns == [1, 2]
     history = chat.read_chat_history(filename)
     assert [(m["kind"], m["text"]) for m in history] == [
@@ -275,7 +277,9 @@ def test_native_generation_saves_two_turns_and_streams_before_terminal_output(se
 def test_history_only_state_does_not_initialize_inference(server):
     earlier = [{"message_id": "earlier", "kind": "user", "text": "previous message"}]
     graph = prompt()
-    graph["4"]["inputs"]["filename"] = initial_state({"chat history": earlier})
+    graph["4"]["inputs"]["filename"] = initial_state({
+        "chat history": earlier, "user_metadata": {"conversation_name": "test", "message_index": 7},
+    })
     Loader.clip = Clip()
     asyncio.run(routes(lambda client: run_turn(server, client, graph, "new", "hello")))
     assert Loader.clip.turns == [1]
@@ -545,14 +549,18 @@ def test_saved_chat_media_uses_assets_hashes(server, monkeypatch, tmp_path):
     engine.dispose()
 
 
-def test_chat_files_list_all_model_states_without_loading_tensors(server, monkeypatch, tmp_path):
-    filename = initial_state({})
+def test_chat_files_list_all_model_states_and_opaque_metadata_without_loading_tensors(server, monkeypatch, tmp_path):
+    metadata = {"conversation_name": [], "message_index": -123, "custom": {"value": True}}
+    filename = initial_state({"user_metadata": metadata})
     original = Path(chat.state_path(filename)).read_bytes()
     for directory, name in (("input", "uploaded.safetensors"), ("models/model_states", "saved.safetensors")):
         path = tmp_path / directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
         asyncio.run(ModelState().save_async(str(path)))
     safetensors.torch.save_file({}, str(tmp_path / "output" / "unrelated.safetensors"))
+    for index, value in enumerate(("not json", "[]")):
+        safetensors.torch.save_file({}, str(tmp_path / "output" / f"invalid-{index}.safetensors"),
+                                    metadata={METADATA_KEY: value})
     (tmp_path / "output" / "reserved_00001_.safetensors").touch()
 
     def no_load(*args, **kwargs):
@@ -563,12 +571,51 @@ def test_chat_files_list_all_model_states_without_loading_tensors(server, monkey
         response = await client.get("/chat/files")
         assert response.headers["Cache-Control"] == "no-store"
         assert await response.json() == [
-            filename, "saved.safetensors", "uploaded.safetensors [input]",
+            [filename, metadata], ["saved.safetensors", {}], ["uploaded.safetensors [input]", {}],
         ]
         assert Path(chat.state_path(filename)).read_bytes() == original
         assert (await client.post("/chat/files", json={})).status == 405
         assert (await client.post("/chat/reset", json={})).status == 404
     asyncio.run(routes(test))
+
+
+def test_chat_metadata_round_trips_without_interpreting_or_incrementing_fields(server):
+    Loader.clip = Clip()
+    graph = prompt()
+    metadata = {"conversation_name": "Trip 🌸 / %year%", "message_index": 37, "custom": {"values": [1, True, None]}}
+    graph["4"]["inputs"]["metadata"] = json.dumps(metadata)
+    graph["4"]["inputs"]["filename_prefix"] = "unrelated/snapshot"
+
+    async def test(client):
+        executor = await run_turn(server, client, graph, "first", "hello")
+        first = saved_filename(server)
+        first_bytes = Path(chat.state_path(first)).read_bytes()
+        await run_turn(server, client, graph, "second", "continue", executor)
+        second = saved_filename(server)
+        assert first != second
+        assert Path(chat.state_path(first)).read_bytes() == first_bytes
+        for filename in (first, second):
+            with safetensors.safe_open(chat.state_path(filename), "pt") as file:
+                assert json.loads(file.metadata()[METADATA_KEY])["user_metadata"] == metadata
+        outputs = [data["output"]["files"][0] for event, data, _ in server.events if event == "executed"]
+        assert [saved["metadata"] for saved in outputs] == [metadata, metadata]
+        assert await (await client.get("/chat/files")).json() == [[first, metadata], [second, metadata]]
+    asyncio.run(routes(test))
+
+
+@pytest.mark.parametrize("metadata", ["not json", "[]"])
+def test_invalid_metadata_does_not_write_a_snapshot(server, tmp_path, metadata):
+    graph = snapshot_prompt()
+    graph["4"]["inputs"]["metadata"] = metadata
+
+    async def test():
+        valid, error, outputs, _ = await execution.validate_prompt("invalid-metadata", graph, None)
+        assert valid, error
+        executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+        run = await asyncio.to_thread(executor.execute, graph, "invalid-metadata", {"client_id": "rattus"}, outputs)
+        assert not run.success
+        assert not list((tmp_path / "output").rglob("*.safetensors"))
+    asyncio.run(test())
 
 
 def test_clearing_selected_file_starts_fresh_and_preserves_previous_state(server):
