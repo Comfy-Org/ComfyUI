@@ -10,7 +10,6 @@ import re
 import time
 from dataclasses import dataclass, field
 from functools import partial
-from time import perf_counter
 from typing import Any, Optional
 
 import numpy as np
@@ -56,7 +55,6 @@ from .llama import (
     validate_repetition_penalty,
 )
 from .qwen35 import Qwen35VisionModel, QWEN35_VISION_DEFAULTS, apply_partial_rope
-from .qwen4_suffix_draft import Qwen4SuffixDrafter
 from .qwen4_dflash2 import Qwen4DFlash2Drafter, load_dflash2_weights
 
 from .qwen4_ple_cache import DEFAULT_CACHE_BYTES, GPUPLECache, HostPLEStagingCache, advise_random_rows
@@ -7037,7 +7035,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         spec_mode=None,
         dflash2_block_size=None,
         screen_quantized_lm_head=False,
-        suffix=False,
         dflash2=None,
         **kwargs,
     ):
@@ -7075,17 +7072,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
 
         is_greedy = (not do_sample) or (float(temperature) == 0.0)
         if not is_greedy or embeds.shape[0] != 1:
-            suffix = False
             dflash2 = None
         if state:
             dflash2 = None
-        if suffix:
-            if suffix is True:
-                suffix = Qwen4SuffixDrafter()
-            if initial_input_ids is not None:
-                suffix.extend(initial_input_ids.reshape(-1)[-suffix.capacity:].tolist())
-            elif not state and len(initial_tokens) > 0:
-                suffix.extend(initial_tokens[-suffix.capacity:])
         draft = dflash2
         if draft is None and (spec_mode == "dflash2" or mtp_opt == "dflash2") and is_greedy and embeds.shape[0] == 1 and not state:
             draft = self.dflash2
@@ -7178,13 +7167,13 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         pending_draft = None
         pending_mtp = None
         readback = None
-        if draft is not None or mtp_enabled or suffix:
+        if draft is not None or mtp_enabled:
             readback = torch.empty(16, dtype=torch.long, device="cpu", pin_memory=device.type == "cuda")
         mtp_active = mtp_enabled
         policy = _MTPCostPolicy() if mtp_enabled and mtp_adaptive else None
 
         pipeline = (device.type == "cuda" and ple_state is not None and is_greedy
-                    and not penalize and not suffix and policy is None and readback is not None)
+                    and not penalize and policy is None and readback is not None)
 
         def _exit_whole_graph_stack() -> None:
             nonlocal whole_graph_stack, whole_graph_sig, pending_graph_out
@@ -7299,14 +7288,12 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 last_host_token_id = token_id
                 generated_token_ids.append(token_id)
                 report_generated_tokens(generated_token_ids)
-                if suffix:
-                    suffix.extend([token_id])
                 pbar.update(1)
                 tbar.update(1)
                 if (
                     ple_state is not None
                     and self.model.config.ple_layer_idx >= 0
-                    and (draft is not None or mtp_enabled or suffix is not None)
+                    and (draft is not None or mtp_enabled)
                 ):
                     ple = self.model.layers[self.model.config.ple_layer_idx].ple
                     ple.start_gpu_cache(self.model.config, device, execution_dtype)
@@ -7362,7 +7349,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 if counters is not None and hasattr(counters, "whole_graph_eager_fallbacks"):
                                     counters.whole_graph_eager_fallbacks += 1
 
-                        if (isinstance(draft, Qwen4DFlash2Drafter) and not suffix and not penalize
+                        if (isinstance(draft, Qwen4DFlash2Drafter) and not penalize
                                 and device.type == "cuda" and self.model.enable_block_cuda_graphs
                                 and not comfy.model_management.args.disable_cuda_graphs
                                 and (whole_graph_sig is None or draft.graph_safe(device))):
@@ -7391,26 +7378,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                     cand_tokens = None
                     measure = False
                     cur_rope_start = next_pos if next_pos is not None else past_len
-                    source = "mtp" if mtp_active else "dflash2" if draft is not None else "decode"
-                    calibrating = False
-                    from_suffix = False
-                    if suffix and pending_graph_out is None:
-                        suffix_start = perf_counter()
-                        if rem_tokens > suffix.verify_k and past_len > 0:
-                            calibrating = suffix.needs_calibration(source)
-                            proposal = [token_id] * suffix.verify_k if calibrating else suffix.propose(source)[:suffix.verify_k]
-                            if proposal:
-                                from_suffix = True
-                                draft_k = len(proposal)
-                                verify_m = draft_k + 1
-                                cand_tokens = [last_host_token_id, *proposal]
-                                window = torch.tensor(cand_tokens, device=device)
-                                use_verify_graph = whole_graph_sig is not None and past_len + verify_m <= max_graph_past
-                                if not use_verify_graph:
-                                    _exit_whole_graph_stack()
-                    if from_suffix:
-                        pending_draft = None
-                    elif draft is not None and past_len > 0 and (
+                    if draft is not None and past_len > 0 and (
                         rem_tokens >= (4 if adaptive_width else draft_width)
                         or (draft_tails and past_len + draft_width <= max_cache_len)
                     ):
@@ -7565,8 +7533,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             else:
                                 matches = window[1:] == v_argmax[:-1]
                                 count = matches.long().cumprod(0).sum().reshape(1) + 1
-                                if calibrating:
-                                    count.fill_(1)
                                 if (pipeline and mtp_active and rem_tokens > 2
                                         and mtp_pos_start + 2 * verify_m - 1 <= mtp_kv.capacity):
                                     pending_mtp = self._draft_after_verify(
@@ -7649,7 +7615,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         v_commit_fn(eff_n_acc)
                         del v_commit_fn
                         if eff_n_acc < verify_m:
-                            if mtp_active and not from_suffix and counters is not None and hasattr(counters, "mtp_rollbacks"):
+                            if mtp_active and counters is not None and hasattr(counters, "mtp_rollbacks"):
                                 counters.mtp_rollbacks += 1
 
                         if draft is not None:
@@ -7662,18 +7628,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 draft_width = max(4, verify_m - 2)
                             elif adaptive_width and eff_n_acc == verify_m:
                                 draft_width = min(dflash2_block_size, verify_m + 2)
-                        elif mtp_active and from_suffix:
-                            # Keep the head ready for the first miss, without running its LM head.
-                            ids = window[:eff_n_acc].view(1, -1)
-                            pos = torch.arange(cur_rope_start, cur_rope_start + eff_n_acc, device=device).unsqueeze(0)
-                            hidden = torch.cat((anchor_hc, v_hc[:, :eff_n_acc - 1]), dim=1)
-                            self.mtp(self.model.embed_tokens(ids).to(execution_dtype), hidden,
-                                     self.model.compute_freqs_cis(pos, device), past_key_value=mtp_kv, position_ids=pos)
                         elif mtp_active:
                             mtp_kv.index = mtp_pos_start + (eff_n_acc if pending_mtp is not None else min(eff_n_acc, draft_k))
                         if mtp_active:
                             anchor_hc = v_hc[:, eff_n_acc - 1 : eff_n_acc, :, :].clone()
-                        if mtp_active and pending_mtp is None and not from_suffix and eff_n_acc == verify_m and not step_stopped:
+                        if mtp_active and pending_mtp is None and eff_n_acc == verify_m and not step_stopped:
                             sync_kv_pos = int(mtp_kv.index)
                             sync_rope_pos = cur_rope_start + draft_k
                             sync_hc = v_hc[:, draft_k - 1 : draft_k, :, :].contiguous()
@@ -7698,10 +7657,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 penalty_mask[tok] = True
                         if measure:
                             policy.record(draft_k, eff_n_acc, (time.perf_counter() - step_start) * 1000)
-                        if suffix:
-                            elapsed = (perf_counter() - suffix_start) * 1000
-                            origin = "calibration" if calibrating else "suffix" if from_suffix else source
-                            suffix.observe(origin, kept_emit, elapsed, accepted=eff_n_acc - 1)
                         generated_token_ids.extend(kept_emit)
                         report_generated_tokens(generated_token_ids)
                         if next_pos is not None:
@@ -7709,14 +7664,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                         pbar.update(eff_n_acc)
                         tbar.update(eff_n_acc)
 
-                        if from_suffix:
-                            if counters is not None and not calibrating:
-                                counters.suffix_steps += 1
-                                counters.suffix_draft_tokens += draft_k
-                                counters.suffix_accepted_tokens += eff_n_acc - 1
-                            if step_stopped:
-                                break
-                            continue
                         if draft is not None:
                             if counters is not None:
                                 counters.dflash2_steps += 1
@@ -7793,8 +7740,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                                 penalty_mask.index_fill_(0, decode_tokens[0], True)
                             token_id = int(decode_tokens[0].item())
 
-                        if suffix:
-                            suffix.observe("decode", [token_id], (perf_counter() - suffix_start) * 1000)
                         # Pipeline: launch step+1's captured graph BEFORE report_generated_tokens / pbar / tqdm
                         # so host/WebSocket overhead overlaps completely with GPU execution!
                         next_step_past = int(past_key_values[0].index) if past_key_values else 0
@@ -7805,10 +7750,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             and whole_graph_sig is not None
                             and self.model._whole_graph is not None
                             and next_step_past < max_graph_past
-                            and not (suffix and (suffix.needs_calibration("decode") or suffix.propose()))
                         ):
-                            if suffix:
-                                suffix_start = perf_counter()
                             comfy.model_management.throw_exception_if_processing_interrupted()
                             next_step_rope = (next_pos + 1) if next_pos is not None else next_step_past
                             pending_graph_out = self.model._run_whole_model_graph_step(
@@ -7938,8 +7880,6 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                             del x
                         del step_embeds, step_pos_ids
                         token_id = int(decode_tokens[0].item())
-                        if suffix:
-                            suffix.observe("decode", [token_id], (perf_counter() - suffix_start) * 1000)
 
                     if baseline:
                         # Token extraction above waits for the target. Keep draft cache
@@ -8317,7 +8257,6 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
         presence_penalty=0.0,
         mtp=True,
         execution_dtype=None,
-        suffix=False,
         dflash2=None,
     ):
         if isinstance(tokens, dict):
@@ -8349,13 +8288,6 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
         if self.transformer.model.config.ple_layer_idx >= 0:
             initial_input_ids = self._expand_token_ids(tokens_only, embeds_info, embeds.shape[1], embeds.device)
 
-        elif suffix and len(tokens_only) == 1 and (not do_sample or temperature == 0.0):
-            if suffix is True:
-                suffix = Qwen4SuffixDrafter()
-            prompt = tokens_only[0][-suffix.capacity:]
-            if all(isinstance(t, int) for t in prompt):
-                suffix.extend(prompt)
-
         return self.transformer.generate(
             embeds,
             do_sample=do_sample,
@@ -8374,7 +8306,6 @@ class Qwen4ClipModel(sd1_clip.SDClipModel):
             spec_mode=self.spec_mode if mtp else None,
             dflash2_block_size=self.dflash2_block_size,
             screen_quantized_lm_head=self.screen_quantized_lm_head,
-            suffix=suffix,
             dflash2=dflash2,
             model_state=self.model_state,
         )
@@ -8481,9 +8412,6 @@ class Qwen4ExecutionCounters:
     whole_graph_captures: int = 0
     whole_graph_replays: int = 0
     whole_graph_eager_fallbacks: int = 0
-    suffix_steps: int = 0
-    suffix_draft_tokens: int = 0
-    suffix_accepted_tokens: int = 0
     dflash2_steps: int = 0
     dflash2_draft_tokens: int = 0
     dflash2_accepted_tokens: int = 0

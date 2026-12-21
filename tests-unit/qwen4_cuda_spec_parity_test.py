@@ -21,7 +21,6 @@ import comfy.ops as ops
 import comfy_aimdo.control as aimdo
 from comfy.model_state import ModelState
 from comfy.text_encoders import qwen4
-from comfy.text_encoders.qwen4_suffix_draft import Qwen4SuffixDrafter
 
 
 K = 3
@@ -91,12 +90,34 @@ def _model(device="cpu", *, mode="bf16", quantized=False, mtp=True, budget=64, c
     return model
 
 
-def _measured(baseline="decode", **kwargs):
-    # Reproduce an already calibrated controller independently of host timing.
-    suffix = Qwen4SuffixDrafter(k=K, **kwargs)
-    suffix.record(baseline, 1, 3.0)
-    suffix.record("suffix", K + 1, 4.0)
-    return suffix
+class _FixedDraft:
+    """Deterministic drafter that proposes a fixed K-token prefix for rollback parity tests."""
+
+    config = SimpleNamespace(target_layer_ids=(0,), sliding_window=64)
+
+    def __init__(self, proposal=None):
+        self._proposal = None if proposal is None else list(proposal)
+
+    def tap_buffers(self, length, device, dtype):
+        return {0: torch.empty((1, length, 128), device=device, dtype=dtype)}
+
+    def new_cache(self, device, dtype):
+        return []
+
+    def append_context(self, cache, taps, start):
+        assert len(cache) == start and taps[0].isfinite().all()
+        cache.extend(taps[0][0].unbind())
+
+    def draft(self, anchor, width, cache, start, target):
+        assert start == len(cache)
+        if self._proposal is None:
+            idx = LINE.index(int(anchor[0, 0].item()))
+            toks = [LINE[(idx + 1 + j) % len(LINE)] for j in range(width - 1)]
+        else:
+            toks = self._proposal[: width - 1]
+            if len(toks) < width - 1:
+                toks = toks + [toks[-1]] * (width - 1 - len(toks))
+        return torch.tensor([toks], device=anchor.device, dtype=torch.long)
 
 
 @torch.inference_mode()
@@ -150,28 +171,34 @@ def _equal_state(ref, got):
 
 
 def _rollback(model, prefix, cuda):
-    # The most recent matching context ends just before a deliberately wrong token.
-    # Stop on the correction to inspect the committed state before another write.
-    context = LINE[-3:] + LINE[:1]
-    prompt = context + LINE[1:1 + prefix] + [200] + LINE
+    # Draft agrees on `prefix` tokens and mismatches at index `prefix` (200),
+    # stopping on the correction to inspect committed state before another write.
+    prompt = LINE * 2
+    proposal = LINE[1 : 1 + prefix] + [200] + LINE[: K - prefix - 1]
     stop = [LINE[1 + prefix]]
     reference = None if cuda else ModelState()
     candidate = None if cuda else ModelState()
     expected = _generate(model, prompt, stop_tokens=stop, state=reference)
-    assert expected == LINE[:prefix + 2]
+    assert expected == LINE[: prefix + 2]
     ref = _snapshot(model, reference)
     counters = model.model.execution_counters
     counters.reset()
-    got = _generate(model, prompt, stop_tokens=stop, state=candidate,
-                    suffix=_measured(min_match_len=4, max_match_len=4))
+    got = _generate(
+        model,
+        prompt,
+        stop_tokens=stop,
+        state=candidate,
+        dflash2=_FixedDraft(proposal),
+        dflash2_block_size=K + 1,
+    )
     assert got == expected
-    assert counters.suffix_steps == 1 and counters.suffix_accepted_tokens == prefix
+    assert counters.dflash2_steps == 1 and counters.dflash2_accepted_tokens == prefix
     assert ref[0] == len(prompt) + prefix + 1
     assert ref[1] == (prompt + expected[:-1])[-2:]
     _equal_state(ref, _snapshot(model, candidate))
     if cuda:
         assert counters.whole_graph_replays == 1
-        entry = model.model._whole_verify_graphs[K + 1, ()]
+        entry = model.model._whole_verify_graphs[K + 1, (0,)]
         assert len(entry["commit_graphs"]) == K + 1
 
 
@@ -190,8 +217,8 @@ def test_cpu_quantized_greedy_parity():
     model = _model(quantized=True)
     ref = _generate(model, length=9)
     assert _generate(model, length=9, mtp=K) == ref
-    assert _generate(model, length=9, suffix=_measured()) == ref
-    assert model.model.execution_counters.suffix_accepted_tokens == 2 * K
+    assert _generate(model, length=9, dflash2=_FixedDraft(), dflash2_block_size=K + 1) == ref
+    assert model.model.execution_counters.dflash2_accepted_tokens == 2 * K
 
 
 def test_cpu_int8_sink_and_graph_row_overwrite():
@@ -230,9 +257,9 @@ def test_cuda_greedy_graph_parity(quantized):
         assert counters.w8a8_g32_cuda_calls and counters.nvfp4_moe_grouped_cuda_calls
         assert counters.nvfp4_moe_eager_fallback_calls == 0
     counters.reset()
-    assert _generate(model, suffix=_measured()) == ref
-    assert counters.suffix_accepted_tokens == 12
-    assert counters.whole_graph_replays == counters.suffix_steps == 4
+    assert _generate(model, dflash2=_FixedDraft(), dflash2_block_size=K + 1) == ref
+    assert counters.dflash2_accepted_tokens == 12
+    assert counters.whole_graph_replays == counters.dflash2_steps == 4
     model.invalidate_cuda_graphs()
 
 
@@ -253,11 +280,10 @@ def _turns(model):
     for prompt in (LINE * 2, [91, 92] + LINE, LINE * 4):
         ids = ref.metadata.get("pending", []) + prompt
         expected = _generate(model, ids, 9, state=ref)
-        assert _generate(model, ids, 9, suffix=_measured(), state=spec) == expected
+        assert _generate(model, ids, 9, mtp=K, state=spec) == expected
         assert ref.metadata["position"] == spec.metadata["position"]
         assert ref.metadata["pending"] == spec.metadata["pending"]
         _equal_state(_snapshot(model, ref), _snapshot(model, spec))
-    assert model.model.execution_counters.suffix_steps >= 3
 
 
 def test_cpu_multiturn_sparse_qsa():
@@ -312,7 +338,6 @@ def test_cuda_graph_unload_compete_reload():
         expected = (LINE * 4)[shift:shift + len(ref)]
         assert _generate(model, prompt) == expected
         assert _generate(model, prompt, mtp=K) == expected
-        assert _generate(model, prompt, suffix=_measured()) == expected
         assert counters.whole_graph_captures >= 2 and counters.whole_graph_replays
         assert counters.mtp_draft_graph_captures and counters.mtp_draft_graph_replays
         patcher.partially_unload(cpu, memory_to_free=patcher.model_size())
@@ -360,7 +385,6 @@ def test_cuda_dynamic_vram_reload(monkeypatch):
             prompt = PROMPT[shift:] + LINE[:shift]
             expected = (LINE * 4)[shift:shift + len(ref)]
             assert _generate(model, prompt, device=device) == expected
-            assert _generate(model, prompt, device=device, suffix=_measured()) == expected
             counters = model.model.execution_counters
             counters.reset()
             assert _generate(model, prompt, device=device, mtp=K) == expected
@@ -376,34 +400,6 @@ def test_cuda_dynamic_vram_reload(monkeypatch):
             del competitor
     finally:
         patcher.detach()
-
-
-def test_suffix_precheck_before_dflash2():
-    class Draft:
-        config = SimpleNamespace(target_layer_ids=(0,), sliding_window=64)
-
-        def tap_buffers(self, length, device, dtype):
-            return {0: torch.empty((1, length, 128), device=device, dtype=dtype)}
-
-        def new_cache(self, device, dtype):
-            return []
-
-        def append_context(self, cache, taps, start):
-            assert len(cache) == start and taps[0].isfinite().all()
-            cache.extend(taps[0][0].unbind())
-
-        def draft(self, anchor, width, cache, start, target):
-            assert start == len(cache)
-            calls.append(start)
-            return anchor.expand(1, width - 1)
-
-    calls = []
-    model = _model(mtp=False)
-    prompt = LINE[-3:] + LINE[:1] + [201] + LINE
-    ref = _generate(model, prompt)
-    assert _generate(model, prompt, suffix=_measured("dflash2", max_match_len=4), dflash2=Draft()) == ref
-    assert calls[0] == len(prompt) + 1
-    assert model.model.execution_counters.suffix_steps > 0
 
 
 def test_writable_cache_fast_key_uses_materialized_storage_and_ple():
