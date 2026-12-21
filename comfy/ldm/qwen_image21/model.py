@@ -130,6 +130,8 @@ def _modulated_norm(norm, x, scale, prefix_len, zero):
 
 def _gated_residual(x, y, gate, prefix_len):
     g_prefix, g_target = gate
+    if comfy.model_management.in_training:
+        x = x.clone()
     x[:, prefix_len:].addcmul_(y[:, prefix_len:], g_target)
     if prefix_len:
         x[:, :prefix_len].addcmul_(y[:, :prefix_len], g_prefix)
@@ -358,7 +360,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         patches = transformer_options.get("patches", {})
         hooked = (transformer_options.get("patches_replace", {}).get("dit") or patches.get("post_input")
                   or patches.get("single_block") or patches.get("attn1_patch"))
-        return self.prefix_cache_enabled and not hooked
+        return self.prefix_cache_enabled and not comfy.model_management.in_training and not hooked
 
     def select_prefix_cache(self, key, cache_bytes, device, options):
         # returns (cache with the slot to read or fill selected, whether the slot is filled), or (None, False) to recompute
