@@ -8,7 +8,6 @@ from typing_extensions import override
 
 import folder_paths
 from app import chat
-from app.model_state import state_path
 from comfy.model_state import ModelState
 from comfy_api.input import VideoInput
 from comfy_api.latest import ComfyExtension, io, ui
@@ -74,12 +73,11 @@ class ChatInput(io.ComfyNode):
             raise ValueError("Connect Chat Input to Generate Text.prompt, and Generate Text.text to one Chat")
         chat_id, inputs, generator_id = matches[0]
         filename = inputs["filename"]
-        state_path(filename)
         text = await chat.wait_for_input(
             get_executing_context().prompt_id, dynprompt.get_display_node_id(chat_id),
             dynprompt.get_display_node_id(cls.hidden.unique_id), dynprompt.get_display_node_id(generator_id), filename,
         )
-        state = ModelState.open(state_path(filename))
+        state = ModelState.open(chat.state_path(filename), create="never") if filename else ModelState()
         # Display metadata must not make an empty inference state look initialized.
         state.metadata.pop("chat history", None)
         return io.NodeOutput(text, state)
@@ -97,7 +95,8 @@ class Chat(io.ComfyNode):
             is_experimental=True,
             inputs=[
                 io.String.Input("text", force_input=True),
-                io.String.Input("filename", default="chat-001", socketless=True),
+                io.String.Input("filename", default="", socketless=True),
+                io.String.Input("filename_prefix", default="chat/chat-001", optional=True, socketless=True),
                 io.ModelState.Input("model_state", optional=True),
                 io.String.Input("user_message", force_input=True, optional=True),
                 io.Autogrow.Input("media", optional=True, template=io.Autogrow.TemplatePrefix(
@@ -120,8 +119,7 @@ class Chat(io.ComfyNode):
                 if (tags.get(name) or "image") in needed and (value is None or all(item is None for item in value))]
 
     @classmethod
-    async def execute(cls, text, filename, model_state=None, user_message=None, media=None, media_tags=None):
-        path = state_path(filename[0])
+    async def execute(cls, text, filename, model_state=None, user_message=None, media=None, media_tags=None, filename_prefix=("chat/chat-001",)):
         tags, pattern = media_routes(media_tags)
         values = {}
         for name, items in (media or {}).items():
@@ -145,6 +143,7 @@ class Chat(io.ComfyNode):
                               "text": value, "replacements": replacements})
             if tags:
                 messages[-1]["media_tags"] = list(dict.fromkeys(tag for tag in tags.values() if tag))
+        files = []
         if model_state:
             state = model_state[-1]
             history = chat.read_chat_history(filename[0])
@@ -159,10 +158,26 @@ class Chat(io.ComfyNode):
                     saved["replacements"] = message["replacements"]
                 history.append(saved)
             state.metadata["chat history"] = history
-            await state.save_async(path)
+            directory, prefix, counter, subfolder, _ = folder_paths.get_save_image_path(
+                filename_prefix[0], folder_paths.get_output_directory())
+            while True:
+                name = f"{prefix}_{counter:05}_.safetensors"
+                path = os.path.join(directory, name)
+                try:
+                    with open(path, "xb"):
+                        pass
+                    break
+                except FileExistsError:
+                    counter += 1
+            try:
+                await state.save_async(path)
+            except Exception:
+                os.unlink(path)
+                raise
+            files.append(ui.SavedResult(name, subfolder, io.FolderType.output))
         for message in messages:
             chat.send_chat_output(message)
-        return io.NodeOutput(ui={"chat": messages})
+        return io.NodeOutput(ui={"chat": messages, "files": files})
 
 
 class ChatExtension(ComfyExtension):
