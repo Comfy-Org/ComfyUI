@@ -14,7 +14,6 @@ import os
 import importlib.util
 import shutil
 import importlib.metadata
-import folder_paths
 import time
 from comfy.cli_args import enables_dynamic_vram
 from app import governance
@@ -24,6 +23,7 @@ console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
 setup_logger(log_level=console_log_level, file_outputs=file_log_outputs, use_stdout=args.log_stdout)
 
+import folder_paths
 from app.database.db import dependencies_available, get_database_url, get_db_path, init_db, lock_holder_db_path, missing_dependencies
 from app.assets.event_log import error_kind
 from utils.install_util import get_missing_requirements_message
