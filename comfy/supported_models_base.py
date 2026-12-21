@@ -46,6 +46,8 @@ class BASE:
     vae_key_prefix = ["first_stage_model."]
     text_encoder_key_prefix = ["cond_stage_model."]
     supported_inference_dtypes = [torch.float16, torch.bfloat16, torch.float32]
+    # 310P has no bf16 kernels; prepend fp16 so quantized weights stay on the NPU instead of falling back to fp32.
+    fp16_on_ascend_310 = False
 
     memory_usage_factor = 2.0
 
@@ -79,11 +81,11 @@ class BASE:
         for x in self.unet_extra_config:
             self.unet_config[x] = self.unet_extra_config[x]
 
-    def add_ascend_310_inference_dtype(self):
-        """Prepend fp16 on 310P so quantized weights stay on the NPU instead of falling back."""
-        if torch.float16 in self.supported_inference_dtypes or not comfy.model_management.is_ascend_310():
-            return
-        self.supported_inference_dtypes = [torch.float16] + self.supported_inference_dtypes
+    def supported_inference_dtypes_for(self, device=None):
+        dtypes = list(self.supported_inference_dtypes)
+        if self.fp16_on_ascend_310 and torch.float16 not in dtypes and comfy.model_management.is_ascend_310(device):
+            dtypes.insert(0, torch.float16)
+        return dtypes
 
     def get_model(self, state_dict, prefix="", device=None):
         if self.noise_aug_config is not None:
