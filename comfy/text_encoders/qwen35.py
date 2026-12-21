@@ -22,7 +22,7 @@ import comfy.text_encoders.qwen_vl
 from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, VerifyTree, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
 from .token_stream import report_generated_tokens
 from .tokenizer import Qwen2Tokenizer, tokenizer_from_json
-from .dflash import DFLASH_MODES, DFlash, generate_dflash
+from .dflash import DFLASH_MODES, DFlash, generate_dflash, resolve_generation_mode
 
 
 @dataclass
@@ -849,9 +849,10 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         # a separate embedding goes last: evicted, its rows are gathered from the host copy instead.
         # a tied table is the head, so it stays first.
         head = self.model.lm_head if hasattr(self.model, "lm_head") else self.model.embed_tokens
-        dflash = self.generation_mode in DFLASH_MODES
+        mode = resolve_generation_mode(self.generation_mode, self.mtp is not None, self.dflash is not None)
+        dflash = mode in DFLASH_MODES
         hot = [head]
-        if self.generation_mode and not dflash and self.mtp is not None:
+        if mode and not dflash and self.mtp is not None:
             hot.append(self.mtp)
         if dflash and self.dflash is not None:
             hot.extend((self.dflash.norm, self.dflash.candidate_selector))
@@ -862,8 +863,9 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
 
     def get_dynamic_vram__modules(self):
         modules = [self.model, self.visual]
-        drafter = self.dflash if self.generation_mode in DFLASH_MODES else self.mtp
-        if self.generation_mode and drafter is not None:
+        mode = resolve_generation_mode(self.generation_mode, self.mtp is not None, self.dflash is not None)
+        drafter = self.dflash if mode in DFLASH_MODES else self.mtp
+        if mode and drafter is not None:
             modules.append(drafter)
         return modules
 
@@ -915,7 +917,7 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
         return capacity
 
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
-        mtp = kwargs.pop("mtp", True)
+        mtp = resolve_generation_mode(kwargs.pop("mtp", True), self.mtp is not None, self.dflash is not None)
         drafter = self.dflash if mtp in DFLASH_MODES else None
         if mtp in DFLASH_MODES and drafter is None:
             raise ValueError("This checkpoint has no DFlash drafter; use auto or a native MTP mode")

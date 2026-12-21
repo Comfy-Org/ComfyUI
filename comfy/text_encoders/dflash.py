@@ -41,6 +41,10 @@ from .token_stream import report_generated_tokens
 DFLASH_MODES = ("dflash8", "dflash16", "dflash auto")
 
 
+def resolve_generation_mode(mode, has_mtp, has_dflash):
+    return "dflash auto" if mode is True and not has_mtp and has_dflash else mode
+
+
 class DynamicConv(nn.Module):
     def __init__(self, config, device, dtype, ops):
         super().__init__()

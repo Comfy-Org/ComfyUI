@@ -15,7 +15,7 @@ import comfy.ops
 import comfy_kitchen
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_for_device
 from comfy.rmsnorm import rms_norm
-from comfy.text_encoders.dflash import DFLASH_MODES, DFlash, generate_dflash
+from comfy.text_encoders.dflash import DFLASH_MODES, DFlash, generate_dflash, resolve_generation_mode
 from comfy.text_encoders.llama import (
     MLP,
     SPEC_ROWS,
@@ -400,7 +400,8 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
     def get_dynamic_vram__units(self):
         units, last_units = self.model.get_dynamic_vram__units()
         head = self.model.lm_head
-        dflash = self.generation_mode in DFLASH_MODES
+        mode = resolve_generation_mode(self.generation_mode, False, self.dflash is not None)
+        dflash = mode in DFLASH_MODES
         hot = [head]
         if dflash and self.dflash is not None:
             hot.extend((self.dflash.norm, self.dflash.candidate_selector))
@@ -409,7 +410,8 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
 
     def get_dynamic_vram__modules(self):
         modules = [self.model]
-        if self.generation_mode in DFLASH_MODES and self.dflash is not None:
+        mode = resolve_generation_mode(self.generation_mode, False, self.dflash is not None)
+        if mode in DFLASH_MODES and self.dflash is not None:
             modules.append(self.dflash)
         return modules
 
@@ -479,7 +481,7 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
 
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
                  min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
-        mtp = kwargs.pop("mtp", True)
+        mtp = resolve_generation_mode(kwargs.pop("mtp", True), False, self.dflash is not None)
         drafter = self.dflash if mtp in DFLASH_MODES else None
         if mtp in DFLASH_MODES and drafter is None:
             raise ValueError("This checkpoint has no DFlash drafter")
