@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.assets import helpers, scanner, seeder as seeder_module
 from app.assets.database.models import Asset, AssetContent, Base
-from app.assets.database.queries import create_content, create_record, mark_content_missing
+from app.assets.database.queries import create_content, mark_content_missing
 from app.assets.helpers import (
     PREFIX_BATCH_SIZE,
     sql_path_under_prefix,
@@ -77,9 +77,11 @@ def _seed(session: Session, prefixes: list[str]) -> set[str]:
     inside = set()
     for prefix in dict.fromkeys(prefixes):
         path = os.path.join(prefix, "model.safetensors")
-        create_record(session, create_content(session, path).id, "model.safetensors")
+        session.add(Asset(content=AssetContent(path=path), name="model.safetensors"))
         inside.add(path)
-        create_content(session, prefix + "-other" + os.sep + "decoy.safetensors")
+        session.add(AssetContent(path=prefix + "-other" + os.sep + "decoy.safetensors"))
+        if len(inside) % 64 == 0:  # Two content rows per prefix must fit under SQLite's 999-variable limit.
+            session.flush()
     missing = create_content(session, os.path.join(prefixes[-1], "gone.safetensors"))
     mark_content_missing(session, missing.id)
     session.commit()
