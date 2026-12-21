@@ -170,7 +170,12 @@ class PixverseReferenceType(str, Enum):
 class PixverseImageReference(BaseModel):
     img_id: int = Field(...)
     ref_name: str = Field(...)
-    type: PixverseReferenceType = Field(...)
+    type: PixverseReferenceType | None = Field(None)
+
+
+class PixverseAudioReference(BaseModel):
+    audio_media_id: int = Field(...)
+    ref_name: str = Field(...)
 
 
 class PixverseVideoReference(BaseModel):
@@ -214,6 +219,37 @@ class PixverseV6FusionVideoRequest(PixverseV6BaseRequest):
     image_references: list[PixverseImageReference] | None = Field(None)
     video_references: list[PixverseVideoReference] | None = Field(None)
     reference_mode: str | None = Field(None)
+
+
+class PixverseV7Quality(str, Enum):
+    res_480p = "480p"
+    res_720p = "720p"
+    res_1080p = "1080p"
+    res_2k = "2k"
+
+
+class PixverseV7BaseRequest(BaseModel):
+    model: str = Field(...)
+    prompt: str = Field(...)
+    duration: int = Field(...)
+    quality: PixverseV7Quality = Field(...)
+    generate_audio_switch: bool = Field(...)
+    seed: int = Field(...)
+
+
+class PixverseV7TextVideoRequest(PixverseV7BaseRequest):
+    aspect_ratio: PixverseV6AspectRatio = Field(...)
+
+
+class PixverseV7ImageVideoRequest(PixverseV7BaseRequest):
+    img_id: int = Field(...)
+
+
+class PixverseV7FusionVideoRequest(PixverseV7BaseRequest):
+    aspect_ratio: str = Field(...)
+    image_references: list[PixverseImageReference] | None = Field(None)
+    video_references: list[PixverseVideoReference] | None = Field(None)
+    audio_references: list[PixverseAudioReference] | None = Field(None)
 
 
 class PixverseMediaIdResponseObject(BaseModel):

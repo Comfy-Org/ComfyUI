@@ -6,7 +6,7 @@ Qwen3-VL (layers 0,3,...,33,35), giving a 4096*13 = 53248-dim feature per token.
 
 import os
 
-from transformers import Qwen2Tokenizer
+from .tokenizer import Qwen2Tokenizer
 
 import comfy.text_encoders.llama
 import comfy.text_encoders.qwen3vl

@@ -2674,18 +2674,23 @@ class HappyHorseReferenceVideoApi(IO.ComfyNode):
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
 
-HAPPYWAN_MODELS = ["happywan", "happywan-prime"]
+HAPPYWAN_RESOLUTIONS = {
+    "happywan": ["480P", "720P", "1080P"],
+    "happywan-prime": ["480P", "720P", "1080P", "4K", "4K HDR"],
+}
 
 _HAPPYWAN_BADGE_RATES = """
   $prime := $contains(widgets.model, "prime");
   $res := $lookup(widgets, "model.resolution");
   $std := {"480p": 0.0715, "720p": 0.143, "1080p": 0.286};
-  $out := $lookup($prime ? {"480p": 0.09724, "720p": 0.2002, "1080p": 0.4004} : $std, $res);
-  $in := $lookup($prime ? {"480p": 0.058344, "720p": 0.12012, "1080p": 0.24024} : $std, $res);
+  $primeOut := {"480p": 0.09724, "720p": 0.2002, "1080p": 0.4004, "4k": 0.7293, "4k hdr": 0.8437};
+  $primeIn := {"480p": 0.058344, "720p": 0.12012, "1080p": 0.24024, "4k": 0.4433, "4k hdr": 0.4433};
+  $out := $lookup($prime ? $primeOut : $std, $res);
+  $in := $lookup($prime ? $primeIn : $std, $res);
   $perSecond := {"type": "usd", "usd": $out, "format": {"suffix": "/second"}};
   $withInputVideo := $in = $out
-    ? $perSecond
-    : {"type": "range_usd", "min_usd": $in, "max_usd": $out, "format": {"suffix": "/second"}};
+    ? {"type": "usd", "usd": $out, "format": {"suffix": "/second", "note": "(input + output)"}}
+    : {"type": "range_usd", "min_usd": $in, "max_usd": $out, "format": {"suffix": "/second", "note": "(input + output)"}};
 """
 
 _HAPPYWAN_SEED_TOOLTIP = "Seed controls whether the node should re-run; results are non-deterministic regardless of seed."
@@ -2701,6 +2706,8 @@ def _happywan_validate_image(image: Input.Image, name: str) -> None:
 def _happywan_validate_videos(videos: list[Input.Video]) -> None:
     total = 0.0
     for video in videos:
+        if video.get_color_space() in ("HDR", "HDR PQ"):
+            raise ValueError("HappyWan does not accept HDR videos as input. Connect an SDR video.")
         fps = float(video.get_frame_rate())
         if not 24 <= fps <= 60:
             raise ValueError(f"Video frame rate must be 24 to 60 fps, got {fps:.2f} fps.")
@@ -2734,8 +2741,8 @@ async def _happywan_upload_references(
         buf = BytesIO()
         video.save_to(buf, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
         size = buf.getbuffer().nbytes
-        if size > 100 * 1024 * 1024:
-            raise ValueError(f"Video size ({size / 1024 / 1024:.1f} MB) exceeds the 100 MB limit.")
+        if size > 200 * 1024 * 1024:
+            raise ValueError(f"Video size ({size / 1024 / 1024:.1f} MB) exceeds the 200 MB limit.")
         encoded.append(buf)
     media = []
     for buf in encoded:
@@ -2771,7 +2778,8 @@ async def _happywan_generate(
             input=Wan3InputField(prompt=prompt or None, media=media or None),
             parameters=HappyWanParametersField(
                 reference_task_type=task_type,
-                resolution=model["resolution"],
+                resolution=model["resolution"].removesuffix(" HDR"),
+                dynamic_range="hdr" if model["resolution"].endswith(" HDR") else None,
                 ratio=ratio,
                 duration=duration,
                 audio=model["audio"],
@@ -2833,7 +2841,7 @@ class HappyWanReferenceToVideoApi(IO.ComfyNode):
                                     tooltip="Describe the video. Refer to connected reference media as @Image1, "
                                     "@Video1, @Audio1, numbered per type in input order.",
                                 ),
-                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Combo.Input("resolution", options=resolutions, default="720P"),
                                 IO.Combo.Input(
                                     "ratio",
                                     options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
@@ -2869,7 +2877,7 @@ class HappyWanReferenceToVideoApi(IO.ComfyNode):
                                 ),
                             ],
                         )
-                        for model_id in HAPPYWAN_MODELS
+                        for model_id, resolutions in HAPPYWAN_RESOLUTIONS.items()
                     ],
                 ),
             ],
@@ -2950,7 +2958,7 @@ class HappyWanImageToVideoApi(IO.ComfyNode):
                                     default="",
                                     tooltip="Describe the motion and the scene.",
                                 ),
-                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Combo.Input("resolution", options=resolutions, default="720P"),
                                 IO.Combo.Input(
                                     "ratio",
                                     options=["adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"],
@@ -2986,7 +2994,7 @@ class HappyWanImageToVideoApi(IO.ComfyNode):
                                 ),
                             ],
                         )
-                        for model_id in HAPPYWAN_MODELS
+                        for model_id, resolutions in HAPPYWAN_RESOLUTIONS.items()
                     ],
                 ),
             ],
@@ -3084,7 +3092,7 @@ class HappyWanVideoEditApi(IO.ComfyNode):
                                     tooltip="Describe the edit. The video to edit is @Video1; refer to other "
                                     "connected media as @Image1, @Video2, @Audio1.",
                                 ),
-                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Combo.Input("resolution", options=resolutions, default="720P"),
                                 IO.Boolean.Input(
                                     "audio",
                                     default=True,
@@ -3107,7 +3115,7 @@ class HappyWanVideoEditApi(IO.ComfyNode):
                                 ),
                             ],
                         )
-                        for model_id in HAPPYWAN_MODELS
+                        for model_id, resolutions in HAPPYWAN_RESOLUTIONS.items()
                     ],
                 ),
             ],
@@ -3169,7 +3177,7 @@ class HappyWanVideoExtendApi(IO.ComfyNode):
                                     tooltip="Describe what happens after the video. To extend backward, describe "
                                     "what happens before it, for example 'Before this clip, ...'.",
                                 ),
-                                IO.Combo.Input("resolution", options=["480P", "720P", "1080P"], default="720P"),
+                                IO.Combo.Input("resolution", options=resolutions, default="720P"),
                                 IO.Combo.Input(
                                     "duration",
                                     options=["auto", *(str(i) for i in range(2, 46))],
@@ -3199,7 +3207,7 @@ class HappyWanVideoExtendApi(IO.ComfyNode):
                                 ),
                             ],
                         )
-                        for model_id in HAPPYWAN_MODELS
+                        for model_id, resolutions in HAPPYWAN_RESOLUTIONS.items()
                     ],
                 ),
             ],
