@@ -34,6 +34,8 @@ from comfy.text_encoders.tokenizer import FastTokenizer
 
 
 PREFILL_CHUNK_SIZE = 2048
+# Bounded prefetch window: at most this many blocks are pinned, and offloaded blocks are spread one per window.
+PREFETCH_DEPTH = 3
 
 
 @dataclass
@@ -257,9 +259,20 @@ class MuseGlimmerModel(nn.Module):
         self.layers = nn.ModuleList([MuseGlimmerLayer(config, i, device, dtype, operations) for i in range(config.num_hidden_layers)])
         self.norm = operations.RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
         self.lm_head = operations.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
+        self.prefetch_depth = None
 
     def get_dynamic_vram__units(self):
-        return (list(self.layers), []) if self.graph_dynamic_vbar_blocks else ([], [])
+        # Spread offloaded blocks one per triple so the bounded prefetch window always has compute to hide behind.
+        return (comfy.model_prefetch.interleave_units(self.layers, PREFETCH_DEPTH), []) if self.graph_dynamic_vbar_blocks else ([], [])
+
+    def _muse_prefetch_depth(self):
+        # Explicit experiment override; bypasses residency gating.
+        if self.prefetch_depth is not None:
+            return int(self.prefetch_depth)
+        for layer in self.layers:
+            if any(hasattr(s, "_v") and comfy.ops.vbar_above_watermark(s) for s in layer.modules()):
+                return PREFETCH_DEPTH
+        return 1
 
     def get_past_len(self, past_key_values):
         return past_key_values[0].index
@@ -347,7 +360,8 @@ class MuseGlimmerModel(nn.Module):
             if fixed_kv else list(self.layers)
         )
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
-            prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None}
+            prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None,
+                                         "prefetch_depth": self._muse_prefetch_depth()}
         )
 
         for i, layer in enumerate(self.layers):

@@ -652,11 +652,39 @@ def test_dynamic_vram_units_and_inactive_drafter_exclusion(mode):
         assert target.dflash.norm in units[0] and target.dflash.candidate_selector in units[0]
         assert units[1] == [target.dflash.fc, target.dflash.hidden_norm]
         assert units[2:2 + len(target.dflash.layers)] == list(target.dflash.layers)
-        assert units[2 + len(target.dflash.layers):] == list(target.model.layers)
+        layer_units = units[2 + len(target.dflash.layers):]
     else:
         assert units[0] == [target.model.lm_head]
-        assert units[1:] == list(target.model.layers)
+        layer_units = units[1:]
+    assert layer_units == comfy.model_prefetch.interleave_units(target.model.layers, muse.PREFETCH_DEPTH)
+    assert sorted(layer_units, key=list(target.model.layers).index) == list(target.model.layers)
     assert all(m in modules for unit in units + last for root in (unit if isinstance(unit, (list, tuple)) else [unit]) for m in root.modules())
+
+
+def test_muse_prefetch_depth_gates_to_streaming(monkeypatch):
+    target, _ = _mini_model(torch.float32, sliding_window=8, seed=55)
+    body = target.model
+    assert body._muse_prefetch_depth() == 1
+
+    # Earlier layer offloaded while last interleaved layer stays resident (e.g. graph_dynamic_vbar_blocks=False).
+    interleaved = comfy.model_prefetch.interleave_units(body.layers, muse.PREFETCH_DEPTH)
+    early_layer = interleaved[0]
+    last_layer = interleaved[-1]
+    assert early_layer is not last_layer
+    target_sub = early_layer.self_attn.q_proj
+    last_sub = last_layer.self_attn.q_proj
+    monkeypatch.setattr(target_sub, "_v", ("fake", 0, 1), raising=False)
+    monkeypatch.setattr(last_sub, "_v", ("fake", 1, 1), raising=False)
+    monkeypatch.setattr(comfy.ops, "vbar_above_watermark", lambda s: s is target_sub)
+    body.graph_dynamic_vbar_blocks = False
+    assert body._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+
+    body.prefetch_depth = 2
+    assert body._muse_prefetch_depth() == 2
+
+    body.prefetch_depth = None
+    body.layers = torch.nn.ModuleList()
+    assert body._muse_prefetch_depth() == 1
 
 
 def test_dflash_errors_without_drafter_or_m16_support(monkeypatch):
