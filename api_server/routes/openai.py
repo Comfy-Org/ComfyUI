@@ -22,6 +22,7 @@ Integrates directly with ComfyUI's ``model_management`` lifecycle:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import concurrent.futures
 import contextlib
@@ -33,9 +34,11 @@ import ipaddress
 import json
 import logging
 import math
+from pathlib import Path
 import os
 import random
 import re
+import shutil
 import socket
 import threading
 import time
@@ -1553,7 +1556,15 @@ class HybridPrefixCache:
     prefixes so multi-turn session traffic never evicts the shared Turn-1 root snapshot.
     """
 
-    def __init__(self, max_slots: int = 8, max_root_slots: int = DEFAULT_ROOT_PREFIX_SLOTS) -> None:
+    def __init__(
+        self,
+        max_slots: int = 8,
+        max_root_slots: int = DEFAULT_ROOT_PREFIX_SLOTS,
+        *,
+        disk_dir: Optional[str | Path] = None,
+        disk_max_mb: int = 2048,
+        model_fingerprint: str = "",
+    ) -> None:
         self.max_slots = max(0, int(max_slots))
         self.max_root_slots = max(1, int(max_root_slots)) if self.max_slots > 0 else 0
         self._entries: OrderedDict[tuple[Any, ...], HybridPrefixSnapshot] = OrderedDict()
@@ -1561,6 +1572,390 @@ class HybridPrefixCache:
         self.hits = 0
         self.root_hits = 0
         self.misses = 0
+        self.disk_hits = 0
+        self.disk_writes = 0
+        self.disk_evictions = 0
+        self.disk_dir: Optional[Path] = Path(disk_dir).expanduser() if disk_dir else None
+        self.disk_max_bytes = max(0, int(disk_max_mb)) * 1024 * 1024 if self.disk_dir is not None else 0
+        self.model_fingerprint = str(model_fingerprint or "")
+        self._disk_index: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._disk_all_entries: dict[str, dict[str, Any]] = {}
+        self._disk_total_bytes = 0
+        self._spill_lock = threading.RLock()
+        self._spill_cond = threading.Condition(self._spill_lock)
+        self._spill_non_root_queue: deque[tuple[str, HybridPrefixSnapshot]] = deque()
+        self._spill_root_slot: Optional[tuple[str, HybridPrefixSnapshot]] = None
+        self._pending_by_hash: dict[str, tuple[HybridPrefixSnapshot, bool]] = {}
+        self._spill_inflight = 0
+        self._spill_thread: Optional[threading.Thread] = None
+        if self.disk_dir is not None and self.disk_max_bytes > 0:
+            self.disk_dir.mkdir(parents=True, exist_ok=True)
+            self._load_disk_index()
+
+    def set_model_fingerprint(self, fingerprint: str) -> None:
+        fp = str(fingerprint or "")
+        if fp == self.model_fingerprint:
+            return
+        self.model_fingerprint = fp
+        if self.disk_dir is not None and self.disk_max_bytes > 0:
+            self._load_disk_index()
+
+    @staticmethod
+    def _encode_keys(keys: tuple[Any, ...]) -> list[Any]:
+        return [[k[0], k[1], int(k[2])] if isinstance(k, tuple) else int(k) for k in keys]
+
+    @staticmethod
+    def _decode_keys(raw: list[Any]) -> tuple[Any, ...]:
+        return tuple((str(k[0]), str(k[1]), int(k[2])) if isinstance(k, list) else int(k) for k in raw)
+
+    def _disk_key_hash(self, encoded_keys: list[Any], model_fingerprint: str) -> str:
+        raw = (model_fingerprint + "\0" + json.dumps(encoded_keys, separators=(",", ":"))).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()[:32]
+
+    def _load_disk_index(self) -> None:
+        self._disk_index.clear()
+        self._disk_all_entries.clear()
+        self._disk_total_bytes = 0
+        if self.disk_dir is None or not self.disk_dir.is_dir():
+            return
+        for meta_path in sorted(self.disk_dir.glob("*.json")):
+            if meta_path.name.startswith(".") or ".tmp" in meta_path.name:
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    continue
+                khash = str(meta.get("key_hash") or meta_path.stem)
+                st_path = self.disk_dir / f"{khash}.safetensors"
+                if not st_path.is_file():
+                    continue
+                sz = int(meta.get("size_bytes") or st_path.stat().st_size)
+                keys = self._decode_keys(meta["keys"])
+                rec = {
+                    **meta,
+                    "key_hash": khash,
+                    "keys_tuple": keys,
+                    "size_bytes": sz,
+                    "last_used": float(meta.get("last_used") or meta.get("created_at") or 0.0),
+                    "st_path": st_path,
+                    "meta_path": meta_path,
+                }
+                self._disk_all_entries[khash] = rec
+                self._disk_total_bytes += sz
+                if str(meta.get("model_fingerprint") or "") == self.model_fingerprint:
+                    self._disk_index[keys] = rec
+            except Exception:
+                continue
+
+    def _remove_disk_entry(self, khash: str) -> None:
+        rec = self._disk_all_entries.pop(khash, None)
+        if rec is None:
+            return
+        self._disk_total_bytes = max(0, self._disk_total_bytes - int(rec.get("size_bytes") or 0))
+        keys = rec.get("keys_tuple")
+        if keys in self._disk_index and self._disk_index[keys].get("key_hash") == khash:
+            self._disk_index.pop(keys, None)
+        for p_key in ("st_path", "meta_path"):
+            p = rec.get(p_key)
+            if isinstance(p, Path):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def _prune_disk_roots_except(self, keep_khash: Optional[str] = None) -> int:
+        stale = [
+            khash
+            for khash, rec in list(self._disk_all_entries.items())
+            if rec.get("is_root")
+            and str(rec.get("model_fingerprint") or "") == self.model_fingerprint
+            and khash != keep_khash
+        ]
+        for khash in stale:
+            self._remove_disk_entry(khash)
+        return len(stale)
+
+    def _effective_disk_budget_bytes(self) -> int:
+        if self.disk_dir is None or self.disk_max_bytes <= 0:
+            return 0
+        try:
+            free_bytes = int(shutil.disk_usage(self.disk_dir).free)
+        except OSError:
+            return self.disk_max_bytes
+        avail = max(0, free_bytes) + max(0, int(self._disk_total_bytes))
+        return min(self.disk_max_bytes, int(0.25 * avail))
+
+    def _evict_disk_if_needed(self, incoming_bytes: int = 0) -> None:
+        budget = self._effective_disk_budget_bytes()
+        if budget <= 0:
+            return
+        # Strictly evict only non-root entries; reserved is_root=True slots are never evicted by budget pressure.
+        while self._disk_total_bytes + incoming_bytes > budget:
+            non_roots = [r for r in self._disk_all_entries.values() if not r.get("is_root")]
+            if not non_roots:
+                break
+            victim = min(non_roots, key=lambda r: float(r.get("last_used") or 0.0))
+            self._remove_disk_entry(str(victim["key_hash"]))
+            self.disk_evictions += 1
+
+    @staticmethod
+    def _cpu_contig(t: torch.Tensor) -> torch.Tensor:
+        t_cpu = t.detach() if t.device.type == "cpu" else t.detach().to(device="cpu", copy=True)
+        return t_cpu.contiguous()
+
+    def _persist_snapshot_to_disk(self, snap: HybridPrefixSnapshot, *, is_root: bool) -> bool:
+        if self.disk_dir is None or self.disk_max_bytes <= 0:
+            return False
+        existing = self._disk_index.get(snap.keys)
+        if existing is not None and isinstance(existing.get("st_path"), Path) and existing["st_path"].is_file():
+            existing["last_used"] = time.time()
+            return False
+        try:
+            from safetensors.torch import save_file as safetensors_save_file
+        except Exception:
+            return False
+
+        encoded_keys = self._encode_keys(snap.keys)
+        khash = self._disk_key_hash(encoded_keys, self.model_fingerprint)
+        if is_root:
+            self._prune_disk_roots_except(keep_khash=khash)
+        st_path = self.disk_dir / f"{khash}.safetensors"
+        meta_path = self.disk_dir / f"{khash}.json"
+        if st_path.is_file() and meta_path.is_file():
+            return False
+
+        tensors: dict[str, torch.Tensor] = {}
+        layer_meta: list[dict[str, Any]] = []
+        for idx, st in enumerate(snap.layer_states):
+            kind = st[0]
+            if kind == "gdn":
+                _, conv_s, rec_s = st
+                tensors[f"l.{idx}.gdn.conv"] = self._cpu_contig(conv_s)
+                tensors[f"l.{idx}.gdn.rec"] = self._cpu_contig(rec_s)
+                layer_meta.append({"kind": "gdn"})
+            elif kind == "qsa":
+                _, k_s, v_s, k_raw_s, pos_raw_s, k_pool_s, n_pools = st
+                tensors[f"l.{idx}.qsa.k"] = self._cpu_contig(k_s)
+                tensors[f"l.{idx}.qsa.v"] = self._cpu_contig(v_s)
+                if k_raw_s is not None:
+                    tensors[f"l.{idx}.qsa.k_raw"] = self._cpu_contig(k_raw_s)
+                if pos_raw_s is not None:
+                    tensors[f"l.{idx}.qsa.pos_raw"] = self._cpu_contig(pos_raw_s)
+                if k_pool_s is not None:
+                    tensors[f"l.{idx}.qsa.k_pool"] = self._cpu_contig(k_pool_s)
+                layer_meta.append({"kind": "qsa", "n_pools": int(n_pools)})
+            elif kind == "fixed_kv":
+                _, k_s, v_s = st
+                tensors[f"l.{idx}.fixed.k"] = self._cpu_contig(k_s)
+                tensors[f"l.{idx}.fixed.v"] = self._cpu_contig(v_s)
+                layer_meta.append({"kind": "fixed_kv"})
+            else:
+                return False
+
+        ple_token_history: Optional[list[int]] = None
+        if snap.ple_state is not None:
+            tensors["ple.conv"] = self._cpu_contig(snap.ple_state[0])
+            ple_token_history = [int(x) for x in snap.ple_state[1]]
+
+        mtp_n_pools: Optional[int] = None
+        if snap.mtp_state is not None:
+            mtp_qsa_st, saved_hc = snap.mtp_state
+            _, mk_s, mv_s, mk_raw_s, mpos_raw_s, mk_pool_s, mn_pools = mtp_qsa_st
+            tensors["mtp.k"] = self._cpu_contig(mk_s)
+            tensors["mtp.v"] = self._cpu_contig(mv_s)
+            if mk_raw_s is not None:
+                tensors["mtp.k_raw"] = self._cpu_contig(mk_raw_s)
+            if mpos_raw_s is not None:
+                tensors["mtp.pos_raw"] = self._cpu_contig(mpos_raw_s)
+            if mk_pool_s is not None:
+                tensors["mtp.k_pool"] = self._cpu_contig(mk_pool_s)
+            tensors["mtp.res_hc"] = self._cpu_contig(saved_hc)
+            mtp_n_pools = int(mn_pools)
+
+        est_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
+        with self._spill_lock:
+            self._evict_disk_if_needed(est_bytes)
+
+        pid_tid = f"{os.getpid()}.{threading.get_ident()}"
+        st_tmp = self.disk_dir / f".{khash}.safetensors.{pid_tid}.tmp"
+        meta_tmp = self.disk_dir / f".{khash}.json.{pid_tid}.tmp"
+        try:
+            safetensors_save_file(tensors, str(st_tmp))
+            sz = st_tmp.stat().st_size
+            now = time.time()
+            meta = {
+                "schema_version": 1,
+                "key_hash": khash,
+                "model_fingerprint": self.model_fingerprint,
+                "is_root": bool(is_root),
+                "seq_len": int(snap.seq_len),
+                "keys": encoded_keys,
+                "layer_meta": layer_meta,
+                "ple_token_history": ple_token_history,
+                "mtp_n_pools": mtp_n_pools,
+                "size_bytes": sz,
+                "created_at": float(snap.created_at),
+                "last_used": now,
+            }
+            meta_tmp.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+            os.replace(st_tmp, st_path)
+            os.replace(meta_tmp, meta_path)
+            rec = {
+                **meta,
+                "keys_tuple": snap.keys,
+                "st_path": st_path,
+                "meta_path": meta_path,
+            }
+            with self._spill_lock:
+                self._disk_index[snap.keys] = rec
+                self._disk_all_entries[khash] = rec
+                self._disk_total_bytes += sz
+                self.disk_writes += 1
+            return True
+        except Exception:
+            for p in (st_tmp, meta_tmp):
+                try:
+                    p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return False
+
+    def _load_snapshot_from_disk(self, rec: dict[str, Any]) -> Optional[HybridPrefixSnapshot]:
+        try:
+            from safetensors.torch import load_file as safetensors_load_file
+
+            tensors = safetensors_load_file(str(rec["st_path"]), device="cpu")
+        except Exception:
+            self._remove_disk_entry(str(rec["key_hash"]))
+            return None
+
+        layer_states: list[Any] = []
+        for idx, lm in enumerate(rec.get("layer_meta") or ()):
+            kind = lm.get("kind")
+            if kind == "gdn":
+                layer_states.append(("gdn", tensors[f"l.{idx}.gdn.conv"], tensors[f"l.{idx}.gdn.rec"]))
+            elif kind == "qsa":
+                layer_states.append((
+                    "qsa",
+                    tensors[f"l.{idx}.qsa.k"],
+                    tensors[f"l.{idx}.qsa.v"],
+                    tensors.get(f"l.{idx}.qsa.k_raw"),
+                    tensors.get(f"l.{idx}.qsa.pos_raw"),
+                    tensors.get(f"l.{idx}.qsa.k_pool"),
+                    int(lm.get("n_pools") or 0),
+                ))
+            elif kind == "fixed_kv":
+                layer_states.append(("fixed_kv", tensors[f"l.{idx}.fixed.k"], tensors[f"l.{idx}.fixed.v"]))
+            else:
+                return None
+
+        ple_state: Optional[tuple[torch.Tensor, list[int]]] = None
+        if rec.get("ple_token_history") is not None and "ple.conv" in tensors:
+            ple_state = (tensors["ple.conv"], [int(x) for x in rec["ple_token_history"]])
+
+        mtp_state: Optional[tuple[Any, torch.Tensor]] = None
+        if rec.get("mtp_n_pools") is not None and "mtp.res_hc" in tensors:
+            mtp_qsa = (
+                "qsa",
+                tensors["mtp.k"],
+                tensors["mtp.v"],
+                tensors.get("mtp.k_raw"),
+                tensors.get("mtp.pos_raw"),
+                tensors.get("mtp.k_pool"),
+                int(rec["mtp_n_pools"]),
+            )
+            mtp_state = (mtp_qsa, tensors["mtp.res_hc"])
+
+        rec["last_used"] = time.time()
+        return HybridPrefixSnapshot(
+            keys=rec["keys_tuple"],
+            seq_len=int(rec["seq_len"]),
+            layer_states=layer_states,
+            ple_state=ple_state,
+            mtp_state=mtp_state,
+            created_at=float(rec.get("created_at") or time.time()),
+        )
+
+    def _enqueue_disk_spill(self, snap: HybridPrefixSnapshot, *, is_root: bool) -> None:
+        if self.disk_dir is None or self.disk_max_bytes <= 0:
+            return
+        encoded_keys = self._encode_keys(snap.keys)
+        khash = self._disk_key_hash(encoded_keys, self.model_fingerprint)
+        with self._spill_lock:
+            existing = self._disk_index.get(snap.keys)
+            if existing is not None:
+                existing["last_used"] = time.time()
+                return
+            if khash in self._pending_by_hash:
+                return
+            if is_root:
+                if self._spill_root_slot is not None:
+                    old_khash, _ = self._spill_root_slot
+                    if old_khash != khash:
+                        self._pending_by_hash.pop(old_khash, None)
+                self._spill_root_slot = (khash, snap)
+                self._pending_by_hash[khash] = (snap, True)
+            else:
+                if len(self._spill_non_root_queue) >= 2:
+                    old_khash, _ = self._spill_non_root_queue.popleft()
+                    self._pending_by_hash.pop(old_khash, None)
+                self._spill_non_root_queue.append((khash, snap))
+                self._pending_by_hash[khash] = (snap, False)
+            if self._spill_thread is None or not self._spill_thread.is_alive():
+                self._spill_thread = threading.Thread(
+                    target=self._spill_worker_loop,
+                    name="openai-kv-disk-spill",
+                    daemon=True,
+                )
+                self._spill_thread.start()
+            self._spill_cond.notify_all()
+
+    def _spill_worker_loop(self) -> None:
+        while True:
+            with self._spill_lock:
+                while self._spill_root_slot is None and not self._spill_non_root_queue:
+                    self._spill_cond.wait()
+                if self._spill_root_slot is not None:
+                    khash, snap = self._spill_root_slot
+                    self._spill_root_slot = None
+                    is_root = True
+                else:
+                    khash, snap = self._spill_non_root_queue.popleft()
+                    is_root = False
+                self._spill_inflight += 1
+            try:
+                self._persist_snapshot_to_disk(snap, is_root=is_root)
+            except Exception:
+                pass
+            finally:
+                with self._spill_lock:
+                    cur = self._pending_by_hash.get(khash)
+                    if cur is not None and cur[0] is snap:
+                        self._pending_by_hash.pop(khash, None)
+                    self._spill_inflight -= 1
+                    self._spill_cond.notify_all()
+
+    def flush_to_disk(self, timeout_s: float = 5.0) -> int:
+        """Wait for pending async spills and persist any active RAM snapshots not yet on disk."""
+        if self.disk_dir is None or self.disk_max_bytes <= 0:
+            return 0
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        with self._spill_lock:
+            while (
+                self._spill_root_slot is not None
+                or self._spill_non_root_queue
+                or self._spill_inflight > 0
+            ):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._spill_cond.wait(timeout=remaining)
+        flushed = 0
+        for is_root, pool in ((True, self._root_entries), (False, self._entries)):
+            for snap in list(pool.values()):
+                if self._persist_snapshot_to_disk(snap, is_root=is_root):
+                    flushed += 1
+        return flushed
 
     def clear(self) -> int:
         count = len(self._entries) + len(self._root_entries)
@@ -1634,6 +2029,69 @@ class HybridPrefixCache:
                         best = snap
                         best_len = slen
                         best_is_root = is_root
+
+        # Check pending async spill queue first (zero wait for disk I/O)
+        best_pending: Optional[tuple[HybridPrefixSnapshot, bool]] = None
+        best_pending_len = best_len
+        with self._spill_lock:
+            for p_snap, p_is_root in self._pending_by_hash.values():
+                slen = p_snap.seq_len
+                if slen < req_len and slen > best_pending_len:
+                    if req_keys[:slen] == p_snap.keys:
+                        best_pending = (p_snap, p_is_root)
+                        best_pending_len = slen
+
+        if best_pending is not None:
+            p_snap, p_is_root = best_pending
+            target_pool = self._root_entries if p_is_root else self._entries
+            target_cap = self.max_root_slots if p_is_root else self.max_slots
+            if p_is_root:
+                for old_k in [k for k in list(target_pool.keys()) if k != p_snap.keys]:
+                    target_pool.pop(old_k, None)
+            target_pool[p_snap.keys] = p_snap
+            target_pool.move_to_end(p_snap.keys)
+            while len(target_pool) > target_cap:
+                _, ev_snap = target_pool.popitem(last=False)
+                if not p_is_root:
+                    self._enqueue_disk_spill(ev_snap, is_root=False)
+            self.hits += 1
+            if p_is_root:
+                self.root_hits += 1
+            return p_snap
+
+        # Check in-memory disk index (0 syscalls on miss) if disk can beat RAM match length.
+        best_disk_rec: Optional[dict[str, Any]] = None
+        with self._spill_lock:
+            if self._disk_index:
+                best_disk_len = best_len
+                for d_keys, rec in self._disk_index.items():
+                    slen = int(rec.get("seq_len") or 0)
+                    if slen < req_len and slen > best_disk_len:
+                        if req_keys[:slen] == d_keys:
+                            best_disk_rec = rec
+                            best_disk_len = slen
+
+        if best_disk_rec is not None:
+            restored = self._load_snapshot_from_disk(best_disk_rec)
+            if restored is not None:
+                d_is_root = bool(best_disk_rec.get("is_root"))
+                target_pool = self._root_entries if d_is_root else self._entries
+                target_cap = self.max_root_slots if d_is_root else self.max_slots
+                if d_is_root:
+                    for old_k in [k for k in list(target_pool.keys()) if k != restored.keys]:
+                        target_pool.pop(old_k, None)
+                target_pool[restored.keys] = restored
+                target_pool.move_to_end(restored.keys)
+                while len(target_pool) > target_cap:
+                    _, ev_snap = target_pool.popitem(last=False)
+                    if not d_is_root:
+                        self._enqueue_disk_spill(ev_snap, is_root=False)
+                self.hits += 1
+                self.disk_hits += 1
+                if d_is_root:
+                    self.root_hits += 1
+                return restored
+
         if best is not None:
             pool = self._root_entries if best_is_root else self._entries
             pool.move_to_end(best.keys)
@@ -1788,8 +2246,14 @@ class HybridPrefixCache:
             created_at=time.time(),
         )
         pool[keys] = snap
+        if is_root:
+            for old_k in [k for k in list(pool.keys()) if k != keys]:
+                pool.pop(old_k, None)
+            self._enqueue_disk_spill(snap, is_root=True)
         while len(pool) > cap:
-            pool.popitem(last=False)
+            _, ev_snap = pool.popitem(last=False)
+            if not is_root:
+                self._enqueue_disk_spill(ev_snap, is_root=False)
 
     def restore_into(
         self,
@@ -1842,6 +2306,11 @@ class HybridPrefixCache:
             "hits": self.hits,
             "root_hits": self.root_hits,
             "misses": self.misses,
+            "disk_slots_used": len(self._disk_index),
+            "disk_hits": self.disk_hits,
+            "disk_writes": self.disk_writes,
+            "disk_evictions": self.disk_evictions,
+            "disk_bytes": self._disk_total_bytes,
             "cached_lengths": [s.seq_len for s in entries],
             "root_cached_lengths": [s.seq_len for s in root_entries],
         }
@@ -1987,6 +2456,19 @@ class _ActiveBatchSlot:
     thinking_cap_hit: bool = False
 
 
+def _compute_model_fingerprint(model_id: str, ckpt_path: str = "") -> str:
+    parts = [str(model_id or "")]
+    if ckpt_path:
+        p = Path(ckpt_path)
+        parts.append(p.name)
+        try:
+            st = p.stat()
+            parts.append(f"{st.st_size}:{st.st_mtime_ns}")
+        except OSError:
+            pass
+    return hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
 class OpenAIModelManager:
     """Manages ComfyUI text-encoder loading, prefix/vision caching, MTP, batching, and VRAM lifecycle hooks."""
 
@@ -1997,6 +2479,8 @@ class OpenAIModelManager:
         default_model: Optional[str] = None,
         max_seq_len: int = 28672,
         prefix_cache_slots: int = 8,
+        prefix_cache_dir: Optional[str | Path] = None,
+        prefix_cache_disk_mb: int = 2048,
         allow_remote_images: Optional[bool] = None,
         workflow_wait_timeout_s: float = WORKFLOW_WAIT_TIMEOUT_S,
         mtp_path: Optional[str] = None,
@@ -2009,7 +2493,12 @@ class OpenAIModelManager:
         self.prompt_server = prompt_server
         self.default_model = default_model
         self.max_seq_len = max(64, int(max_seq_len))
-        self.prefix_cache = HybridPrefixCache(max_slots=prefix_cache_slots)
+        self.prefix_cache = HybridPrefixCache(
+            max_slots=prefix_cache_slots,
+            disk_dir=prefix_cache_dir,
+            disk_max_mb=prefix_cache_disk_mb,
+            model_fingerprint=_compute_model_fingerprint(default_model or ""),
+        )
         self.vision_cache: OrderedDict[str, tuple[torch.Tensor, torch.Tensor]] = OrderedDict()
         if allow_remote_images is None:
             allow_remote_images = os.environ.get("COMFY_OPENAI_ALLOW_REMOTE_IMAGES", "").strip().lower() in (
@@ -2084,6 +2573,7 @@ class OpenAIModelManager:
         if self._callback_registered:
             comfy.model_management.unregister_memory_free_callback(self._on_memory_free)
             self._callback_registered = False
+        self.prefix_cache.flush_to_disk()
         self.evict_vram_caches(clear_cpu_caches=True)
         self._executor.shutdown(wait=False)
 
@@ -2163,6 +2653,7 @@ class OpenAIModelManager:
         """Attach an already-loaded ComfyUI ``CLIP`` object (also used by unit tests)."""
         with self._state_lock:
             self.evict_vram_caches(clear_cpu_caches=True)
+            self.prefix_cache.set_model_fingerprint(_compute_model_fingerprint(model_id, ckpt_path))
             clip_model, transformer, hf_tok = _extract_transformer_and_tokenizer(clip)
             self._clip = clip
             self._clip_model = clip_model
@@ -5333,6 +5824,8 @@ class OpenAIRoutes:
             default_model=getattr(args, "openai_default_model", None),
             max_seq_len=getattr(args, "openai_max_seq_len", 28672),
             prefix_cache_slots=getattr(args, "openai_prefix_cache_slots", 8),
+            prefix_cache_dir=getattr(args, "openai_prefix_cache_dir", None),
+            prefix_cache_disk_mb=getattr(args, "openai_prefix_cache_disk_mb", 2048),
             mtp_path=getattr(args, "openai_mtp_path", None),
             mtp_mode=getattr(args, "openai_mtp_mode", "auto"),
             mtp_k=getattr(args, "openai_mtp_k", 3),
@@ -5341,6 +5834,7 @@ class OpenAIRoutes:
         )
         self._explicit_api_key = api_key
         self._trace_factory = trace_factory
+        atexit.register(self.manager.close)
 
     def _effective_api_key(self) -> str:
         if self._explicit_api_key is not None:
@@ -5386,6 +5880,10 @@ class OpenAIRoutes:
         return HotTraceContext(enabled=nvtx_trace, cuda_profiler_range=cuda_prof_opt)
 
     def register_routes(self, app: web.Application) -> None:
+        async def _on_shutdown(_app: web.Application) -> None:
+            self.manager.close()
+
+        app.on_shutdown.append(_on_shutdown)
         if not self._effective_api_key() and _listen_has_non_loopback(getattr(args, "listen", "127.0.0.1")):
             logger.warning(
                 "[OpenAI API] --enable-openai-api is active on non-loopback --listen=%s without "

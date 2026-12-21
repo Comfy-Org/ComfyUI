@@ -291,6 +291,8 @@ parser.add_argument("--openai-api-key", type=str, default=None, metavar="KEY", h
 parser.add_argument("--openai-default-model", type=str, default=None, metavar="MODEL", help="Optional default text encoder checkpoint filename under models/text_encoders/ for the OpenAI API.")
 parser.add_argument("--openai-max-seq-len", type=int, default=28672, metavar="TOKENS", help="Maximum sequence length (prompt + completion) for the OpenAI API (default: 28672).")
 parser.add_argument("--openai-prefix-cache-slots", type=int, default=8, metavar="SLOTS", help="Number of in-VRAM hybrid prefix cache session slots for the OpenAI API (default: 8, 0 disables).")
+parser.add_argument("--openai-prefix-cache-dir", type=str, default=None, metavar="DIR", help="Optional directory for save-on-eviction disk KV prefix cache and one-time root persistence (default: disabled).")
+parser.add_argument("--openai-prefix-cache-disk-mb", type=int, default=2048, metavar="MB", help="Maximum disk space in MB for the save-on-eviction KV prefix cache when --openai-prefix-cache-dir is set (default: 2048; 0 disables).")
 parser.add_argument("--openai-mtp-path", type=str, default=None, metavar="PATH", help="Optional path to an MTP sidecar safetensors checkpoint for single-stream speculative decoding (auto-detected next to the model when omitted).")
 parser.add_argument("--openai-mtp-mode", type=str, default="auto", metavar="MODE", help="Default MTP speculative decoding mode for the OpenAI API: auto, off, or fixed depth 1..4 (default: auto).")
 parser.add_argument("--openai-mtp-k", type=int, default=3, metavar="K", help="Default MTP draft token count K (1..4) when --openai-mtp-mode=auto (default: 3).")
