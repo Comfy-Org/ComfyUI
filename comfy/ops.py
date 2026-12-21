@@ -18,6 +18,7 @@
 
 import torch
 import logging
+import math
 import contextlib
 import dataclasses
 import inspect
@@ -55,6 +56,8 @@ def repeat_kv_for_gqa(k, v, query_heads, head_dim):
         v = v.repeat_interleave(n_rep, dim=head_dim)
     return k, v
 
+_SDPA_MATH_SCORE_ELEMS = 32 * 1024 * 1024  # cap the fp32 scores of one query chunk at 128 MB
+
 def _npu_sdpa_math_fallback(q, k, v, attn_mask=None, is_causal=False, scale=None, enable_gqa=False):
     if enable_gqa:
         k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
@@ -62,23 +65,34 @@ def _npu_sdpa_math_fallback(q, k, v, attn_mask=None, is_causal=False, scale=None
         scale = q.shape[-1] ** -0.5
     # the dot product overflows half precision before the scale is applied
     compute_dtype = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
-    attn = torch.matmul(q.to(compute_dtype), k.to(compute_dtype).transpose(-2, -1)) * scale
-    if is_causal:
-        L, S = q.shape[-2], k.shape[-2]
-        causal = torch.ones((L, S), dtype=torch.bool, device=q.device).tril()
-        # a two dimensional mask broadcasts over the leading dims and keeps the rank of the input
-        attn = attn.masked_fill(causal.logical_not(), float("-inf"))
-    if attn_mask is not None:
-        if attn_mask.dtype == torch.bool:
-            attn = attn.masked_fill(attn_mask.logical_not(), float("-inf"))
-        else:
-            attn = attn + attn_mask
-    # sdpa returns zeros for a row with no allowed key, softmax would leave NaN there
-    fully_masked = torch.isneginf(attn).all(dim=-1, keepdim=True)
-    attn = torch.softmax(attn, dim=-1, dtype=torch.float32).to(q.dtype)
-    # only those rows are zeroed, a NaN from a real numerical failure still surfaces
-    attn = torch.where(fully_masked, torch.zeros_like(attn), attn)
-    return torch.matmul(attn, v)
+    k_compute = k.to(compute_dtype).transpose(-2, -1)
+    length, key_length = q.shape[-2], k.shape[-2]
+    # a dense score matrix does not fit on 310P for long sequences, so the query rows are scored in chunks
+    chunk_rows = max(1, _SDPA_MATH_SCORE_ELEMS // max(1, math.prod(q.shape[:-2]) * key_length))
+    key_pos = torch.arange(key_length, device=q.device).unsqueeze(0) if is_causal else None
+    out = []
+    for start in range(0, length, chunk_rows):
+        end = min(length, start + chunk_rows)
+        attn = torch.matmul(q[..., start:end, :].to(compute_dtype), k_compute) * scale
+        if is_causal:
+            query_pos = torch.arange(start, end, device=q.device).unsqueeze(1)
+            # a two dimensional mask broadcasts over the leading dims and keeps the rank of the input
+            attn = attn.masked_fill(key_pos > query_pos, float("-inf"))
+        if attn_mask is not None:
+            mask = attn_mask[..., start:end, :] if attn_mask.shape[-2] == length else attn_mask
+            if attn_mask.dtype == torch.bool:
+                attn = attn.masked_fill(mask.logical_not(), float("-inf"))
+            else:
+                attn = attn + mask
+        # sdpa returns zeros for a row with no allowed key, softmax would leave NaN there
+        fully_masked = torch.isneginf(attn).all(dim=-1, keepdim=True)
+        attn = torch.softmax(attn, dim=-1, dtype=torch.float32).to(q.dtype)
+        # only those rows are zeroed, a NaN from a real numerical failure still surfaces
+        attn = torch.where(fully_masked, torch.zeros_like(attn), attn)
+        out.append(torch.matmul(attn, v))
+    if len(out) == 0:
+        return torch.empty((*q.shape[:-1], v.shape[-1]), dtype=q.dtype, device=q.device)
+    return torch.cat(out, dim=-2)
 
 
 def scaled_dot_product_attention(q, k, v, *args, **kwargs):
