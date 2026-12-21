@@ -499,3 +499,48 @@ def test_full_vlm_prefill_matches_hf_transformers_if_installed():
         hidden, _ = clip_model.transformer.model(None, embeds=embeds)
         comfy_logits = clip_model.transformer._logits(hidden)
     torch.testing.assert_close(comfy_logits, hf_logits, rtol=1e-4, atol=1e-4)
+
+
+def test_tokenizer_image_placeholders_and_escaping():
+    from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
+
+    vocab = {
+        "<|pad|>": 0, "<|begin_of_text|>": 1, "<|start|>": 2, "<|message|>": 3, "<|eot|>": 4,
+        "<|image_start|>": 5, "<|image_end|>": 6, "<|patch|>": 7, "<|finetune_right_pad|>": 8,
+        "describe": 9, "this": 10, "raw": 11,
+    }
+    tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<|pad|>"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.add_special_tokens([AddedToken(k, special=True) for k in vocab if k.startswith("<|")])
+    tok_json = torch.tensor(list(tok.to_str().encode("utf-8")), dtype=torch.uint8)
+    m_tok = muse.MuseGlimmerTokenizer(tokenizer_data={"tokenizer_json": tok_json})
+
+    img1 = torch.zeros(1, 8, 8, 3)
+    img2 = torch.ones(1, 8, 8, 3)
+
+    # 1. Single image with default template + user-typed <|patch|> must stay escaped.
+    out = m_tok.tokenize_with_weights("describe <|patch|> this", skip_template=False, image=img1)["muse_glimmer"][0]
+    ids = [t[0] for t in out]
+    img_positions = [i for i, x in enumerate(ids) if isinstance(x, dict)]
+    assert len(img_positions) == 1
+    p = img_positions[0]
+    assert ids[p - 1] == 5 and ids[p + 1] == 6  # <|image_start|> ... <|image_end|>
+    assert ids[p]["type"] == "image" and ids[p]["data"].shape == (1, 8, 8, 3)
+    assert 7 not in ids  # user-typed <|patch|> was escaped, not left as raw patch token
+
+    # 2. Batched image tensor + continuation turn (no system turn).
+    batch_img = torch.cat([img1, img2], dim=0)
+    out2 = m_tok.tokenize_with_weights("describe", skip_template=False, is_continuation=True, image=batch_img)["muse_glimmer"][0]
+    ids2 = [t[0] for t in out2]
+    assert 1 not in ids2  # no <|begin_of_text|> on continuation
+    img_dicts = [x for x in ids2 if isinstance(x, dict)]
+    assert len(img_dicts) == 2
+    assert float(img_dicts[0]["data"].sum()) == 0.0 and float(img_dicts[1]["data"].sum()) > 0.0
+
+    # 3. Raw skip_template=True replaces literal <|patch|> with images in order.
+    out3 = m_tok.tokenize_with_weights("raw <|image_start|><|patch|><|image_end|>", skip_template=True, images=[img2])["muse_glimmer"][0]
+    ids3 = [t[0] for t in out3]
+    assert [isinstance(x, dict) for x in ids3].count(True) == 1
+    idx = next(i for i, x in enumerate(ids3) if isinstance(x, dict))
+    assert ids3[idx - 1] == 5 and ids3[idx + 1] == 6
+    assert float(ids3[idx]["data"].sum()) > 0.0

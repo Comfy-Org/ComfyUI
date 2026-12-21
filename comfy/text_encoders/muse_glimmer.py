@@ -909,8 +909,18 @@ class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
         pad = self.tokenizer.convert_tokens_to_ids("<|finetune_right_pad|>")
         if pad is not None:
             self.pad_token = pad
+        patch_id = self.tokenizer.convert_tokens_to_ids("<|patch|>")
+        self.image_token_id = patch_id if patch_id is not None else 200092
 
-    def tokenize_with_weights(self, text, return_word_ids=False, skip_template=True, system_prompt="", is_continuation=False, **kwargs):
+    def tokenize_with_weights(self, text, return_word_ids=False, skip_template=True, system_prompt="",
+                              is_continuation=False, images=None, image=None, **kwargs):
+        img_list = list(images) if images else []
+        if image is not None and not img_list:
+            if torch.is_tensor(image) and image.ndim == 4:
+                img_list = [image[i:i + 1] for i in range(image.shape[0])]
+            else:
+                img_list = [image]
+
         if not skip_template and not text.startswith(("<|begin_of_text|>", "<|start|>")):
             text = text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
             prompt = ""
@@ -929,8 +939,18 @@ class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
                     '\n# Valid recipients: "self", "commentary", "user".'
                 )
                 prompt = "<|begin_of_text|><|start|>system<|message|>" + system + "<|eot|>"
-            text = prompt + "<|start|>user<|message|>" + text + "<|eot|><|start|>assistant to=user<|message|>"
-        return super().tokenize_with_weights(text, return_word_ids=return_word_ids, **kwargs)
+            image_prefix = "<|image_start|><|patch|><|image_end|>" * len(img_list)
+            text = prompt + "<|start|>user<|message|>" + image_prefix + text + "<|eot|><|start|>assistant to=user<|message|>"
+
+        tokens = super().tokenize_with_weights(text, return_word_ids=return_word_ids, **kwargs)
+        if img_list:
+            embed_count = 0
+            for row in tokens:
+                for i in range(len(row)):
+                    if isinstance(row[i][0], (int, float)) and row[i][0] == self.image_token_id and embed_count < len(img_list):
+                        row[i] = ({"type": "image", "data": img_list[embed_count], "original_type": "image"},) + row[i][1:]
+                        embed_count += 1
+        return tokens
 
     def state_dict(self):
         if isinstance(self.tokenizer_json_data, torch.Tensor):
