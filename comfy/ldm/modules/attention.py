@@ -252,7 +252,8 @@ def wrap_attn(func):
                                 return optimized_attention_override.container_function(*args, **kwargs)
                             args = tuple(container.take() for container in containers) + args[3:]
                         return optimized_attention_override(func, *args, **kwargs)
-                if preferred_attention is not None:
+                # Checkpoint-selected low precision kernels are inference only.
+                if preferred_attention is not None and not model_management.in_training:
                     attention = preferred_attention.function
                     if attention is not None:
                         return attention(*args, **kwargs)
