@@ -54,6 +54,7 @@ class MuseGlimmerConfig:
     max_position_embeddings: int = 1048576
     mlp_activation: str = "silu"
     stop_tokens: list = field(default_factory=lambda: [200001, 200008])
+    pad_token_id: int = 200018
 
 
 @dataclass
@@ -572,6 +573,9 @@ class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
                          tokenizer_class=_MuseTokenizer, has_start_token=False, has_end_token=False, pad_with_end=False,
                          pad_to_max_length=False, max_length=99999999, min_length=1, pad_token=200018,
                          disable_weights=True, tokenizer_data=tokenizer_data)
+        pad = self.tokenizer.convert_tokens_to_ids("<|finetune_right_pad|>")
+        if pad is not None:
+            self.pad_token = pad
 
     def state_dict(self):
         if isinstance(self.tokenizer_json_data, torch.Tensor):
@@ -589,6 +593,7 @@ class MuseGlimmerClipModel(sd1_clip.SDClipModel):
         super().__init__(device=device, dtype=dtype, layer="last", textmodel_json_config=model_options.get("muse_glimmer_config", {}),
                          special_tokens={"pad": 200018}, layer_norm_hidden_state=False, model_class=MuseGlimmer,
                          enable_attention_masks=True, return_attention_masks=True, model_options=model_options)
+        self.special_tokens = {"pad": self.transformer.model.config.pad_token_id}
         self.dtypes = {dtype}
 
     def set_clip_options(self, options):
@@ -662,8 +667,9 @@ def checkpoint_config(sd):
     if data is None:
         return None
     cfg = json.loads(bytes(data.tolist()))
-    stops = list(cfg.get("stop_tokens") or [200001])
-    if 200008 not in stops:
-        stops.append(200008)
-    cfg["stop_tokens"] = stops
+    if cfg.get("vocab_size", MuseGlimmerConfig.vocab_size) == MuseGlimmerConfig.vocab_size:
+        stops = list(cfg.get("stop_tokens") or [200001])
+        if 200008 not in stops:
+            stops.append(200008)
+        cfg["stop_tokens"] = stops
     return cfg
