@@ -73,20 +73,23 @@ def catalog(db_engine):
 
 
 def _rows(session, directory: Path, count: int, *, files: bool = False) -> list[str]:
-    ids = []
+    contents = []
+    if count:
+        ensure_tag(session, "output")
     for i in range(count):
         path = directory / f"f{i:05d}.png"
         if files:
             path.write_bytes(f"bytes-{i}".encode())
         stat = path.stat() if files else None
-        content = create_content(
-            session,
+        content = AssetContent(
             path=str(path),
             size_bytes=stat.st_size if stat else 1,
             mtime_ns=stat.st_mtime_ns if stat else 1,
         )
-        create_record(session, content_id=content.id, name=path.name, tags=["output"])
-        ids.append(content.id)
+        session.add(Asset(content=content, name=path.name, tag_links=[AssetTag(tag_name="output", origin="manual")]))
+        contents.append(content)
+    session.flush()
+    ids = [content.id for content in contents]
     session.commit()
     return ids
 
