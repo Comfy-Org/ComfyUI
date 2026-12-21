@@ -1568,6 +1568,52 @@ class HybridPrefixCache:
         self._root_entries.clear()
         return count
 
+    @staticmethod
+    def _offload_obj_to_cpu(obj: Any) -> tuple[Any, bool]:
+        if isinstance(obj, torch.Tensor):
+            if obj.is_meta:
+                return obj, False
+            if obj.device.type != "cpu":
+                return obj.detach().to(device="cpu", copy=True), True
+            return obj, False
+        if isinstance(obj, tuple):
+            changed = False
+            out = []
+            for item in obj:
+                new_item, item_changed = HybridPrefixCache._offload_obj_to_cpu(item)
+                out.append(new_item)
+                changed = changed or item_changed
+            return (tuple(out), True) if changed else (obj, False)
+        if isinstance(obj, list):
+            changed = False
+            out_l = []
+            for item in obj:
+                new_item, item_changed = HybridPrefixCache._offload_obj_to_cpu(item)
+                out_l.append(new_item)
+                changed = changed or item_changed
+            return (out_l, True) if changed else (obj, False)
+        return obj, False
+
+    def offload_to_cpu(self) -> int:
+        """Move any non-CPU prefix snapshot tensors to CPU RAM while preserving CPU-resident entries."""
+        offloaded = 0
+        for pool in (self._entries, self._root_entries):
+            for key, snap in list(pool.items()):
+                ls, ch1 = self._offload_obj_to_cpu(snap.layer_states)
+                ps, ch2 = self._offload_obj_to_cpu(snap.ple_state)
+                ms, ch3 = self._offload_obj_to_cpu(snap.mtp_state)
+                if ch1 or ch2 or ch3:
+                    pool[key] = HybridPrefixSnapshot(
+                        keys=snap.keys,
+                        seq_len=snap.seq_len,
+                        layer_states=ls,
+                        ple_state=ps,
+                        mtp_state=ms,
+                        created_at=snap.created_at,
+                    )
+                    offloaded += 1
+        return offloaded
+
     def lookup(self, req_keys: tuple[Any, ...]) -> Optional[HybridPrefixSnapshot]:
         """Find longest exact prefix snapshot strictly shorter than ``len(req_keys)``."""
         if self.max_slots <= 0:
@@ -1600,6 +1646,8 @@ class HybridPrefixCache:
 
     @staticmethod
     def _snap_tensor(t: torch.Tensor, *, offload_cpu: bool) -> torch.Tensor:
+        if t.is_meta:
+            return t
         if offload_cpu and t.device.type != "cpu":
             return t.detach().to(device="cpu", copy=True)
         return t.detach().clone()
@@ -2036,7 +2084,7 @@ class OpenAIModelManager:
         if self._callback_registered:
             comfy.model_management.unregister_memory_free_callback(self._on_memory_free)
             self._callback_registered = False
-        self.evict_vram_caches()
+        self.evict_vram_caches(clear_cpu_caches=True)
         self._executor.shutdown(wait=False)
 
     def _on_memory_free(self, device: Any, memory_required: float, keep_loaded: Any) -> int:
@@ -2058,12 +2106,32 @@ class OpenAIModelManager:
                             return 0
             return self.evict_vram_caches(device=device)
 
-    def evict_vram_caches(self, *, device: Any = None) -> int:
-        """Evict in-VRAM prefix snapshots, ViT embeddings, batched KV pool, and reset CUDA Graphs."""
+    def evict_vram_caches(self, *, device: Any = None, clear_cpu_caches: bool = False) -> int:
+        """Release GPU VRAM held by OpenAI caches, batched KV pool, and CUDA Graphs.
+
+        Under DynamicVRAM (``aimdo_enabled``) or GPU VRAM reclamation (``device.type == 'cuda'``),
+        prefix and vision snapshots are kept/offloaded in CPU RAM (0 bytes VRAM) so post-diffusion
+        agent turns retain warm KV cache hits instead of paying a cold prefill. Pass
+        ``clear_cpu_caches=True`` on model switch or shutdown to drop all CPU snapshots as well.
+        """
         with self._state_lock:
-            evicted = self.prefix_cache.clear()
-            evicted += len(self.vision_cache)
-            self.vision_cache.clear()
+            preserve_cpu = (not clear_cpu_caches) and (
+                bool(getattr(comfy.memory_management, "aimdo_enabled", False))
+                or (device is not None and getattr(device, "type", None) == "cuda")
+            )
+            if preserve_cpu:
+                evicted = self.prefix_cache.offload_to_cpu()
+                for img_key, (v_emb, v_grid) in list(self.vision_cache.items()):
+                    if v_emb.device.type != "cpu" or v_grid.device.type != "cpu":
+                        self.vision_cache[img_key] = (
+                            v_emb.detach().to(device="cpu", copy=True),
+                            v_grid.detach().to(device="cpu", copy=True),
+                        )
+                        evicted += 1
+            else:
+                evicted = self.prefix_cache.clear()
+                evicted += len(self.vision_cache)
+                self.vision_cache.clear()
             if self._batched_kv_model is not None:
                 self._batched_kv_model = None
                 self._batched_buckets = ()
@@ -2094,7 +2162,7 @@ class OpenAIModelManager:
     def attach_loaded_clip(self, model_id: str, clip: Any, ckpt_path: str = "") -> None:
         """Attach an already-loaded ComfyUI ``CLIP`` object (also used by unit tests)."""
         with self._state_lock:
-            self.evict_vram_caches()
+            self.evict_vram_caches(clear_cpu_caches=True)
             clip_model, transformer, hf_tok = _extract_transformer_and_tokenizer(clip)
             self._clip = clip
             self._clip_model = clip_model
@@ -3456,15 +3524,23 @@ class OpenAIModelManager:
         exec_dtype: torch.dtype,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         cached = self.vision_cache.get(loaded_img.sha256)
-        if cached is not None and cached[0].device == device:
+        if cached is not None:
             self.vision_cache.move_to_end(loaded_img.sha256)
-            return cached
+            if cached[0].device == device and cached[0].dtype == exec_dtype:
+                return cached
+            return (cached[0].to(device, dtype=exec_dtype), cached[1].to(device))
         vis_emb, grid = self._transformer.preprocess_embed(
             {"type": "image", "data": loaded_img.tensor, "original_type": "image"},
             device,
         )
+        offload_cpu = bool(getattr(comfy.memory_management, "aimdo_enabled", False))
         pair = (vis_emb.detach().to(device, dtype=exec_dtype), grid.detach().to(device))
-        self.vision_cache[loaded_img.sha256] = pair
+        stored = (
+            (pair[0].to(device="cpu", copy=True), pair[1].to(device="cpu", copy=True))
+            if offload_cpu and device.type != "cpu"
+            else pair
+        )
+        self.vision_cache[loaded_img.sha256] = stored
         while len(self.vision_cache) > VISION_CACHE_SLOTS:
             self.vision_cache.popitem(last=False)
         return pair
@@ -3665,6 +3741,13 @@ class OpenAIModelManager:
                         cache.to_empty(device=device)
                         for p in cache.parameters():
                             p.zero_()
+                        for c_item in cache.caches + cache.extra_caches:
+                            storage = getattr(c_item, "storage", None)
+                            if storage is not None and hasattr(c_item, "state_tensors"):
+                                for s_key, (owner, attr_name) in c_item.state_tensors().items():
+                                    if s_key in storage and hasattr(storage[s_key], "weight"):
+                                        setattr(owner, attr_name, storage[s_key].weight.data)
+                                c_item.storage = None
             past_key_values = cache.caches
             ple_state = cache.extra_caches[0] if (cfg.ple_layer_idx >= 0 and cache.extra_caches) else None
 

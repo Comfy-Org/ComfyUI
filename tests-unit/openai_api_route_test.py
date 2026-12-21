@@ -2452,3 +2452,74 @@ def test_ensure_model_loaded_evicts_resident_diffusion_models_under_dynamic_vram
         assert load_calls == [[static_patcher]]
     finally:
         manager.close()
+
+
+@pytest.mark.asyncio
+async def test_free_memory_preserves_cpu_prefix_cache_under_aimdo(monkeypatch):
+    import comfy.memory_management as cmm
+
+    tools = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
+    clip, qwen4, tok = _make_fake_qwen4_clip(["Hello", " world"])
+    monkeypatch.setattr(cmm, "aimdo_enabled", True, raising=False)
+    manager = OpenAIModelManager(prefix_cache_slots=4)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+    routes = OpenAIRoutes(manager=manager)
+    app = web.Application()
+    routes.register_routes(app)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            r1 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {"role": "system", "content": "System prompt preserved across diffusion renders."},
+                        {"role": "user", "content": "Turn 1 before diffusion."},
+                    ],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert r1.status == 200
+            slots_before = manager.prefix_cache.stats()["slots_used"]
+            roots_before = manager.prefix_cache.stats()["root_slots_used"]
+            assert slots_before > 0 and roots_before == 1
+            qwen4.model._whole_graph = {"graph": None, "signature": ("fake",)}
+
+            # Simulate downstream diffusion render reclaiming VRAM via free_memory()
+            mm.free_memory(1e30, torch.device("cpu"), keep_loaded=[])
+
+            # GPU graphs & batched pool must be invalidated, while CPU-resident PrefixCache survives!
+            assert qwen4.model._whole_graph is None
+            assert qwen4.persist_cuda_graphs is False
+            assert manager.prefix_cache.stats()["slots_used"] == slots_before
+            assert manager.prefix_cache.stats()["root_slots_used"] == roots_before
+
+            # Post-diffusion turn must hit the preserved CPU prefix cache (cached_tokens > 0)!
+            vocab = tok.get_vocab()
+            qwen4.set_scripted_ids([vocab["42"], vocab["<|im_end|>"]])
+            r2 = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "tiny-qwen4",
+                    "messages": [
+                        {"role": "system", "content": "System prompt preserved across diffusion renders."},
+                        {"role": "user", "content": "Turn 2 right after diffusion."},
+                    ],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 8,
+                },
+            )
+            assert r2.status == 200
+            d2 = await r2.json()
+            assert d2["usage"]["prompt_tokens_details"]["cached_tokens"] > 0
+
+            # Switching/re-attaching model (clear_cpu_caches=True) still wipes CPU snapshots cleanly.
+            manager.attach_loaded_clip("tiny-qwen4-b", clip)
+            assert manager.prefix_cache.stats()["slots_used"] == 0
+            assert manager.prefix_cache.stats()["root_slots_used"] == 0
+    finally:
+        manager.close()
