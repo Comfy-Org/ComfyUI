@@ -167,12 +167,17 @@ async def get_chat_files(request):
                 if name.endswith(".safetensors") and folder_paths.is_within_directory(directory, path):
                     try:
                         with safetensors.safe_open(path, "pt") as file:
-                            if METADATA_KEY not in (file.metadata() or {}):
+                            metadata = file.metadata() or {}
+                            if METADATA_KEY not in metadata:
                                 continue
-                    except (OSError, safetensors.SafetensorError):
+                            metadata = json.loads(metadata[METADATA_KEY])
+                            if not isinstance(metadata, dict):
+                                continue
+                    except (ValueError, OSError, safetensors.SafetensorError):
                         continue
                     filename = os.path.relpath(path, directory).replace(os.sep, "/")
-                    files.append(f"{filename} [{folder_type}]" if folder_type else filename)
+                    files.append((f"{filename} [{folder_type}]" if folder_type else filename,
+                                  metadata.get("user_metadata", {})))
     return web.json_response(sorted(files), headers={"Cache-Control": "no-store"})
 
 

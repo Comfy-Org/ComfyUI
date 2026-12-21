@@ -80,6 +80,7 @@ class ChatInput(io.ComfyNode):
         state = ModelState.open(chat.state_path(filename), create="never") if filename else ModelState()
         # Display metadata must not make an empty inference state look initialized.
         state.metadata.pop("chat history", None)
+        state.metadata.pop("user_metadata", None)
         return io.NodeOutput(text, state)
 
     @classmethod
@@ -103,6 +104,7 @@ class Chat(io.ComfyNode):
                     io.AnyType.Input("media", lazy=True), prefix="media", min=0, max=100)),
                 io.String.Input("media_tags", default="{}", optional=True, socketless=True,
                                 tooltip='Maps media sockets to tag names, for example {"media0":"image2","media1":"image1"}. Unassigned sockets use <image>.'),
+                io.String.Input("metadata", default="{}", optional=True, socketless=True),
             ],
             hidden=[io.Hidden.unique_id],
             description="Chat transcript, inline media and model-state saving. One workflow run is one turn.",
@@ -119,7 +121,11 @@ class Chat(io.ComfyNode):
                 if (tags.get(name) or "image") in needed and (value is None or all(item is None for item in value))]
 
     @classmethod
-    async def execute(cls, text, filename, model_state=None, user_message=None, media=None, media_tags=None, filename_prefix=("chat/chat-001",)):
+    async def execute(cls, text, filename, model_state=None, user_message=None, media=None, media_tags=None, filename_prefix=("chat/chat-001",), metadata=("{}",)):
+        if model_state:
+            user_metadata = json.loads(metadata[0])
+            if not isinstance(user_metadata, dict):
+                raise ValueError("Model state metadata must be a JSON object")
         tags, pattern = media_routes(media_tags)
         values = {}
         for name, items in (media or {}).items():
@@ -158,6 +164,7 @@ class Chat(io.ComfyNode):
                     saved["replacements"] = message["replacements"]
                 history.append(saved)
             state.metadata["chat history"] = history
+            state.metadata["user_metadata"] = user_metadata
             directory, prefix, counter, subfolder, _ = folder_paths.get_save_image_path(
                 filename_prefix[0], folder_paths.get_output_directory())
             while True:
@@ -174,7 +181,9 @@ class Chat(io.ComfyNode):
             except Exception:
                 os.unlink(path)
                 raise
-            files.append(ui.SavedResult(name, subfolder, io.FolderType.output))
+            result = ui.SavedResult(name, subfolder, io.FolderType.output)
+            result["metadata"] = user_metadata
+            files.append(result)
         for message in messages:
             chat.send_chat_output(message)
         return io.NodeOutput(ui={"chat": messages, "files": files})
