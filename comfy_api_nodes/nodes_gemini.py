@@ -483,8 +483,8 @@ async def build_gemini_media_parts(
                     f"Too much media to send inline (over {max_inline_bytes // (1024 * 1024)}MB{detail}). "
                     "Reduce the number or size of attached media."
                 )
-        if kind == "video" and video_processing == "agentic":
-            part.mediaProcessing = "AGENTIC"
+        if kind == "video" and video_processing in ("auto", "agentic"):
+            part.mediaProcessing = video_processing.upper()
         parts.append(part)
     return parts
 
@@ -693,7 +693,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
         "usd": [0.00572, 0.0286],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
       }
-      : ($contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
+      : ($contains($m, "helium") or $contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
         "type": "list_usd",
         "usd": [0.002145, 0.010725],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
@@ -714,6 +714,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
+    "Gemini Helium": "gemini-helium",
     "Gemini 4 Neon": "gemini-4-neon",
     "Gemini 4 Hydrogen": "gemini-4-hydrogen",
     "Gemini 4 Argon": "gemini-4-argon",
@@ -839,17 +840,19 @@ def _gemini_v3_model_inputs(
     max_output_tokens: int,
     sampling: bool = True,
     agentic_video: bool = False,
+    auto_video: bool = False,
 ) -> list[Input]:
     video_processing_inputs: list[Input] = (
         [
             IO.Combo.Input(
                 "video_processing",
-                options=["static", "agentic"],
+                options=["auto", "static", "agentic"] if auto_video else ["static", "agentic"],
                 default="static",
                 tooltip="How the model reads the attached video. "
-                "`static` samples frames at a fixed rate and sends all of them as context; "
+                + ("`auto` uses `static` up to about 5 minutes and `agentic` for longer videos; " if auto_video else "")
+                + "`static` samples frames at a fixed rate and sends all of them as context; "
                 "`agentic` lets the model navigate the timeline itself and load only the frames, "
-                "audio or transcript it needs, which costs far fewer input tokens on long videos.",
+                "audio or transcript it needs, which usually costs far fewer input tokens on long videos.",
             )
         ]
         if agentic_video
@@ -1050,6 +1053,17 @@ class GeminiNodeV3(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Gemini Helium",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                                auto_video=True,
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Gemini 4 Neon",
                             _gemini_v3_model_inputs(
