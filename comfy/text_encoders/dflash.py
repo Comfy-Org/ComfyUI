@@ -68,6 +68,38 @@ class DynamicConv(nn.Module):
         return self.convolve(x, kernels[:, :, 0], 0), kernels[:, :, 1]
 
 
+def folded_attention_ok(q, k, comfy_attention):
+    """Whether small-query GQA attention should fold the query groups into rows (CUDA half precision)."""
+    heads, kv_heads = q.shape[1], k.shape[1]
+    return (
+        q.device.type == "cuda"
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and comfy_attention.method is None
+        and heads > kv_heads
+        and heads % kv_heads == 0
+        and q.shape[2] * heads * k.shape[2] <= (1 << 22)
+    )
+
+
+def gqa_folded_attention(q, k, v, mask):
+    """Attention for q [B, H, S, D] over k/v [B, Hk, T, D] with an additive mask broadcastable to [S, T].
+
+    The H/Hk query groups of each KV head become rows of one matmul, so K and V are read once per
+    KV head instead of once per query head and the mask is broadcast rather than expanded.
+    Shapes are static, so it is CUDA-graph safe. Returns [B, S, H*D].
+    """
+    batch, heads, length, head_dim = q.shape
+    kv_heads, cap = k.shape[1], k.shape[2]
+    groups = heads // kv_heads
+    scores = torch.matmul((q * head_dim ** -0.5).reshape(batch, kv_heads, groups * length, head_dim), k.transpose(-1, -2))
+    scores = scores.view(batch, kv_heads, groups, length, cap)
+    if mask is not None:
+        scores = scores + mask.view(1, 1, 1, length, cap)
+    probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(v.dtype)
+    out = torch.matmul(probs.view(batch, kv_heads, groups * length, cap), v)
+    return out.view(batch, kv_heads, groups, length, head_dim).permute(0, 3, 1, 2, 4).reshape(batch, length, heads * head_dim)
+
+
 class DraftAttention(nn.Module):
     def __init__(self, config, device, dtype, ops):
         super().__init__()
@@ -92,6 +124,8 @@ class DraftAttention(nn.Module):
         cache[0].index_copy_(2, slots, kc)
         cache[1].index_copy_(2, slots, vc)
         k, v = torch.cat((cache[0], k), dim=2), torch.cat((cache[1], v), dim=2)
+        if folded_attention_ok(q, k, self.comfy_attention):
+            return self.o_proj(gqa_folded_attention(q, k, v, mask))
         q, k, v = map(AttentionTensorContainer, (q, k, v))
         out = attention(q, k, v, self.heads, mask=mask, skip_reshape=True,
                         enable_gqa=self.heads != self.kv_heads, preferred_attention=self.comfy_attention)

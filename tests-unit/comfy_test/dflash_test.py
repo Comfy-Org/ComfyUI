@@ -456,3 +456,16 @@ def test_bundled_drafter_load_clip(monkeypatch, tmp_path, native_mtp, quantized)
     for key, value in state.items():
         assert actual[key].dtype == value.dtype and actual[key].shape == value.shape, key
         assert torch.equal(actual[key].view(torch.uint8), value.view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("heads,kv_heads,length,cap", [(32, 4, 16, 80), (16, 8, 8, 40), (8, 1, 3, 17)])
+def test_gqa_folded_attention_matches_sdpa(heads, kv_heads, length, cap):
+    torch.manual_seed(0)
+    q = torch.randn(2, heads, length, 64)
+    k = torch.randn(2, kv_heads, cap, 64)
+    v = torch.randn(2, kv_heads, cap, 64)
+    mask = torch.zeros(length, cap).masked_fill_(torch.rand(length, cap) < 0.3, float("-inf"))
+    mask[:, 0] = 0
+    ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+    ref = ref.transpose(1, 2).reshape(2, length, heads * 64)
+    torch.testing.assert_close(dflash.gqa_folded_attention(q, k, v, mask), ref, rtol=1e-5, atol=1e-5)
