@@ -1,3 +1,4 @@
+import collections
 import logging
 import threading
 import warnings
@@ -16,6 +17,25 @@ import comfy.ops
 from comfy.quant_ops import QuantizedTensor
 
 PREFETCH_QUEUES = []
+
+
+def get_prefetch_depth(transformer_options=None):
+    """Blocks a prefetch queue may hold pinned at once; models opt in through transformer_options."""
+    return max(1, int((transformer_options or {}).get("prefetch_depth", 1)))
+
+
+def interleave_units(units, group_size):
+    """Order blocks for VBAR priority so offloading takes one block from every group of group_size.
+
+    Priority runs over slots 0, g, 2g, ... first and slots g-1, 2g-1, ... last, so the first 1/g of
+    offloaded blocks land one per group instead of clustering at the tail of the model.
+    """
+    units = list(units)
+    if group_size <= 1 or len(units) <= group_size:
+        return units
+    return [units[i] for r in range(group_size) for i in range(r, len(units), group_size)]
+
+
 GRAPH_WARMED_MODULES = weakref.WeakSet()
 GRAPH_CAPTURE_STREAMS = {}
 MALLOC_GRAPHS = {}
@@ -140,7 +160,7 @@ def cleanup_malloc_graph():
         MALLOC_GRAPH_ROGUES += graph.rogue_count
         del graph
 
-def start_pin_modules(comfy_modules, device, dtype=None):
+def start_pin_modules(comfy_modules, device, dtype=None, get_stream=None):
     registerable_size = 0
     for s in comfy_modules:
         registerable_size += comfy.memory_management.vram_aligned_size([s.weight, s.bias])
@@ -149,7 +169,9 @@ def start_pin_modules(comfy_modules, device, dtype=None):
             if lowvram_fn is not None:
                 registerable_size += lowvram_fn.memory_required()
 
-    offload_stream, fully_faulted = comfy.ops.cast_modules_with_vbar(comfy_modules, None, device, None, True, return_faulted=True)
+    offload_stream, fully_faulted = comfy.ops.cast_modules_with_vbar(
+        comfy_modules, None, device, None, True, return_faulted=True, get_stream=get_stream
+    )
     if not (comfy_modules and comfy_modules[0]._pin_state["fast_disk"]):
         comfy.model_management.ensure_pin_registerable(registerable_size)
     ready_event = offload_stream.record_event() if offload_stream is not None else None
@@ -198,6 +220,8 @@ def finish_pin_modules(comfy_modules, device, dtype, offload_stream, ready_event
 def pin_modules(comfy_modules, device, dtype=None):
     offload_stream, ready_event, fully_faulted = start_pin_modules(comfy_modules, device, dtype)
     return finish_pin_modules(comfy_modules, device, dtype, offload_stream, ready_event, fully_faulted)
+
+_DEFAULT_PIN_MODULES = pin_modules
 
 def cleanup_prefetched_modules(module, comfy_modules):
     # Always drop the _prefetch marker, even if unpinning fails: a stale marker makes cast_bias_weight
@@ -249,6 +273,40 @@ def _drop_graph(module):
         graph["graph"].reset()
     del module._comfy_graph
 
+class _StreamExhaustedError(Exception):
+    pass
+
+class _PrefetchQueue:
+    """Bounded lookahead prefetch queue (hard ceiling of `depth` pinned blocks)."""
+
+    def __init__(self, items, depth, device=None):
+        self.items = list(items)
+        self.depth = max(1, int(depth))
+        self.device = device
+        self.next_idx = 0
+        # Active entry: (offload_stream, (module, comfy_modules))
+        self.active = None
+        # Lookahead entries already faulted/pinned:
+        # deque of [prefetch_item, comfy_modules, offload_stream, ready_event, fully_faulted]
+        self.pinned = collections.deque()
+        # Actual offload stream objects currently owned by self.active and self.pinned.
+        self.live_streams = set()
+
+def _collect_vbar_modules(prefetch):
+    prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
+    comfy_modules = []
+    for root in prefetch_modules:
+        if root is None:
+            continue
+        for s in root.modules():
+            if hasattr(s, "_v"):
+                comfy_modules.append(s)
+    return prefetch_modules, comfy_modules
+
+def _cleanup_entry(prefetched_module, comfy_modules):
+    if comfy_modules is not None:
+        cleanup_prefetched_modules(prefetched_module, comfy_modules)
+
 def cleanup_prefetch_queues():
     global PREFETCH_QUEUES
     global MALLOC_GRAPH_BREAKS
@@ -264,6 +322,41 @@ def cleanup_prefetch_queues():
     except Exception as e:
         first_error = e
     for queue in queues:
+        if isinstance(queue, _PrefetchQueue):
+            entries = []
+            if queue.active is not None:
+                _, (prefetched_module, comfy_modules) = queue.active
+                entries.append((prefetched_module, comfy_modules))
+                queue.active = None
+            while queue.pinned:
+                slot = queue.pinned.popleft()
+                root_item = slot[0]
+                root_mod = root_item[0] if isinstance(root_item, (list, tuple)) else root_item
+                entries.append((root_mod, slot[1]))
+            if queue.live_streams or entries:
+                # Drain outstanding H2D transfers and consumer work before unpinning any entry.
+                for s in list(queue.live_streams):
+                    try:
+                        comfy.model_management.sync_stream(queue.device, s)
+                    except Exception as e:
+                        if first_error is None:
+                            first_error = e
+                try:
+                    cur = comfy.model_management.current_stream(queue.device)
+                    if cur is not None and hasattr(cur, "synchronize"):
+                        cur.synchronize()
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+                queue.live_streams.clear()
+            for prefetched_module, comfy_modules in entries:
+                try:
+                    _cleanup_entry(prefetched_module, comfy_modules)
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+            continue
+
         # Only the head can have been pinned, as (offload_stream, (module, comfy_modules)). Later
         # entries, and a head that was not reached yet, still hold the raw module or module group.
         head = queue[0] if queue else None
@@ -348,6 +441,129 @@ def _execute_with_graph(core, module, blocks, graph, signatures, fully_faulted, 
         comfy.model_management.current_stream(device).wait_stream(capture_stream)
         GRAPH_WARMED_MODULES.add(module)
 
+def _prime_prefetch_queue(queue, device, dtype, max_pinned):
+    """Prefetch & pin up to `max_pinned` blocks into `queue.pinned` without blocking `current_stream`."""
+    max_streams = max(1, comfy.model_management.NUM_STREAMS)
+    while len(queue.pinned) < max_pinned and queue.next_idx < len(queue.items):
+        # Never risk colliding on STREAM_AIMDO_CAST_BUFFERS when all offload streams are occupied.
+        if len(queue.live_streams) >= max_streams:
+            break
+        item = queue.items[queue.next_idx]
+        if item is None:
+            queue.next_idx += 1
+            continue
+        root_mod = item[0] if isinstance(item, (list, tuple)) else item
+        _, comfy_modules = _collect_vbar_modules(item)
+        # Keep partially pinned groups reachable in queue.pinned if start_pin_modules raises.
+        slot = [item, comfy_modules, None, None, False]
+        queue.pinned.append(slot)
+        queue.next_idx += 1
+
+        def reserve_stream(slot=slot):
+            if slot[2] is not None:
+                return slot[2]
+            for _ in range(max_streams):
+                s = comfy.model_management.get_offload_stream(device)
+                if s is None:
+                    return None
+                if s not in queue.live_streams:
+                    # Record ownership before returning so a failure mid-copy still drains s.
+                    queue.live_streams.add(s)
+                    slot[2] = s
+                    return s
+            raise _StreamExhaustedError("all offload streams are already reserved")
+
+        try:
+            offload_stream, ready_event, fully_faulted = start_pin_modules(
+                comfy_modules, device, dtype, get_stream=reserve_stream
+            )
+        except _StreamExhaustedError:
+            queue.pinned.pop()
+            queue.next_idx -= 1
+            _cleanup_entry(root_mod, comfy_modules)
+            break
+        slot[2] = offload_stream if slot[2] is None else slot[2]
+        slot[3] = ready_event
+        slot[4] = fully_faulted
+
+def _pop_bounded_queue(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None, malloc_close_scope=False, malloc_graph=None, capture_stream=None):
+    # 1. Consume the previous active block now that its GPU work has been queued.
+    if queue.active is not None:
+        prev_stream, (prev_mod, prev_comfy_mods) = queue.active
+        queue.active = None
+        if prev_stream is not None:
+            prev_stream.wait_stream(comfy.model_management.current_stream(device))
+        try:
+            _cleanup_entry(prev_mod, prev_comfy_mods)
+        finally:
+            if prev_stream is not None:
+                queue.live_streams.discard(prev_stream)
+
+    # 2. Tail pop (end of block loop).
+    if module is None:
+        first_error = None
+        while queue.pinned:
+            slot = queue.pinned.popleft()
+            root_item = slot[0]
+            root_mod = root_item[0] if isinstance(root_item, (list, tuple)) else root_item
+            s = slot[2]
+            synced = s is None
+            try:
+                if s is not None:
+                    s.wait_stream(comfy.model_management.current_stream(device))
+                    synced = True
+                _cleanup_entry(root_mod, slot[1])
+            except Exception as e:
+                if first_error is None:
+                    first_error = e
+            finally:
+                if s is not None and synced:
+                    queue.live_streams.discard(s)
+        _iterate_malloc_graph(malloc_graph, malloc_scope, False, False)
+        if first_error is not None:
+            raise first_error
+        return
+
+    # 3. Ensure the current block is at the head of `queue.pinned`, then take ownership as `queue.active`.
+    if not queue.pinned:
+        _prime_prefetch_queue(queue, device, dtype, 1)
+
+    if queue.pinned:
+        slot = queue.pinned.popleft()
+        prefetch_item, comfy_modules, offload_stream, ready_event, fully_faulted = slot
+        prefetch_modules = prefetch_item if isinstance(prefetch_item, (list, tuple)) else (prefetch_item,)
+        queue.active = (offload_stream, (module, comfy_modules))
+    else:
+        prefetch_modules = ()
+        comfy_modules = []
+        offload_stream = None
+        ready_event = None
+        fully_faulted = False
+
+    # 4. Check independent per-layer CUDA graph hit (when all blocks are resident).
+    blocks, graph, signatures, graph_hit = _check_cuda_graph(module, prefetch_modules, enable_graph and fully_faulted)
+    _iterate_malloc_graph(malloc_graph, malloc_scope, malloc_close_scope, not graph_hit)
+
+    # 5. Prime up to `depth - 1` future blocks ahead (hard cap: 1 active + up to depth-1 pinned <= depth)
+    #    BEFORE launching current block's compute so offloaded blocks stream in parallel with compute!
+    _prime_prefetch_queue(queue, device, dtype, queue.depth - 1)
+
+    if graph_hit:
+        graph["graph"].replay()
+        return
+
+    # 6. Wait only on current block's H2D completion event and finish resolve/relayout.
+    if comfy_modules:
+        offload_stream, fully_faulted = finish_pin_modules(
+            comfy_modules, device, dtype, offload_stream, ready_event, fully_faulted
+        )
+
+    # 7. Execute current block (or capture its independent per-layer CUDA graph).
+    _execute_with_graph(
+        core, module, blocks, graph, signatures, fully_faulted, device,
+        enable_graph, generator, malloc_graph, capture_stream,
+    )
+
 def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None, malloc_close_scope=False):
     malloc_graph = MALLOC_GRAPHS.get(threading.get_ident())
     if malloc_graph is not None and not malloc_graph._comfy_active:
@@ -370,6 +586,14 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
                 _warmup_blas(device)
             malloc_graph.resume()
             GRAPH_CAPTURE_STREAMS[device] = capture_stream
+
+    if isinstance(queue, _PrefetchQueue):
+        _pop_bounded_queue(
+            queue, device, module, dtype=dtype, core=core, enable_graph=enable_graph,
+            generator=generator, malloc_scope=malloc_scope, malloc_close_scope=malloc_close_scope,
+            malloc_graph=malloc_graph, capture_stream=capture_stream,
+        )
+        return
 
     prefetch = queue[1]
     prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
@@ -415,6 +639,12 @@ def make_prefetch_queue(queue, device, transformer_options):
         or not comfy.model_management.device_supports_non_blocking(device)):
         return None
 
-    queue = [None] + queue + [None]
-    PREFETCH_QUEUES.append(queue)
-    return queue
+    depth = get_prefetch_depth(transformer_options)
+    if depth <= 1 or pin_modules is not _DEFAULT_PIN_MODULES:
+        queue = [None] + queue + [None]
+        PREFETCH_QUEUES.append(queue)
+        return queue
+
+    q = _PrefetchQueue(queue, depth=depth, device=device)
+    PREFETCH_QUEUES.append(q)
+    return q
