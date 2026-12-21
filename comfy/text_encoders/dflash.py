@@ -250,6 +250,23 @@ class DFlash(nn.Module):
         return tokens
 
 
+def _next_dflash_width(capacity, depth_hits, remaining, visited_m16, enable_graph, context_length):
+    """Decide whether DFlash auto should switch verify width (8 <-> 16) and reset the hit window."""
+    if remaining <= 0:
+        return capacity, False
+    can_promote = visited_m16 or not enable_graph or remaining >= 256
+    if capacity == 8 and len(depth_hits) >= 4 and sum(n >= 8 for n in depth_hits[-4:]) >= 3 and can_promote:
+        return 16, True
+    if len(depth_hits) == 16:
+        full = sum(n >= 8 for n in depth_hits)
+        if capacity == 8 and full >= 3 and can_promote:
+            return 16, True
+        if capacity == 16 and context_length <= 8 and (full <= 1 or sum(depth_hits) / 16 < 4.5):
+            return 8, True
+        return capacity, True
+    return capacity, False
+
+
 def _embed_tokens(embed, tokens, dtype):
     if (hasattr(embed, "_v") and embed.weight_lowvram_function is None
             and len(embed.weight_function) == 0 and comfy.ops.vbar_above_watermark(embed)):
@@ -410,13 +427,11 @@ def generate_dflash(model, drafter, embeds, max_length, stop_tokens, mode, *, sa
                 commit = step()
             if depth_adaptive:
                 depth_hits.append(len(commit))
-                if len(depth_hits) == 16:
-                    full = sum(n >= 8 for n in depth_hits)
-                    next_rows = capacity
-                    if capacity == 8 and full >= 3 and (visited_m16 or max_length - len(ids) - len(commit) >= 1024):
-                        next_rows = 16
-                    elif capacity == 16 and context_length <= 8 and (full <= 1 or sum(depth_hits) / 16 < 4.5):
-                        next_rows = 8
+                next_rows, reset_hits = _next_dflash_width(
+                    capacity, depth_hits, max_length - len(ids) - len(commit),
+                    visited_m16, enable_graph, context_length,
+                )
+                if reset_hits:
                     depth_hits.clear()
                     if next_rows != capacity:
                         cached_end = pos - context_length

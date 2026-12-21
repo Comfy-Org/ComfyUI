@@ -524,11 +524,11 @@ def test_real_dflash_drafter_exact_parity_and_streaming(monkeypatch, sliding_win
 
 
 @pytest.mark.parametrize("mode,slots,length,switches", [
-    ("dflash auto", 16, 1152, [8]),
-    ("dflash auto", 16, 1153, [8, 16, 8, 16]),
-    ("dflash8", 16, 1153, [8]),
-    ("dflash16", 16, 1153, [16]),
-    ("dflash auto", 8, 1153, [8]),
+    ("dflash auto", 16, 288, [8]),
+    ("dflash auto", 16, 289, [8, 16, 8, 16]),
+    ("dflash8", 16, 289, [8]),
+    ("dflash16", 16, 289, [16]),
+    ("dflash auto", 8, 289, [8]),
 ])
 def test_dflash_auto_depth_switches_preserve_wrapped_ring_kv_and_graph_owners(monkeypatch, mode, slots, length, switches):
     prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
@@ -566,7 +566,7 @@ def test_dflash_auto_depth_switches_preserve_wrapped_ring_kv_and_graph_owners(mo
                         cache[0][:, :, :, p % capacity].fill_(p)
                     index = pos - embeds.shape[1] + 1
                     tokens = (expected[index:index + rows - 1] + [0] * rows)[:rows - 1]
-                    if 16 <= calls < 32:
+                    if 4 <= calls < 20:
                         tokens[0] = (tokens[0] + 1) % cfg.vocab_size
                     calls += 1
                     return torch.tensor([tokens], device=x.device)

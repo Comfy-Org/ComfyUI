@@ -160,11 +160,11 @@ def greedy_tokens():
 
 
 @pytest.mark.parametrize("mode,slots,length,switches", [
-    ("dflash auto", 16, 1152, [8]),
-    ("dflash auto", 16, 1153, [8, 16, 8, 16]),
-    ("dflash8", 16, 1153, [8]),
-    ("dflash16", 16, 1153, [16]),
-    ("dflash auto", 8, 1153, [8]),
+    ("dflash auto", 16, 288, [8]),
+    ("dflash auto", 16, 289, [8, 16, 8, 16]),
+    ("dflash8", 16, 289, [8]),
+    ("dflash16", 16, 289, [16]),
+    ("dflash auto", 8, 289, [8]),
 ])
 def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode, slots, length, switches, greedy_tokens):
     monkeypatch.setattr(qwen35, "SPEC_ROWS", slots)
@@ -201,7 +201,7 @@ def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode,
                 cache[0][:, :, :, p % capacity].fill_(p)
             index = pos - embeds.shape[1] + 1
             tokens = (expected[index:index + rows - 1] + [0] * rows)[:rows - 1]
-            if 16 <= calls < 32:
+            if 4 <= calls < 20:
                 tokens[0] = (tokens[0] + 1) % 97
             calls += 1
             return torch.tensor([tokens], device=x.device)
@@ -486,3 +486,61 @@ def test_candidate_selector_casts_fp32_codebooks_to_bf16():
     anchor = torch.tensor([[3]], dtype=torch.long)
     out = sel(hidden, logits, anchor)
     assert out.shape == (1, 4) and out.dtype == torch.long
+
+
+def test_next_dflash_width_auto_promotion_and_hysteresis():
+    # Creative-short (tau~2.5): never promotes on 4-step or 16-step window.
+    creative = [2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3]
+    assert dflash._next_dflash_width(8, creative[:4], 512, False, True, 2) == (8, False)
+    assert dflash._next_dflash_width(8, creative, 512, False, True, 2) == (8, True)
+
+    # Chat-short: 3/4 full hits with remaining < 256 and enable_graph=True stays at 8.
+    high = [8, 8, 6, 8]
+    assert dflash._next_dflash_width(8, high, 255, False, True, 8) == (8, False)
+    assert dflash._next_dflash_width(8, high * 4, 255, False, True, 8) == (8, True)
+    # Once M16 has already been visited, graph capture cost is paid so promotion is allowed even with small remaining.
+    assert dflash._next_dflash_width(8, high, 64, True, True, 8) == (16, True)
+
+    # HumanEval / GSM8K (max_length=512): 3/4 full hits promotes immediately at step 4.
+    assert dflash._next_dflash_width(8, high, 512 - 30, False, True, 8) == (16, True)
+    assert dflash._next_dflash_width(8, [8, 8, 5, 4], 480, False, True, 4) == (8, False)
+
+    # Streaming (enable_graph=False): promotes at step 4 even when remaining < 256.
+    assert dflash._next_dflash_width(8, high, 32, False, False, 8) == (16, True)
+
+    # Long coding (2048): promotes at step 4.
+    assert dflash._next_dflash_width(8, [8, 8, 8, 8], 2048 - 33, False, True, 8) == (16, True)
+
+    # Demotion hysteresis on 16-step window: low tau drops 16 -> 8, high context_length or healthy tau stays at 16.
+    low_tau = [4] * 16
+    assert dflash._next_dflash_width(16, low_tau[:4], 512, True, True, 4) == (16, False)
+    assert dflash._next_dflash_width(16, low_tau, 512, True, True, 4) == (8, True)
+    assert dflash._next_dflash_width(16, low_tau, 512, True, True, 9) == (16, True)
+    assert dflash._next_dflash_width(16, [8, 8] + [4] * 14, 512, True, True, 4) == (16, True)
+    assert dflash._next_dflash_width(16, [8, 8] + [4] * 13 + [3], 512, True, True, 4) == (8, True)
+    assert dflash._next_dflash_width(16, [8] + [4] * 15, 512, True, True, 4) == (8, True)
+    assert dflash._next_dflash_width(16, [8, 8] + [5] * 14, 512, True, True, 5) == (16, True)
+
+    # Budget exhausted or EOS reached (remaining <= 0): never trigger a width/cache switch.
+    assert dflash._next_dflash_width(8, [8, 8, 8, 8], 0, True, False, 8) == (8, False)
+    assert dflash._next_dflash_width(8, [8] * 16, -3, True, False, 8) == (8, False)
+    assert dflash._next_dflash_width(16, low_tau, 0, True, True, 4) == (16, False)
+
+    # Sliding-window promotion on step 5 after step 4 missed the 3/4 threshold.
+    assert dflash._next_dflash_width(8, [1, 1, 8, 8], 512, False, True, 8) == (8, False)
+    assert dflash._next_dflash_width(8, [1, 1, 8, 8, 8], 512, False, True, 8) == (16, True)
+
+    # Repeated 8 -> 16 -> 8 -> 16 width switches across hit windows.
+    hits = []
+    width, visited = 8, False
+    switches = [width]
+    for commit_len in ([8, 8, 8, 8] + [4] * 16 + [8, 8, 8, 8]):
+        hits.append(commit_len)
+        next_width, reset = dflash._next_dflash_width(width, hits, 512, visited, True, 4)
+        if reset:
+            hits.clear()
+        if next_width != width:
+            width = next_width
+            visited = visited or width == 16
+            switches.append(width)
+    assert switches == [8, 16, 8, 16]
