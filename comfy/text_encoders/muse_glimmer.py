@@ -714,10 +714,16 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
         if dflash and self.dflash is not None:
             hot.extend((self.dflash.norm, self.dflash.candidate_selector))
             units = [[self.dflash.fc, self.dflash.hidden_norm], *self.dflash.layers, *units]
-        return [hot, *units], [*last_units, self.model.embed_tokens]
+        last = [*last_units, self.model.embed_tokens]
+        if self.visual is not None:
+            v = self.visual
+            last.extend(([v.patch_embedder, v.ln_pre], *v.layers, [v.ln_post, v.adapter, v.projection]))
+        return [hot, *units], last
 
     def get_dynamic_vram__modules(self):
         modules = [self.model]
+        if self.visual is not None:
+            modules.append(self.visual)
         mode = resolve_generation_mode(self.generation_mode, False, self.dflash is not None)
         if mode in DFLASH_MODES and self.dflash is not None:
             modules.append(self.dflash)

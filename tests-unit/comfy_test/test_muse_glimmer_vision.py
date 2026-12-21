@@ -338,3 +338,38 @@ def test_normalize_and_load_vision_weights():
         loaded.visual.projection.weight.detach().float(),
         full.visual.projection.weight.detach().float(),
     )
+
+
+def test_vision_dynamic_vram_priority_and_module_invariance():
+    import dataclasses
+
+    vcfg = _tiny_vision_cfg()
+    tcfg = {
+        "vocab_size": 300,
+        "hidden_size": vcfg.text_hidden_size,
+        "intermediate_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 24,
+        "sliding_window": 16,
+        "vision": dataclasses.asdict(vcfg),
+    }
+    m = muse.MuseGlimmer(tcfg, dtype=torch.bfloat16, device="cpu", operations=comfy.ops.disable_weight_init)
+    v = m.visual
+    assert v is not None
+
+    for mode in (False, True):
+        m.generation_mode = mode
+        mods = m.get_dynamic_vram__modules()
+        assert mods == [m.model, v]
+        units, last = m.get_dynamic_vram__units()
+        assert last == [m.model.embed_tokens, [v.patch_embedder, v.ln_pre], *v.layers, [v.ln_post, v.adapter, v.projection]]
+        # Every parameterized vision submodule must sit in last units (lowest VBAR priority), never in primary units.
+        primary_mods = {mod for unit in units for root in (unit if isinstance(unit, (list, tuple)) else [unit]) for mod in root.modules()}
+        last_mods = {mod for unit in last for root in (unit if isinstance(unit, (list, tuple)) else [unit]) for mod in root.modules()}
+        for sub in v.modules():
+            if sub in (v, v.layers):
+                continue
+            assert sub not in primary_mods
+            assert sub in last_mods
