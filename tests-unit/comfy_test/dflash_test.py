@@ -153,6 +153,11 @@ def test_external_draft_rejection_length_stop_and_no_mtp(monkeypatch, accepted):
     assert calls == []
 
 
+@pytest.fixture(scope="module")
+def greedy_tokens():
+    return {}
+
+
 @pytest.mark.parametrize("mode,slots,length,switches", [
     ("dflash auto", 16, 1152, [8]),
     ("dflash auto", 16, 1153, [8, 16, 8, 16]),
@@ -160,12 +165,15 @@ def test_external_draft_rejection_length_stop_and_no_mtp(monkeypatch, accepted):
     ("dflash16", 16, 1153, [16]),
     ("dflash auto", 8, 1153, [8]),
 ])
-def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode, slots, length, switches):
+def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode, slots, length, switches, greedy_tokens):
     monkeypatch.setattr(qwen35, "SPEC_ROWS", slots)
     target = _tiny_model(monkeypatch)
     target.mtp = None
     embeds = torch.randn(1, 5, 64)
-    expected = target.generate(embeds.clone(), max_length=length, stop_tokens=[], do_sample=False, mtp=False)
+    # _tiny_model seeds the weights and embeddings identically for each draft mode.
+    if (slots, length) not in greedy_tokens:
+        greedy_tokens[slots, length] = target.generate(embeds.clone(), max_length=length, stop_tokens=[], do_sample=False, mtp=False)
+    expected = greedy_tokens[slots, length]
     observed = []
     calls = 0
 
