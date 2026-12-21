@@ -3535,11 +3535,14 @@ class OpenAIModelManager:
         )
         offload_cpu = bool(getattr(comfy.memory_management, "aimdo_enabled", False))
         pair = (vis_emb.detach().to(device, dtype=exec_dtype), grid.detach().to(device))
-        stored = (
-            (pair[0].to(device="cpu", copy=True), pair[1].to(device="cpu", copy=True))
-            if offload_cpu and device.type != "cpu"
-            else pair
-        )
+        del vis_emb, grid
+        if offload_cpu and device.type == "cuda":
+            stored = (pair[0].to(device="cpu", copy=True), pair[1].to(device="cpu", copy=True))
+            # Release transient FP32 ViT workspace segments back to the CUDA driver so
+            # DynamicVRAM (aimdo) never starves across consecutive variable-size vision calls.
+            torch.cuda.empty_cache()
+        else:
+            stored = pair
         self.vision_cache[loaded_img.sha256] = stored
         while len(self.vision_cache) > VISION_CACHE_SLOTS:
             self.vision_cache.popitem(last=False)
@@ -3700,12 +3703,10 @@ class OpenAIModelManager:
 
         c_pre = self._counters.as_dict() if self._counters is not None else {}
 
-        if (
-            device.type == "cuda"
-            and getattr(comfy.memory_management, "aimdo_enabled", False)
-            and torch.cuda.mem_get_info(device)[0] < (384 << 20)
-        ):
-            torch.cuda.empty_cache()
+        if device.type == "cuda" and getattr(comfy.memory_management, "aimdo_enabled", False):
+            idle_reserved = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+            if torch.cuda.mem_get_info(device)[0] < (512 << 20) or idle_reserved > (256 << 20):
+                torch.cuda.empty_cache()
 
         with (
             trace_ctx.range("openai.request"),

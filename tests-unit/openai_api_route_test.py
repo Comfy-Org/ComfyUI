@@ -2523,3 +2523,49 @@ async def test_free_memory_preserves_cpu_prefix_cache_under_aimdo(monkeypatch):
             assert manager.prefix_cache.stats()["root_slots_used"] == 0
     finally:
         manager.close()
+
+
+def test_encode_image_cached_flushes_cuda_cache_under_aimdo(monkeypatch):
+    import comfy.memory_management as cmm
+    from api_server.routes.openai import LoadedImage
+
+    clip, qwen4, _tok = _make_fake_qwen4_clip(["Hello"])
+    manager = OpenAIModelManager(prefix_cache_slots=2)
+    manager.attach_loaded_clip("tiny-qwen4", clip)
+
+    class _FakeCudaDev:
+        type = "cuda"
+
+    class _FakeTensor:
+        def __init__(self, dev_type="cuda"):
+            self.device = SimpleNamespace(type=dev_type)
+            self.dtype = torch.float32
+
+        def detach(self):
+            return self
+
+        def to(self, *args, **kwargs):
+            dev = kwargs.get("device", args[0] if args else self.device)
+            dev_type = dev if isinstance(dev, str) else getattr(dev, "type", self.device.type)
+            return _FakeTensor(dev_type)
+
+    empty_calls = []
+    monkeypatch.setattr(cmm, "aimdo_enabled", True, raising=False)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.append(1))
+    monkeypatch.setattr(
+        qwen4,
+        "preprocess_embed",
+        lambda embed, device: (_FakeTensor("cuda"), _FakeTensor("cuda")),
+    )
+
+    try:
+        img = LoadedImage(tensor=torch.zeros((1, 16, 16, 3)), sha256="abc123")
+        manager._encode_image_cached(img, _FakeCudaDev(), torch.float32)
+        assert len(empty_calls) == 1
+        assert manager.vision_cache["abc123"][0].device.type == "cpu"
+
+        # Cache hit must not re-encode or flush CUDA cache again.
+        manager._encode_image_cached(img, _FakeCudaDev(), torch.float32)
+        assert len(empty_calls) == 1
+    finally:
+        manager.close()
