@@ -5,7 +5,7 @@ from comfy.cli_args import args
 args.cpu = True
 
 import comfy.sd
-from comfy.text_encoders.sensenova import SenseNovaTextEncoder, SenseNovaTokenizer
+from comfy.text_encoders.sensenova import SenseNovaTextEncoder
 from comfy.supported_models_base import ClipTarget
 from comfy_extras.nodes_sensenova import SenseNovaConditioning
 
@@ -36,13 +36,12 @@ def _generation_input_ids():
     )
 
 
-def _tokenize_generation_prompt(text):
-    tokenizer = SenseNovaTokenizer()
+def _tokenize_generation_prompt(tokenizer, text):
     values = tokenizer.tokenize_with_weights(text)["sensenova_u15"][0]
     return torch.tensor([[int(value[0]) for value in values]], dtype=torch.long)
 
 
-def _text_clip(token_ids):
+def _text_clip(tokenizer, token_ids):
     """A small deterministic language model using the real token decode path."""
     width = len(token_ids)
     embeddings = torch.zeros(151936, width)
@@ -64,7 +63,7 @@ def _text_clip(token_ids):
     encoder.language_model = language_model
     encoder.dtypes = {torch.float32}
     encoder.execution_device = torch.device("cpu")
-    target = ClipTarget(SenseNovaTokenizer, lambda **kwargs: encoder)
+    target = ClipTarget(lambda **kwargs: tokenizer, lambda **kwargs: encoder)
     return comfy.sd.CLIP(target, model_options={"load_device": torch.device("cpu")}, disable_dynamic=True)
 
 
