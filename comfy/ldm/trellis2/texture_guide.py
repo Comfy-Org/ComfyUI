@@ -150,9 +150,12 @@ def visible_voxels(coords, res, transform_matrix, camera_angle_x, mesh_scale, tr
     size = IMAGE_RESOLUTION * rays
     focal = 16.0 / math.tan(float(camera_angle_x) / 2.0) * size / 32.0
     ys, xs = torch.nonzero(trusted.repeat_interleave(rays, 0).repeat_interleave(rays, 1), as_tuple=True)
-    directions = torch.stack([(xs.double() + 0.5 - size / 2) / focal, -(ys.double() + 0.5 - size / 2) / focal,
-                              torch.full_like(xs, -1, dtype=torch.float64)], dim=-1)
-    owners = _first_hit_cells(bits, eye, directions @ rotation.T, res)
+    owners = []
+    for y, x in zip(ys.split(1 << 21), xs.split(1 << 21)):  # the DDA holds ~600 bytes per ray
+        directions = torch.stack([(x.double() + 0.5 - size / 2) / focal, -(y.double() + 0.5 - size / 2) / focal,
+                                  torch.full_like(x, -1, dtype=torch.float64)], dim=-1)
+        owners.append(_first_hit_cells(bits, eye, directions @ rotation.T, res))
+    owners = torch.cat(owners)
     del bits
     hit = owners[:, 0] >= 0
     # depth edges are found per ray, before the owner cells are deduplicated, over the width of 3 pixels
