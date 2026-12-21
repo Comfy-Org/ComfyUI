@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import event
@@ -21,6 +21,8 @@ from app.assets.database.queries.records import (
     mark_content_missing,
 )
 from app.assets.services.cursor import encode_cursor
+from app.assets.services.media_kind import with_media_kind
+from comfy_api.feature_flags import SERVER_FEATURE_FLAGS
 
 autoclean_unit_test_assets = helpers.autoclean_unit_test_assets
 route_database = helpers.route_database
@@ -332,3 +334,212 @@ async def test_missing_content_is_reachable_via_tags_all_missing(
     body = _asset_list_body(response)
     assert {asset["id"] for asset in body["assets"]} == {missing.id}
     assert body["total"] == 1
+
+
+@pytest.fixture
+def asset_management_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(SERVER_FEATURE_FLAGS, "assets", True)
+    monkeypatch.setitem(SERVER_FEATURE_FLAGS, "asset_management", True)
+
+
+def _seed_kind_record(
+    session,
+    name: str,
+    mime_type: str | None,
+    tags: tuple[str, ...] = (),
+    created_at: datetime | None = None,
+):
+    content = create_content(session, path=f"/output/{name}")
+    return create_record(
+        session,
+        content_id=content.id,
+        name=name,
+        mime_type=mime_type,
+        tags=tags,
+        system_metadata=with_media_kind({"filename": name}, mime_type, name),
+        created_at=created_at,
+    )
+
+
+def _listed_ids(response) -> set[str]:
+    return {asset["id"] for asset in _asset_list_body(response)["assets"]}
+
+
+@pytest.mark.asyncio
+async def test_media_type_returns_only_that_kind(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    image = _seed_kind_record(session, "a.png", "image/png")
+    _seed_kind_record(session, "b.mp4", "video/mp4")
+    _seed_kind_record(session, "c.safetensors", "application/safetensors")
+    session.commit()
+
+    response = await _request_assets("media_type=image")
+
+    body = _asset_list_body(response)
+    assert [asset["id"] for asset in body["assets"]] == [image.id]
+    assert body["total"] == 1, "total counts the filtered set"
+
+
+@pytest.mark.asyncio
+async def test_media_type_matches_any_listed_kind(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    image = _seed_kind_record(session, "a.png", "image/png")
+    audio = _seed_kind_record(session, "b.flac", "audio/flac")
+    _seed_kind_record(session, "c.mp4", "video/mp4")
+    session.commit()
+
+    response = await _request_assets("media_type=image,audio")
+
+    assert _listed_ids(response) == {image.id, audio.id}
+
+
+@pytest.mark.asyncio
+async def test_media_type_matches_a_kind_decided_by_extension(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    mesh = _seed_kind_record(session, "mesh.glb", None)
+    _seed_kind_record(session, "a.png", "image/png")
+    session.commit()
+
+    response = await _request_assets("media_type=3d")
+
+    assert _listed_ids(response) == {mesh.id}
+
+
+@pytest.mark.asyncio
+async def test_media_type_skips_assets_without_stored_metadata(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    unenriched = _seed_record(session, RecordSeed("pending.png"))
+    session.commit()
+
+    filtered = await _request_assets("media_type=image")
+    unfiltered = await _request_assets("")
+
+    assert _listed_ids(filtered) == set()
+    assert _listed_ids(unfiltered) == {unenriched.id}
+
+
+@pytest.mark.asyncio
+async def test_empty_media_type_and_created_after_do_not_filter(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    record = _seed_kind_record(session, "c.safetensors", "application/safetensors")
+    session.commit()
+
+    response = await _request_assets("media_type=&created_after=")
+
+    assert _listed_ids(response) == {record.id}
+
+
+@pytest.mark.asyncio
+async def test_created_after_includes_the_boundary_and_excludes_earlier(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    boundary = datetime(2026, 3, 1, 12, 0, 0)
+    _seed_kind_record(session, "before.png", "image/png", created_at=boundary - timedelta(microseconds=1))
+    at = _seed_kind_record(session, "at.png", "image/png", created_at=boundary)
+    after = _seed_kind_record(session, "after.png", "image/png", created_at=boundary + timedelta(seconds=1))
+    session.commit()
+
+    response = await _request_assets(
+        "created_after=" + urllib.parse.quote("2026-03-01T12:00:00Z")
+    )
+
+    assert _listed_ids(response) == {at.id, after.id}
+
+
+@pytest.mark.asyncio
+async def test_created_after_offset_is_converted_to_utc(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    _seed_kind_record(session, "before.png", "image/png", created_at=datetime(2026, 3, 1, 2, 59, 59))
+    at = _seed_kind_record(session, "at.png", "image/png", created_at=datetime(2026, 3, 1, 3, 0, 0))
+    session.commit()
+
+    response = await _request_assets(
+        "created_after=" + urllib.parse.quote("2026-03-01T12:00:00+09:00")
+    )
+
+    assert _listed_ids(response) == {at.id}
+
+
+@pytest.mark.asyncio
+async def test_media_type_and_created_after_combine_with_tags_and_cursor(
+    route_database: RouteDatabase, asset_management_on: None
+) -> None:
+    _, session = route_database
+    base = datetime(2026, 3, 1)
+    matching = [
+        _seed_kind_record(session, f"keep-{index}.png", "image/png", ("output",), base + timedelta(hours=index))
+        for index in range(1, 4)
+    ]
+    _seed_kind_record(session, "old.png", "image/png", ("output",), base - timedelta(days=1))
+    _seed_kind_record(session, "clip.mp4", "video/mp4", ("output",), base + timedelta(hours=2))
+    _seed_kind_record(session, "input.png", "image/png", ("input",), base + timedelta(hours=2))
+    session.commit()
+    query = "tags_any=output&media_type=image&limit=2&created_after=" + urllib.parse.quote("2026-03-01T00:00:00Z")
+
+    first = _asset_list_body(await _request_assets(query))
+    second = _asset_list_body(
+        await _request_assets(f"{query}&after={urllib.parse.quote(first['next_cursor'])}")
+    )
+
+    assert [asset["id"] for asset in first["assets"]] == [matching[2].id, matching[1].id]
+    assert [asset["id"] for asset in second["assets"]] == [matching[0].id]
+    assert first["total"] == second["total"] == 3
+    assert "next_cursor" not in second
+
+
+@pytest.mark.parametrize(
+    "query",
+    (
+        "media_type=gif",
+        "media_type=image,unknown",
+        "created_after=" + urllib.parse.quote("2026-03-01T12:00:00"),
+        "created_after=2026-03-01",
+        "created_after=yesterday",
+        "created_after=1772366400",
+        "created_after=" + urllib.parse.quote("0001-01-01T00:00:00+09:00"),
+        "created_after=" + urllib.parse.quote("9999-12-31T23:59:59-01:00"),
+    ),
+)
+@pytest.mark.asyncio
+async def test_bad_media_type_or_created_after_is_invalid_query(
+    route_database: RouteDatabase, asset_management_on: None, query: str
+) -> None:
+    response = await _request_assets(query)
+
+    assert response.status == 400
+    assert _error_body(response)["error"]["code"] == "INVALID_QUERY"
+
+
+@pytest.mark.parametrize("flags", ({}, {"asset_management": True}, {"assets": True}))
+@pytest.mark.asyncio
+async def test_new_filters_are_not_read_while_asset_management_is_off(
+    route_database: RouteDatabase, monkeypatch: pytest.MonkeyPatch, flags: dict[str, bool]
+) -> None:
+    for name in ("assets", "asset_management"):
+        monkeypatch.setitem(SERVER_FEATURE_FLAGS, name, flags.get(name, False))
+    _, session = route_database
+    image = _seed_kind_record(session, "a.png", "image/png", created_at=datetime(2020, 1, 1))
+    video = _seed_kind_record(session, "b.mp4", "video/mp4", created_at=datetime(2020, 1, 1))
+    session.commit()
+
+    for query in (
+        "media_type=image&created_after=" + urllib.parse.quote("2026-03-01T12:00:00Z"),
+        "media_type=gif&created_after=yesterday",
+    ):
+        response = await _request_assets(query)
+
+        assert response.status == 200
+        assert _listed_ids(response) == {image.id, video.id}

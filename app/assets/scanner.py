@@ -69,6 +69,7 @@ from app.assets.services.file_utils import (
     walk_listings,
 )
 from app.assets.services.gil import yield_gil
+from app.assets.services.media_kind import with_media_kind
 from app.assets.services.media_metadata import extract_media_metadata
 from app.assets.services.metadata_extract import ExtractedMetadata, extract_file_metadata
 from app.assets.services.path_utils import (
@@ -1065,6 +1066,7 @@ def enrich_asset(
         dims = extract_media_metadata(file_path, mime_type=mime_type)
         if dims:
             system_metadata.update(dims)
+        system_metadata = with_media_kind(system_metadata, mime_type or record.mime_type, file_path)
         record.system_metadata = {**(record.system_metadata or {}), **system_metadata}
 
     if stored_hash:

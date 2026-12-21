@@ -7,10 +7,13 @@ HTTP status and code the handler should return.
 
 import json
 from dataclasses import dataclass
+from datetime import timezone
 from typing import Any, Literal
 
 from app.assets.helpers import validate_blake3_hash
+from app.assets.services.media_kind import MediaKind
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -64,6 +67,9 @@ class ListAssetsQuery(BaseModel):
     tags_any: list[str] = Field(default_factory=list)
     tags_none: list[str] = Field(default_factory=list)
     name_contains: str | None = None
+    # Read only when the asset_management server feature is on; see list_assets_route.
+    media_type: list[MediaKind] = Field(default_factory=list)
+    created_after: AwareDatetime | None = None
 
     limit: conint(ge=1, le=500) = 20
     offset: conint(ge=0) = 0
@@ -79,7 +85,7 @@ class ListAssetsQuery(BaseModel):
     order: Literal["asc", "desc"] = "desc"
 
     @field_validator(
-        "include_tags", "exclude_tags", "tags_all", "tags_any", "tags_none",
+        "include_tags", "exclude_tags", "tags_all", "tags_any", "tags_none", "media_type",
         mode="before",
     )
     @classmethod
@@ -96,6 +102,33 @@ class ListAssetsQuery(BaseModel):
                     out.extend([t.strip() for t in item.split(",") if t.strip()])
             return out
         return v
+
+    @field_validator("created_after", mode="before")
+    @classmethod
+    def _created_after_is_a_date_or_absent(cls, v):
+        if v == "":
+            return None
+        # Pydantic would read a bare number as a Unix timestamp; the contract is RFC 3339.
+        if isinstance(v, str) and v.strip().lstrip("+-").replace(".", "", 1).isdigit():
+            raise ValueError("created_after must be an RFC 3339 date-time with an offset")
+        return v
+
+    @field_validator("media_type", mode="after")
+    @classmethod
+    def _drop_repeated_kinds(cls, v):
+        return list(dict.fromkeys(v))
+
+    @field_validator("created_after", mode="after")
+    @classmethod
+    def _created_after_as_naive_utc(cls, v):
+        # created_at is stored as naive UTC, so the filter compares in the same form.
+        if v is None:
+            return None
+        try:
+            return v.astimezone(timezone.utc).replace(tzinfo=None)
+        except OverflowError as error:
+            raise ValueError("created_after is out of range") from error
+
 
 class UpdateAssetBody(BaseModel):
     name: str | None = None

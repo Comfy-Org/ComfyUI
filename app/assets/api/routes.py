@@ -43,6 +43,7 @@ from app.assets.database.queries.records import (
     get_preview_file_paths_by_ids,
     list_records_page,
 )
+from comfy_api import feature_flags
 from app.assets.seeder import PruneCancelledError, ScanInProgressError, asset_seeder
 from app.assets.services import (
     DependencyMissingError,
@@ -175,6 +176,8 @@ class InvalidTagFilterError(Exception):
         super().__init__(message)
         self.details = details
 
+
+_ASSET_MANAGEMENT_QUERY_PARAMS = ("media_type", "created_after")
 
 # Caps the per-tag EXISTS fan-out; deliberately covers the legacy spellings too.
 MAX_TAG_FILTER_TAGS = 100
@@ -446,6 +449,10 @@ async def list_assets_route(request: web.Request) -> web.Response:
         )
 
     query_dict = get_query_dict(request)
+    if feature_flags.get_server_features().get("asset_management") is not True:
+        # Flag off: the two parameters are not read at all, so a bad value is not a 400 either.
+        for name in _ASSET_MANAGEMENT_QUERY_PARAMS:
+            query_dict.pop(name, None)
     try:
         q = schemas_in.ListAssetsQuery.model_validate(query_dict)
     except ValidationError as ve:
@@ -471,6 +478,8 @@ async def list_assets_route(request: web.Request) -> web.Response:
                     any_tags=tuple(tags_any),
                     none_tags=tuple(tags_none),
                     name_contains=q.name_contains,
+                    media_types=tuple(q.media_type),
+                    created_after=q.created_after,
                     limit=fetch_limit,
                     offset=q.offset,
                     sort=sort,
