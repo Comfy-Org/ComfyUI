@@ -212,7 +212,7 @@ def test_prefill_cached_decode_and_ring_kv_wrap(dtype):
             for idx in (0, 1, 2):
                 assert isinstance(cache[idx], muse.MuseRingKV)
                 assert cache[idx].key.shape[2] == cfg.sliding_window
-            assert type(cache[3]) is llama.FixedKVCache
+            assert type(cache[3]) is muse.MuseGlobalKV
             assert cache[3].key.shape[2] == prefill + decode + 2
 
             h, _, cache = model(ids[:, :prefill], past_key_values=cache)
@@ -426,7 +426,7 @@ def test_kv_cache_uses_managed_storage(ring_extra):
     assert isinstance(cache, llama.KVCacheModel)
     assert all(kv.key.device.type == kv.value.device.type == "meta" for kv in cache.caches)
     assert all(kv.storage is not None for kv in cache.caches)
-    assert type(cache.caches[3]) is llama.FixedKVCache
+    assert type(cache.caches[3]) is muse.MuseGlobalKV
     assert isinstance(cache.caches[0], llama.FixedKVCache)
     assert cache.caches[0].key.shape[2] == cfg.sliding_window + ring_extra
     assert cache.caches[3].key.shape[2] == 32
@@ -1082,3 +1082,159 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
                 assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected_base
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("rows", [2, 8, 16])
+def test_global_chain_verify_matches_tree_merge(rows):
+    """Muse global layers verify a DFlash chain with the causal staircase instead of prefix + tree merge."""
+    torch.manual_seed(0)
+    batch, heads, kv_heads, head_dim, capacity, past = 1, 8, 2, 128, 64, 37
+    dtype = torch.float32
+    prefix_k = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    prefix_v = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    xq = torch.randn(batch, heads, rows, head_dim, dtype=dtype)
+    xk = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    xv = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    spec = []
+    for _ in range(rows - 1):
+        spec = [spec]
+    outs = []
+    for cls in (llama.FixedKVCache, muse.MuseGlobalKV):
+        cache = cls.zeros(batch, kv_heads, capacity, head_dim, "cpu", dtype, cls.shared(batch, "cpu"))
+        cache.append(prefix_k, prefix_v)
+        cache.index = past
+        cache.set_verification_tree(llama.VerifyTree(spec, rows, "cpu"))
+        cache.prepare(rows)
+        cache.write(xk, xv)
+        outs.append(cache.attend(xq, xk, xv))
+    torch.testing.assert_close(outs[1], outs[0], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("rows", [2, 8, 16])
+def test_global_kv_mask_visible_is_causal_staircase_with_tree(rows):
+    """MuseGlobalKV.prepare_mask/get_mask must expose only slots 0..past+r even with VerifyTree set."""
+    batch, kv_heads, head_dim, capacity, past = 1, 2, 128, 64, 37
+    dtype = torch.float32
+    spec = []
+    for _ in range(rows - 1):
+        spec = [spec]
+    cache = muse.MuseGlobalKV.zeros(batch, kv_heads, capacity, head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+    cache.index = past
+    cache.set_verification_tree(llama.VerifyTree(spec, rows, "cpu"))
+    cache.prepare(rows)
+    cache.prepare_mask(rows, dtype)
+    mask = cache.get_mask(rows, dtype)
+
+    assert mask.shape == (batch, 1, rows, capacity)
+    slots = torch.arange(capacity)
+    queries = torch.arange(past, past + rows)[:, None]
+    expected_visible = (slots[None, :] <= queries).view(batch, 1, rows, capacity)
+    expected_mask = torch.zeros_like(mask).masked_fill_(~expected_visible, float("-inf"))
+    assert torch.equal(mask, expected_mask)
+    for r in range(rows):
+        row_mask = mask[0, 0, r]
+        assert torch.all(row_mask[:past + r + 1] == 0.0)
+        assert torch.all(row_mask[past + r + 1:] == float("-inf"))
+
+
+@pytest.mark.parametrize("accepted", [1, 3, 7])
+def test_global_kv_explicit_attention_no_leakage_after_rollback(accepted):
+    """Explicit attention over full cache (with poisoned stale tail) + rollback + re-verify must never leak."""
+    torch.manual_seed(123)
+    batch, heads, kv_heads, head_dim, capacity, past, rows = 1, 8, 2, 128, 64, 37, 8
+    dtype = torch.float32
+    spec = []
+    for _ in range(rows - 1):
+        spec = [spec]
+    tree = llama.VerifyTree(spec, rows, "cpu")
+    cache = muse.MuseGlobalKV.zeros(batch, kv_heads, capacity, head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+
+    # Prefill prefix and poison stale tail slots [past + rows .. capacity - 1].
+    prefix_k = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    prefix_v = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    cache.append(prefix_k, prefix_v)
+    cache.index = past
+    cache.key[:, :, past + rows:].fill_(1e4)
+    cache.value[:, :, past + rows:].fill_(1e4)
+
+    # First verify step (M=8) with explicit attention using prepare_mask/get_mask.
+    xq1 = torch.randn(batch, heads, rows, head_dim, dtype=dtype)
+    xk1 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    xv1 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    cache.set_verification_tree(tree)
+    cache.prepare(rows)
+    cache.prepare_mask(rows, dtype)
+    cache.write(xk1, xv1)
+    mask1 = cache.get_mask(rows, dtype)
+    actual1 = F.scaled_dot_product_attention(xq1, cache.key, cache.value, attn_mask=mask1, enable_gqa=True)
+    # Reference strictly over prefix + verify rows with causal mask (never sees tail 45..63).
+    ref_k1 = torch.cat((prefix_k, xk1), dim=2)
+    ref_v1 = torch.cat((prefix_v, xv1), dim=2)
+    causal1 = torch.triu(torch.full((rows, past + rows), float("-inf"), dtype=dtype), diagonal=past + 1)
+    expected1 = F.scaled_dot_product_attention(xq1, ref_k1, ref_v1, attn_mask=causal1, enable_gqa=True)
+    torch.testing.assert_close(actual1, expected1, rtol=1e-5, atol=1e-5)
+
+    # Commit `accepted` tokens by advancing rows and rolling back rejected tail, then poison rejected slots with 1e4/nan.
+    cache.advance(rows)
+    cache.rollback(rows - accepted)
+    assert cache.index == past + accepted
+    # Overwrite rejected slots [past + accepted + rows .. capacity - 1] with NaN and rejected verify slots
+    # [past + accepted .. past + accepted + rows - 1] will be overwritten by step 2; poison stale beyond step 2
+    # with both NaN (checked via mask==-inf) and 1e4 (checked via explicit attention).
+    committed_k = torch.cat((prefix_k, xk1[:, :, :accepted]), dim=2)
+    committed_v = torch.cat((prefix_v, xv1[:, :, :accepted]), dim=2)
+    next_past = past + accepted
+    cache.key[:, :, next_past + rows:].fill_(float("nan"))
+    cache.value[:, :, next_past + rows:].fill_(float("nan"))
+
+    # Second verify step (M=8) over the updated committed prefix.
+    xq2 = torch.randn(batch, heads, rows, head_dim, dtype=dtype)
+    xk2 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    xv2 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    cache.prepare(rows)
+    cache.prepare_mask(rows, dtype)
+    cache.write(xk2, xv2)
+    mask2 = cache.get_mask(rows, dtype)
+    # Every stale slot past next_past + r must be strictly masked out (-inf).
+    for r in range(rows):
+        assert torch.all(mask2[0, 0, r, next_past + r + 1:] == float("-inf"))
+    # Replace NaNs in stale region with huge finite 1e4 so IEEE 0*NaN in reference matmul doesn't mask real checks,
+    # and also verify finite output with strict equivalence against the unpoisoned causal prefix+verify reference.
+    cache.key[:, :, next_past + rows:].fill_(1e4)
+    cache.value[:, :, next_past + rows:].fill_(1e4)
+    actual2 = F.scaled_dot_product_attention(xq2, cache.key, cache.value, attn_mask=mask2, enable_gqa=True)
+    ref_k2 = torch.cat((committed_k, xk2), dim=2)
+    ref_v2 = torch.cat((committed_v, xv2), dim=2)
+    causal2 = torch.triu(torch.full((rows, next_past + rows), float("-inf"), dtype=dtype), diagonal=next_past + 1)
+    expected2 = F.scaled_dot_product_attention(xq2, ref_k2, ref_v2, attn_mask=causal2, enable_gqa=True)
+    assert torch.isfinite(actual2).all()
+    torch.testing.assert_close(actual2, expected2, rtol=1e-5, atol=1e-5)
+
+    # Also verify preferred_attention forward path through MuseGlimmerAttention uses cache.get_mask() with zero leakage.
+    model, cfg = _mini_model(dtype, seed=7)
+    attn_layer = model.model.layers[3].self_attn
+    attn_layer.comfy_attention.method = "test"
+    attn_layer.comfy_attention.params = {}
+    h = torch.randn(batch, rows, cfg.hidden_size, dtype=dtype)
+    freqs = model.model.compute_freqs_cis(torch.arange(next_past, next_past + rows)[None], "cpu")
+    gl_cache = muse.MuseGlobalKV.zeros(batch, cfg.num_key_value_heads, capacity, cfg.head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+    pk = torch.randn(batch, cfg.num_key_value_heads, next_past, cfg.head_dim, dtype=dtype)
+    pv = torch.randn(batch, cfg.num_key_value_heads, next_past, cfg.head_dim, dtype=dtype)
+    gl_cache.append(pk, pv)
+    gl_cache.index = next_past
+    gl_cache.key[:, :, next_past + rows:].fill_(1e4)
+    gl_cache.value[:, :, next_past + rows:].fill_(1e4)
+    gl_cache.set_verification_tree(tree)
+    gl_cache.prepare(rows)
+    gl_cache.prepare_mask(rows, dtype)
+    with torch.inference_mode():
+        out_pref, _ = attn_layer(h, freqs, cache=gl_cache, spec_decode=True)
+        # Compare against a clean cache with only committed prefix (no poisoned tail).
+        clean_cache = muse.MuseGlobalKV.zeros(batch, cfg.num_key_value_heads, next_past + rows, cfg.head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+        clean_cache.append(pk, pv)
+        clean_cache.index = next_past
+        clean_cache.set_verification_tree(tree)
+        clean_cache.prepare(rows)
+        clean_cache.prepare_mask(rows, dtype)
+        out_clean, _ = attn_layer(h, freqs, cache=clean_cache, spec_decode=True)
+    torch.testing.assert_close(out_pref, out_clean, rtol=1e-5, atol=1e-5)

@@ -119,6 +119,32 @@ class MuseRingKV(FixedKVCache):
         self.seqlen.fill_(self.index + num_tokens)
 
 
+@dataclass
+class MuseGlobalKV(FixedKVCache):
+    """Global-layer cache whose speculative verify is always a chain.
+
+    DFlash verifies a chain, so the causal decode staircase over index + rows gives the same
+    result as prefix attention plus tree merge, without the head_dim-128 tree-merge fallback.
+    """
+
+    def attend(self, xq, xk, xv):
+        return comfy_kitchen.flash_attention_decode_gqa(xq, self.key, self.value, self.seqlen)
+
+    def _mask_visible(self, seq):
+        slots = self.tracker.get("slots")
+        if slots is None:
+            slots = torch.arange(self.key.shape[2], device=self.position.device)
+        rel = slots - self.seqlen.view(-1, 1, 1, 1)
+        return rel < torch.arange(1 - seq, 1, device=self.position.device).view(seq, 1)
+
+    def prepare(self, num_tokens):
+        t = self.tracker
+        previous = t["step"]
+        super().prepare(num_tokens)
+        if t["step"] is not previous:
+            self.seqlen.fill_(self.index + num_tokens)
+
+
 def _normed_embedding(ops, config, device, dtype):
     class NormedEmbedding(ops.Embedding):
         def forward(self, input_ids, out_dtype=None):
@@ -258,7 +284,7 @@ class MuseGlimmerModel(nn.Module):
                 geom = ("ring", capacity, window)
             else:
                 capacity = max_cache_len
-                cls = FixedKVCache
+                cls = MuseGlobalKV
                 geom = ("fixed", capacity, 0)
             if geom not in shared:
                 shared[geom] = cls.shared(batch, device)
