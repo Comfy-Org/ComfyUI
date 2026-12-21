@@ -268,7 +268,7 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
         # the old name if no other image could claim it, ignoring dataset repeats.
         def legacy_key(path):
             folder, name = os.path.split(path)
-            stem = os.path.splitext(name)[0].casefold().replace(".png", ".txt")
+            stem = os.path.splitext(name)[0].replace(".png", ".txt").casefold()
             return folder, stem
 
         legacy_counts = None

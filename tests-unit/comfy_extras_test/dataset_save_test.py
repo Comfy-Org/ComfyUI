@@ -48,3 +48,16 @@ def test_skip_ambiguous_legacy_captions(tmp_path, monkeypatch):
 
     _, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
     assert sorted(captions) == ["", "", "", "cat"]
+
+
+def test_uppercase_png_in_another_stem_does_not_claim_legacy_caption(tmp_path, monkeypatch):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    Image.new("RGB", (8, 8), "black").save(tmp_path / "cat.png_00000.png")
+    Image.new("RGB", (8, 8), "white").save(tmp_path / "cat.PNG_00000.jpg")
+    (tmp_path / "cat.txt_00000.txt").write_text("legacy")
+
+    images, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
+    assert sorted((image.mean().item(), caption) for image, caption in zip(images, captions)) == [
+        (0.0, "legacy"),
+        (1.0, ""),
+    ]
