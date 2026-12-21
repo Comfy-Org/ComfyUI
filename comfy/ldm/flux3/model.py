@@ -193,7 +193,8 @@ class Flux3(nn.Module):
             spans.append((start, start + tokens.shape[1], self.single_stream_modulations[mode](vec_img if mode == "image" else vec_zero)[0]))
             start += tokens.shape[1]
         # joint sequence allocated outside the memory compiler region, filled after the image's early blocks
-        x = torch.empty(B, start, img.shape[-1], device=device, dtype=img.dtype)
+        # (training builds it with a plain cat below, so it needs no preallocated buffer)
+        x = None if comfy.model_management.in_training else torch.empty(B, start, img.shape[-1], device=device, dtype=img.dtype)
         tiling = transformer_options.get("seamless_tiling")
         if tiling:
             # image-only early blocks, then the joint [image, references, text] blocks

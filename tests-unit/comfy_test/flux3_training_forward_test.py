@@ -40,13 +40,16 @@ def test_training_forward_keeps_the_autograd_graph(monkeypatch):
     assert out.grad_fn is not None
 
 
-def test_inference_forward_still_runs_without_grad(monkeypatch):
+def test_inference_forward_keeps_the_preallocated_path(monkeypatch):
     monkeypatch.setattr(comfy.model_management, "in_training", False)
     model = _make_model()
+    # inference weights carry no gradients, so the out= path has nothing to differentiate
+    for p in model.parameters():
+        p.requires_grad_(False)
     x, timestep, context = _inputs()
 
-    with torch.no_grad():
-        out = model(x, timestep, context=context)
+    out = model(x, timestep, context=context)
 
     assert out.shape == x.shape
+    assert out.grad_fn is None
     assert torch.isfinite(out).all()
