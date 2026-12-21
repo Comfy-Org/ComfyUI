@@ -673,13 +673,22 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
         super().__init__()
         config_dict = config_dict.copy()
         dflash_config = config_dict.pop("dflash", None)
+        vision_config = config_dict.pop("vision", None)
         config = MuseGlimmerConfig(**config_dict)
         self.model = MuseGlimmerModel(config, device, dtype, operations)
         self.num_layers = config.num_hidden_layers
         self.dtype = dtype
         self.dflash = None
+        self.visual = None
         self.generation_mode = False
         self._ring_extra = 0
+        if vision_config is not None:
+            vc = dict(vision_config)
+            vc.setdefault("text_hidden_size", config.hidden_size)
+            vc.setdefault("rms_norm_eps", config.rms_norm_eps)
+            valid_fields = set(MuseGlimmerVisionConfig.__dataclass_fields__)
+            vc = {k: v for k, v in vc.items() if k in valid_fields}
+            self.visual = MuseGlimmerVision(MuseGlimmerVisionConfig(**vc), device=device, dtype=dtype, operations=operations)
         if dflash_config is not None:
             dflash_config = dict(dflash_config)
             dflash_config.setdefault("mlp_activation", dflash_config.get("hidden_act", "silu"))
@@ -982,18 +991,62 @@ def normalize_state_dict(sd):
     for key, value in sd.items():
         if key.startswith("model.language_model."):
             key = "model." + key[len("model.language_model."):]
+        elif key.startswith("model.vision_tower."):
+            key = "visual." + key[len("model.vision_tower."):]
+        elif key.startswith("model.vision_adapter."):
+            key = "visual.adapter." + key[len("model.vision_adapter."):]
+        elif key.startswith("model.vision_projection."):
+            key = "visual.projection." + key[len("model.vision_projection."):]
+        elif key.startswith("vision_tower."):
+            key = "visual." + key[len("vision_tower."):]
+        elif key.startswith("vision_adapter."):
+            key = "visual.adapter." + key[len("vision_adapter."):]
+        elif key.startswith("vision_projection."):
+            key = "visual.projection." + key[len("vision_projection."):]
         out[key] = value
     return out
 
 
+def _infer_vision_config(sd):
+    if "visual.layers.0.attn.q_proj.weight" not in sd:
+        return None
+    layer_indices = []
+    for k in sd:
+        if k.startswith("visual.layers.") and k.endswith(".attn.q_proj.weight"):
+            parts = k.split(".")
+            if len(parts) > 2 and parts[2].isdigit():
+                layer_indices.append(int(parts[2]))
+    vc = {}
+    if layer_indices:
+        vc["num_hidden_layers"] = max(layer_indices) + 1
+    if "visual.ln_pre.weight" in sd:
+        vc["hidden_size"] = int(sd["visual.ln_pre.weight"].shape[0])
+    if "visual.layers.0.mlp.fc1.weight" in sd:
+        vc["intermediate_size"] = int(sd["visual.layers.0.mlp.fc1.weight"].shape[0])
+    if "visual.adapter.fc1.weight" in sd:
+        vc["out_hidden_size"] = int(sd["visual.adapter.fc1.weight"].shape[1])
+        vc["projector_hidden_size"] = int(sd["visual.adapter.fc1.weight"].shape[0])
+    if "visual.projection.weight" in sd:
+        vc["text_hidden_size"] = int(sd["visual.projection.weight"].shape[0])
+    if "visual.patch_embedder.position_embedding_table.weight" in sd:
+        side = int(round(sd["visual.patch_embedder.position_embedding_table.weight"].shape[0] ** 0.5))
+        if side * side == sd["visual.patch_embedder.position_embedding_table.weight"].shape[0]:
+            vc["pos_emb_height"] = side
+            vc["pos_emb_width"] = side
+    return vc
+
+
 def checkpoint_config(sd):
     data = sd.pop("muse_glimmer_config", None)
-    if data is None:
-        return None
-    cfg = json.loads(bytes(data.tolist()))
-    if cfg.get("vocab_size", MuseGlimmerConfig.vocab_size) == MuseGlimmerConfig.vocab_size:
+    cfg = json.loads(bytes(data.tolist())) if data is not None else None
+    if cfg is not None and cfg.get("vocab_size", MuseGlimmerConfig.vocab_size) == MuseGlimmerConfig.vocab_size:
         stops = list(cfg.get("stop_tokens") or [200001])
         if 200008 not in stops:
             stops.append(200008)
         cfg["stop_tokens"] = stops
+    if cfg is None or "vision" not in cfg:
+        inferred_vision = _infer_vision_config(sd)
+        if inferred_vision is not None:
+            cfg = {} if cfg is None else dict(cfg)
+            cfg["vision"] = inferred_vision
     return cfg

@@ -267,3 +267,74 @@ def test_vision_encoder_matches_hf_transformers_if_installed():
         out_pv, out_grid = muse.process_muse_glimmer_image(comfy_img)
         assert out_pv.shape == ref_pv.shape
         torch.testing.assert_close(out_pv, ref_pv, rtol=1e-5, atol=1e-5)
+
+
+def test_normalize_and_load_vision_weights():
+    import dataclasses
+    import json
+    from tokenizers import Tokenizer, models
+    import comfy.sd
+
+    # Build a tiny Muse + Vision state dict using raw HF prefixes.
+    vcfg = _tiny_vision_cfg()
+    tcfg = {
+        "vocab_size": 300,
+        "hidden_size": vcfg.text_hidden_size,
+        "intermediate_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 24,
+        "sliding_window": 16,
+        "pad_token_id": 0,
+        "stop_tokens": [1],
+        "vision": dataclasses.asdict(vcfg),
+    }
+    full = muse.MuseGlimmer(tcfg, dtype=torch.bfloat16, device="cpu", operations=comfy.ops.disable_weight_init)
+    with torch.no_grad():
+        for p in full.parameters():
+            torch.nn.init.normal_(p, std=0.2)
+    assert full.visual is not None
+    # Verify text-only checkpoint leaves visual as None
+    tcfg_no_vis = {k: v for k, v in tcfg.items() if k != "vision"}
+    text_only = muse.MuseGlimmer(tcfg_no_vis, dtype=torch.bfloat16, device="cpu", operations=comfy.ops.disable_weight_init)
+    assert text_only.visual is None
+
+    # Map keys to raw HF prefixes and verify normalize_state_dict + load_text_encoder_state_dicts.
+    raw_sd = {}
+    for k, v in full.state_dict().items():
+        if k.startswith("model."):
+            raw_sd["model.language_model." + k[len("model."):]] = v.clone()
+        elif k.startswith("visual.adapter."):
+            raw_sd["model.vision_adapter." + k[len("visual.adapter."):]] = v.clone()
+        elif k.startswith("visual.projection."):
+            raw_sd["model.vision_projection." + k[len("visual.projection."):]] = v.clone()
+        elif k.startswith("visual."):
+            raw_sd["model.vision_tower." + k[len("visual."):]] = v.clone()
+        else:
+            raw_sd[k] = v.clone()
+
+    assert muse.is_muse_state_dict(raw_sd)
+    norm = muse.normalize_state_dict(raw_sd)
+    assert "visual.patch_embedder.patch_embedding.weight" in norm
+    assert "visual.adapter.fc1.weight" in norm
+    assert "visual.projection.weight" in norm
+    # Verify auto-inference of vision config when muse_glimmer_config is absent.
+    inferred = muse.checkpoint_config(dict(norm))
+    assert inferred is not None and "vision" in inferred
+    assert inferred["vision"]["num_hidden_layers"] == vcfg.num_hidden_layers
+    assert inferred["vision"]["hidden_size"] == vcfg.hidden_size
+    assert inferred["vision"]["pos_emb_height"] == vcfg.pos_emb_height
+
+    # Full load_text_encoder_state_dicts with embedded config + tokenizer_json.
+    vocab = {"<|pad|>": 0, "<|eot|>": 1, "<|image_start|>": 2, "<|image_end|>": 3, "<|patch|>": 4, "hello": 5}
+    tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<|pad|>"))
+    raw_sd["tokenizer_json"] = torch.tensor(list(tok.to_str().encode("utf-8")), dtype=torch.uint8)
+    raw_sd["muse_glimmer_config"] = torch.tensor(list(json.dumps(tcfg).encode("utf-8")), dtype=torch.uint8)
+    clip = comfy.sd.load_text_encoder_state_dicts([raw_sd], disable_dynamic=True)
+    loaded = clip.cond_stage_model.muse_glimmer.transformer
+    assert loaded.visual is not None
+    torch.testing.assert_close(
+        loaded.visual.projection.weight.detach().float(),
+        full.visual.projection.weight.detach().float(),
+    )
