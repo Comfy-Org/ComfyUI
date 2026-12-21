@@ -272,26 +272,36 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
                 return current, os.path.join(folder, name.replace(".png", ".txt"))
             return current, None
 
-        def file_id(path):
+        hardlink_names = {}
+
+        def caption_key(path):
             try:
                 stat = os.stat(path)
-            except FileNotFoundError:
+                if stat.st_nlink == 1:
+                    return stat.st_dev, stat.st_ino
+                # Hardlinks share an inode. Prefer exact names over case aliases.
+                folder, name = os.path.split(path)
+                if folder not in hardlink_names:
+                    names = os.listdir(folder)
+                    entries = {f.casefold(): f for f in names}
+                    entries.update((f, f) for f in names)
+                    hardlink_names[folder] = entries
+                entries = hardlink_names[folder]
+                return folder, entries.get(name) or entries.get(name.casefold(), name)
+            except OSError:
                 return None
-            return stat.st_dev, stat.st_ino
 
         claims = None
         captions = []
         for image_file in image_files:
             caption_path, legacy_path = caption_paths(image_file)
-            if legacy_path and (legacy_id := file_id(legacy_path)) is not None:
-                # File identity respects the volume's case rules. Count each image
-                # once even when its dataset folder requests multiple repeats.
+            if legacy_path and (legacy_key := caption_key(legacy_path)) is not None:
                 if claims is None:
                     claims = Counter(
-                        file_id(path) for image in set(image_files) for path in caption_paths(image) if path
+                        caption_key(path) for image in set(image_files) for path in caption_paths(image) if path
                     )
-                current_id = file_id(caption_path)
-                if claims[legacy_id] == 1 and (current_id is None or claims[current_id] > 1):
+                current_key = caption_key(caption_path)
+                if claims[legacy_key] == 1 and (current_key is None or claims[current_key] > 1):
                     caption_path = legacy_path
             if os.path.exists(caption_path):
                 with open(caption_path, "r", encoding="utf-8") as f:

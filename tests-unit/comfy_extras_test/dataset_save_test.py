@@ -91,3 +91,49 @@ def test_legacy_caption_matching_follows_filesystem_case_sensitivity(tmp_path, m
     assert [(image.mean().item(), caption) for image, caption in zip(images, captions) if caption] == [
         (float(owner), "legacy")
     ]
+
+
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_distinct_legacy_caption_names_can_share_contents(tmp_path, monkeypatch, hardlink):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    for name in ("cat.png_00000.png", "dog.png_00000.png"):
+        Image.new("RGB", (8, 8)).save(tmp_path / name)
+    cat = tmp_path / "cat.txt_00000.txt"
+    dog = tmp_path / "dog.txt_00000.txt"
+    cat.write_text("shared")
+    if hardlink:
+        dog.hardlink_to(cat)
+    else:
+        dog.write_text("shared")
+
+    _, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
+    assert captions == ["shared", "shared"]
+
+
+def test_case_distinct_hardlinks_keep_separate_caption_names(tmp_path, monkeypatch):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    cat = tmp_path / "cat.txt_00000.txt"
+    cat.write_text("shared")
+    other = tmp_path / "CAT.txt_00000.txt"
+    if other.exists():
+        pytest.skip("Requires a case-sensitive filesystem")
+    other.hardlink_to(cat)
+    for name in ("cat.png_00000.png", "CAT.txt_00000.jpg"):
+        Image.new("RGB", (8, 8)).save(tmp_path / name)
+
+    _, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
+    assert captions == ["shared", "shared"]
+
+
+def test_inaccessible_caption_does_not_interrupt_legacy_loading(tmp_path, monkeypatch):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    for name in ("cat.png_00000.png", "dog.jpg"):
+        Image.new("RGB", (8, 8)).save(tmp_path / name)
+    (tmp_path / "cat.txt_00000.txt").write_text("legacy")
+    try:
+        (tmp_path / "dog.txt").symlink_to("dog.txt")
+    except OSError:
+        pytest.skip("Cannot create symlinks on this system")
+
+    _, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
+    assert sorted(captions) == ["", "legacy"]
