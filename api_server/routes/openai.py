@@ -1583,9 +1583,9 @@ class HybridPrefixCache:
         self._disk_total_bytes = 0
         self._spill_lock = threading.RLock()
         self._spill_cond = threading.Condition(self._spill_lock)
-        self._spill_non_root_queue: deque[tuple[str, HybridPrefixSnapshot]] = deque()
-        self._spill_root_slot: Optional[tuple[str, HybridPrefixSnapshot]] = None
-        self._pending_by_hash: dict[str, tuple[HybridPrefixSnapshot, bool]] = {}
+        self._spill_non_root_queue: deque[tuple[str, HybridPrefixSnapshot, str]] = deque()
+        self._spill_root_slot: Optional[tuple[str, HybridPrefixSnapshot, str]] = None
+        self._pending_by_hash: dict[str, tuple[HybridPrefixSnapshot, bool, str]] = {}
         self._spill_inflight = 0
         self._spill_thread: Optional[threading.Thread] = None
         if self.disk_dir is not None and self.disk_max_bytes > 0:
@@ -1594,11 +1594,27 @@ class HybridPrefixCache:
 
     def set_model_fingerprint(self, fingerprint: str) -> None:
         fp = str(fingerprint or "")
-        if fp == self.model_fingerprint:
-            return
-        self.model_fingerprint = fp
-        if self.disk_dir is not None and self.disk_max_bytes > 0:
-            self._load_disk_index()
+        with self._spill_lock:
+            if fp == self.model_fingerprint:
+                return
+            if self._spill_root_slot is not None and self._spill_root_slot[2] != fp:
+                old_khash, old_snap, _ = self._spill_root_slot
+                cur = self._pending_by_hash.get(old_khash)
+                if cur is not None and cur[0] is old_snap:
+                    self._pending_by_hash.pop(old_khash, None)
+                self._spill_root_slot = None
+            kept_non_root: deque[tuple[str, HybridPrefixSnapshot, str]] = deque()
+            for item_khash, item_snap, item_fp in self._spill_non_root_queue:
+                if item_fp == fp:
+                    kept_non_root.append((item_khash, item_snap, item_fp))
+                else:
+                    cur = self._pending_by_hash.get(item_khash)
+                    if cur is not None and cur[0] is item_snap:
+                        self._pending_by_hash.pop(item_khash, None)
+            self._spill_non_root_queue = kept_non_root
+            self.model_fingerprint = fp
+            if self.disk_dir is not None and self.disk_max_bytes > 0:
+                self._load_disk_index()
 
     @staticmethod
     def _encode_keys(keys: tuple[Any, ...]) -> list[Any]:
@@ -1629,7 +1645,7 @@ class HybridPrefixCache:
                 st_path = self.disk_dir / f"{khash}.safetensors"
                 if not st_path.is_file():
                     continue
-                sz = int(meta.get("size_bytes") or st_path.stat().st_size)
+                sz = int(meta.get("size_bytes") or (st_path.stat().st_size + meta_path.stat().st_size))
                 keys = self._decode_keys(meta["keys"])
                 rec = {
                     **meta,
@@ -1663,12 +1679,18 @@ class HybridPrefixCache:
                 except Exception:
                     pass
 
-    def _prune_disk_roots_except(self, keep_khash: Optional[str] = None) -> int:
+    def _prune_disk_roots_except(
+        self,
+        keep_khash: Optional[str] = None,
+        *,
+        model_fingerprint: Optional[str] = None,
+    ) -> int:
+        fp = self.model_fingerprint if model_fingerprint is None else str(model_fingerprint)
         stale = [
             khash
             for khash, rec in list(self._disk_all_entries.items())
             if rec.get("is_root")
-            and str(rec.get("model_fingerprint") or "") == self.model_fingerprint
+            and str(rec.get("model_fingerprint") or "") == fp
             and khash != keep_khash
         ]
         for khash in stale:
@@ -1703,22 +1725,31 @@ class HybridPrefixCache:
         t_cpu = t.detach() if t.device.type == "cpu" else t.detach().to(device="cpu", copy=True)
         return t_cpu.contiguous()
 
-    def _persist_snapshot_to_disk(self, snap: HybridPrefixSnapshot, *, is_root: bool) -> bool:
+    def _persist_snapshot_to_disk(
+        self,
+        snap: HybridPrefixSnapshot,
+        *,
+        is_root: bool,
+        model_fingerprint: Optional[str] = None,
+    ) -> bool:
         if self.disk_dir is None or self.disk_max_bytes <= 0:
             return False
-        existing = self._disk_index.get(snap.keys)
-        if existing is not None and isinstance(existing.get("st_path"), Path) and existing["st_path"].is_file():
-            existing["last_used"] = time.time()
-            return False
+        encoded_keys = self._encode_keys(snap.keys)
+        with self._spill_lock:
+            fp = self.model_fingerprint if model_fingerprint is None else str(model_fingerprint)
+            khash = self._disk_key_hash(encoded_keys, fp)
+            existing = self._disk_all_entries.get(khash)
+            if existing is not None and isinstance(existing.get("st_path"), Path) and existing["st_path"].is_file():
+                existing["last_used"] = time.time()
+                return False
         try:
             from safetensors.torch import save_file as safetensors_save_file
         except Exception:
             return False
 
-        encoded_keys = self._encode_keys(snap.keys)
-        khash = self._disk_key_hash(encoded_keys, self.model_fingerprint)
-        if is_root:
-            self._prune_disk_roots_except(keep_khash=khash)
+        with self._spill_lock:
+            if is_root:
+                self._prune_disk_roots_except(keep_khash=khash, model_fingerprint=fp)
         st_path = self.disk_dir / f"{khash}.safetensors"
         meta_path = self.disk_dir / f"{khash}.json"
         if st_path.is_file() and meta_path.is_file():
@@ -1775,41 +1806,59 @@ class HybridPrefixCache:
         est_bytes = sum(t.numel() * t.element_size() for t in tensors.values())
         with self._spill_lock:
             self._evict_disk_if_needed(est_bytes)
+            budget = self._effective_disk_budget_bytes()
+            if not is_root and (budget <= 0 or self._disk_total_bytes + est_bytes > budget):
+                return False
 
         pid_tid = f"{os.getpid()}.{threading.get_ident()}"
         st_tmp = self.disk_dir / f".{khash}.safetensors.{pid_tid}.tmp"
         meta_tmp = self.disk_dir / f".{khash}.json.{pid_tid}.tmp"
         try:
             safetensors_save_file(tensors, str(st_tmp))
-            sz = st_tmp.stat().st_size
+            st_sz = st_tmp.stat().st_size
             now = time.time()
             meta = {
                 "schema_version": 1,
                 "key_hash": khash,
-                "model_fingerprint": self.model_fingerprint,
+                "model_fingerprint": fp,
                 "is_root": bool(is_root),
                 "seq_len": int(snap.seq_len),
                 "keys": encoded_keys,
                 "layer_meta": layer_meta,
                 "ple_token_history": ple_token_history,
                 "mtp_n_pools": mtp_n_pools,
-                "size_bytes": sz,
+                "size_bytes": st_sz,
                 "created_at": float(snap.created_at),
                 "last_used": now,
             }
-            meta_tmp.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
-            os.replace(st_tmp, st_path)
-            os.replace(meta_tmp, meta_path)
-            rec = {
-                **meta,
-                "keys_tuple": snap.keys,
-                "st_path": st_path,
-                "meta_path": meta_path,
-            }
+            meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+            actual_bytes = st_sz + len(meta_bytes)
+            meta["size_bytes"] = actual_bytes
+            meta_bytes = json.dumps(meta, separators=(",", ":")).encode("utf-8")
+            actual_bytes = st_sz + len(meta_bytes)
+            meta_tmp.write_bytes(meta_bytes)
             with self._spill_lock:
-                self._disk_index[snap.keys] = rec
+                self._evict_disk_if_needed(actual_bytes)
+                budget = self._effective_disk_budget_bytes()
+                if not is_root and (budget <= 0 or self._disk_total_bytes + actual_bytes > budget):
+                    for p in (st_tmp, meta_tmp):
+                        try:
+                            p.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    return False
+                os.replace(st_tmp, st_path)
+                os.replace(meta_tmp, meta_path)
+                rec = {
+                    **meta,
+                    "keys_tuple": snap.keys,
+                    "st_path": st_path,
+                    "meta_path": meta_path,
+                }
                 self._disk_all_entries[khash] = rec
-                self._disk_total_bytes += sz
+                if fp == self.model_fingerprint:
+                    self._disk_index[snap.keys] = rec
+                self._disk_total_bytes += actual_bytes
                 self.disk_writes += 1
             return True
         except Exception:
@@ -1880,9 +1929,10 @@ class HybridPrefixCache:
         if self.disk_dir is None or self.disk_max_bytes <= 0:
             return
         encoded_keys = self._encode_keys(snap.keys)
-        khash = self._disk_key_hash(encoded_keys, self.model_fingerprint)
         with self._spill_lock:
-            existing = self._disk_index.get(snap.keys)
+            fp = self.model_fingerprint
+            khash = self._disk_key_hash(encoded_keys, fp)
+            existing = self._disk_all_entries.get(khash)
             if existing is not None:
                 existing["last_used"] = time.time()
                 return
@@ -1890,17 +1940,17 @@ class HybridPrefixCache:
                 return
             if is_root:
                 if self._spill_root_slot is not None:
-                    old_khash, _ = self._spill_root_slot
+                    old_khash, _, _ = self._spill_root_slot
                     if old_khash != khash:
                         self._pending_by_hash.pop(old_khash, None)
-                self._spill_root_slot = (khash, snap)
-                self._pending_by_hash[khash] = (snap, True)
+                self._spill_root_slot = (khash, snap, fp)
+                self._pending_by_hash[khash] = (snap, True, fp)
             else:
                 if len(self._spill_non_root_queue) >= 2:
-                    old_khash, _ = self._spill_non_root_queue.popleft()
+                    old_khash, _, _ = self._spill_non_root_queue.popleft()
                     self._pending_by_hash.pop(old_khash, None)
-                self._spill_non_root_queue.append((khash, snap))
-                self._pending_by_hash[khash] = (snap, False)
+                self._spill_non_root_queue.append((khash, snap, fp))
+                self._pending_by_hash[khash] = (snap, False, fp)
             if self._spill_thread is None or not self._spill_thread.is_alive():
                 self._spill_thread = threading.Thread(
                     target=self._spill_worker_loop,
@@ -1910,30 +1960,47 @@ class HybridPrefixCache:
                 self._spill_thread.start()
             self._spill_cond.notify_all()
 
+    def _pop_next_spill(self) -> tuple[str, HybridPrefixSnapshot, bool, str]:
+        with self._spill_lock:
+            while self._spill_root_slot is None and not self._spill_non_root_queue:
+                self._spill_cond.wait()
+            if self._spill_root_slot is not None:
+                khash, snap, fp = self._spill_root_slot
+                self._spill_root_slot = None
+                is_root = True
+            else:
+                khash, snap, fp = self._spill_non_root_queue.popleft()
+                is_root = False
+            self._spill_inflight += 1
+            return khash, snap, is_root, fp
+
+    def _run_one_spill(
+        self,
+        khash: str,
+        snap: HybridPrefixSnapshot,
+        *,
+        is_root: bool,
+        model_fingerprint: str,
+    ) -> None:
+        try:
+            self._persist_snapshot_to_disk(snap, is_root=is_root, model_fingerprint=model_fingerprint)
+        except Exception:
+            pass
+        finally:
+            with self._spill_lock:
+                cur = self._pending_by_hash.get(khash)
+                if cur is not None and cur[0] is snap:
+                    self._pending_by_hash.pop(khash, None)
+                self._spill_inflight -= 1
+                self._spill_cond.notify_all()
+
     def _spill_worker_loop(self) -> None:
         while True:
-            with self._spill_lock:
-                while self._spill_root_slot is None and not self._spill_non_root_queue:
-                    self._spill_cond.wait()
-                if self._spill_root_slot is not None:
-                    khash, snap = self._spill_root_slot
-                    self._spill_root_slot = None
-                    is_root = True
-                else:
-                    khash, snap = self._spill_non_root_queue.popleft()
-                    is_root = False
-                self._spill_inflight += 1
+            item = self._pop_next_spill()
             try:
-                self._persist_snapshot_to_disk(snap, is_root=is_root)
-            except Exception:
-                pass
+                self._run_one_spill(item[0], item[1], is_root=item[2], model_fingerprint=item[3])
             finally:
-                with self._spill_lock:
-                    cur = self._pending_by_hash.get(khash)
-                    if cur is not None and cur[0] is snap:
-                        self._pending_by_hash.pop(khash, None)
-                    self._spill_inflight -= 1
-                    self._spill_cond.notify_all()
+                item = None
 
     def flush_to_disk(self, timeout_s: float = 5.0) -> int:
         """Wait for pending async spills and persist any active RAM snapshots not yet on disk."""
@@ -1950,10 +2017,11 @@ class HybridPrefixCache:
                 if remaining <= 0:
                     break
                 self._spill_cond.wait(timeout=remaining)
+            fp = self.model_fingerprint
         flushed = 0
         for is_root, pool in ((True, self._root_entries), (False, self._entries)):
             for snap in list(pool.values()):
-                if self._persist_snapshot_to_disk(snap, is_root=is_root):
+                if self._persist_snapshot_to_disk(snap, is_root=is_root, model_fingerprint=fp):
                     flushed += 1
         return flushed
 
@@ -2034,7 +2102,9 @@ class HybridPrefixCache:
         best_pending: Optional[tuple[HybridPrefixSnapshot, bool]] = None
         best_pending_len = best_len
         with self._spill_lock:
-            for p_snap, p_is_root in self._pending_by_hash.values():
+            for p_snap, p_is_root, p_fp in self._pending_by_hash.values():
+                if p_fp != self.model_fingerprint:
+                    continue
                 slen = p_snap.seq_len
                 if slen < req_len and slen > best_pending_len:
                     if req_keys[:slen] == p_snap.keys:

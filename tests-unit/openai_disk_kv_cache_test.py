@@ -1,13 +1,15 @@
 """Unit tests for save-on-eviction disk KV cache on HybridPrefixCache (#1812)."""
 from __future__ import annotations
 
-import os
+import gc
+import json
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -152,23 +154,24 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             # Tiny 1 MB cap; each _FakeKVModel snapshot is ~50-100 KB, or force eviction via disk_max_bytes
             cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=1, model_fingerprint="fp_cap")
-            # Override cap to 9 KB (~2 entries; each _FakeKVModel snapshot is ~4.2 KB) so 3 entries force eviction
-            cache.disk_max_bytes = 9 * 1024
+            # Override cap to 10 KB (fits root + 1 non-root; each entry is ~4.6 KB w/ metadata) so 3 entries force eviction
+            cache.disk_max_bytes = 10 * 1024
             k_root = tuple(range(1, 13))
             k_a = tuple(range(100, 112))
             k_b = tuple(range(200, 212))
             cache.save(k_root, _FakeKVModel(12, fill=1), is_root=True)
             cache.save(k_a, _FakeKVModel(12, fill=2))
             cache.save(k_b, _FakeKVModel(12, fill=3))  # evicts k_a to disk
-            cache.flush_to_disk()  # spills k_b too -> exceeds 80 KB, must evict non-root before root!
+            cache.flush_to_disk()  # spills k_b too -> exceeds 10 KB, must evict non-root before root!
             self.assertGreaterEqual(cache.disk_evictions, 1)
             self.assertTrue(any(r.get("is_root") for r in cache._disk_index.values()))
+            self.assertLessEqual(cache._disk_total_bytes, 10 * 1024)
 
     def test_reserved_root_slot_never_evicted_and_replaces_stale_root(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cache = HybridPrefixCache(max_slots=1, max_root_slots=4, disk_dir=td, disk_max_mb=1, model_fingerprint="fp_root")
-            # Tiny 1 KB cap (< single ~4.2 KB entry) so every non-root spill triggers eviction
-            cache.disk_max_bytes = 1024
+            # Cap at 10 KB (fits root_v1 + 1 non-root) so spilling 4 non-roots forces >=3 evictions
+            cache.disk_max_bytes = 10 * 1024
             root_v1 = tuple(range(1, 13))
             root_v2 = tuple(range(2, 14))
             cache.save(root_v1, _FakeKVModel(12, fill=1), is_root=True)
@@ -231,10 +234,10 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
             release = threading.Event()
             orig_persist = cache._persist_snapshot_to_disk
 
-            def _blocked_persist(snap, *, is_root):
+            def _blocked_persist(snap, *, is_root, model_fingerprint=None):
                 entered.set()
                 release.wait(timeout=2.0)
-                return orig_persist(snap, is_root=is_root)
+                return orig_persist(snap, is_root=is_root, model_fingerprint=model_fingerprint)
 
             with mock.patch.object(cache, "_persist_snapshot_to_disk", side_effect=_blocked_persist):
                 k_a = tuple(range(10, 22))
@@ -266,13 +269,13 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
             orig_persist = cache._persist_snapshot_to_disk
             calls = 0
 
-            def _slow_persist(snap, *, is_root):
+            def _slow_persist(snap, *, is_root, model_fingerprint=None):
                 nonlocal calls
                 calls += 1
                 if calls == 1:
                     first_started.set()
                     release.wait(timeout=2.0)
-                return orig_persist(snap, is_root=is_root)
+                return orig_persist(snap, is_root=is_root, model_fingerprint=model_fingerprint)
 
             with mock.patch.object(cache, "_persist_snapshot_to_disk", side_effect=_slow_persist):
                 k_blocker = tuple(range(1, 13))
@@ -299,6 +302,97 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
                 self.assertNotIn(k_1, cache._disk_index)
                 self.assertIn(k_2, cache._disk_index)
                 self.assertIn(k_3, cache._disk_index)
+
+    def test_model_fingerprint_switch_isolates_pending_and_inflight_spills(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=64, model_fingerprint="fp_a")
+            entered = threading.Event()
+            release = threading.Event()
+            orig_persist = cache._persist_snapshot_to_disk
+            first = True
+
+            def _blocked_first(snap, *, is_root, model_fingerprint=None):
+                nonlocal first
+                if first:
+                    first = False
+                    entered.set()
+                    release.wait(timeout=2.0)
+                return orig_persist(snap, is_root=is_root, model_fingerprint=model_fingerprint)
+
+            with mock.patch.object(cache, "_persist_snapshot_to_disk", side_effect=_blocked_first):
+                k_inflight = tuple(range(10, 22))
+                k_queued = tuple(range(100, 112))
+                k_latest = tuple(range(200, 212))
+                cache.save(k_inflight, _FakeKVModel(12, fill=1))
+                cache.save(k_queued, _FakeKVModel(12, fill=2))  # evicts k_inflight -> in-flight
+                self.assertTrue(entered.wait(timeout=1.0))
+                cache.save(k_latest, _FakeKVModel(12, fill=3))  # evicts k_queued -> queued for fp_a
+
+                cache.clear()
+                cache.set_model_fingerprint("fp_b")
+                # Under fp_b, neither pending nor in-flight fp_a snapshots may be returned
+                self.assertIsNone(cache.lookup(k_inflight + (999,)))
+                self.assertIsNone(cache.lookup(k_queued + (999,)))
+
+                release.set()
+                cache.flush_to_disk(timeout_s=2.0)
+                self.assertNotIn(k_inflight, cache._disk_index)
+                self.assertNotIn(k_queued, cache._disk_index)
+
+            meta_files = list(Path(td).glob("*.json"))
+            self.assertEqual(len(meta_files), 1)
+            meta = json.loads(meta_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(meta["model_fingerprint"], "fp_a")
+            self.assertEqual(meta["keys"], list(k_inflight))
+
+            # Switching back to fp_a finds the in-flight snapshot but not the dropped queued one
+            cache.set_model_fingerprint("fp_a")
+            self.assertIn(k_inflight, cache._disk_index)
+            self.assertNotIn(k_queued, cache._disk_index)
+
+    def test_idle_spill_worker_releases_snapshot_references(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=64, model_fingerprint="fp_gc")
+            k1 = tuple(range(10, 22))
+            k2 = tuple(range(100, 112))
+            cache.save(k1, _FakeKVModel(12, fill=1))
+            snap_ref = weakref.ref(cache._entries[k1])
+            cache.save(k2, _FakeKVModel(12, fill=2))  # evicts k1 to async spill worker
+            cache.flush_to_disk(timeout_s=2.0)
+            self.assertIsNotNone(cache._spill_thread)
+            assert cache._spill_thread is not None
+            self.assertTrue(cache._spill_thread.is_alive())
+            cache.clear()
+            gc.collect()
+            self.assertIsNone(snap_ref())
+
+    def test_non_root_spill_skipped_when_cannot_fit_disk_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # (a) Budget smaller than a single non-root entry -> skip write completely
+            cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=1, model_fingerprint="fp_tiny")
+            cache.disk_max_bytes = 1024
+            cache.save(tuple(range(10, 22)), _FakeKVModel(12, fill=1))
+            cache.flush_to_disk(timeout_s=2.0)
+            self.assertEqual(cache.disk_writes, 0)
+            self.assertEqual(list(Path(td).glob("*.safetensors")), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            # (b) Protected root leaves insufficient room for a non-root entry -> root kept, non-root skipped
+            cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=1, model_fingerprint="fp_tight")
+            k_root = tuple(range(1, 13))
+            cache.save(k_root, _FakeKVModel(12, fill=1), is_root=True)
+            cache.flush_to_disk(timeout_s=2.0)
+            root_size = cache._disk_total_bytes
+            self.assertGreater(root_size, 0)
+
+            cache.disk_max_bytes = root_size + 512
+            k_non_root = tuple(range(100, 112))
+            cache.save(k_non_root, _FakeKVModel(12, fill=2))
+            cache.flush_to_disk(timeout_s=2.0)
+            self.assertIn(k_root, cache._disk_index)
+            self.assertNotIn(k_non_root, cache._disk_index)
+            self.assertEqual(len(list(Path(td).glob("*.safetensors"))), 1)
+            self.assertEqual(cache._disk_total_bytes, root_size)
 
 
 if __name__ == "__main__":
