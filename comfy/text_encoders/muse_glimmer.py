@@ -2,6 +2,7 @@
 import contextlib
 import json
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -576,6 +577,28 @@ class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
         pad = self.tokenizer.convert_tokens_to_ids("<|finetune_right_pad|>")
         if pad is not None:
             self.pad_token = pad
+
+    def tokenize_with_weights(self, text, return_word_ids=False, skip_template=True, system_prompt="", is_continuation=False, **kwargs):
+        if not skip_template and not text.startswith(("<|begin_of_text|>", "<|start|>")):
+            text = text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+            prompt = ""
+            if not is_continuation:
+                system = (
+                    "You are an open source large language model trained by Meta Superintelligence Labs\n\n"
+                    f"Knowledge cutoff: 2026-02-28.\n\nCurrent date: {date.today().isoformat()}."
+                )
+                if system_prompt:
+                    system += "\n\n" + system_prompt.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
+                system += (
+                    "\n\nReasoning strength: 8.\n\nUse the appropriate recipient for each message:\n\n"
+                    '- "self": private reasoning and tool planning.\n'
+                    '- "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n'
+                    '- "user": messages that end the assistant turn, such as a completed response or clarification question that waits for the user\'s reply; do not use for pre-tool updates or partial responses.\n'
+                    '\n# Valid recipients: "self", "commentary", "user".'
+                )
+                prompt = "<|begin_of_text|><|start|>system<|message|>" + system + "<|eot|>"
+            text = prompt + "<|start|>user<|message|>" + text + "<|eot|><|start|>assistant to=user<|message|>"
+        return super().tokenize_with_weights(text, return_word_ids=return_word_ids, **kwargs)
 
     def state_dict(self):
         if isinstance(self.tokenizer_json_data, torch.Tensor):
