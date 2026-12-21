@@ -19,7 +19,7 @@ from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention
 from comfy import sd1_clip
 import comfy.text_encoders.qwen_vl
 
-from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
+from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, VerifyTree, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
 from .token_stream import report_generated_tokens
 from .tokenizer import Qwen2Tokenizer, tokenizer_from_json
 from .dflash import DFlash
@@ -107,71 +107,6 @@ class LinearKV(FixedKV):
     @property
     def recurrent_state(self):
         return self.value
-
-
-class VerifyTree:
-    """Shape of one MTP verify step: draft tokens in a tree rooted at the committed next token.
-
-    Built from nested child lists. A node's first child is the MTP argmax, later children its
-    runner-ups, and only argmax-chain nodes have children. Rows are numbered depth-first, first
-    child first, so the chain is rows 0..chain and no row sits above its depth.
-    """
-
-    def __init__(self, spec, capacity, device):
-        self.device = device
-        self.rows = capacity
-        self.mask = self.positions = None
-        self.update(spec)
-
-    def update(self, spec):
-        # Equal-row topology changes retain the addresses captured by CUDA graphs.
-        self.parent, self.children, self.depth = [], [], []
-
-        def add(node, parent):
-            r = len(self.parent)
-            self.parent.append(parent)
-            self.children.append([])
-            self.depth.append(0 if parent < 0 else self.depth[parent] + 1)
-            if parent >= 0:
-                self.children[parent].append(r)
-            for child in node:
-                add(child, r)
-
-        add(spec, -1)
-        count = len(self.parent)
-        self.chain = 0  # drafts on the argmax chain
-        while self.children[self.chain]:
-            self.chain = self.children[self.chain][0]
-        self.fanout = max(len(c) for c in self.children)
-        self.parent.extend([-1] * (self.rows - count))
-        self.children.extend([] for _ in range(self.rows - count))
-        self.depth.extend([0] * (self.rows - count))
-        # kitchen flash_attention_decode_tree_merge: bit t of row r's mask lets it attend row t
-        mask = []
-        for r in range(self.rows):
-            bits, a = 0, r
-            while a >= 0:
-                bits |= 1 << a
-                a = self.parent[a]
-            mask.append(bits)
-        mask = torch.tensor(mask, dtype=torch.int32, device=self.device)
-        if self.mask is None:
-            self.mask = mask
-        else:
-            self.mask.copy_(mask)
-        # kitchen gated_delta_decode_deferred program: a chain row commits (bit 5) after its
-        # children's leaves ran against its state without committing
-        prog = []
-        for r in range(self.chain + 1):
-            prog.append(r | (32 if self.children[r] else 0))
-            prog.extend(self.children[r][1:])
-        sm = comfy_kitchen.gated_delta_slot_max
-        self.ctl = torch.tensor(self.parent + [-1] * (sm - self.rows) + prog + list(range(count, sm)), dtype=torch.int32)
-        positions = torch.tensor([self.depth], dtype=torch.long, device=self.device)
-        if self.positions is None:
-            self.positions = positions
-        else:
-            self.positions.copy_(positions)
 
 
 # Verify capacity and topology. A fixed depth is a tree with one child per node.
