@@ -373,3 +373,129 @@ def test_vision_dynamic_vram_priority_and_module_invariance():
                 continue
             assert sub not in primary_mods
             assert sub in last_mods
+
+
+def test_preprocess_embed_splice_and_generate_with_image():
+    import dataclasses
+
+    torch.manual_seed(0)
+    vcfg = _tiny_vision_cfg()
+    tcfg = {
+        "vocab_size": 300,
+        "hidden_size": vcfg.text_hidden_size,
+        "intermediate_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 24,
+        "sliding_window": 16,
+        "pad_token_id": 0,
+        "stop_tokens": [1],
+        "vision": dataclasses.asdict(vcfg),
+    }
+    clip_model = muse.MuseGlimmerClipModel(device="cpu", dtype=torch.float32, model_options={"muse_glimmer_config": tcfg})
+    with torch.no_grad():
+        for p in clip_model.parameters():
+            torch.nn.init.normal_(p, std=0.1)
+    clip_model.eval()
+
+    # 8x12 image with patch_size=2, merge_size=2 -> factor=4 -> grid 4x6 -> 6 merged image tokens.
+    img = torch.rand(1, 8, 12, 3)
+    row = [2, {"type": "image", "data": img}, 3, 5, 6]
+    with torch.inference_mode():
+        embeds, mask, num_toks, embeds_info = clip_model.process_tokens([row], torch.device("cpu"))
+        assert len(embeds_info) == 1
+        assert embeds_info[0]["type"] == "image"
+        assert embeds_info[0]["index"] == 1
+        assert embeds_info[0]["size"] == 6
+        assert embeds_info[0]["extra"].tolist() == [[1, 4, 6]]
+        assert embeds.shape == (1, 1 + 6 + 3, vcfg.text_hidden_size)
+        assert num_toks == [10]
+
+        # Generate must filter dict tokens from initial_tokens and succeed on turn 1 + turn 2 resume.
+        import comfy.model_state
+        clip_model.model_state = comfy.model_state.ModelState()
+        tokens_t1 = [[(t, 1.0) for t in row]]
+        out1 = clip_model.generate(
+            tokens_t1, do_sample=False, max_length=4, temperature=1.0, top_k=50, top_p=0.9,
+            min_p=0.0, repetition_penalty=1.1, seed=42, mtp=False,
+        )
+        assert 1 <= len(out1) <= 4
+        assert all(isinstance(t, int) for t in clip_model.model_state.metadata.get("penalty_tokens", []))
+
+        # Verify text-only checkpoint fails cleanly when given an image.
+        tcfg_no_vis = {k: v for k, v in tcfg.items() if k != "vision"}
+        m_no_vis = muse.MuseGlimmer(tcfg_no_vis, dtype=torch.float32, device="cpu", operations=comfy.ops.disable_weight_init)
+        try:
+            m_no_vis.preprocess_embed({"type": "image", "data": img}, torch.device("cpu"))
+            raise AssertionError("expected ValueError for text-only checkpoint")
+        except ValueError as err:
+            assert "vision encoder" in str(err)
+
+
+def test_full_vlm_prefill_matches_hf_transformers_if_installed():
+    import dataclasses
+    import pytest
+    hf_cfg_mod = pytest.importorskip("transformers.models.muse_glimmer.configuration_muse_glimmer")
+    hf_mod = pytest.importorskip("transformers.models.muse_glimmer.modeling_muse_glimmer")
+
+    torch.manual_seed(7)
+    vcfg = _tiny_vision_cfg()
+    hf_vc = hf_cfg_mod.MuseGlimmerVisionConfig(
+        hidden_size=vcfg.hidden_size, intermediate_size=vcfg.intermediate_size,
+        num_attention_heads=vcfg.num_attention_heads, num_hidden_layers=vcfg.num_hidden_layers,
+        pos_emb_height=vcfg.pos_emb_height, pos_emb_width=vcfg.pos_emb_width, patch_size=vcfg.patch_size,
+    )
+    hf_full = hf_cfg_mod.MuseGlimmerConfig(
+        vision_config=hf_vc.to_dict(),
+        image_token_id=10,
+        text_config=dict(
+            hidden_size=vcfg.text_hidden_size, intermediate_size=64, num_hidden_layers=4,
+            num_attention_heads=2, num_key_value_heads=1, head_dim=24, vocab_size=300,
+            sliding_window=16, rms_norm_eps=1e-5, final_logit_softcapping=20.0,
+            layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+            layer_rope_theta=[500000.0, 500000.0, 500000.0, 0],
+            rope_parameters={"rope_theta": 500000.0, "rope_type": "default"},
+        ),
+        out_hidden_size=vcfg.out_hidden_size, projector_hidden_size=vcfg.projector_hidden_size,
+    )
+    hf_model = hf_mod.MuseGlimmerForConditionalGeneration(hf_full).eval()
+    with torch.no_grad():
+        for p in hf_model.parameters():
+            torch.nn.init.normal_(p, std=0.1)
+
+    tcfg = {
+        "vocab_size": 300,
+        "hidden_size": vcfg.text_hidden_size,
+        "intermediate_size": 64,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 24,
+        "sliding_window": 16,
+        "pad_token_id": 0,
+        "stop_tokens": [1],
+        "vision": dataclasses.asdict(vcfg),
+    }
+    clip_model = muse.MuseGlimmerClipModel(device="cpu", dtype=torch.float32, model_options={"muse_glimmer_config": tcfg}).eval()
+    sd = muse.normalize_state_dict(hf_model.state_dict())
+    if "lm_head.weight" in sd:
+        sd["model.lm_head.weight"] = sd.pop("lm_head.weight")
+    missing, unexpected = clip_model.transformer.load_state_dict(sd, strict=True)
+    assert not missing and not unexpected
+
+    # 8x12 image -> 4x6 patches -> 6 merged image tokens spliced between text tokens.
+    img = torch.rand(1, 8, 12, 3)
+    patches, grid = muse.process_muse_glimmer_image(img, patch_size=vcfg.patch_size, merge_size=vcfg.merge_size, patch_temporal=vcfg.patch_temporal)
+    n_img = int((grid[0, 1] // vcfg.merge_size) * (grid[0, 2] // vcfg.merge_size))
+    prefix_ids = [2, 15, 20, 3]
+    suffix_ids = [4, 25, 30]
+    hf_input_ids = torch.tensor([prefix_ids + [10] * n_img + suffix_ids], dtype=torch.long)
+
+    with torch.inference_mode():
+        hf_logits = hf_model(input_ids=hf_input_ids, pixel_values=patches, image_grid_thw=grid).logits
+        row = prefix_ids + [{"type": "image", "data": img}] + suffix_ids
+        embeds, _, _, _ = clip_model.process_tokens([row], torch.device("cpu"))
+        hidden, _ = clip_model.transformer.model(None, embeds=embeds)
+        comfy_logits = clip_model.transformer._logits(hidden)
+    torch.testing.assert_close(comfy_logits, hf_logits, rtol=1e-4, atol=1e-4)

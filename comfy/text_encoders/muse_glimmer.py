@@ -729,6 +729,22 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
             modules.append(self.dflash)
         return modules
 
+    def preprocess_embed(self, embed, device):
+        if embed.get("type") == "image":
+            if self.visual is None:
+                raise ValueError("This Muse Glimmer checkpoint does not include a vision encoder")
+            vc = self.visual.config
+            max_tokens = embed.get("max_image_tokens", vc.max_image_tokens)
+            patches, grid = process_muse_glimmer_image(
+                embed["data"], patch_size=vc.patch_size, merge_size=vc.merge_size,
+                patch_temporal=vc.patch_temporal, max_tokens=max_tokens,
+            )
+            if device is None:
+                device = self.model.embed_tokens.weight.device
+            dt = generate_dtype(device) if device.type == "cuda" else (self.dtype or torch.float32)
+            return self.visual(patches.to(device=device, dtype=dt), grid.to(device=device)), grid
+        return None, None
+
     def _logits(self, input):
         c = self.model.config
         logits = super()._logits(input) * c.output_multiplier
@@ -958,9 +974,10 @@ class MuseGlimmerClipModel(sd1_clip.SDClipModel):
         position_ids = None
         if resume:
             position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+        initial_tokens = [t for t in ids[0] if isinstance(t, int)]
         return self.transformer.generate(
             embeds, do_sample, max_length, temperature, top_k, top_p, min_p,
-            repetition_penalty, seed, initial_tokens=ids[0], presence_penalty=presence_penalty,
+            repetition_penalty, seed, initial_tokens=initial_tokens, presence_penalty=presence_penalty,
             position_ids=position_ids, mtp=mtp, model_state=self.model_state,
         )
 
