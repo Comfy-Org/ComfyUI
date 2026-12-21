@@ -264,23 +264,35 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
                     * repeat
                 )
 
-        # Older PNG exports replaced every ".png" in the filename. Only use
-        # the old name if no other image could claim it, ignoring dataset repeats.
-        def legacy_key(path):
+        def caption_paths(path):
             folder, name = os.path.split(path)
-            stem = os.path.splitext(name)[0].replace(".png", ".txt").casefold()
-            return folder, stem
+            current = os.path.splitext(path)[0] + ".txt"
+            # The old PNG saver replaced every lowercase ".png" in the filename.
+            if name.endswith(".png") and name.count(".png") > 1:
+                return current, os.path.join(folder, name.replace(".png", ".txt"))
+            return current, None
 
-        legacy_counts = None
+        def file_id(path):
+            try:
+                stat = os.stat(path)
+            except FileNotFoundError:
+                return None
+            return stat.st_dev, stat.st_ino
+
+        claims = None
         captions = []
         for image_file in image_files:
-            caption_path = os.path.splitext(image_file)[0] + ".txt"
-            folder, name = os.path.split(image_file)
-            if name.endswith(".png") and name.count(".png") > 1 and not os.path.exists(caption_path):
-                if legacy_counts is None:
-                    legacy_counts = Counter(legacy_key(path) for path in set(image_files))
-                if legacy_counts[legacy_key(image_file)] == 1:
-                    caption_path = os.path.join(folder, name.replace(".png", ".txt"))
+            caption_path, legacy_path = caption_paths(image_file)
+            if legacy_path and (legacy_id := file_id(legacy_path)) is not None:
+                # File identity respects the volume's case rules. Count each image
+                # once even when its dataset folder requests multiple repeats.
+                if claims is None:
+                    claims = Counter(
+                        file_id(path) for image in set(image_files) for path in caption_paths(image) if path
+                    )
+                current_id = file_id(caption_path)
+                if claims[legacy_id] == 1 and (current_id is None or claims[current_id] > 1):
+                    caption_path = legacy_path
             if os.path.exists(caption_path):
                 with open(caption_path, "r", encoding="utf-8") as f:
                     caption = f.read().strip()

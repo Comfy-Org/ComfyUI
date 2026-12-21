@@ -1,3 +1,4 @@
+import pytest
 import torch
 from PIL import Image
 
@@ -60,4 +61,33 @@ def test_uppercase_png_in_another_stem_does_not_claim_legacy_caption(tmp_path, m
     assert sorted((image.mean().item(), caption) for image, caption in zip(images, captions)) == [
         (0.0, "legacy"),
         (1.0, ""),
+    ]
+
+
+@pytest.mark.parametrize("jpg_caption", ["", "jpg"])
+def test_png_and_jpg_with_the_same_stem_keep_separate_captions(tmp_path, monkeypatch, jpg_caption):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    Image.new("RGB", (8, 8), "black").save(tmp_path / "cat.png_00000.png")
+    Image.new("RGB", (8, 8), "white").save(tmp_path / "cat.png_00000.jpg")
+    (tmp_path / "cat.txt_00000.txt").write_text("png")
+    if jpg_caption:
+        (tmp_path / "cat.png_00000.txt").write_text(jpg_caption)
+
+    images, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
+    assert sorted((image.mean().item(), caption) for image, caption in zip(images, captions)) == [
+        (0.0, "png"),
+        (1.0, jpg_caption),
+    ]
+
+
+def test_legacy_caption_matching_follows_filesystem_case_sensitivity(tmp_path, monkeypatch):
+    monkeypatch.setattr(nodes_dataset.folder_paths, "input_directory", str(tmp_path))
+    for name, color in [("cat.png_00000.png", "black"), ("CAT.txt_00000.jpg", "white")]:
+        Image.new("RGB", (8, 8), color).save(tmp_path / name)
+    (tmp_path / "cat.txt_00000.txt").write_text("legacy")
+
+    images, captions = nodes_dataset.LoadImageTextDataSetFromFolderNode.execute(".").result
+    owner = 1 if (tmp_path / "CAT.txt_00000.txt").exists() else 0
+    assert [(image.mean().item(), caption) for image, caption in zip(images, captions) if caption] == [
+        (float(owner), "legacy")
     ]
