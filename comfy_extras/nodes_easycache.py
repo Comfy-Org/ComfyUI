@@ -657,6 +657,8 @@ class ForecastCacheHolder:
 
     def observe(self, key, step, d, x):
         device = d[0].device
+        # forecasts go back in the dtype the model returns, not always its input's
+        self.dtypes = [v.dtype for v in d]
         hist = [(s, [v.to(device) for v in hd], [v.to(device) for v in hx]) for s, hd, hx in self.history.get(key, []) if abs(s - step) >= 1e-4][-3:]
         # kept across steps in float32, the fits sum over whole latents; the input is cut to the output's channels
         with comfy.model_prefetch.pause_malloc_graph():
@@ -686,7 +688,7 @@ class ForecastCacheHolder:
         for n, xs in enumerate(x):
             hist = [(s, hd[n].to(xs.device), hx[n].to(xs.device)) for s, hd, hx in self.history[key][-3:]]
             if key not in self.fit:
-                out.append(hist[-1][1].to(xs.dtype))
+                out.append(hist[-1][1].to(self.dtypes[n]))
                 continue
             c, beta = self.fit[key][n]
             (t1, d1, x1), (t2, d2, x2) = hist[-2:]
@@ -696,7 +698,7 @@ class ForecastCacheHolder:
                 # half the change of slope between the last two computed intervals
                 t0, d0, x0 = hist[0]
                 f.add_((r2 - r1) / (t2 - t1) - (r1 - (d0 - c * x0)) / (t1 - t0), alpha=0.5 * beta * (step - t2) ** 2 / (t2 - t1))
-            out.append(f.to(xs.dtype))
+            out.append(f.to(self.dtypes[n]))
         return out
 
     def clone(self):
