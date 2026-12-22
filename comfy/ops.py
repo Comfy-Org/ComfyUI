@@ -552,6 +552,9 @@ class WritableWeight(torch.nn.Module, CastWeightBiasOp):
                     self.writeback(values[0])
 
     def writeback(self, value):
+        if not hasattr(self, "_pin_state"):
+            self.weight.copy_(value)
+            return
         subset = self._pin_subset
         pin = comfy.pinned_memory.get_pin(self, subset) if subset is not None else None
         if pin is None:
