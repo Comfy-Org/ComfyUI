@@ -10,7 +10,6 @@ import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
-import comfy.rmsnorm
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.lightricks.model import TimestepEmbedding
@@ -19,22 +18,10 @@ from comfy.ldm.modules.torus import torus_layout
 from comfy.ldm.wan.model_animate2 import PoseBranchCache, quantize_cache
 
 
-class ZeroCenteredRMSNorm(nn.Module):
-    # stored weight is scale - 1, applied in fp32
-    def __init__(self, dim, eps=1e-6, dtype=None, device=None):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(dim, dtype=dtype, device=device))
-        self.eps = eps
-
-    def forward(self, x):
-        w = comfy.model_management.cast_to(self.weight, dtype=torch.float32, device=x.device) + 1.0
-        return comfy.rmsnorm.rms_norm(x.float(), w, self.eps).to(x.dtype)
-
-
 class TextProjection(nn.Module):
     def __init__(self, in_dim, hidden_size, eps=1e-6, dtype=None, device=None, operations=None):
         super().__init__()
-        self.text_norm = ZeroCenteredRMSNorm(in_dim, eps=eps, dtype=dtype, device=device)
+        self.text_norm = operations.CenteredRMSNorm(in_dim, eps=eps, dtype=dtype, device=device)
         self.in_layer = operations.Linear(in_dim, hidden_size, bias=False, dtype=dtype, device=device)
         self.out_layer = operations.Linear(hidden_size, hidden_size, bias=False, dtype=dtype, device=device)
 
