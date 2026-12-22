@@ -68,7 +68,7 @@ def _rewrite_voice_tags(text: str, voice_count: int) -> tuple[str, set[int]]:
     return rewritten, referenced
 
 
-def _tts_option_inputs() -> list:
+def _sampling_inputs() -> list:
     return [
         IO.Float.Input(
             "temperature",
@@ -88,6 +88,11 @@ def _tts_option_inputs() -> list:
             display_mode=IO.NumberDisplay.slider,
             tooltip="Diversity via nucleus sampling.",
         ),
+    ]
+
+
+def _delivery_inputs() -> list:
+    return [
         IO.Float.Input(
             "speed",
             default=1.0,
@@ -115,21 +120,22 @@ def _tts_option_inputs() -> list:
     ]
 
 
-def _multi_speaker_inputs() -> list:
-    return [
-        IO.Autogrow.Input(
-            "voices",
-            template=IO.Autogrow.TemplatePrefix(
-                IO.Custom(FISHAUDIO_VOICE).Input("voice"),
-                prefix="voice",
-                min=0,
-                max=5,
-            ),
-            tooltip="Voices for synthesis. Leave empty for a random voice. "
-            "With two or more voices, mark speaker changes in the text with @Voice1, @Voice2, etc.",
+def _voices_input(empty_voice: str) -> IO.Autogrow.Input:
+    return IO.Autogrow.Input(
+        "voices",
+        template=IO.Autogrow.TemplatePrefix(
+            IO.Custom(FISHAUDIO_VOICE).Input("voice"),
+            prefix="voice",
+            min=0,
+            max=5,
         ),
-        *_tts_option_inputs(),
-    ]
+        tooltip=f"Voices for synthesis. Leave empty for {empty_voice}. "
+        "With two or more voices, mark speaker changes in the text with @Voice1, @Voice2, etc.",
+    )
+
+
+def _multi_speaker_inputs() -> list:
+    return [_voices_input("a random voice"), *_sampling_inputs(), *_delivery_inputs()]
 
 
 class FishAudioVoiceSelector(IO.ComfyNode):
@@ -189,7 +195,7 @@ class FishAudioTextToSpeech(IO.ComfyNode):
             category="partner/audio/Fish Audio",
             description="Convert text to speech. Supports emotion cues in the text "
             "([happy], [whispering] on s2.1-pro; (happy) on s1), plain-language [directions] and "
-            "`<whisper>...</whisper>` word tags on drama-3, and multi-speaker dialogue "
+            "word tags such as `<whisper>...</whisper>` on s3-pro and drama-3, and multi-speaker dialogue "
             "via @Voice1/@Voice2 tags with multiple connected voices.",
             inputs=[
                 IO.String.Input(
@@ -202,6 +208,7 @@ class FishAudioTextToSpeech(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option("s3-pro", [_voices_input("the default voice"), *_delivery_inputs()]),
                         IO.DynamicCombo.Option("drama-3", _multi_speaker_inputs()),
                         IO.DynamicCombo.Option("s2.1-pro", _multi_speaker_inputs()),
                         IO.DynamicCombo.Option(
@@ -212,7 +219,8 @@ class FishAudioTextToSpeech(IO.ComfyNode):
                                     optional=True,
                                     tooltip="Voice for synthesis. Leave unconnected for a random voice.",
                                 ),
-                                *_tts_option_inputs(),
+                                *_sampling_inputs(),
+                                *_delivery_inputs(),
                             ],
                         ),
                     ],
@@ -284,8 +292,8 @@ class FishAudioTextToSpeech(IO.ComfyNode):
         request = FishAudioTTSRequest(
             text=rewritten,
             reference_id=reference_id,
-            temperature=model["temperature"],
-            top_p=model["top_p"],
+            temperature=model.get("temperature"),
+            top_p=model.get("top_p"),
             prosody=FishAudioProsody(speed=model["speed"], volume=model["volume"]),
             normalize=model["normalize"],
         )
@@ -327,6 +335,13 @@ class FishAudioSpeechToText(IO.ComfyNode):
                     default=False,
                     tooltip="Return word-level timestamped segments.",
                 ),
+                IO.Combo.Input(
+                    "model",
+                    options=["transcribe-2-pro", "transcribe-1-pro"],
+                    default="transcribe-2-pro",
+                    optional=True,
+                    tooltip="Model to use for speech-to-text.",
+                ),
             ],
             outputs=[
                 IO.String.Output(id="text", display_name="text"),
@@ -340,7 +355,15 @@ class FishAudioSpeechToText(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.00858,"format":{"approximate":true,"suffix":"/minute"}}""",
+                depends_on=IO.PriceBadgeDepends(widgets=["model"]),
+                expr="""
+                (
+                  $rate := widgets.model = "transcribe-1-pro"
+                    ? 0.00858
+                    : ($now() < "2027-01-01T08:00:00.000Z" ? 0.00143 : 0.2288 / 60);
+                  {"type":"usd","usd": $rate,"format":{"approximate":true,"suffix":"/minute"}}
+                )
+                """,
             ),
         )
 
@@ -350,16 +373,19 @@ class FishAudioSpeechToText(IO.ComfyNode):
         audio: Input.Audio,
         language: str,
         precise_timestamps: bool,
+        model: str = "transcribe-1-pro",
     ) -> IO.NodeOutput:
         audio_data_np = audio_tensor_to_contiguous_ndarray(audio["waveform"])
         audio_bytes_io = audio_ndarray_to_bytesio(audio_data_np, audio["sample_rate"], "mp4", "aac")
         response = await sync_op(
             cls,
-            ApiEndpoint(path="/proxy/fishaudio/v1/asr", method="POST"),
+            ApiEndpoint(path="/proxy/fishaudio/v1/asr", method="POST", headers={"model": model}),
             response_model=FishAudioASRResponse,
             data=FishAudioASRRequest(
                 language=language.strip() or None,
                 ignore_timestamps=not precise_timestamps,
+                diarize=False,
+                tag_audio_events=False,
             ),
             files={"audio": ("audio.mp4", audio_bytes_io, "audio/mp4")},
             content_type="multipart/form-data",

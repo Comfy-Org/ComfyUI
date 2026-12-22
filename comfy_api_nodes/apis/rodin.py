@@ -34,6 +34,31 @@ class Rodin3DGen25Request(BaseModel):
     addons: list[str] | None = Field(None, description='Optional addons, e.g. ["HighPack"].')
 
 
+class RodinRiggingRequest(BaseModel):
+
+    asset_id: str | None = Field(None, description="Task uuid of a Rodin model; exclusive with the model file.")
+    bone_template: str = Field(..., description="auto | human | quadruped | bird | dragon | kaiju.")
+    skinning_method: str = Field(..., description="shell | core.")
+    animation_preset: str | None = Field(None, description="Stock animation id, e.g. human_000089.")
+    in_place: bool | None = Field(None, description="Export looping animations without travel.")
+    geometry_file_format: str = Field(..., description="glb | fbx | usdz.")
+    export_skeleton_type: str = Field(..., description="rodin | ue5 | unity | actorcore.")
+
+
+class RodinPolygenRequest(BaseModel):
+
+    asset_id: str | None = Field(None, description="Task uuid of a Rodin Gen-2 or Gen-2.5 model.")
+    prompt: str | None = Field(None, description="Text input, up to 1024 characters.")
+    face_count: int = Field(..., description="Triangle budget, 200-10000.")
+    mesh_mode: str = Field(..., description="Quad | Raw (triangular) | NGon.")
+    geometry_file_format: str = Field(..., description="glb | usdz | fbx | obj | stl.")
+    material: str | None = Field(None, description="PBR | Shaded; geometry only when omitted.")
+    texture_mode: str | None = Field(None, description="extreme-low | low | medium | high | extreme-high.")
+    uhd_texture: bool | None = Field(None, description="Sharper base color texture.")
+    resolution: str | None = Field(None, description="Basic | High.")
+    transfer_texture: bool | None = Field(None, description="Uploaded models only: keep the original texture.")
+
+
 class GenerateJobsData(BaseModel):
     uuids: list[str] = Field(..., description="str LIST")
     subscription_key: str = Field(..., description="subscription key")
@@ -41,6 +66,7 @@ class GenerateJobsData(BaseModel):
 
 class Rodin3DGenerateResponse(BaseModel):
     message: str | None = Field(None, description="Return message.")
+    error: str | None = Field(None, description="Rejection code; Rodin sends it with HTTP status 201.")
     prompt: str | None = Field(None, description="Generated Prompt from image.")
     submit_time: str | None = Field(None, description="Submit Time")
     uuid: str | None = Field(None, description="Task str")
