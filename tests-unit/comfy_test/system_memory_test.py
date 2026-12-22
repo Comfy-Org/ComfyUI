@@ -70,6 +70,25 @@ def test_windows_available_does_not_use_psutil(monkeypatch):
     assert 0 < system_memory.virtual_memory_available() < total
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows memory query")
+def test_windows_available_is_avail_phys(monkeypatch):
+    def query(status):
+        for i, (name, _) in enumerate(system_memory._MemoryStatusEx._fields_[2:]):
+            setattr(status._obj, name, (i + 1) * GIB)
+        return 1
+
+    monkeypatch.setattr(system_memory.ctypes.windll.kernel32, "GlobalMemoryStatusEx", query)
+    monkeypatch.setattr(system_memory.psutil, "virtual_memory", None)
+    assert system_memory.virtual_memory_available() == 2 * GIB
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows memory query")
+def test_windows_available_falls_back_to_psutil(monkeypatch):
+    monkeypatch.setattr(system_memory.ctypes.windll.kernel32, "GlobalMemoryStatusEx", lambda status: 0)
+    monkeypatch.setattr(system_memory.psutil, "virtual_memory", lambda: SimpleNamespace(total=HOST_TOTAL, available=HOST_AVAILABLE))
+    assert system_memory.virtual_memory_available() == HOST_AVAILABLE
+
+
 def test_no_cgroup_files_returns_psutil_values(cgroup):
     cgroup.proc("0::/\n")
     assert_host_values()

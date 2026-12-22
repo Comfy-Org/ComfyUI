@@ -18,8 +18,9 @@ class _MemoryStatusEx(ctypes.Structure):
 
 def _windows_memory_available():
     status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
-    return status.ullAvailPhys
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.ullAvailPhys
+    return psutil.virtual_memory().available
 
 
 def _read_text(path):
