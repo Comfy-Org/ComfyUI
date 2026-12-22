@@ -326,6 +326,45 @@ def test_cache_mask_matches_attend(monkeypatch):
         torch.testing.assert_close(_masked_attention(xq, kv.key, kv.value, mask), expected, rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prepared_cache_masks_share_buffers_and_refresh_after_restore(batch, dtype):
+    from comfy.text_encoders.llama import FixedKVCache
+    shared = FixedKVCache.shared(batch, "cpu")
+    caches = [FixedKVCache.zeros(batch, 1, 32, 64, "meta", dtype, shared) for _ in range(2)]
+    first, second = caches
+    for cache in caches:
+        cache.index = 9
+        cache.prepare(3)
+        cache.prepare_mask(3, dtype)
+    mask = first.get_mask(3, dtype)
+    assert mask is second.get_mask(3, dtype)
+    assert torch.equal(mask, first.mask(3))
+    assert first.can_write_in_place(23)
+    assert not first.can_write_in_place(24)
+    pointer = mask.data_ptr()
+    step = first.tracker["mask_step"]
+    second.prepare(3)
+    second.prepare_mask(3, dtype)
+    assert second.tracker["mask_step"] is step
+
+    # Even restoring the same index must invalidate prepared derived state.
+    mask.fill_(123)
+    first.restore_state({"index": 9})
+    first.prepare(3)
+    first.prepare_mask(3, dtype)
+    assert first.get_mask(3, dtype).data_ptr() == pointer
+    assert torch.equal(mask, first.mask(3))
+
+    first.advance(3)
+    first.rollback(2)
+    first.prepare(3)
+    first.prepare_mask(3, dtype)
+    assert first.get_mask(3, dtype).data_ptr() == pointer
+    assert torch.equal(mask, first.mask(3))
+    assert (mask == 0)[0, 0].sum(-1).tolist() == [11, 12, 13]
+
+
 def test_deferred_ctl_rows_wait_for_their_previous_copy(monkeypatch):
     from comfy.text_encoders.qwen35 import LinearKV
     log = []

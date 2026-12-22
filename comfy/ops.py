@@ -795,6 +795,17 @@ class disable_weight_init:
             else:
                 return super().forward(*args, **kwargs)
 
+    class CenteredRMSNorm(RMSNorm):
+        def forward_comfy_cast_weights(self, input):
+            x = input.float()
+            with self.cast_weight(x) as (weight, _):
+                weight = weight + 1.0 if weight is not None else None
+                return torch.nn.functional.rms_norm(x, self.normalized_shape, weight, self.eps).to(input.dtype)
+
+        def forward(self, input):
+            run_every_op()
+            return self.forward_comfy_cast_weights(input)
+
     class ConvTranspose2d(torch.nn.ConvTranspose2d, CastWeightBiasOp):
         def reset_parameters(self):
             return None
@@ -950,6 +961,9 @@ class manual_cast(disable_weight_init):
         comfy_cast_weights = True
 
     class RMSNorm(disable_weight_init.RMSNorm):
+        comfy_cast_weights = True
+
+    class CenteredRMSNorm(disable_weight_init.CenteredRMSNorm):
         comfy_cast_weights = True
 
     class Embedding(disable_weight_init.Embedding):
