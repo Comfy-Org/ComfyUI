@@ -1,5 +1,5 @@
-comfyui-frontend-package==1.61.21
-comfyui-workflow-templates==0.11.135
+comfyui-frontend-package==1.62.3
+comfyui-workflow-templates==0.11.142
 comfyui-embedded-docs==0.5.20
 torch
 torchsde
@@ -7,7 +7,7 @@ torchvision
 numpy>=1.25.0
 einops
 transformers>=4.50.3
-tokenizers>=0.13.3
+tokenizers>=0.22.2
 sentencepiece
 safetensors>=0.4.2
 aiohttp>=3.11.8
