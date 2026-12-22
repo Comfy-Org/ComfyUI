@@ -252,6 +252,13 @@ class ExecutionList(TopologicalSort):
         if value is not None and from_socket is not None and self.output_link_callback is not None:
             self.output_link_callback(value.outputs[from_socket])
 
+    def add_consumers(self, node_ids):
+        """Record every node that reads an output, including lazy inputs that may only be requested later."""
+        for node_id in node_ids:
+            for value in self.dynprompt.get_node(node_id)["inputs"].values():
+                if is_link(value):
+                    self.consumers.setdefault(value[0], set()).add(node_id)
+
     def get_cache(self, from_node_id, to_node_id):
         if to_node_id not in self.execution_cache:
             return None
@@ -284,7 +291,6 @@ class ExecutionList(TopologicalSort):
             if from_node_id not in node_ids:
                 for node_id in node_ids:
                     blocked_nodes.pop(node_id, None)
-        producers = set()
         for node_id in node_ids:
             for blocked_node_id in self.blocking[node_id]:
                 if blocked_node_id not in node_ids:
@@ -292,13 +298,15 @@ class ExecutionList(TopologicalSort):
             del self.pendingNodes[node_id]
             del self.blockCount[node_id]
             del self.blocking[node_id]
-            producers.update(self.execution_cache.pop(node_id, {}))
+            # The control node may expand into nodes that read the same outputs, so it holds them until it completes.
+            for producer_id, value in self.execution_cache.pop(node_id, {}).items():
+                self.execution_cache.setdefault(self.staged_node_id, {}).setdefault(producer_id, value)
+                self.consumers[producer_id].add(self.staged_node_id)
             self.execution_cache_listeners.pop(node_id, None)
         for listeners in self.execution_cache_listeners.values():
             listeners.difference_update({listener for listener in listeners if listener[0] in node_ids})
         # Inhibited nodes never read their inputs, so they no longer keep transient outputs alive.
         self.completed.update(node_ids)
-        self.release_transient(producers)
 
     async def stage_node_execution(self):
         assert self.staged_node_id is None

@@ -307,6 +307,21 @@ class BlobValue:
         return (blob.value,)
 
 
+class LazyBlobValue:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"first": ("INT",)}, "optional": {"blob": ("BLOB", {"lazy": True})}}
+
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+
+    def check_lazy_status(self, first, blob=None):
+        return ["blob"] if blob is None else []
+
+    def execute(self, first, blob=None):
+        return (blob.value,)
+
+
 class Server:
     client_id = None
 
@@ -350,6 +365,7 @@ def register_internal_loop_nodes(monkeypatch):
         "TestCaptureLoopState": CaptureLoopState,
         "TestMakeBlob": MakeBlob,
         "TestBlobValue": BlobValue,
+        "TestLazyBlobValue": LazyBlobValue,
     }
     for name, node in classes.items():
         monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, name, node)
@@ -759,6 +775,54 @@ def test_uncached_outer_iterations_release_outputs_read_by_an_inner_loop(cache_t
     assert Capture.values == [0, 1]
     # The inner Start Loop inhibits its template body, whose copy of "value" reads the outer iteration's blob.
     assert [ref() is not None for ref in MakeBlob.refs] == [False, False]
+
+
+def run_uncached_blob_loop(cache_type, nodes_in_loop, output, **close_inputs):
+    MakeBlob.refs = []
+    Capture.values = []
+    prompt = {
+        "loop": {"class_type": "StartLoop", "inputs": {"mode": "simple", "mode.num_iterations": 3, "cache_iterations": False}},
+        "blob": {"class_type": "TestMakeBlob", "inputs": {"value": ["loop", 0]}},
+        "value": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0]}},
+        **nodes_in_loop,
+        "close": {"class_type": "EndLoop", "inputs": {"output_value": output, "accumulate": True, **close_inputs}},
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["close", 0]}},
+    }
+    executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 100, "ram": 0, "ram_inactive": 0})
+    run = executor.execute(prompt, "blob-loop", execute_outputs=["capture"])
+    gc.collect()
+
+    assert run.success
+    # Every blob was made once, and none is still cached.
+    assert [ref() for ref in MakeBlob.refs] == [None, None, None]
+    return Capture.values
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_release_the_carried_value(cache_type):
+    assert run_uncached_blob_loop(cache_type, {}, ["value", 0], next_iteration_value=["blob", 0]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_keep_an_output_for_a_late_lazy_reader(cache_type):
+    # "lazy" only asks for the blob after "value", the blob's other reader, has finished.
+    lazy = {"class_type": "TestLazyBlobValue", "inputs": {"first": ["value", 0], "blob": ["blob", 0]}}
+    assert run_uncached_blob_loop(cache_type, {"lazy": lazy}, ["lazy", 0]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_keep_an_output_for_an_inner_loop_that_starts_later(cache_type):
+    nodes_in_loop = {
+        # The inner loop's length comes from the blob, so the blob has finished before the inner loop expands.
+        "count": {"class_type": "TestIncrement", "inputs": {"value": ["value", 0]}},
+        "inner": {
+            "class_type": "StartLoop",
+            "inputs": {"mode": "simple", "mode.num_iterations": ["count", 0], "cache_iterations": False, "parent_iteration": ["loop", 0]},
+        },
+        "inner_value": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0], "index": ["inner", 0]}},
+        "inner_close": {"class_type": "EndLoop", "inputs": {"output_value": ["inner_value", 0], "accumulate": True}},
+    }
+    assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["inner_close", 0]) == [0, 1, 1, 2, 2, 2]
 
 
 def test_iteration_cache_still_expands_when_only_termination_is_requested():
