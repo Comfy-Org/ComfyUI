@@ -56,7 +56,6 @@ from comfy_api_nodes.util import (
     tensor_to_bytesio,
     upload_3d_model_to_comfyapi,
     upload_images_to_comfyapi,
-    validate_output_unlinked,
     validate_string,
 )
 
@@ -67,9 +66,10 @@ MIXAMO_RETARGET_ERROR = "Tripo cannot retarget animation presets onto a v1.0 rig
 
 
 FACE_LIMIT_TOOLTIP = (
-    "Maximum face count. -1 lets Tripo pick adaptively (about 1.4M faces on v3.x standard, 2M on detailed). "
-    "Tripo clamps quad meshes silently at 150,000."
+    "Maximum face count. -1 lets Tripo pick adaptively (about 1.4M faces on v3.1, 1.9M on v3.5; "
+    "with detailed geometry 2M and 4.7M). Tripo clamps quad meshes silently at 150,000."
 )
+QUAD_OUTPUT_TOOLTIP = "The model as Tripo returned it: FBX when quad is enabled, GLB otherwise. GLB and FBX carry the same file."
 
 
 def get_model_url_from_response(response: TripoTaskResponse) -> str:
@@ -188,10 +188,10 @@ def check_smart_low_poly_face_limit(smart_low_poly: bool | None, face_limit: int
         )
 
 
-def glb_or_fbx_pair(model: Types.File3D) -> tuple[Types.File3D | None, Types.File3D | None]:
+def glb_or_fbx_pair(model: Types.File3D) -> tuple[Types.File3D, Types.File3D]:
     if model.format not in ("glb", "fbx"):
         raise RuntimeError(f"Tripo returned a file of type {model.format.upper() or 'unknown'} where GLB or FBX was expected")
-    return model if model.format == "glb" else None, model if model.format == "fbx" else None
+    return model, model
 
 
 def glb_or_fbx_output(task_id: str, model: Types.File3D, legacy: bool = True) -> IO.NodeOutput:
@@ -199,15 +199,11 @@ def glb_or_fbx_output(task_id: str, model: Types.File3D, legacy: bool = True) ->
     return IO.NodeOutput(f"{task_id}.{model.format}", *outputs) if legacy else IO.NodeOutput(*outputs)
 
 
-def model_outputs(
-    legacy: bool,
-    glb_tooltip: str = "Empty when quad is enabled.",
-    fbx_tooltip: str = "Only populated when quad is enabled.",
-) -> list:
+def model_outputs(legacy: bool, tooltip: str = QUAD_OUTPUT_TOOLTIP) -> list:
     outputs = [
         IO.Custom("MODEL_TASK_ID").Output(display_name="model task_id"),
-        IO.File3DGLB.Output(display_name="GLB", tooltip=glb_tooltip),
-        IO.File3DFBX.Output(display_name="FBX", tooltip=fbx_tooltip),
+        IO.File3DGLB.Output(display_name="GLB", tooltip=tooltip),
+        IO.File3DFBX.Output(display_name="FBX", tooltip=tooltip),
     ]
     return [IO.String.Output(display_name="model_file"), *outputs] if legacy else outputs
 
@@ -254,6 +250,16 @@ def texture_quality_input() -> IO.Combo.Input:
     )
 
 
+def upscale_input() -> IO.Boolean.Input:
+    return IO.Boolean.Input(
+        "upscale",
+        default=False,
+        optional=True,
+        tooltip="Upscale the input image before generation (on Text to Model, the generated concept image). "
+        "Large gain for images under about 256 px, little above. Only with model_version v3.5-20261108.",
+    )
+
+
 def texture_alignment_input() -> IO.Combo.Input:
     return IO.Combo.Input(
         "texture_alignment",
@@ -276,14 +282,13 @@ def orientation_input() -> IO.Combo.Input:
 
 def geometry_inputs(auto_size: bool) -> list:
     return [
-        IO.Int.Input("face_limit", default=-1, min=-1, max=2000000, optional=True, advanced=True, tooltip=FACE_LIMIT_TOOLTIP),
+        IO.Int.Input("face_limit", default=-1, min=-1, max=5000000, optional=True, advanced=True, tooltip=FACE_LIMIT_TOOLTIP),
         IO.Boolean.Input(
             "quad",
             default=False,
             optional=True,
             advanced=True,
-            tooltip="Quad mesh output. Tripo delivers quad meshes as FBX, so the result "
-            "arrives on the FBX output and the GLB output stays empty.",
+            tooltip="Quad mesh output. Tripo delivers quad meshes as FBX.",
         ),
         IO.Combo.Input(
             "geometry_quality",
@@ -315,6 +320,7 @@ def generation_price_badge(untextured: int, textured: int) -> IO.PriceBadge:
     return IO.PriceBadge(
         depends_on=IO.PriceBadgeDepends(
             widgets=[
+                "model_version",
                 "texture",
                 "quad",
                 "smart_low_poly",
@@ -324,15 +330,15 @@ def generation_price_badge(untextured: int, textured: int) -> IO.PriceBadge:
         ),
         expr=f"""
                 (
+                  $h35 := widgets.model_version = "v3.5-20261108";
                   $tq := widgets.texture_quality;
                   $textureAddon := widgets.texture ? ($tq = "extreme" ? 20 : ($tq = "detailed" ? 10 : 0)) : 0;
-                  $geometryAddon := widgets.geometry_quality = "detailed" ? 20 : 0;
-                  $credits := (widgets.texture ? {textured} : {untextured})
-                    + (widgets.quad ? 5 : 0)
-                    + (widgets.smart_low_poly ? 10 : 0)
+                  $geometryAddon := widgets.geometry_quality = "detailed" ? ($h35 ? 15 : 20) : 0;
+                  $credits := ($h35 ? (widgets.texture ? 40 : 30) : (widgets.texture ? {textured} : {untextured}))
+                    + ($h35 ? 0 : (widgets.quad ? 5 : 0) + (widgets.smart_low_poly ? 10 : 0))
                     + $textureAddon
                     + $geometryAddon;
-                  {{"type":"usd","usd": $credits * 0.01, "format": {{"approximate": true}}}}
+                  {{"type":"usd","usd": $credits * 0.0143, "format": {{"approximate": true}}}}
                 )
                 """,
     )
@@ -360,6 +366,7 @@ def text_to_model_inputs(legacy: bool) -> list:
         seed_input("texture_seed"),
         texture_quality_input(),
         *geometry_inputs(auto_size=True),
+        upscale_input(),
     ]
 
 
@@ -380,6 +387,7 @@ async def text_to_model(
     quad: bool | None,
     smart_low_poly: bool | None,
     auto_size: bool,
+    upscale: bool,
 ) -> tuple[str, Types.File3D]:
     if not prompt.strip():
         raise RuntimeError("Prompt is required")
@@ -403,6 +411,7 @@ async def text_to_model(
             auto_size=auto_size,
             quad=quad,
             smart_low_poly=smart_low_poly,
+            upscale=upscale or None,
         ),
     )
     return await poll_until_finished(cls, response, average_duration=80)
@@ -446,6 +455,7 @@ class TripoTextToModelNode(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await text_to_model(
@@ -464,6 +474,7 @@ class TripoTextToModelNode(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             )
         )
 
@@ -501,6 +512,7 @@ class TripoTextToModelNodeV2(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await text_to_model(
@@ -519,6 +531,7 @@ class TripoTextToModelNodeV2(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             ),
             legacy=False,
         )
@@ -530,6 +543,7 @@ def image_to_model_inputs(legacy: bool) -> list:
         IO.Combo.Input(
             "model_version",
             options=TripoModelVersion,
+            default=TripoModelVersion.v3_1_20260211,
             tooltip="The model version to use for generation",
             optional=True,
         ),
@@ -541,6 +555,7 @@ def image_to_model_inputs(legacy: bool) -> list:
         texture_quality_input(),
         texture_alignment_input(),
         *geometry_inputs(auto_size=True),
+        upscale_input(),
     ]
 
 
@@ -561,6 +576,7 @@ async def image_to_model(
     quad: bool | None,
     smart_low_poly: bool | None,
     auto_size: bool,
+    upscale: bool,
 ) -> tuple[str, Types.File3D]:
     if image is None:
         raise RuntimeError("Image is required")
@@ -585,6 +601,7 @@ async def image_to_model(
             auto_size=auto_size,
             quad=quad,
             smart_low_poly=smart_low_poly,
+            upscale=upscale or None,
         ),
     )
     return await poll_until_finished(cls, response, average_duration=80)
@@ -628,6 +645,7 @@ class TripoImageToModelNode(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await image_to_model(
@@ -646,6 +664,7 @@ class TripoImageToModelNode(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             )
         )
 
@@ -683,6 +702,7 @@ class TripoImageToModelNodeV2(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = True,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         return glb_or_fbx_output(
             *await image_to_model(
@@ -701,6 +721,7 @@ class TripoImageToModelNodeV2(IO.ComfyNode):
                 quad=quad,
                 smart_low_poly=smart_low_poly,
                 auto_size=auto_size,
+                upscale=upscale,
             ),
             legacy=False,
         )
@@ -725,6 +746,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
                 IO.Combo.Input(
                     "model_version",
                     options=TripoModelVersion,
+                    default=TripoModelVersion.v3_1_20260211,
                     optional=True,
                     tooltip="The model version to use for generation",
                 ),
@@ -735,6 +757,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
                 texture_quality_input(),
                 texture_alignment_input(),
                 *geometry_inputs(auto_size=False),
+                upscale_input(),
             ],
             outputs=model_outputs(legacy=True),
             hidden=hidden_inputs(),
@@ -763,6 +786,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
         quad: bool | None = None,
         smart_low_poly: bool | None = None,
         auto_size: bool = False,
+        upscale: bool = False,
     ) -> IO.NodeOutput:
         if image is None:
             raise RuntimeError("front image for multiview is required")
@@ -792,6 +816,7 @@ class TripoMultiviewToModelNode(IO.ComfyNode):
                 auto_size=auto_size,
                 quad=quad,
                 smart_low_poly=smart_low_poly,
+                upscale=upscale or None,
             ),
         )
         return glb_or_fbx_output(*await poll_until_finished(cls, response, average_duration=80))
@@ -822,7 +847,7 @@ class TripoImageToMultiviewNode(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.1, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.143, "format": {"approximate": true}}""",
             ),
         )
 
@@ -873,7 +898,7 @@ class TripoEditMultiviewNode(IO.ComfyNode):
                 (
                   $prompts := [widgets.front_prompt, widgets.left_prompt, widgets.back_prompt, widgets.right_prompt];
                   $edited := $count($filter($prompts, function($p) { $length($trim($p)) > 0 }));
-                  {"type":"usd","usd": $edited * 0.05, "format": {"approximate": true}}
+                  {"type":"usd","usd": $edited * 0.0715, "format": {"approximate": true}}
                 )
                 """,
             ),
@@ -979,8 +1004,8 @@ def texture_model_inputs(legacy: bool) -> list:
 def texture_model_outputs(legacy: bool) -> list:
     return model_outputs(
         legacy,
-        glb_tooltip="Empty when the source is a quad mesh or an FBX import.",
-        fbx_tooltip="Tripo returns FBX for quad meshes and FBX imports; empty otherwise.",
+        tooltip="The model as Tripo returned it: FBX for quad meshes and FBX imports, GLB otherwise. "
+        "GLB and FBX carry the same file.",
     )
 
 
@@ -990,7 +1015,7 @@ def texture_price_badge() -> IO.PriceBadge:
         expr="""
                 (
                   $tq := widgets.texture_quality;
-                  {"type":"usd","usd": ($tq = "extreme" ? 0.3 : ($tq = "detailed" ? 0.2 : 0.1)), "format": {"approximate": true}}
+                  {"type":"usd","usd": ($tq = "extreme" ? 0.429 : ($tq = "detailed" ? 0.286 : 0.143)), "format": {"approximate": true}}
                 )
                 """,
     )
@@ -1199,8 +1224,8 @@ class TripoRigNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
                 IO.Custom("RIG_TASK_ID").Output(display_name="rig task_id"),
-                IO.File3DGLB.Output(display_name="GLB", tooltip="Populated when out_format is glb."),
-                IO.File3DFBX.Output(display_name="FBX", tooltip="Populated when out_format is fbx."),
+                IO.File3DGLB.Output(display_name="GLB", tooltip="The model in out_format. GLB and FBX carry the same file."),
+                IO.File3DFBX.Output(display_name="FBX", tooltip="The model in out_format. GLB and FBX carry the same file."),
             ],
             hidden=[
                 IO.Hidden.auth_token_comfy_org,
@@ -1210,7 +1235,7 @@ class TripoRigNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.25, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.3575, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1286,8 +1311,8 @@ class TripoRetargetNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
                 IO.Custom("RETARGET_TASK_ID").Output(display_name="retarget task_id"),
-                IO.File3DGLB.Output(display_name="GLB", tooltip="Populated when out_format is glb."),
-                IO.File3DFBX.Output(display_name="FBX", tooltip="Populated when out_format is fbx."),
+                IO.File3DGLB.Output(display_name="GLB", tooltip="The model in out_format. GLB and FBX carry the same file."),
+                IO.File3DFBX.Output(display_name="FBX", tooltip="The model in out_format. GLB and FBX carry the same file."),
             ],
             hidden=[
                 IO.Hidden.auth_token_comfy_org,
@@ -1297,7 +1322,7 @@ class TripoRetargetNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.1, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.143, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1399,7 +1424,7 @@ class TripoSegmentNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.4, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.572, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1446,7 +1471,7 @@ class TripoMeshCompleteNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.5, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.715, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1485,8 +1510,7 @@ class TripoRetopologyNode(IO.ComfyNode):
                 IO.Boolean.Input(
                     "quad",
                     default=False,
-                    tooltip="Quad mesh output. Tripo delivers quad meshes as FBX, so the result "
-                    "arrives on the FBX output and the GLB output stays empty.",
+                    tooltip="Quad mesh output. Tripo delivers quad meshes as FBX.",
                 ),
                 IO.Boolean.Input(
                     "bake",
@@ -1506,8 +1530,8 @@ class TripoRetopologyNode(IO.ComfyNode):
             outputs=[
                 IO.String.Output(display_name="model_file"),  # for backward compatibility only
                 IO.Custom("MODEL_TASK_ID").Output(display_name="model task_id"),
-                IO.File3DGLB.Output(display_name="GLB", tooltip="Empty when quad is enabled."),
-                IO.File3DFBX.Output(display_name="FBX", tooltip="Only populated when quad is enabled."),
+                IO.File3DGLB.Output(display_name="GLB", tooltip=QUAD_OUTPUT_TOOLTIP),
+                IO.File3DFBX.Output(display_name="FBX", tooltip=QUAD_OUTPUT_TOOLTIP),
             ],
             hidden=[
                 IO.Hidden.auth_token_comfy_org,
@@ -1517,7 +1541,7 @@ class TripoRetopologyNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.3, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.429, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1569,8 +1593,8 @@ class TripoSmartUVNode(IO.ComfyNode):
             outputs=[
                 *model_outputs(
                     False,
-                    glb_tooltip="Empty when the source model is FBX.",
-                    fbx_tooltip="Only populated when the source model is FBX, e.g. a quad mesh.",
+                    tooltip="The model in the source model's format: FBX for an FBX source such as a quad mesh, "
+                    "GLB otherwise. GLB and FBX carry the same file.",
                 ),
                 IO.Image.Output(display_name="UV atlas"),
             ],
@@ -1578,7 +1602,7 @@ class TripoSmartUVNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.2, "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd":0.286, "format": {"approximate": true}}""",
             ),
         )
 
@@ -1661,7 +1685,7 @@ class TripoSmartSegmentNode(IO.ComfyNode):
             is_output_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["source"]),
-                expr="""{"type":"usd","usd": (widgets.source = "image" ? 0.85 : 0.55), "format": {"approximate": true}}""",
+                expr="""{"type":"usd","usd": (widgets.source = "image" ? 1.2155 : 0.7865), "format": {"approximate": true}}""",
             ),
         )
 
@@ -1852,7 +1876,7 @@ class TripoConversionNode(IO.ComfyNode):
                       ($texSize != 4096) or
                       ($scale != 1) or
                       ($texFmt != "jpeg");
-                    {"type":"usd","usd": ($advanced ? 0.1 : 0.05), "format": {"approximate": true}}
+                    {"type":"usd","usd": ($advanced ? 0.143 : 0.0715), "format": {"approximate": true}}
                 )
                 """,
             ),
@@ -1928,7 +1952,7 @@ class TripoImportModelNode(IO.ComfyNode):
             node_id="TripoImportModelNode",
             display_name="Tripo: Import Model",
             category="partner/3d/Tripo",
-            description="Import an external 3D model (e.g. from Rodin, Hunyuan3D or a local file) into Tripo "
+            description="Import an external 3D model (e.g. from Rodin, Hy3D or a local file) into Tripo "
             "to use it with Tripo's post-processing nodes: Texture, Rig, Convert. "
             "GLB is recommended: textures survive import only when embedded in the file. "
             "Note that texturing an imported model requires a texture prompt.",
@@ -2008,7 +2032,7 @@ def _p1_price_expr(*, geometry_credits: int, textured_credits: int, detailed_cre
         '  $tq := $lookup(widgets, "output_mode.texture_quality");'
         f'  $textured := $tq = "extreme" ? {extreme_credits} : ($tq = "detailed" ? {detailed_credits} : {textured_credits});'
         f'  $credits := $mode = "geometry only" ? {geometry_credits} : $textured;'
-        '  {"type":"usd","usd": $credits * 0.01, "format": {"approximate": true}}'
+        '  {"type":"usd","usd": $credits * 0.0143, "format": {"approximate": true}}'
         ")"
     )
 
@@ -2390,8 +2414,7 @@ def p_series_model_input(source: str) -> IO.DynamicCombo.Input:
         IO.Boolean.Input(
             "quad",
             default=False,
-            tooltip="Quad-dominant mesh, returned as FBX on the FBX output. "
-            "Off returns a triangle mesh as GLB on the GLB output.",
+            tooltip="Quad-dominant mesh, returned as FBX. Off returns a triangle mesh as GLB.",
         ),
         IO.Int.Input(
             "face_limit",
@@ -2505,7 +2528,7 @@ def p_series_price_badge() -> IO.PriceBadge:
         (
           $texture := $lookup(widgets, "model.texture");
           $credits := $texture = "none" ? 100 : ($texture = "extreme" ? 130 : ($texture = "detailed" ? 120 : 110));
-          {"type":"usd","usd": $credits * 0.01, "format": {"approximate": true}}
+          {"type":"usd","usd": $credits * 0.0143, "format": {"approximate": true}}
         )
         """,
     )
@@ -2540,16 +2563,6 @@ def p_series_request_fields(model: dict) -> dict:
     return fields
 
 
-def p_series_check_outputs(cls: type[IO.ComfyNode], quad: bool) -> None:
-    empty_name, filled_name = ("GLB", "FBX") if quad else ("FBX", "GLB")
-    validate_output_unlinked(
-        cls,
-        1 if quad else 2,
-        f"quad is {'enabled' if quad else 'disabled'}, so this node delivers {filled_name} only "
-        f"and its {empty_name} output is empty. Connect the {filled_name} output instead",
-    )
-
-
 async def p_series_generate(cls: type[IO.ComfyNode], path: str, request: TripoPSeriesRequest) -> IO.NodeOutput:
     response = await sync_op(
         cls,
@@ -2577,14 +2590,13 @@ class TripoPSeriesTextToModelNode(IO.ComfyNode):
             search_aliases=["tripo p2", "quad mesh", "low poly"],
             inputs=[p_series_model_input("text")],
             outputs=model_outputs(legacy=False),
-            hidden=[*hidden_inputs(), IO.Hidden.dynprompt],
+            hidden=hidden_inputs(),
             is_api_node=True,
             price_badge=p_series_price_badge(),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        p_series_check_outputs(cls, model["quad"])
         prompt = model["prompt"].strip()
         negative_prompt = (model.get("negative_prompt") or "").strip()
         validate_string(prompt, min_length=1, max_length=1024)
@@ -2611,14 +2623,13 @@ class TripoPSeriesImageToModelNode(IO.ComfyNode):
             search_aliases=["tripo p2", "quad mesh", "low poly"],
             inputs=[p_series_model_input("image")],
             outputs=model_outputs(legacy=False),
-            hidden=[*hidden_inputs(), IO.Hidden.dynprompt],
+            hidden=hidden_inputs(),
             is_api_node=True,
             price_badge=p_series_price_badge(),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        p_series_check_outputs(cls, model["quad"])
         fields = p_series_request_fields(model)
         request = TripoPSeriesImageToModelRequest(
             input=(await upload_images_to_comfyapi(cls, model["image"], max_images=1))[0],
@@ -2641,14 +2652,13 @@ class TripoPSeriesMultiviewToModelNode(IO.ComfyNode):
             search_aliases=["tripo p2", "quad mesh", "low poly"],
             inputs=[p_series_model_input("multiview")],
             outputs=model_outputs(legacy=False),
-            hidden=[*hidden_inputs(), IO.Hidden.dynprompt],
+            hidden=hidden_inputs(),
             is_api_node=True,
             price_badge=p_series_price_badge(),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        p_series_check_outputs(cls, model["quad"])
         views = {
             "front": model["image"],
             "left": model.get("image_left"),

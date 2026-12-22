@@ -11,6 +11,7 @@ from comfy.ldm.flux.layers import EmbedND
 import comfy.ldm.common_dit
 import comfy.patcher_extension
 from comfy.ldm.flux.math import apply_rope1
+from comfy.ldm.modules.torus import torus_layout
 
 class GELU(nn.Module):
     def __init__(self, dim_in: int, dim_out: int, approximate: str = "none", bias: bool = True, dtype=None, device=None, operations=None):
@@ -459,6 +460,7 @@ class QwenImageTransformer2DModel(nn.Module):
 
         hidden_states, img_ids, orig_shape = self.process_img(x)
         num_embeds = hidden_states.shape[1]
+        grids = [(0, orig_shape[-3])]  # target and same-size references, which wrap together
 
         timestep_zero_index = None
         if ref_latents is not None:
@@ -490,6 +492,8 @@ class QwenImageTransformer2DModel(nn.Module):
                     h = max(h, ref.shape[-2] + h_offset)
                     w = max(w, ref.shape[-1] + w_offset)
 
+                if ref.shape[-2:] == x.shape[-2:] and h_offset == 0 and w_offset == 0:
+                    grids.append((hidden_states.shape[1], ref.shape[-3]))
                 kontext, kontext_ids, _ = self.process_img(ref, index=index, h_offset=h_offset, w_offset=w_offset)
                 hidden_states = torch.cat([hidden_states, kontext], dim=1)
                 img_ids = torch.cat([img_ids, kontext_ids], dim=1)
@@ -521,6 +525,13 @@ class QwenImageTransformer2DModel(nn.Module):
                 encoder_hidden_states = out["txt"]
                 img_ids = out["img_ids"]
                 txt_ids = out["txt_ids"]
+
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # the keys are [text, image], one per position: a KV cache drops the reference tokens but keeps their keys
+            seq_txt = encoder_hidden_states.shape[1]
+            h_len, w_len = orig_shape[-2] // 2, orig_shape[-1] // 2
+            transformer_options = {**transformer_options, "torus": [torus_layout(seq_txt + img_ids.shape[1], [(seq_txt + s, f) for s, f in grids], [(0, seq_txt)], (orig_shape[-3], h_len, w_len), tiling, self.pe_embedder(img_ids[:1, :h_len * w_len])[0, 0])]}
 
         ids = torch.cat((txt_ids, img_ids), dim=1)
         image_rotary_emb = self.pe_embedder(ids).to(x.dtype).contiguous()
