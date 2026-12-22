@@ -279,23 +279,26 @@ import comfyui_version
 import app.logger
 import hook_breaker_ac10a0
 
-if args.cuda_blocking_sync:
+if args.cuda_blocking_sync and not args.cpu:
     try:
         import ctypes
         if torch.cuda.is_available():
             torch.cuda.init()  # make sure the primary CUDA context exists
             cuda_driver = ctypes.CDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
-            flags = ctypes.c_uint(0)
-            if cuda_driver.cuCtxGetFlags(ctypes.byref(flags)) == 0:  # CUDA_SUCCESS
-                # Replace only the scheduling bits (CU_CTX_SCHED_MASK = 0x07) with
-                # CU_CTX_SCHED_BLOCKING_SYNC (0x04); keep any unrelated context flags.
-                new_flags = (flags.value & ~0x07) | 0x04
-                if cuda_driver.cuCtxSetFlags(new_flags) == 0:
-                    logging.info("CUDA blocking sync enabled (CU_CTX_SCHED_BLOCKING_SYNC)")
-                else:
-                    logging.warning("Could not set CUDA blocking sync context flags")
-            else:
-                logging.warning("Could not read current CUDA context flags for blocking sync")
+            for device_index in range(torch.cuda.device_count()):
+                with torch.cuda.device(device_index):
+                    torch.empty(1, device=torch.device("cuda", device_index))  # create this device's primary context
+                    flags = ctypes.c_uint(0)
+                    if cuda_driver.cuCtxGetFlags(ctypes.byref(flags)) == 0:  # CUDA_SUCCESS
+                        # Replace only the scheduling bits (CU_CTX_SCHED_MASK = 0x07) with
+                        # CU_CTX_SCHED_BLOCKING_SYNC (0x04); keep any unrelated context flags.
+                        new_flags = (flags.value & ~0x07) | 0x04
+                        if cuda_driver.cuCtxSetFlags(new_flags) == 0:
+                            logging.info(f"CUDA blocking sync enabled on device {device_index} (CU_CTX_SCHED_BLOCKING_SYNC)")
+                        else:
+                            logging.warning(f"Could not set CUDA blocking sync context flags on device {device_index}")
+                    else:
+                        logging.warning(f"Could not read current CUDA context flags for blocking sync on device {device_index}")
     except Exception as e:
         logging.warning(f"Could not enable CUDA blocking sync: {e}")
 
