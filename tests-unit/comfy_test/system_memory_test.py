@@ -55,11 +55,19 @@ def assert_host_values():
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
-def test_non_linux_returns_psutil_values(cgroup, monkeypatch, platform):
+def test_non_linux_returns_host_values(cgroup, monkeypatch, platform):
     cgroup.proc("0::/\n")
     v2(cgroup.v2_root, limit=32 * GIB, current=8 * GIB, inactive_file=0)
     monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(system_memory, "_windows_memory_available", lambda: HOST_AVAILABLE)
     assert_host_values()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows memory query")
+def test_windows_available_does_not_use_psutil(monkeypatch):
+    total = system_memory.virtual_memory_total()
+    monkeypatch.setattr(system_memory.psutil, "virtual_memory", None)
+    assert 0 < system_memory.virtual_memory_available() < total
 
 
 def test_no_cgroup_files_returns_psutil_values(cgroup):
