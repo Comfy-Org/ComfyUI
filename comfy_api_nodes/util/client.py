@@ -115,8 +115,8 @@ _IDEMPOTENCY_IN_FLIGHT_WAIT = 2.0
 _IDEMPOTENCY_IN_FLIGHT_MAX_WAIT = 30.0
 _ROUTER_QUEUE_STATUS = {"IN_QUEUE": "queued", "IN_PROGRESS": "processing", "COMPLETED": "completed"}
 _ROUTER_POLL_INTERVAL = 2.0
-_ROUTER_MAX_POLL_INTERVAL = 10.0
-_ROUTER_MAX_POLL_ATTEMPTS = 720
+_ROUTER_MAX_POLL_INTERVAL = 5.0
+_ROUTER_MAX_POLL_ATTEMPTS = 1440
 
 PRICE_CREDITS_HEADER = "X-Comfy-Credits-Used"
 """Proxy response header with the actual cost in Comfy credits. When present on any successful proxied response,
@@ -573,7 +573,7 @@ async def poll_op_raw(
                 raise Exception(msg)
 
             if max_poll_interval is not None:
-                interval = poll_interval if status != last_status else min(interval + 1.0, max_poll_interval)
+                interval = poll_interval if status != last_status else min(interval + 0.5, max_poll_interval)
                 last_status = status
             try:
                 await sleep_with_interrupt(interval, cls, None, None)
@@ -1218,7 +1218,10 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                             display_callback=_display_time_progress if cfg.monitor_progress else None,
                         )
                         continue
-                    msg = _friendly_http_message(resp.status, body)
+                    if resp.status == 429 and not rate_limit_attempts and (detail := _response_detail(body)):
+                        msg = f"API Error: {detail}"
+                    else:
+                        msg = _friendly_http_message(resp.status, body)
                     request_logger.log_request_response(
                         operation_id=operation_id,
                         request_method=method,
