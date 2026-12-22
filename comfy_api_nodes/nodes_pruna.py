@@ -942,7 +942,7 @@ class PrunaLipsyncNode(IO.ComfyNode):
                 IO.Video.Input(
                     "video",
                     tooltip="Video with a visible face, at least 1 second long and up to 200 MB as H.264 MP4. "
-                    "With several faces only one is synced. Video larger than 1080p is scaled down.",
+                    "With several faces only one is synced. The output is at most 1080p.",
                 ),
                 IO.Audio.Input(
                     "audio",
