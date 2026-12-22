@@ -4,10 +4,9 @@ when the asset is created, and the list endpoint's ``media_type`` filter reads t
 stored value. One table, so the filter and the stored kind cannot disagree.
 """
 
-from typing import Any, Literal, get_args
+from typing import Any, Literal
 
 MediaKind = Literal["image", "video", "audio", "3d", "text"]
-MEDIA_KINDS: tuple[MediaKind, ...] = get_args(MediaKind)
 
 MIME_PREFIXES: tuple[tuple[str, MediaKind], ...] = (
     ("image/", "image"),
