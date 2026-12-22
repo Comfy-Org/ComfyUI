@@ -232,7 +232,7 @@ class ExecutionList(TopologicalSort):
         self.staged_node_id = None
         self.execution_cache = {}
         self.execution_cache_listeners = {}
-        self.consumers = {} # Nodes that read each node's output
+        self.consumers = {} # Nodes that read each transient output, by cache entry
         self.completed = set() # Nodes that have finished executing, or were inhibited, in this prompt
 
     def is_cached(self, node_id):
@@ -248,16 +248,25 @@ class ExecutionList(TopologicalSort):
         if from_node_id not in self.execution_cache_listeners:
             self.execution_cache_listeners[from_node_id] = set()
         self.execution_cache_listeners[from_node_id].add((to_node_id, from_socket))
-        self.consumers.setdefault(from_node_id, set()).add(to_node_id)
+        self.add_consumer(from_node_id, to_node_id)
         if value is not None and from_socket is not None and self.output_link_callback is not None:
             self.output_link_callback(value.outputs[from_socket])
+
+    def linked_nodes(self, node_id):
+        return [value[0] for value in self.dynprompt.get_node(node_id)["inputs"].values() if is_link(value)]
+
+    def is_transient(self, node_id):
+        return self.dynprompt.get_node(node_id).get("_transient", False)
+
+    def add_consumer(self, from_node_id, to_node_id):
+        if self.is_transient(from_node_id):
+            self.consumers.setdefault(self.output_cache.get_entry_key(from_node_id), set()).add(to_node_id)
 
     def add_consumers(self, node_ids):
         """Record every node that reads an output, including lazy inputs that may only be requested later."""
         for node_id in node_ids:
-            for value in self.dynprompt.get_node(node_id)["inputs"].values():
-                if is_link(value):
-                    self.consumers.setdefault(value[0], set()).add(node_id)
+            for producer_id in self.linked_nodes(node_id):
+                self.add_consumer(producer_id, node_id)
 
     def get_cache(self, from_node_id, to_node_id):
         if to_node_id not in self.execution_cache:
@@ -301,7 +310,7 @@ class ExecutionList(TopologicalSort):
             # The control node may expand into nodes that read the same outputs, so it holds them until it completes.
             for producer_id, value in self.execution_cache.pop(node_id, {}).items():
                 self.execution_cache.setdefault(self.staged_node_id, {}).setdefault(producer_id, value)
-                self.consumers[producer_id].add(self.staged_node_id)
+                self.add_consumer(producer_id, self.staged_node_id)
             self.execution_cache_listeners.pop(node_id, None)
         for listeners in self.execution_cache_listeners.values():
             listeners.difference_update({listener for listener in listeners if listener[0] in node_ids})
@@ -395,13 +404,21 @@ class ExecutionList(TopologicalSort):
         self.execution_cache_listeners.pop(node_id, None)
         self.staged_node_id = None
         self.completed.add(node_id)
-        self.release_transient((node_id, *producers))
+        self.release_transient([node_id, *producers, *self.linked_nodes(node_id)])
 
     def release_transient(self, node_ids):
         """Drop transient outputs from the output cache once every node that reads them is done."""
-        for node_id in node_ids:
-            if self.dynprompt.get_node(node_id).get("_transient") and self.consumers.get(node_id, set()) <= self.completed:
-                self.output_cache.remove_local(node_id)
+        while node_ids:
+            node_id = node_ids.pop()
+            if not self.is_transient(node_id) or node_id in self.pendingNodes:
+                continue
+            if not self.consumers.get(self.output_cache.get_entry_key(node_id), set()) <= self.completed:
+                continue
+            self.output_cache.remove_local(node_id)
+            if node_id not in self.completed:
+                # Only unused lazy inputs link to this node, so it will never run or read its own inputs.
+                self.completed.add(node_id)
+                node_ids.extend(self.linked_nodes(node_id))
 
     def get_nodes_in_cycle(self):
         # We'll dissolve the graph in reverse topological order to leave only the nodes in the cycle.

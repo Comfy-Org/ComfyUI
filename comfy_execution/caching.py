@@ -243,6 +243,10 @@ class BasicCache:
         cache_key = self.cache_key_set.get_data_key(node_id)
         self.cache[cache_key] = value
 
+    # Identical nodes share an entry.
+    def get_entry_key(self, node_id):
+        return self.cache_key_set.get_data_key(node_id)
+
     # Drops a node's entry mid-prompt, used for outputs that can never be reused.
     def remove_local(self, node_id):
         self.cache.pop(self.cache_key_set.get_data_key(node_id), None)
@@ -437,6 +441,10 @@ class HierarchicalCache(BasicCache):
         assert cache is not None
         BasicCache.set_local(cache, node_id, value)
 
+    def get_entry_key(self, node_id):
+        cache = self._get_cache_for(node_id)
+        return None if cache is None else BasicCache.get_entry_key(cache, node_id)
+
     def remove_local(self, node_id):
         cache = self._get_cache_for(node_id)
         if cache is not None:
@@ -475,6 +483,9 @@ class NullCache:
 
     def set_local(self, node_id, value):
         pass
+
+    def get_entry_key(self, node_id):
+        return None
 
     def remove_local(self, node_id):
         pass
