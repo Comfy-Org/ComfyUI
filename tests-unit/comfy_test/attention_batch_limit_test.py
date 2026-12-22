@@ -45,7 +45,7 @@ def test_attention_pytorch_sdp_batch_limit_skip_output_reshape(monkeypatch):
     q4 = torch.randn(b, 4, seq, dim_head, device=device, dtype=dtype)
     k4 = torch.randn(b, 2, seq, dim_head, device=device, dtype=dtype)
     v4 = torch.randn(b, 2, seq, dim_head, device=device, dtype=dtype)
-    mask = torch.zeros((b, 1, seq, seq), device=device, dtype=dtype)
+    mask = torch.randn((b, 1, seq, seq), device=device, dtype=dtype) * 0.5
     out_gqa = comfy_attn.attention_pytorch(
         q4, k4, v4, 4, mask=mask, skip_reshape=True, skip_output_reshape=True, enable_gqa=True
     )

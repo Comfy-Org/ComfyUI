@@ -655,6 +655,7 @@ def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_resha
             if not skip_output_reshape:
                 chunk = chunk.transpose(1, 2).reshape(-1, q.shape[2], heads * dim_head)
             out[i : i + SDP_BATCH_LIMIT] = chunk
+            del chunk
     return out
 
 def _comfy_kitchen_int8_inputs(q, k, v, heads, mask, skip_reshape, enable_gqa):
