@@ -18,6 +18,7 @@ import folder_paths
 import time
 from comfy.cli_args import enables_dynamic_vram
 from app import governance
+from app import product_tips
 from app.logger import setup_logger
 console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
@@ -27,7 +28,6 @@ from app.database.db import dependencies_available, get_database_url, get_db_pat
 from app.assets.event_log import error_kind
 from utils.install_util import get_missing_requirements_message
 from app.assets.lifecycle import cleanup_temp_filesystem
-from app.assets.manager import AssetManager, default_asset_manager
 import itertools
 import utils.extra_config
 from utils.mime_types import init_mime_types
@@ -38,6 +38,7 @@ import sys
 from comfy_execution.progress import get_progress_state
 from comfy_execution.utils import get_executing_context
 from comfy_api import feature_flags
+import app.agent_host
 
 if __name__ == "__main__":
     #NOTE: These do not do anything on core ComfyUI, they are for custom nodes.
@@ -55,11 +56,11 @@ if __name__ == "__main__":
         os.environ["CUDA_VISIBLE_DEVICES"] = "0"
         logging.warning("On windows we are currently forcing single GPU mode in ComfyUI due to a Nvidia related issue, if you want to disable this use: --cuda-device all")
 
+    if args.enable_asset_hashing and args.disable_assets:
+        logging.warning("--enable-asset-hashing is ignored because the assets system is off. Start ComfyUI with --enable-assets, and without --disable-assets, to use it.")
+
     if args.disable_api_nodes:
         logging.warning("--disable-api-nodes is deprecated and will be removed in a future version. It currently behaves like --offline. Use --offline to keep the frontend offline, or --disable-partner-nodes to only disable partner nodes.")
-
-    if args.enable_assets:
-        logging.warning("--enable-assets is deprecated and does nothing: the assets system is on unless ComfyUI is started with --disable-assets.")
 
 faulthandler.enable(file=sys.stderr, all_threads=args.debug_hang)
 if __name__ == "__main__" and args.debug_hang:
@@ -79,15 +80,7 @@ import comfy_aimdo.control
 
 if enables_dynamic_vram():
     simple_vram_headroom = None if args.reserve_vram is None else int(args.reserve_vram * 1024 ** 3)
-    try:
-        comfy_aimdo.control.init(simple_vram_headroom=simple_vram_headroom, nvml_pressure=not args.disable_nvml_pressure)
-    except TypeError:
-        # comfy-aimdo 0.4.10 protocol.
-        try:
-            comfy_aimdo.control.init(simple_vram_headroom=simple_vram_headroom)
-        except TypeError:
-            # comfy-aimdo 0.4.9 protocol.
-            comfy_aimdo.control.init()
+    comfy_aimdo.control.init(simple_vram_headroom=simple_vram_headroom, nvml_pressure=not args.disable_nvml_pressure)
 
 if os.name == "nt":
     os.environ['MIMALLOC_PURGE_DELAY'] = '0'
@@ -136,6 +129,11 @@ def handle_comfyui_manager_unavailable():
     args.enable_manager = False
 
 
+if args.enable_agent:
+    logging.info("[agent-event] flag_enabled")
+    app.agent_host.load()  # a failure stays reported: the agent's paths answer 503 with the reason
+
+
 def apply_custom_paths():
     # extra model paths
     extra_model_paths_config_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "extra_model_paths.yaml")
@@ -173,6 +171,11 @@ def apply_custom_paths():
         logging.info(f"Setting input directory to: {input_dir}")
         folder_paths.set_input_directory(input_dir)
 
+    if args.previews_directory:
+        previews_dir = os.path.abspath(args.previews_directory)
+        logging.info(f"Setting previews directory to: {previews_dir}")
+        folder_paths.set_previews_directory(previews_dir)
+
     if args.user_directory:
         user_dir = os.path.abspath(args.user_directory)
         logging.info(f"Setting user directory to: {user_dir}")
@@ -197,7 +200,10 @@ def execute_prestartup_script():
     node_paths = folder_paths.get_folder_paths("custom_nodes")
     node_prestartup_times = []
     for custom_node_path in node_paths:
-        possible_modules = os.listdir(custom_node_path)
+        try:
+            possible_modules = os.listdir(custom_node_path)
+        except FileNotFoundError:
+            continue
 
         for possible_module in possible_modules:
             module_path = os.path.join(custom_node_path, possible_module)
@@ -264,9 +270,11 @@ import comfy.utils
 
 import execution
 import server
+from app.assets.manager import AssetManager, default_asset_manager  # imports torch, so not before the check above
 from protocol import BinaryEventTypes
 import nodes
 import comfy.model_management
+import torch
 import comfyui_version
 import app.logger
 import hook_breaker_ac10a0
@@ -331,7 +339,6 @@ def cuda_malloc_warning():
 
 
 def prompt_worker(q, server_instance, asset_manager):
-    current_time: float = 0.0
     cache_ram = 0
     cache_ram_inactive = 0
     if not args.cache_classic and not args.cache_none and args.cache_lru <= 0:
@@ -351,59 +358,92 @@ def prompt_worker(q, server_instance, asset_manager):
         cache_type = execution.CacheType.NONE
 
     e = execution.PromptExecutor(server_instance, cache_type=cache_type, cache_args={ "lru" : args.cache_lru, "ram" : cache_ram, "ram_inactive" : cache_ram_inactive }, asset_manager=asset_manager )
+    q.interrupt_prompt = e.interrupt
+    with torch.inference_mode():
+        asyncio.run(prompt_worker_loop(q, server_instance, asset_manager, e))
+
+
+async def prompt_worker_loop(q, server_instance, asset_manager, e):
+    """Runs queued prompts as tasks on this loop. A prompt starts only while every in-flight
+    prompt is blocked on async nodes; the executor arbitrates node execution between them."""
+    current_time: float = 0.0
     last_gc_collect = 0
     need_gc = False
     gc_collect_interval = 10.0
     background_scan_paused = False
+    running = set()
+    changed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    q.on_change = lambda: loop.call_soon_threadsafe(changed.set)
+
+    async def run_prompt(item, item_id):
+        execution_start_time = time.perf_counter()
+        prompt_id = item[1]
+        server_instance.workflow_metadata[prompt_id] = item[3].get("workflow_metadata", {})
+
+        sensitive = item[5]
+        extra_data = item[3].copy()
+        for k in sensitive:
+            extra_data[k] = sensitive[k]
+
+        try:
+            run = await e.execute_async(item[2], prompt_id, extra_data, item[4])
+
+            remove_sensitive = lambda prompt: prompt[:5] + prompt[6:]
+            q.task_done(item_id,
+                        run.history_result,
+                        status=execution.PromptQueue.ExecutionStatus(
+                            status_str='success' if run.success else 'error',
+                            completed=run.success,
+                            messages=run.status_messages), process_item=remove_sensitive)
+            if q.get_tasks_remaining() == 0:
+                # Nothing else is queued, so let the background scan run now rather than on the next GC tick.
+                asset_manager.resume_background_scan()
+            if run.client_id is not None:
+                server_instance.send_sync("executing", {"node": None, "prompt_id": prompt_id}, run.client_id)
+        finally:
+            server_instance.workflow_metadata.pop(prompt_id)
+
+        execution_time = time.perf_counter() - execution_start_time
+
+        # Log Time in a more readable way after 10 minutes
+        if execution_time > 600:
+            execution_time = time.strftime("%H:%M:%S", time.gmtime(execution_time))
+            logging.info(f"Prompt executed in {execution_time}", extra={'color': 'green'})
+        else:
+            logging.info("Prompt executed in {:.2f} seconds".format(execution_time), extra={'color': 'green'})
+
+        job_hint = product_tips.get_relevant_job_hint(args, os.environ, run.success, extra_data)
+        if job_hint is not None:
+            logging.info(job_hint)
 
     while True:
         try:
-            timeout = 1000.0
-            if need_gc:
-                timeout = max(gc_collect_interval - (current_time - last_gc_collect), 0.0)
+            for task in [t for t in running if t.done()]:
+                running.remove(task)
+                need_gc = True
+                task.result()
 
-            queue_item = q.get(timeout=timeout)
+            queue_item = None
+            if len(running) < args.max_concurrent_workflows:
+                await e.wait_for_start()
+                queue_item = q.get(timeout=0)
             if queue_item is not None:
                 item, item_id = queue_item
-                execution_start_time = time.perf_counter()
-                prompt_id = item[1]
-                server_instance.last_prompt_id = prompt_id
-                server_instance.workflow_metadata = item[3].get("workflow_metadata", {})
-
-                sensitive = item[5]
-                extra_data = item[3].copy()
-                for k in sensitive:
-                    extra_data[k] = sensitive[k]
-
                 asset_manager.pause_background_scan()
                 background_scan_paused = True
-                e.execute(item[2], prompt_id, extra_data, item[4])
+                task = asyncio.create_task(run_prompt(item, item_id))
+                task.add_done_callback(lambda t: changed.set())
+                running.add(task)
+                # Let the run register with the executor before asking whether another may start.
+                await asyncio.sleep(0)
+                continue
 
-                need_gc = True
-
-                remove_sensitive = lambda prompt: prompt[:5] + prompt[6:]
-                q.task_done(item_id,
-                            e.history_result,
-                            status=execution.PromptQueue.ExecutionStatus(
-                                status_str='success' if e.success else 'error',
-                                completed=e.success,
-                                messages=e.status_messages), process_item=remove_sensitive)
-                if q.get_tasks_remaining() == 0:
-                    # Nothing else is queued, so let the background scan run now rather than on the next GC tick.
-                    asset_manager.resume_background_scan()
-                if server_instance.client_id is not None:
-                    server_instance.send_sync("executing", {"node": None, "prompt_id": prompt_id}, server_instance.client_id)
-                server_instance.workflow_metadata = {}
-
-                current_time = time.perf_counter()
-                execution_time = current_time - execution_start_time
-
-                # Log Time in a more readable way after 10 minutes
-                if execution_time > 600:
-                    execution_time = time.strftime("%H:%M:%S", time.gmtime(execution_time))
-                    logging.info(f"Prompt executed in {execution_time}", extra={'color': 'green'})
-                else:
-                    logging.info("Prompt executed in {:.2f} seconds".format(execution_time), extra={'color': 'green'})
+            if running:
+                # Flags, cache resets and GC touch state the in-flight prompts are using.
+                await changed.wait()
+                changed.clear()
+                continue
 
             flags = q.get_flags()
             free_memory = flags.get("free_memory", False)
@@ -430,6 +470,15 @@ def prompt_worker(q, server_instance, asset_manager):
                     asset_manager.queue_output_scan()
                     asset_manager.resume_background_scan()
                     background_scan_paused = False
+
+            timeout = 1000.0
+            if need_gc:
+                timeout = max(gc_collect_interval - (current_time - last_gc_collect), 0.0)
+            try:
+                await asyncio.wait_for(changed.wait(), timeout)
+            except asyncio.TimeoutError:
+                pass
+            changed.clear()
         # BaseException is deliberate. This runs on the worker thread, so Ctrl-C lands in
         # the main thread instead, and resume only flips the seeder's pause state.
         except BaseException:
@@ -462,20 +511,21 @@ def hijack_progress(server_instance):
         if node_id is None:
             node_id = server_instance.last_node_id
         progress = {"value": value, "max": total, "prompt_id": prompt_id, "node": node_id}
-        get_progress_state().update_progress(node_id, value, total, preview_image)
+        registry = get_progress_state()
+        registry.update_progress(node_id, value, total, preview_image)
 
-        server_instance.send_sync("progress", progress, server_instance.client_id)
+        server_instance.send_sync("progress", progress, registry.client_id)
         if preview_image is not None:
             # Only send old method if client doesn't support preview metadata
             if not feature_flags.supports_feature(
                 server_instance.sockets_metadata,
-                server_instance.client_id,
+                registry.client_id,
                 "supports_preview_metadata",
             ):
                 server_instance.send_sync(
                     BinaryEventTypes.UNENCODED_PREVIEW_IMAGE,
                     preview_image,
-                    server_instance.client_id,
+                    registry.client_id,
                 )
 
     comfy.utils.set_progress_bar_global_hook(hook)
@@ -566,7 +616,7 @@ WARNING WARNING WARNING WARNING WARNING
 
 Another ComfyUI is already using this install's asset database:
   {db_path}
-This ComfyUI was started with --disable-assets, so it doesn't use that database and will start anyway.
+This ComfyUI doesn't have the assets system on, so it doesn't use that database and will start anyway.
 ________________________________________________________________________
 """.strip()
     )
@@ -587,7 +637,7 @@ def start_comfyui(asyncio_loop=None):
         stop_startup("missing_packages", f"The assets system needs packages that could not be imported: {missing}.\n"
                                          f"{get_missing_requirements_message()}\n{WITHOUT_ASSETS}")
     asset_manager: AssetManager = default_asset_manager()
-    feature_flags.SERVER_FEATURE_FLAGS["assets"] = asset_manager.enabled
+    feature_flags.set_server_feature("assets", asset_manager.enabled)
     if not asset_manager.enabled:
         cleanup_temp_filesystem()
 
@@ -636,6 +686,15 @@ def start_comfyui(asyncio_loop=None):
             webbrowser.open(f"{scheme}://{address}:{port}")
         call_on_start = startup_server
 
+    if args.enable_agent:
+        open_browser = call_on_start
+
+        def start_agent(scheme, address, port):
+            if open_browser is not None:
+                open_browser(scheme, address, port)
+            app.agent_host.start(prompt_server, scheme, address, port)
+        call_on_start = start_agent
+
     async def start_all():
         await prompt_server.setup()
         await run(prompt_server, address=args.listen, port=args.port, verbose=not args.dont_print_server, call_on_start=call_on_start)
@@ -670,9 +729,13 @@ if __name__ == "__main__":
     event_loop, prompt_server, start_all_func = start_comfyui()
     try:
         x = start_all_func()
+        if product_tips.tips_enabled(args, os.environ):
+            logging.info(product_tips.COMFY_API_STARTUP_TIP)
+        comfy.model_management.cuda_version_warning()
         app.logger.print_startup_warnings()
         event_loop.run_until_complete(x)
     except KeyboardInterrupt:
         logging.info("\nStopped server")
     finally:
+        app.agent_host.stop()
         prompt_server.asset_manager.shutdown()

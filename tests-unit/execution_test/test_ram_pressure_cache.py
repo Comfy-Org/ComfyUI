@@ -132,8 +132,8 @@ def execute(executor, template, prompt_id):
         "expand": {"class_type": "TestExpand", "inputs": {"template": ["src", 0]}},
         "sink": {"class_type": "TestSink", "inputs": {"value": ["expand", 0]}},
     }
-    executor.execute(prompt, prompt_id, execute_outputs=["sink"])
-    assert executor.success
+    run = executor.execute(prompt, prompt_id, execute_outputs=["sink"])
+    assert run.success
     return sorted(SideEffect.calls[before:])
 
 

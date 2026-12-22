@@ -853,7 +853,7 @@ class MultiplexMaskDecoder(nn.Module):
         object_score_logits = self.pred_obj_score_head(obj_score_token_out)  # [B, M, 1]
 
         # multimask_outputs_only: always output all T masks (no singlemask token)
-        sam_tokens_out = mask_tokens_2d[:, :, 0:1]  # [B, M, 1, C]
+        sam_tokens_out = mask_tokens_2d  # [B, M, T, C]
 
         if return_all:
             return masks, iou_pred, sam_tokens_out, object_score_logits
@@ -1116,11 +1116,11 @@ class SAM3Tracker(nn.Module):
                     if old_idx < frame_idx - lookback:
                         del output_dict["non_cond_frame_outputs"][old_idx]
             # Move masks to CPU immediately to free VRAM
-            all_masks.append(current_out["pred_masks_high_res"].to(comfy.model_management.intermediate_device()))
+            all_masks.append(pack_masks(current_out["pred_masks_high_res"]).to(comfy.model_management.intermediate_device()))
             if pbar is not None:
                 pbar.update(1)
 
-        return torch.cat(all_masks, dim=0)  # [N, 1, H, W]
+        return torch.cat(all_masks, dim=0)  # [N, 1, H, W // 8] bit-packed
 
     def track_video(self, backbone_fn, images, initial_masks, pbar=None,
                     target_device=None, target_dtype=None, **kwargs):
@@ -1133,7 +1133,7 @@ class SAM3Tracker(nn.Module):
             pbar: optional progress bar
 
         Returns:
-            [N, N_obj, image_size, image_size] predicted mask logits per frame per object
+            dict in the SAM31Tracker format: bit-packed masks [N, N_obj, image_size, image_size // 8]
         """
         N_obj = initial_masks.shape[0]
         per_object = []
@@ -1143,7 +1143,7 @@ class SAM3Tracker(nn.Module):
                 target_device=target_device, target_dtype=target_dtype)
             per_object.append(obj_masks)
 
-        return torch.cat(per_object, dim=1)  # [N, N_obj, H, W]
+        return {"packed_masks": torch.cat(per_object, dim=1), "n_frames": images.shape[0], "scores": [1.0] * N_obj}
 
 
 class SAM31Tracker(nn.Module):
@@ -1388,7 +1388,7 @@ class SAM31Tracker(nn.Module):
         high_res_masks = F.interpolate(low_res_masks.float(), size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)
 
         # Object pointer: compute per-object, mux for storage as [num_buckets, M, C]
-        sam_token = tokens_obj[:, 0]  # [N_obj, C]
+        sam_token = tokens_obj[obj_range, best_idx]  # [N_obj, C], token of the selected mask
         obj_ptr = self.obj_ptr_proj(sam_token)
         is_obj = (score_obj > 0).float()
         no_obj = self.no_obj_ptr_linear(obj_ptr)
@@ -1665,14 +1665,10 @@ class SAM31Tracker(nn.Module):
         last_occluded = torch.empty(0, device=device, dtype=torch.long)  # per-object last occluded frame
 
         # Prefetch next frame's backbone on a separate CUDA stream
-        prefetch = False
         backbone_stream = None
         if comfy.model_management.is_device_cuda(device):
-            try:
-                backbone_stream = torch.cuda.Stream(device=device)
-                prefetch = True
-            except RuntimeError:
-                pass
+            backbone_stream = comfy.model_management.get_data_stream(device)
+        prefetch = backbone_stream is not None
         cur_bb = self._compute_backbone_frame(backbone_fn, _prep_frame(images, slice(0, 1), device, dt, size), frame_idx=0)
 
         for frame_idx in tqdm(range(N), desc="tracking"):
