@@ -878,6 +878,24 @@ def test_uncached_iterations_keep_an_output_for_a_later_identical_node(cache_typ
     assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["lazy", 0]) == [0, 1, 2]
 
 
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+@pytest.mark.parametrize("inner_iterations,unused", [(0, "blob"), (2, "branch")])
+def test_uncached_iterations_release_an_output_linked_to_an_unused_lazy_input_of_an_inner_loop(cache_type, inner_iterations, unused):
+    nodes_in_loop = {
+        "inner": {
+            "class_type": "StartLoop",
+            "inputs": {"mode": "simple", "mode.num_iterations": inner_iterations, "cache_iterations": False, "parent_iteration": ["loop", 0]},
+        },
+        "branch": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0], "index": ["inner", 0]}},
+        "lazy": {"class_type": "TestUnusedLazyInput", "inputs": {"first": ["inner", 0], "unused": [unused, 0]}},
+        "inner_close": {"class_type": "EndLoop", "inputs": {"output_value": ["lazy", 0], "accumulate": True}},
+    }
+    if unused == "blob":
+        del nodes_in_loop["branch"]
+    termination = {"terminations.termination0": ["inner_close", 0]}
+    assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["value", 0], **termination) == [0, 1, 2]
+
+
 def test_iteration_cache_still_expands_when_only_termination_is_requested():
     Increment.calls = []
     CapturePassthrough.values = []

@@ -233,6 +233,7 @@ class ExecutionList(TopologicalSort):
         self.execution_cache = {}
         self.execution_cache_listeners = {}
         self.consumers = {} # Nodes that read each transient output, by cache entry
+        self.inherited = {} # Nodes that each control node's inhibited nodes would have read
         self.completed = set() # Nodes that have finished executing, or were inhibited, in this prompt
 
     def is_cached(self, node_id):
@@ -307,10 +308,11 @@ class ExecutionList(TopologicalSort):
             del self.pendingNodes[node_id]
             del self.blockCount[node_id]
             del self.blocking[node_id]
-            # The control node may expand into nodes that read the same outputs, so it holds them until it completes.
-            for producer_id, value in self.execution_cache.pop(node_id, {}).items():
-                self.execution_cache.setdefault(self.staged_node_id, {}).setdefault(producer_id, value)
+            self.execution_cache.pop(node_id, None)
+            # The control node may expand into nodes that read the same outputs, so it counts as their reader until it completes.
+            for producer_id in self.linked_nodes(node_id):
                 self.add_consumer(producer_id, self.staged_node_id)
+                self.inherited.setdefault(self.staged_node_id, []).append(producer_id)
             self.execution_cache_listeners.pop(node_id, None)
         for listeners in self.execution_cache_listeners.values():
             listeners.difference_update({listener for listener in listeners if listener[0] in node_ids})
@@ -404,7 +406,7 @@ class ExecutionList(TopologicalSort):
         self.execution_cache_listeners.pop(node_id, None)
         self.staged_node_id = None
         self.completed.add(node_id)
-        self.release_transient([node_id, *producers, *self.linked_nodes(node_id)])
+        self.release_transient([node_id, *producers, *self.linked_nodes(node_id), *self.inherited.pop(node_id, [])])
 
     def release_transient(self, node_ids):
         """Drop transient outputs from the output cache once every node that reads them is done."""
