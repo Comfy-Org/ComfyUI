@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from dataclasses import dataclass, field
-from tokenizers import Tokenizer
 from tqdm import tqdm
 import contextlib
 import json
@@ -22,6 +21,7 @@ import comfy.text_encoders.qwen_vl
 
 from .llama import SPEC_ROWS, BaseLlama, BaseGenerate, FixedKV, FixedKVCache, Int8FixedKVCache, KVCacheModel, Llama2_, MLP, RMSNorm, apply_penalty, apply_rope, penalty_active, precompute_freqs_cis, rope_matrix
 from .token_stream import report_generated_tokens
+from .tokenizer import Qwen2Tokenizer, tokenizer_from_json
 from .dflash import DFlash
 
 
@@ -1403,7 +1403,6 @@ class Qwen35(BaseLlama, BaseGenerate, torch.nn.Module):
 
 class Qwen35Tokenizer(sd1_clip.SDTokenizer):
     def __init__(self, embedding_directory=None, tokenizer_data={}, embedding_size=2048, embedding_key="qwen35_2b"):
-        from transformers import Qwen2Tokenizer
         tokenizer_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "qwen35_tokenizer")
         super().__init__(tokenizer_path, pad_with_end=False, embedding_directory=embedding_directory, embedding_size=embedding_size, embedding_key=embedding_key, tokenizer_class=Qwen2Tokenizer,
             has_start_token=False, has_end_token=False, pad_to_max_length=False, max_length=99999999, min_length=1, tokenizer_data=tokenizer_data)
@@ -1556,7 +1555,7 @@ def te(dtype_llama=None, llama_quantization_metadata=None, model_type="qwen35_2b
     if dflash_config is not None:
         config["dflash"] = json.loads(dflash_config.numpy().tobytes())
     if tokenizer_json is not None:
-        vocab = Tokenizer.from_str(tokenizer_json).get_vocab()
+        vocab = tokenizer_from_json(tokenizer_json).get_vocab()
         config["stop_tokens"] = [vocab["<|endoftext|>"], vocab["<|im_end|>"]]
 
     class Qwen35TEModel_(Qwen35TEModel):

@@ -3,7 +3,7 @@ import re
 
 import torch
 from tqdm import tqdm
-from transformers import Qwen2Tokenizer
+from .tokenizer import Qwen2Tokenizer
 
 from comfy import sd1_clip
 import comfy.model_management
