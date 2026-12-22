@@ -2046,6 +2046,7 @@ _WDDM_PIN_LOCK = threading.Lock()
 _WDDM_PINNED_BYTES = 0
 _WDDM_PIN_WARNED_BUDGET = False
 _WDDM_PIN_WARNED_ERROR = False
+_WDDM_PIN_WARNED_INVALID_ENV: set[str] = set()
 _WDDM_PIN_ERROR_MARKERS = (
     "already mapped",
     "cuda_error_already_mapped",
@@ -2059,15 +2060,35 @@ _WDDM_PIN_ERROR_MARKERS = (
 )
 
 
-def get_wddm_pin_budget_bytes(pin_budget_mib=None) -> int:
-    """Return the Windows WDDM pinned-host memory budget in bytes.
+def _warn_invalid_wddm_env(raw: str) -> None:
+    with _WDDM_PIN_LOCK:
+        if raw in _WDDM_PIN_WARNED_INVALID_ENV:
+            return
+        _WDDM_PIN_WARNED_INVALID_ENV.add(raw)
+    logging.warning(
+        "Invalid COMFY_WDDM_PIN_BUDGET_MIB=%r; falling back to %d MiB.",
+        raw,
+        DEFAULT_WDDM_PIN_BUDGET_MIB,
+    )
 
-    Controlled by `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB = 3.0 GiB,
-    safely below the ~3.5 GB Windows WDDM `CUDA_ERROR_ALREADY_MAPPED` cliff).
-    Set to 0 / off / false / none to disable pinning on Windows.
+
+def get_wddm_pin_budget_bytes(pin_budget_mib=None) -> int:
+    """Return the Windows WDDM pinned-host soft budget in bytes.
+
+    Controlled by `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB = 3.0 GiB).
+    This is a live logical-byte soft budget paired with `CUDA_ERROR_ALREADY_MAPPED`
+    / allocation-error fallback, not a process-wide allocator-level WDDM cap
+    (PyTorch's caching pinned host allocator retains backing allocations across
+    frees and rounds allocation sizes, and separate `cudaHostRegister` accounting
+    exists). Set to 0 / off / false / none to disable pinning on Windows.
+    Non-finite or overflowing values warn once per unique string and fall back
+    to the default.
     """
     if pin_budget_mib is not None:
-        return max(0, int(float(pin_budget_mib) * 1024 * 1024))
+        mib = float(pin_budget_mib)
+        if not math.isfinite(mib):
+            raise ValueError(f"pin_budget_mib must be finite, got {pin_budget_mib!r}")
+        return max(0, int(mib * 1024 * 1024))
     raw = os.environ.get("COMFY_WDDM_PIN_BUDGET_MIB")
     if raw is None or not raw.strip():
         return DEFAULT_WDDM_PIN_BUDGET_MIB * 1024 * 1024
@@ -2075,18 +2096,18 @@ def get_wddm_pin_budget_bytes(pin_budget_mib=None) -> int:
     if val in ("0", "off", "false", "none"):
         return 0
     try:
-        return max(0, int(float(val) * 1024 * 1024))
-    except ValueError:
-        logging.warning(
-            "Invalid COMFY_WDDM_PIN_BUDGET_MIB=%r; falling back to %d MiB.",
-            raw,
-            DEFAULT_WDDM_PIN_BUDGET_MIB,
-        )
+        mib = float(val)
+        if not math.isfinite(mib):
+            raise ValueError("non-finite")
+        budget_bytes = int(mib * 1024 * 1024)
+    except (ValueError, OverflowError):
+        _warn_invalid_wddm_env(raw)
         return DEFAULT_WDDM_PIN_BUDGET_MIB * 1024 * 1024
+    return max(0, budget_bytes)
 
 
 def get_wddm_pinned_bytes() -> int:
-    """Return currently tracked live pinned host bytes under the Windows WDDM guard."""
+    """Return currently tracked live logical pinned host bytes under the Windows WDDM soft budget."""
     with _WDDM_PIN_LOCK:
         return _WDDM_PINNED_BYTES
 
@@ -2161,25 +2182,43 @@ def _track_wddm_pinned_tensor(tensor: torch.Tensor, nbytes: int) -> None:
 
 
 def safe_pin_tensor(tensor: torch.Tensor, *, pin_budget_mib=None) -> torch.Tensor:
-    """Pin a CPU tensor with Windows WDDM budget/error guard; pass-through on non-Windows.
+    """Pin a CPU tensor with Windows WDDM soft-budget/error guard; pass-through on non-Windows.
 
     On Linux (`os.name != "nt"`), behaves identically to `tensor.pin_memory()` with
-    zero budget cap and zero locking overhead. On Windows (`os.name == "nt"`), caps
-    live pinned bytes to `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB) using weakref
-    finalizers to release budget when tensors are freed, and falls back to pageable
-    CPU memory on `CUDA_ERROR_ALREADY_MAPPED` / CUDA OOM / pin errors.
+    zero budget cap and zero locking overhead. On Windows (`os.name == "nt"`), tracks
+    a live logical-byte soft budget via `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB)
+    with weakref finalizers attached to storage lifetimes, and falls back to pageable
+    CPU memory on `CUDA_ERROR_ALREADY_MAPPED` / CUDA OOM / pin errors. This is NOT a
+    process-wide allocator-level WDDM cap: PyTorch's caching pinned host allocator
+    retains backing allocations across frees and rounds allocation sizes, and separate
+    `cudaHostRegister` accounting exists.
+
+    Unpinned non-contiguous tensors are compacted with `.contiguous()` on Windows
+    before measuring `nbytes` and reserving budget so logical bytes match the pinned
+    allocation span (avoiding undercounting gapped slices such as `base[::4096]`).
     """
     if tensor is None or tensor.device.type != "cpu" or tensor.is_pinned():
         return tensor
     if os.name != "nt":
         return tensor.pin_memory()
-    nbytes = int(tensor.nbytes)
+    if int(tensor.nbytes) <= 0:
+        return tensor
+    candidate = tensor
+    if not candidate.is_contiguous():
+        try:
+            candidate = candidate.contiguous()
+        except (RuntimeError, MemoryError) as exc:
+            if _is_wddm_pin_error(exc):
+                _log_wddm_pin_error(exc)
+                return tensor
+            raise
+    nbytes = int(candidate.nbytes)
     if nbytes <= 0:
         return tensor
     if not _reserve_wddm_pin_bytes(nbytes, pin_budget_mib=pin_budget_mib):
         return tensor
     try:
-        pinned = tensor.pin_memory()
+        pinned = candidate.pin_memory()
     except (RuntimeError, MemoryError) as exc:
         _release_wddm_pin_bytes(nbytes)
         if _is_wddm_pin_error(exc):
@@ -2198,13 +2237,14 @@ def allocate_pinned_host(
     zero: bool = False,
     pin_budget_mib=None,
 ) -> torch.Tensor:
-    """Allocate a CPU host tensor, optionally pinned with Windows WDDM guard.
+    """Allocate a CPU host tensor, optionally pinned with Windows WDDM soft-budget guard.
 
     On Linux (`os.name != "nt"`), directly calls `torch.zeros`/`torch.empty` with
     `pin_memory=pin` (zero extra allocation or behavioral change). On Windows
-    (`os.name == "nt"`), enforces `COMFY_WDDM_PIN_BUDGET_MIB` and falls back to a
-    pageable CPU tensor if the budget is exceeded or pinning raises a CUDA/WDDM error.
-    Callers should pair transfers with `non_blocking=bool(tensor.is_pinned())`.
+    (`os.name == "nt"`), enforces the `COMFY_WDDM_PIN_BUDGET_MIB` live logical-byte
+    soft budget (not a process-wide allocator-level WDDM cap; see `safe_pin_tensor`)
+    and falls back to a pageable CPU tensor if the budget is exceeded or pinning raises
+    a CUDA/WDDM error. Callers should pair transfers with `non_blocking=bool(tensor.is_pinned())`.
     """
     alloc = torch.zeros if zero else torch.empty
     if not pin:

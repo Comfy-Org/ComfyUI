@@ -854,7 +854,15 @@ def test_reclaim_host_pins(monkeypatch, st16):
     bank = _moe(st16, 4).experts
     proj = bank.gate_up_proj
     host = proj.host_expert_tensors(False)
-    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: t.clone())
+    pinned_storages = weakref.WeakSet()
+
+    def fake_pin(t):
+        out = t.clone()
+        pinned_storages.add(out.untyped_storage())
+        return out
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", fake_pin)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t, device=None: t.untyped_storage() in pinned_storages)
     for release in (bank.release_host_pins, lambda: bank.invalidate_cuda_graphs(release_pins=True)):
         pins = proj.host_expert_tensors(True)
         assert pins is proj.host_expert_tensors(True)

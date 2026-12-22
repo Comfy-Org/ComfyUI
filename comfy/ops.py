@@ -2296,8 +2296,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     host = self.weight, self._nvfp4_block_scale, self._nvfp4_global_scale
                 if not pin or all(t.is_pinned() for t in host):
                     return host
-                contig = tuple(t.contiguous() for t in host)
                 try:
+                    contig = tuple(t.contiguous() for t in host)
                     pinned = tuple(comfy.model_management.safe_pin_tensor(t) for t in contig)
                 except (RuntimeError, MemoryError):
                     return host
@@ -2307,7 +2307,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return host
 
             def pinned_host_bytes(self):
-                return sum(t.nbytes for t in self._pinned_host_experts)
+                return sum(t.nbytes for t in self._pinned_host_experts if t.is_pinned())
 
             def release_host_pins(self):
                 released = self.pinned_host_bytes()

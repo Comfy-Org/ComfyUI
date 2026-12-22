@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import logging
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 
@@ -23,11 +24,13 @@ def _reset_wddm_guard_state(monkeypatch):
     monkeypatch.setattr(mm, "_WDDM_PINNED_BYTES", 0)
     monkeypatch.setattr(mm, "_WDDM_PIN_WARNED_BUDGET", False)
     monkeypatch.setattr(mm, "_WDDM_PIN_WARNED_ERROR", False)
+    mm._WDDM_PIN_WARNED_INVALID_ENV.clear()
     yield
     gc.collect()
     mm._WDDM_PINNED_BYTES = 0
     mm._WDDM_PIN_WARNED_BUDGET = False
     mm._WDDM_PIN_WARNED_ERROR = False
+    mm._WDDM_PIN_WARNED_INVALID_ENV.clear()
 
 
 def _install_fake_pinning(monkeypatch, *, fail_exc=None):
@@ -278,3 +281,124 @@ def test_qwen4_and_moe_experts_wddm_wiring(monkeypatch):
     gc.collect()
     assert proj.pinned_host_bytes() == 0
     assert mm.get_wddm_pinned_bytes() == 0
+
+
+def test_wddm_gapped_slice_compacted_before_reservation(monkeypatch):
+    _install_fake_pinning(monkeypatch)
+    monkeypatch.setattr(mm.os, "name", "nt")
+    monkeypatch.setenv("COMFY_WDDM_PIN_BUDGET_MIB", "1")
+
+    seen_contiguous = []
+    orig_pin = torch.Tensor.pin_memory
+
+    def spy_pin(self, device=None):
+        seen_contiguous.append((self.is_contiguous(), self.nbytes, self.untyped_storage().nbytes()))
+        return orig_pin(self, device=device)
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", spy_pin)
+
+    # Strided slice spans ~1 MiB of backing storage for only 256 logical bytes.
+    base = torch.arange(256 * 4096, dtype=torch.uint8)
+    gapped = base[::4096]
+    assert not gapped.is_contiguous()
+    assert gapped.nbytes == 256
+
+    pinned = mm.safe_pin_tensor(gapped)
+    assert pinned.is_pinned()
+    assert pinned.is_contiguous()
+    assert torch.equal(pinned, gapped.contiguous())
+    assert seen_contiguous == [(True, 256, 256)]
+    assert mm.get_wddm_pinned_bytes() == 256
+
+    del pinned, gapped, base
+    gc.collect()
+    assert mm.get_wddm_pinned_bytes() == 0
+
+    # If contiguous() fails with CPU OOM, return original unpinned tensor cleanly.
+    gapped2 = torch.arange(16 * 4096, dtype=torch.uint8)[::4096]
+
+    def oom_contiguous(self, *args, **kwargs):
+        raise MemoryError("simulated CPU OOM")
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", oom_contiguous)
+    out = mm.safe_pin_tensor(gapped2)
+    assert out is gapped2
+    assert not out.is_pinned()
+    assert mm.get_wddm_pinned_bytes() == 0
+
+
+@pytest.mark.parametrize("bad_val", ["inf", "-inf", "nan", "1e309", "1e308"])
+def test_wddm_invalid_nonfinite_env_falls_back_and_warns_once(monkeypatch, caplog, bad_val):
+    monkeypatch.setattr(mm.os, "name", "nt")
+    monkeypatch.setenv("COMFY_WDDM_PIN_BUDGET_MIB", bad_val)
+    expected = mm.DEFAULT_WDDM_PIN_BUDGET_MIB * 1024 * 1024
+
+    with caplog.at_level(logging.WARNING):
+        assert mm.get_wddm_pin_budget_bytes() == expected
+        assert mm.get_wddm_pin_budget_bytes() == expected
+
+    warnings = [r for r in caplog.records if "COMFY_WDDM_PIN_BUDGET_MIB" in r.message]
+    assert len(warnings) == 1
+
+    # A distinct invalid string gets its own single warning.
+    monkeypatch.setenv("COMFY_WDDM_PIN_BUDGET_MIB", f"{bad_val}_other")
+    with caplog.at_level(logging.WARNING):
+        assert mm.get_wddm_pin_budget_bytes() == expected
+        assert mm.get_wddm_pin_budget_bytes() == expected
+
+    warnings = [r for r in caplog.records if "COMFY_WDDM_PIN_BUDGET_MIB" in r.message]
+    assert len(warnings) == 2
+
+
+def test_moe_partial_pin_counts_only_pinned_bytes(monkeypatch):
+    _install_fake_pinning(monkeypatch)
+    monkeypatch.setattr(mm.os, "name", "nt")
+
+    ops = comfy.ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    proj = ops.MoEExperts(num_experts=4, in_features=16, out_features=16, bias=False, device="cpu", dtype=torch.bfloat16)
+    proj.weight = torch.nn.Parameter(torch.zeros((4, 16, 16), dtype=torch.bfloat16), requires_grad=False)
+    proj._nvfp4_block_scale = torch.zeros((4, 16, 1), dtype=torch.uint8)
+    proj._nvfp4_global_scale = torch.zeros((4,), dtype=torch.float32)
+
+    orig_safe_pin = mm.safe_pin_tensor
+    calls = {"n": 0}
+
+    def pin_first_only(t, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return orig_safe_pin(t, **kwargs)
+        return t
+
+    monkeypatch.setattr(mm, "safe_pin_tensor", pin_first_only)
+
+    mixed = proj.host_expert_tensors(True)
+    assert mixed[0].is_pinned()
+    assert not mixed[1].is_pinned()
+    assert not mixed[2].is_pinned()
+    expected = mixed[0].nbytes
+    assert proj.pinned_host_bytes() == expected
+    assert proj.release_host_pins() == expected
+    assert proj.pinned_host_bytes() == 0
+    del mixed
+    gc.collect()
+    assert mm.get_wddm_pinned_bytes() == 0
+
+
+def test_moe_host_expert_tensors_contiguous_oom_returns_original_tuple(monkeypatch):
+    _install_fake_pinning(monkeypatch)
+    monkeypatch.setattr(mm.os, "name", "posix")
+
+    ops = comfy.ops.mixed_precision_ops({}, torch.bfloat16, full_precision_mm=True)
+    proj = ops.MoEExperts(num_experts=4, in_features=16, out_features=16, bias=False, device="cpu", dtype=torch.bfloat16)
+    proj.weight = torch.nn.Parameter(torch.zeros((4, 16, 16), dtype=torch.bfloat16), requires_grad=False)
+    proj._nvfp4_block_scale = torch.zeros((4, 16, 1), dtype=torch.uint8)
+    proj._nvfp4_global_scale = torch.zeros((4,), dtype=torch.float32)
+
+    def oom_contiguous(self, *args, **kwargs):
+        raise MemoryError("simulated CPU OOM")
+
+    monkeypatch.setattr(torch.Tensor, "contiguous", oom_contiguous)
+
+    got = proj.host_expert_tensors(True)
+    assert got == (proj.weight, proj._nvfp4_block_scale, proj._nvfp4_global_scale)
+    assert proj.pinned_host_bytes() == 0
