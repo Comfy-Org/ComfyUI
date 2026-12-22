@@ -400,6 +400,26 @@ def upscale_video_to_min_pixels(video: Input.Video, min_pixels: int) -> Input.Vi
     return _apply_video_scale(video, scale_dims)
 
 
+def bake_video_rotation(video: Input.Video) -> Input.Video:
+    """Re-encode a video that carries a rotation flag so that its frames are stored upright.
+
+    Returns the original video object untouched when it has no rotation. A cropped video is re-encoded upright
+    when it is saved, so it is returned untouched as well.
+    """
+    if isinstance(video, InputImpl.VideoFromComponents) or video.get_active_crop_rect() is not None:
+        return video
+    with av.open(video.get_stream_source(), mode="r") as container:
+        try:
+            frame = next(container.decode(video=0), None)
+        except av.error.FFmpegError:
+            frame = None
+    if frame is None or not frame.rotation:
+        return video
+    output_buffer = BytesIO()
+    video.save_to(output_buffer, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264, crf=18)
+    return InputImpl.VideoFromFile(output_buffer)
+
+
 def _apply_video_scale(video: Input.Video, scale_dims: tuple[int, int]) -> Input.Video:
     """Re-encode ``video`` scaled to ``scale_dims`` with a single decode/encode pass."""
     out_w, out_h = scale_dims

@@ -32,6 +32,7 @@ from comfy_api_nodes.apis.bfl import (
     Flux3VideoContinuationRequest,
 )
 from comfy_api_nodes.util import (
+    bake_video_rotation,
     convert_mask_to_image,
     download_url_to_image_tensor,
     downscale_video_to_max_pixels,
@@ -1617,8 +1618,11 @@ class Flux31ReferenceToVideoNode(Flux31VideoNodeBase):
 
 
 _FLUX_VIDEO_UPSCALE_MODES = {"creative": 1, "precise": 0}
+_FLUX_VIDEO_UPSCALE_MAX_FACTORS = {"creative": 5.0, "precise": 3.0}
+_FLUX_VIDEO_UPSCALE_MAX_DURATION = 61.0
 _FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS = 2560 * 1440
 _FLUX_VIDEO_UPSCALE_MAX_ASPECT_RATIO = 4.0
+_FLUX_VIDEO_UPSCALE_MIN_OUTPUT_SIDE = 130
 _FLUX_VIDEO_UPSCALE_TARGETS = {"2K": (2560, 1440), "4K": (3840, 2160), "1080p": (1920, 1080)}
 
 
@@ -1631,35 +1635,36 @@ async def _flux_video_upscale(
     auto_downscale: bool,
     safety_tolerance: int,
 ) -> IO.NodeOutput:
-    validate_video_duration(video, min_duration=1.0, max_duration=20.0)
-    validate_video_dimensions(video, min_width=64, min_height=64)
+    validate_video_duration(video, max_duration=_FLUX_VIDEO_UPSCALE_MAX_DURATION)
     width, height = video.get_dimensions()
     if max(width, height) > _FLUX_VIDEO_UPSCALE_MAX_ASPECT_RATIO * min(width, height):
         raise ValueError(f"Video aspect ratio must be between 1:4 and 4:1, got {width}x{height}.")
-    target = target_resolution["target_resolution"]
-    if target == "by factor":
-        if auto_downscale:
-            video = downscale_video_to_max_pixels(video, _FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS)
-        elif width * height > _FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS:
+    max_pixels = _FLUX_VIDEO_UPSCALE_MAX_INPUT_PIXELS
+    box = _FLUX_VIDEO_UPSCALE_TARGETS.get(target_resolution["target_resolution"])
+    if box is not None:
+        fit = min(box[0] / max(width, height), box[1] / min(width, height))
+        if fit < 1:
+            max_pixels = min(max_pixels, int(width * height * fit**2))
+    if width * height > max_pixels:
+        if not auto_downscale:
             raise ValueError(
-                f"Video must be at most 2560x1440 pixels in area, got {width}x{height}. "
-                "Enable auto_downscale or use a smaller video."
+                f"A {width}x{height} video is too large: this upscale takes at most {max_pixels / 1e6:.2f} "
+                "megapixels per frame. Enable auto_downscale or use a smaller video."
             )
+        video = downscale_video_to_max_pixels(video, max_pixels)
+        width, height = video.get_dimensions()
+    else:
+        video = bake_video_rotation(video)
+    if box is None:
         upscale_factor = round(target_resolution["upscale_factor"], 1)
     else:
-        box_w, box_h = _FLUX_VIDEO_UPSCALE_TARGETS[target]
-        if height > width:
-            box_w, box_h = box_h, box_w
-        fit = min(box_w / width, box_h / height)
-        if fit < 1.5:
-            if not auto_downscale:
-                raise ValueError(
-                    f"A {width}x{height} video is too large to upscale to {target}. "
-                    "Enable auto_downscale or use a smaller video."
-                )
-            video = downscale_video_to_max_pixels(video, int(width * height * (fit / 1.5) ** 2))
-            width, height = video.get_dimensions()
-        upscale_factor = min(max(min(box_w / width, box_h / height), 1.5), 3.0)
+        upscale_factor = max(min(box[0] / max(width, height), box[1] / min(width, height)), 1.0)
+    upscale_factor = min(upscale_factor, _FLUX_VIDEO_UPSCALE_MAX_FACTORS[mode])
+    if min(width, height) * upscale_factor < _FLUX_VIDEO_UPSCALE_MIN_OUTPUT_SIDE:
+        raise ValueError(
+            f"Each side of the output must be at least {_FLUX_VIDEO_UPSCALE_MIN_OUTPUT_SIDE} pixels; "
+            f"a {width}x{height} video upscaled {upscale_factor:g}x is too small."
+        )
     url = await upload_video_to_comfyapi(cls, video, wait_label="Uploading source video")
     request = BFLFluxVideoUpscaleRequest(
         input_video=url,
@@ -1668,7 +1673,7 @@ async def _flux_video_upscale(
         prompt=prompt.strip() or None,
         safety_tolerance=safety_tolerance,
     )
-    return await _bfl_video_execute(cls, "bfl/video-upscale-v1", request)
+    return await _bfl_video_execute(cls, "bfl/video-upscale-v2", request)
 
 
 class FluxVideoUpscaleNode(IO.ComfyNode):
@@ -1684,8 +1689,9 @@ class FluxVideoUpscaleNode(IO.ComfyNode):
             inputs=[
                 IO.Video.Input(
                     "video",
-                    tooltip="Source clip of 1 to 20 seconds with an aspect ratio between 1:4 and 4:1. "
-                    "The output is rendered at 24 fps and capped at about 14.4 megapixels per frame.",
+                    tooltip="Source clip of up to 60 seconds with an aspect ratio between 1:4 and 4:1; clips of "
+                    "up to 61 seconds are cut to 60. The output keeps the source frame rate up to 30 fps (60 fps "
+                    "becomes 30 fps) and is capped at about 14.4 megapixels per frame.",
                 ),
                 IO.Float.Input(
                     "upscale_factor",
@@ -1708,8 +1714,8 @@ class FluxVideoUpscaleNode(IO.ComfyNode):
                     "prompt",
                     multiline=True,
                     default="",
-                    tooltip="Optional description of the clip that steers the enhanced detail. "
-                    "Leave empty for a neutral upscale.",
+                    tooltip="Optional description of the clip in full sentences that steers the enhanced detail; "
+                    "creative mode ignores phrases of three words or fewer. Leave empty for a neutral upscale.",
                 ),
                 IO.Boolean.Input(
                     "auto_downscale",
@@ -1787,13 +1793,14 @@ class FluxVideoUpscaleNodeV2(IO.ComfyNode):
             node_id="FluxVideoUpscaleNodeV2",
             display_name="Flux Video Upscale",
             category="partner/video/BFL",
-            description="Upscales a video to 1080p, 2K or 4K, or 1.5 to 3 times, with FLUX super-resolution, "
+            description="Upscales a video to 1080p, 2K or 4K, or 1 to 5 times, with FLUX Video Upscaler V2, "
             "either preserving the source precisely or creatively enhancing its detail.",
             inputs=[
                 IO.Video.Input(
                     "video",
-                    tooltip="Source clip of 1 to 20 seconds with an aspect ratio between 1:4 and 4:1. "
-                    "The output is rendered at 24 fps and capped at about 14.4 megapixels per frame.",
+                    tooltip="Source clip of up to 60 seconds with an aspect ratio between 1:4 and 4:1; clips of "
+                    "up to 61 seconds are cut to 60. The output keeps the source frame rate up to 30 fps (60 fps "
+                    "becomes 30 fps) and is capped at about 14.4 megapixels per frame.",
                 ),
                 IO.DynamicCombo.Input(
                     "target_resolution",
@@ -1805,18 +1812,19 @@ class FluxVideoUpscaleNodeV2(IO.ComfyNode):
                                 IO.Float.Input(
                                     "upscale_factor",
                                     default=2.0,
-                                    min=1.5,
-                                    max=3.0,
+                                    min=1.0,
+                                    max=5.0,
                                     step=0.1,
-                                    tooltip="Output size relative to the source. Very large sources are "
-                                    "upscaled by less than the requested factor because of the per-frame cap.",
+                                    tooltip="Output size relative to the source: up to 5x in creative and 3x in "
+                                    "precise mode; 1x refines the clip without enlarging it. The per-frame cap of "
+                                    "about 14.4 megapixels limits the factor: a 720p source reaches about 3.9x.",
                                 ),
                             ],
                         ),
                     ],
                     tooltip="2K, 4K and 1080p fit the output inside 2560x1440, 3840x2160 or 1920x1080 "
-                    "(turned for portrait clips). A source too small to fill it at the maximum 3x is "
-                    "upscaled 3x and comes out smaller.",
+                    "(turned for portrait clips). A source too small to fill it at the maximum factor (5x in "
+                    "creative, 3x in precise mode) comes out smaller.",
                 ),
                 IO.Combo.Input(
                     "mode",
@@ -1830,15 +1838,14 @@ class FluxVideoUpscaleNodeV2(IO.ComfyNode):
                     "prompt",
                     multiline=True,
                     default="",
-                    tooltip="Optional description of the clip that steers the enhanced detail. "
-                    "Leave empty for a neutral upscale.",
+                    tooltip="Optional description of the clip in full sentences that steers the enhanced detail; "
+                    "creative mode ignores phrases of three words or fewer. Leave empty for a neutral upscale.",
                 ),
                 IO.Boolean.Input(
                     "auto_downscale",
                     default=True,
                     tooltip="Downscale sources that are too large instead of rejecting them: above 2560x1440 "
-                    "pixels in area, or above two thirds of the target resolution (the minimum factor is "
-                    "1.5x). Aspect ratio is preserved.",
+                    "pixels in area, or above the target resolution. Aspect ratio is preserved.",
                 ),
                 IO.Int.Input(
                     "safety_tolerance",
