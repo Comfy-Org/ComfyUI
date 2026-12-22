@@ -2179,9 +2179,6 @@ def supports_fp64(device=None):
     if (device is not None and is_device_mps(device)) or mps_mode():
         return False
 
-    if is_intel_xpu():
-        return False
-
     if is_ixuca():
         return False
 
