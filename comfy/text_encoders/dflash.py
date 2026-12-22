@@ -310,8 +310,13 @@ def generate_dflash(model, drafter, embeds, max_length, stop_tokens, mode, *, sa
 
     nt_buf = torch.empty((embeds.shape[0], 1), device=device, dtype=torch.long)
     feature_args = {"intermediate_output": drafter.target_layers, "final_layer_norm_intermediate": False}
-    x, features, _ = model.prefill(
-        embeds, pkv, position_ids, intermediate_tail=drafter.window - 1, **feature_args)
+    try:
+        x, features, _ = model.prefill(
+            embeds, pkv, position_ids, intermediate_tail=drafter.window - 1, **feature_args)
+    except BaseException:
+        comfy.model_prefetch.cleanup_prefetch_queues()
+        cache.set_verification_tree(None)
+        raise
     context_length = min(features.shape[2], drafter.window - 1)
     context = torch.empty((embeds.shape[0], max(max_rows, context_length), cfg.hidden_size * len(drafter.target_layers)),
                           device=device, dtype=dtype)

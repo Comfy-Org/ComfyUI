@@ -544,3 +544,23 @@ def test_next_dflash_width_auto_promotion_and_hysteresis():
             visited = visited or width == 16
             switches.append(width)
     assert switches == [8, 16, 8, 16]
+
+
+def test_generate_dflash_cleans_up_prefetch_queues_if_prefill_raises(monkeypatch):
+    target = _tiny_model(monkeypatch)
+    target.mtp = None
+    cfg = config()
+    cfg.hidden_size, cfg.vocab_size = 64, 97
+    cfg.dflash_config["target_layer_ids"] = [0, 2]
+    target.dflash = fill(DFlash(cfg, "cpu", torch.float32, comfy.ops.manual_cast))
+
+    cleaned = []
+    monkeypatch.setattr(comfy.model_prefetch, "cleanup_prefetch_queues", lambda: cleaned.append(True))
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("prefill failure")
+
+    monkeypatch.setattr(target, "prefill", boom)
+    with pytest.raises(RuntimeError, match="prefill failure"):
+        target.generate(torch.randn(1, 5, 64), max_length=8, mtp="dflash8")
+    assert cleaned == [True]
