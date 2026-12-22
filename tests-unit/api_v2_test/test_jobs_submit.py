@@ -473,16 +473,15 @@ async def test_keys_are_per_user(conforming_client, v2_dirs, queue, fake_server)
 
 
 @pytest.mark.asyncio
-async def test_key_and_record_expire_after_24h(conforming_client, v2_app, v2_dirs, queue, clock):
+async def test_key_expires_after_24h_record_stays(conforming_client, v2_app, v2_dirs, queue, clock):
     resp, first = await post(conforming_client, {"workflow": WF}, key="k")
     clock["now"] = T0 + timedelta(hours=24) - timedelta(seconds=1)
     resp, data = await post(conforming_client, {"workflow": WF}, key="k")
     assert_error(resp, data, 422, "idempotency_key_reuse")
-    assert first["id"] in store(v2_app).records
     clock["now"] = T0 + timedelta(hours=24, seconds=1)
     resp, body = await post(conforming_client, {"workflow": WF}, key="k")
     assert resp.status == 201, body
-    assert list(store(v2_app).records) == [body["id"]]
+    assert list(store(v2_app).records) == [first["id"], body["id"]]
 
 
 @pytest.mark.asyncio
@@ -531,6 +530,17 @@ def test_store_never_evicts_live_keys():
     assert list(store.idempotency) == [("u", "b")]
     store.prune(T0 + timedelta(hours=24, minutes=59))
     assert list(store.idempotency) == [("u", "b")]
+
+
+def test_records_leave_only_by_cap(monkeypatch):
+    store = jobs.JobStore()
+    old = jobs.JobRecord("old", "u", T0, {}, None, None, tracker=MagicMock())
+    store.add(old, set)
+    store.prune(T0 + timedelta(hours=72))
+    assert list(store.records) == ["old"] and not old.tracker.cleanup.called
+    monkeypatch.setattr(jobs, "MAX_RECORDS", 1)
+    store.add(jobs.JobRecord("new", "u", T0 + timedelta(hours=72), {}, None, None), set)
+    assert list(store.records) == ["new"] and old.tracker.cleanup.called
 
 
 # getAsset job_metadata seam

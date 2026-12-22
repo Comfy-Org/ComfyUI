@@ -1,9 +1,11 @@
 """In-memory v2 job records and idempotency keys, and the v2 job operations.
 
 The ``JobStore`` lives on the app (``app[JOBS_KEY]``, set by ``register``), so each app
-starts empty and nothing survives a restart. Records and idempotency keys are kept for
-``RETENTION`` after creation; every handler that reads or writes job state calls
-``prune(now())`` first. ``now()`` is the only clock used here, so tests monkeypatch it.
+starts empty and nothing survives a restart. A record stays until then unless
+``MAX_RECORDS`` evicts it; ``expires_at`` (created_at + ``RETENTION``) only says when
+output content may stop being served, and nothing here enforces it. Idempotency keys are
+kept for ``RETENTION`` after their claim; every handler that reads or writes job state
+calls ``prune(now())`` first. ``now()`` is the only clock used here, so tests monkeypatch it.
 
 A job's state is core's view of it (``find``, over ``comfy_execution.jobs.get_job``),
 and comes from its record only when ComfyUI no longer knows the job: ``job_state``
@@ -106,9 +108,8 @@ class JobStore:
     ``output_ids`` maps (job id, node id, subfolder, filename, type) to the reference id
     ``job_state`` registered for a history output that carried none.
 
-    Pruning scans every record, since a record made by cancelling a non-v2 job carries the
-    job's older queue create_time. simplification: key pruning pops from the front, assuming
-    claim order is time order; a wall clock stepping back only delays pruning of the keys behind it.
+    simplification: key pruning pops from the front, assuming claim order is time order;
+    a wall clock stepping back only delays pruning of the keys behind it.
     simplification: ``output_ids`` keeps the newest ``MAX_OUTPUT_IDS`` entries; reading an
     evicted output again registers it again, under a new reference id.
     """
@@ -121,12 +122,8 @@ class JobStore:
         self.open_streams: dict[str, int] = {}
 
     def prune(self, at: datetime) -> None:
-        cutoff = at - RETENTION
-        for job_id in [job_id for job_id, record in self.records.items() if record.created_at <= cutoff]:
-            record = self.records.pop(job_id)
-            if record.tracker is not None:
-                record.tracker.cleanup()
-        while self.idempotency and next(iter(self.idempotency.values())) <= cutoff:
+        """Drop expired idempotency keys; records are never pruned by age."""
+        while self.idempotency and next(iter(self.idempotency.values())) <= at - RETENTION:
             self.idempotency.popitem(last=False)
 
     def add(self, record: JobRecord, active_ids: Callable[[], set[str]]) -> None:
@@ -312,7 +309,7 @@ async def _history_state(server, store: JobStore, job_id: str, found: Found, cre
 
 
 async def job_state(server, store: JobStore, job_id: str, base: str) -> JobState | None:
-    """Current state of ``job_id``, or None when neither ComfyUI nor a live record knows it.
+    """Current state of ``job_id``, or None when neither ComfyUI nor a record knows it.
 
     May register history outputs that carry no asset id (see ``JobStore.output_ids``).
     """

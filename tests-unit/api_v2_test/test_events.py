@@ -264,7 +264,8 @@ async def test_cleaned_tracker_falls_back_to_polling(conforming_client, v2_app, 
     jid, _, tracker = tracked(v2_app, fake_server)
     response = await conforming_client.get(f"/api/v2/jobs/{jid}/events")
     await frame(response)
-    v2_app[jobs.JOBS_KEY].prune(jobs.now() + jobs.RETENTION)
+    monkeypatch.setattr(jobs, "MAX_RECORDS", 1)
+    add_record(v2_app, new_id())  # cap eviction is the only way a record leaves before a restart
     fake_server.prompt_queue.history[jid] = history_item(jid)
     assert tracker.closed
     assert await rest(response) == [("status", {"status": "succeeded"})]

@@ -321,14 +321,30 @@ async def test_job_finishing_between_reads_is_not_expired(conforming_client, v2_
 
 
 @pytest.mark.asyncio
-async def test_expired_record_then_not_found(conforming_client, v2_app, clock):
-    job_id = new_id()
-    add_record(v2_app, job_id, metadata={"client": "acme"})
-    _, body = await get(conforming_client, job_id)
-    assert body["status"] == "expired" and body["metadata"] == {"client": "acme"} and body["outputs"] == []
-    clock["now"] = T0 + jobs.RETENTION
-    resp, body = await get(conforming_client, job_id)
-    assert resp.status == 404 and body["error"]["code"] == "not_found"
+@pytest.mark.parametrize("elapsed", [jobs.RETENTION, jobs.RETENTION + timedelta(seconds=1), timedelta(hours=72)])
+async def test_records_outlive_expires_at(conforming_client, v2_app, fake_server, cancels, clock, elapsed):
+    """``expires_at`` bounds output serving only: the record, its labels, workflow and logs stay past it."""
+    finished, canceled, expired = new_id(), new_id(), new_id()
+    for job_id in (finished, canceled, expired):
+        add_record(v2_app, job_id, metadata={"client": "acme"}, priority=4)
+    q = fake_server.prompt_queue
+    q.history[finished] = history_item(finished)
+    q.history[expired] = history_item(expired)
+    q.queued.append(queue_item(canceled))
+    await cancel(conforming_client, canceled)
+    clock["now"] = T0 + elapsed
+    del q.history[expired]
+    want = {finished: "succeeded", canceled: "canceled", expired: "expired"}
+    for job_id, status in want.items():
+        resp, body = await get(conforming_client, job_id)
+        assert (resp.status, body["status"], body["metadata"], body["priority"], body["expires_at"]) == (200, status, {"client": "acme"}, 4, "2026-11-15T12:00:00Z"), job_id
+        resp, body = await get(conforming_client, job_id, op="getJobWorkflow", suffix="/workflow")
+        assert (resp.status, body) == (200, {"workflow": WF, "format": "api"}), job_id
+        resp, _ = await get(conforming_client, job_id, op="getJobLogs", suffix="/logs")
+        assert (resp.status, resp.headers.get("No-Log-Reason")) == (204, "finished"), job_id
+    resp = await conforming_client.get("/api/v2/jobs")
+    listed = {job["id"]: (job["status"], job.get("metadata"), job.get("priority")) for job in (await resp.json())["jobs"]}
+    assert listed == {job_id: (status, {"client": "acme"}, 4) for job_id, status in want.items()}
 
 
 @pytest.mark.asyncio
@@ -405,17 +421,14 @@ async def test_cancel_non_v2_job_keeps_queue_create_time(conforming_client, v2_a
 
 
 @pytest.mark.asyncio
-async def test_non_v2_cancel_record_expires_behind_newer_record(conforming_client, v2_app, fake_server, cancels, clock):
+async def test_non_v2_cancel_record_outlives_expires_at(conforming_client, v2_app, fake_server, cancels, clock):
     clock["now"] = T0 + timedelta(hours=1)
-    newer, pending = new_id(), new_id()
-    add_record(v2_app, newer, created_at=clock["now"])
+    pending = new_id()
     fake_server.prompt_queue.queued.append(queue_item(pending))
     await cancel(conforming_client, pending)
-    clock["now"] = T0 + jobs.RETENTION
+    clock["now"] = T0 + jobs.RETENTION + timedelta(seconds=1)
     resp, body = await get(conforming_client, pending)
-    assert resp.status == 404 and body["error"]["code"] == "not_found"
-    _, body = await get(conforming_client, newer)
-    assert body["status"] == "expired"
+    assert (resp.status, body["status"], body["expires_at"]) == (200, "canceled", "2026-11-15T12:00:00Z")
 
 
 @pytest.mark.asyncio

@@ -102,10 +102,12 @@ async def test_user_isolation(conforming_client, v2_app, multi_user, clock):
 
 
 @pytest.mark.asyncio
-async def test_retention(conforming_client, v2_app, clock):
-    add(v2_app, created_at=T0)
-    clock["now"] = T0 + jobs.RETENTION
-    assert (await list_jobs(conforming_client))[1]["jobs"] == []
+@pytest.mark.parametrize("elapsed", [jobs.RETENTION, jobs.RETENTION + timedelta(seconds=1), timedelta(hours=72)])
+async def test_records_stay_listed_past_expires_at(conforming_client, v2_app, clock, elapsed):
+    job_id = add(v2_app, metadata={"client": "acme"}, created_at=T0)
+    clock["now"] = T0 + elapsed
+    _, data = await list_jobs(conforming_client, "metadata[client]=acme")
+    assert ids(data) == [job_id] and data["jobs"][0]["status"] == "expired" and data["jobs"][0]["metadata"] == {"client": "acme"}
 
 
 @pytest.mark.asyncio
