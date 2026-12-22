@@ -687,6 +687,65 @@ def test_muse_prefetch_depth_gates_to_streaming(monkeypatch):
     assert body._muse_prefetch_depth() == 1
 
 
+def test_muse_prefetch_depth_caches_highest_offset_per_vbar(monkeypatch):
+    class FakeVBAR:
+        def __init__(self, base_addr, watermark):
+            self.base_addr = base_addr
+            self.watermark = watermark
+            self.calls = 0
+
+        def get_watermark(self):
+            self.calls += 1
+            return self.watermark
+
+    target, _ = _mini_model(torch.float32, sliding_window=8, seed=56)
+    body = target.model
+    page = 32 << 20
+    vbar1 = FakeVBAR(base_addr=100, watermark=2)
+    vbar2 = FakeVBAR(base_addr=500, watermark=1)
+
+    low_sub = body.layers[0].self_attn.q_proj
+    high_sub = body.layers[1].self_attn.q_proj
+    other_vbar_sub = body.layers[2].self_attn.q_proj
+    monkeypatch.setattr(low_sub, "_v", (vbar1, 100 + page, 16), raising=False)
+    monkeypatch.setattr(high_sub, "_v", (vbar1, 100 + 2 * page, 16), raising=False)
+    monkeypatch.setattr(other_vbar_sub, "_v", (vbar2, 500 + page // 2, 16), raising=False)
+
+    assert body._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+    assert vbar1.calls == 1
+    assert vbar2.calls == 0  # short-circuited by vbar1
+
+    # Lower watermark check passes through cached reps without re-walking layers.
+    vbar1.watermark = 3
+    vbar1.calls = vbar2.calls = 0
+    assert body._muse_prefetch_depth() == 1
+    assert vbar1.calls == 1
+    assert vbar2.calls == 1
+
+    # Second VBAR crossing watermark still triggers streaming depth.
+    vbar2.watermark = 0
+    vbar1.calls = vbar2.calls = 0
+    assert body._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+    assert vbar1.calls == 1
+    assert vbar2.calls == 1
+
+    # Updating _v on a cached representative invalidates the cache.
+    monkeypatch.setattr(high_sub, "_v", (vbar1, 100 + page, 16), raising=False)
+    vbar2.watermark = 5
+    vbar1.calls = vbar2.calls = 0
+    assert body._muse_prefetch_depth() == 1
+    assert vbar1.calls == 1
+    assert vbar2.calls == 1
+
+    # forward() without past_key_values must skip _muse_prefetch_depth().
+    calls = []
+    orig = body._muse_prefetch_depth
+    monkeypatch.setattr(body, "_muse_prefetch_depth", lambda: (calls.append(1), orig())[1])
+    with torch.no_grad():
+        body.forward(torch.zeros((1, 2), dtype=torch.long))
+    assert calls == []
+
+
 def test_dflash_errors_without_drafter_or_m16_support(monkeypatch):
     target, _ = _mini_model(torch.float32, sliding_window=8, seed=11, with_dflash=False)
     embeds = torch.zeros(1, 2, 64)
@@ -1266,3 +1325,32 @@ def test_global_kv_explicit_attention_no_leakage_after_rollback(accepted):
         clean_cache.prepare_mask(rows, dtype)
         out_clean, _ = attn_layer(h, freqs, cache=clean_cache, spec_decode=True)
     torch.testing.assert_close(out_pref, out_clean, rtol=1e-5, atol=1e-5)
+
+
+def test_muse_prefetch_depth_weakref_does_not_duplicate_state_dict():
+    from types import SimpleNamespace
+
+    cfg = muse.MuseGlimmerConfig(
+        vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, sliding_window=8,
+    )
+    model = muse.MuseGlimmerModel(cfg, device="cpu", dtype=torch.float32, operations=comfy.ops.disable_weight_init)
+    before_keys = set(model.state_dict().keys())
+
+    # Without _v allocations.
+    assert model._muse_prefetch_depth() == 1
+    assert "_vbar_layers_ref" not in model._modules
+    assert set(model.state_dict().keys()) == before_keys
+    assert not any("_vbar_layers_ref" in k for k in model.state_dict().keys())
+
+    # With fake _v allocations on a layer submodule (cached weakref path).
+    watermark = [0]
+    vbar = SimpleNamespace(base_addr=0, get_watermark=lambda: watermark[0])
+    mod = model.layers[0].self_attn.q_proj
+    mod._v = (vbar, 64, 16)
+    assert model._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+    watermark[0] = 1
+    assert model._muse_prefetch_depth() == 1
+    assert "_vbar_layers_ref" not in model._modules
+    assert set(model.state_dict().keys()) == before_keys
+    assert not any("_vbar_layers_ref" in k for k in model.state_dict().keys())

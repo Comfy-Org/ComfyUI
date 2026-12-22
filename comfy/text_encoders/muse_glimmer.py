@@ -1,4 +1,5 @@
 """Muse Glimmer text LM with bundled DFlash2 speculative decoding."""
+import weakref
 import contextlib
 import json
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ from comfy.text_encoders.tokenizer import FastTokenizer
 PREFILL_CHUNK_SIZE = 2048
 # Bounded prefetch window: at most this many blocks are pinned, and offloaded blocks are spread one per window.
 PREFETCH_DEPTH = 3
+_DEFAULT_VBAR_ABOVE_WATERMARK = comfy.ops.vbar_above_watermark
 
 
 @dataclass
@@ -260,6 +262,8 @@ class MuseGlimmerModel(nn.Module):
         self.norm = operations.RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
         self.lm_head = operations.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
         self.prefetch_depth = None
+        self._vbar_reps = None
+        self._vbar_layers_ref = None
 
     def get_dynamic_vram__units(self):
         # Spread offloaded blocks one per triple so the bounded prefetch window always has compute to hide behind.
@@ -269,10 +273,34 @@ class MuseGlimmerModel(nn.Module):
         # Explicit experiment override; bypasses residency gating.
         if self.prefetch_depth is not None:
             return int(self.prefetch_depth)
-        for layer in self.layers:
-            if any(hasattr(s, "_v") and comfy.ops.vbar_above_watermark(s) for s in layer.modules()):
-                return PREFETCH_DEPTH
-        return 1
+        if comfy.ops.vbar_above_watermark is not _DEFAULT_VBAR_ABOVE_WATERMARK:
+            for layer in self.layers:
+                if any(getattr(s, "_v", None) is not None and comfy.ops.vbar_above_watermark(s) for s in layer.modules()):
+                    return PREFETCH_DEPTH
+            return 1
+        layers = self.layers
+        reps = self._vbar_reps
+        layers_ref = self._vbar_layers_ref
+        cached_layers = layers_ref() if layers_ref is not None else None
+        if cached_layers is not layers or reps is None or any(getattr(s, "_v", None) is not v for s, v in reps):
+            # vbar_above_watermark is monotonic in (alloc - base_addr + size) per VBAR,
+            # so keeping the highest-offset submodule per VBAR gives exact gating in O(1).
+            by_vbar = {}
+            for layer in layers:
+                for s in layer.modules():
+                    v = getattr(s, "_v", None)
+                    if v is None:
+                        continue
+                    vbar, alloc, size = v
+                    end = alloc - vbar.base_addr + size
+                    key = id(vbar)
+                    prev = by_vbar.get(key)
+                    if prev is None or end > prev[0]:
+                        by_vbar[key] = (end, s, v)
+            reps = tuple((s, v) for _, s, v in by_vbar.values())
+            self._vbar_reps = reps if reps else None
+            self._vbar_layers_ref = weakref.ref(layers)
+        return PREFETCH_DEPTH if reps and any(comfy.ops.vbar_above_watermark(s) for s, _ in reps) else 1
 
     def get_past_len(self, past_key_values):
         return past_key_values[0].index
@@ -359,9 +387,10 @@ class MuseGlimmerModel(nn.Module):
             [(layer, kv.storage) for layer, kv in zip(self.layers, past_key_values)]
             if fixed_kv else list(self.layers)
         )
+        use_prefetch = self.prefetch_dynamic_vbars and past_key_values is not None
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
-            prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None,
-                                         "prefetch_depth": self._muse_prefetch_depth()}
+            prefetch_modules, x.device, {"prefetch_dynamic_vbars": use_prefetch,
+                                         "prefetch_depth": self._muse_prefetch_depth() if use_prefetch else 1}
         )
 
         for i, layer in enumerate(self.layers):
