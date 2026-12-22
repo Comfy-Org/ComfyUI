@@ -328,16 +328,57 @@ class TestResidualPrefixPoisoning(unittest.TestCase):
         self.assertIn("direct.comfy_quant", sd)
         self.assertIn("wrapped.comfy_quant", sd)
 
-    def test_direct_and_wrapper_collision_is_rejected(self):
-        sd = {"block.weight": torch.empty(1)}
-        metadata = quant_metadata({
+    def test_direct_and_wrapper_collision_is_rejected_before_writing_markers(self):
+        layers = {
+            "unrelated": {"format": "nvfp4"},
             "block": {"format": "nvfp4"},
             "model.diffusion_model.block": {"format": "float8_e4m3fn"},
-        })
+        }
+        block_weight = torch.empty(1)
+        unrelated_weight = torch.empty(1)
+        for aliases in (layers, dict(reversed(list(layers.items())))):
+            with self.subTest(order=list(aliases)):
+                sd = {"block.weight": block_weight, "unrelated.weight": unrelated_weight}
+                with self.assertRaisesRegex(ValueError, r"Conflicting quantization metadata.*block[.]weight"):
+                    comfy.utils.convert_old_quants(sd, "", metadata=quant_metadata(aliases))
 
-        sd, _ = comfy.utils.convert_old_quants(sd, "", metadata=metadata)
+                self.assertEqual(set(sd), {"block.weight", "unrelated.weight"})
+                self.assertIs(sd["block.weight"], block_weight)
+                self.assertIs(sd["unrelated.weight"], unrelated_weight)
 
-        self.assertNotIn("block.comfy_quant", sd)
+    def test_third_alias_with_different_metadata_is_rejected(self):
+        prefix = "model.diffusion_model."
+        # The explicit prefix resolves one alias; the known "model." wrapper resolves another.
+        layers = {
+            "unrelated": {"format": "nvfp4"},
+            "block": {"format": "nvfp4", "extra": 1},
+            f"{prefix}block": {"format": "nvfp4", "extra": 1},
+            "model.block": {"format": "nvfp4", "extra": 2},
+        }
+        marker = torch.tensor([42], dtype=torch.uint8)
+        for aliases in (layers, dict(reversed(list(layers.items())))):
+            with self.subTest(order=list(aliases)):
+                sd = {"block.weight": torch.empty(1), "unrelated.weight": torch.empty(1),
+                      "unrelated.comfy_quant": marker}
+                with self.assertRaisesRegex(ValueError, r"Conflicting quantization metadata.*block[.]weight"):
+                    comfy.utils.convert_old_quants(sd, prefix, metadata=quant_metadata(aliases))
+
+                self.assertNotIn("block.comfy_quant", sd)
+                self.assertIs(sd["unrelated.comfy_quant"], marker)
+
+    def test_aliases_with_different_json_types_are_rejected(self):
+        layers = {
+            "block": {"format": "nvfp4", "extra": {"num_experts": True}},
+            "model.diffusion_model.block": {"format": "nvfp4", "extra": {"num_experts": 1}},
+        }
+        marker = torch.tensor([42], dtype=torch.uint8)
+        for aliases in (layers, dict(reversed(list(layers.items())))):
+            with self.subTest(order=list(aliases)):
+                sd = {"block.weight": torch.empty(1), "block.comfy_quant": marker}
+                with self.assertRaisesRegex(ValueError, r"Conflicting quantization metadata.*block[.]weight"):
+                    comfy.utils.convert_old_quants(sd, "", metadata=quant_metadata(aliases))
+
+                self.assertIs(sd["block.comfy_quant"], marker)
 
     def test_direct_and_model_prefix_targets_are_not_guessed(self):
         sd = {
@@ -356,16 +397,22 @@ class TestResidualPrefixPoisoning(unittest.TestCase):
 
     def test_equivalent_full_and_stripped_metadata_aliases_are_coalesced(self):
         prefix = "model.diffusion_model."
-        layer_config = {"format": "nvfp4"}
-        sd = {f"{prefix}block.weight": torch.empty(1)}
-        metadata = quant_metadata({
-            "block": layer_config,
-            f"{prefix}block": layer_config,
-        })
+        layer_config = {"format": "nvfp4", "extra": {"scale": 2, "input": True}}
+        aliased_config = {"extra": {"input": True, "scale": 2}, "format": "nvfp4"}
+        layers = {"block": layer_config, f"{prefix}block": aliased_config}
 
-        sd, _ = comfy.utils.convert_old_quants(sd, prefix, metadata=metadata)
+        for aliases in (layers, dict(reversed(list(layers.items())))):
+            with self.subTest(order=list(aliases)):
+                sd = {f"{prefix}block.weight": torch.empty(1)}
+                metadata = quant_metadata(aliases)
+                sd, _ = comfy.utils.convert_old_quants(sd, prefix, metadata=metadata)
 
-        self.assertEqual(marker_json(sd, f"{prefix}block.comfy_quant"), layer_config)
+                marker_key = f"{prefix}block.comfy_quant"
+                self.assertEqual(set(sd), {f"{prefix}block.weight", marker_key})
+                self.assertEqual(marker_json(sd, marker_key), layer_config)
+                marker = sd[marker_key]
+                sd, _ = comfy.utils.convert_old_quants(sd, prefix, metadata=metadata)
+                self.assertIs(sd[marker_key], marker)
 
     def test_unmatched_metadata_does_not_create_orphan_marker(self):
         sd = {"present.weight": torch.empty(1)}
@@ -416,6 +463,34 @@ class TestResidualPrefixPoisoning(unittest.TestCase):
         self.assertNotIn("scaled_fp8", sd)
         self.assertIn("block.weight_scale", sd)
         self.assertEqual(marker_json(sd, "block.comfy_quant"), {"format": "float8_e4m3fn"})
+
+    def test_prefixed_legacy_scale_keeps_exact_weight_when_unprefixed_sibling_exists(self):
+        prefix = "model.diffusion_model."
+        weight = torch.tensor([1.0]).to(torch.float8_e4m3fn)
+        sibling_weight = torch.tensor([5.0])
+        sibling_marker = torch.tensor([42], dtype=torch.uint8)
+        scale = torch.tensor(2.0)
+        sd = {
+            f"{prefix}scaled_fp8": torch.tensor([0.0, 0.0]),
+            f"{prefix}block.weight": weight,
+            f"{prefix}block.scale_weight": scale,
+            "block.weight": sibling_weight,
+            "block.comfy_quant": sibling_marker,
+        }
+
+        sd, _ = comfy.utils.convert_old_quants(sd, prefix, metadata={})
+
+        self.assertEqual(set(sd), {
+            f"{prefix}block.weight", f"{prefix}block.weight_scale", f"{prefix}block.comfy_quant",
+            "block.weight", "block.comfy_quant",
+        })
+        self.assertIs(sd[f"{prefix}block.weight"], weight)
+        self.assertIs(sd[f"{prefix}block.weight_scale"], scale)
+        self.assertIs(sd["block.weight"], sibling_weight)
+        self.assertIs(sd["block.comfy_quant"], sibling_marker)
+        self.assertEqual(marker_json(sd, f"{prefix}block.comfy_quant"), {
+            "format": "float8_e4m3fn", "full_precision_matrix_mult": True,
+        })
 
 
 if __name__ == "__main__":
