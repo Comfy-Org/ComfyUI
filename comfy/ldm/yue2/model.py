@@ -64,6 +64,10 @@ class YuE2(nn.Module):
         if frames != yue2_chunks[-1][1]:
             raise ValueError("YuE2 latent duration must match the seconds output of YuE2 Text Encode.")
         config = self.config
+        kv_size = 2 * config.num_key_value_heads * config.head_dim
+        if context.shape[-1] != config.num_hidden_layers * kv_size:
+            raise ValueError(f"YuE2 conditioning holds {context.shape[-1] // kv_size} layers, the diffusion model {config.num_hidden_layers}: "
+                             "load the text encoder and the diffusion model from the same checkpoint.")
         time = self.time_embedder(timestep.to(x.dtype), x.dtype)[:, None]
         output = torch.empty_like(x)
         attention = optimized_attention_for_device(x.device)

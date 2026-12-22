@@ -76,6 +76,35 @@ class YuE2GenerateMusic(io.ComfyNode):
         return io.NodeOutput(conditioning, conditioning[0][1]["yue2_frames"] / FRAMES_PER_SECOND)
 
 
+class YuE2EncodeAceMusicFlashAudioCodes(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="YuE2EncodeAceMusicFlashAudioCodes",
+            display_name="YuE2 Encode ACE Music Flash Audio Codes",
+            category="model/conditioning/yue2",
+            description="Encodes audio codes from ACE Music Flash Generate Music with the YuE2 text encoder. Connect seconds to Empty YuE2 Latent Audio.",
+            inputs=[
+                io.Clip.Input("clip", tooltip="CLIP from the YuE2 checkpoint."),
+                io.Conditioning.Input("conditioning", tooltip="Conditioning from ACE Music Flash Generate Music."),
+                io.String.Input("style", multiline=True, dynamic_prompts=True),
+                io.String.Input("lyrics", multiline=True, dynamic_prompts=True),
+            ],
+            outputs=[io.Conditioning.Output(), io.Float.Output(display_name="seconds")],
+        )
+
+    @classmethod
+    def execute(cls, clip, conditioning, style, lyrics):
+        codes = conditioning[0][1].get("audio_codes") if conditioning else None
+        if not torch.is_tensor(codes) or codes.ndim != 2 or codes.shape[0] != 1 or codes.shape[1] == 0:
+            raise ValueError("Connect conditioning from ACE Music Flash Generate Music with one sequence of audio codes.")
+        tokens = clip.tokenize(style, lyrics=lyrics, cot="off", audio_codes=codes[0].tolist())
+        if "semantic" not in tokens:
+            raise ValueError("Connect CLIP from a YuE2 checkpoint.")
+        conditioning = clip.encode_from_tokens_scheduled(tokens)
+        return io.NodeOutput(conditioning, conditioning[0][1]["yue2_frames"] / FRAMES_PER_SECOND)
+
+
 class EmptyYuE2LatentAudio(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -100,7 +129,7 @@ class EmptyYuE2LatentAudio(io.ComfyNode):
 class YuE2Extension(ComfyExtension):
     @override
     async def get_node_list(self):
-        return [YuE2GenerateABC, YuE2GenerateMusic, EmptyYuE2LatentAudio]
+        return [YuE2GenerateABC, YuE2GenerateMusic, YuE2EncodeAceMusicFlashAudioCodes, EmptyYuE2LatentAudio]
 
 
 async def comfy_entrypoint():

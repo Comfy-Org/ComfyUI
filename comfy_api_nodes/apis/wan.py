@@ -210,16 +210,26 @@ class Wan3TaskCreationRequest(BaseModel):
     parameters: Wan3ParametersField = Field(...)
 
 
+class HappyWanParametersField(BaseModel):
+    reference_task_type: str = Field(...)
+    resolution: str = Field(...)
+    dynamic_range: str | None = Field(None)
+    ratio: str = Field(...)
+    duration: int = Field(..., ge=-1, le=45)
+    audio: bool = Field(...)
+    watermark: bool = Field(...)
+    return_last_frame: bool = Field(True)
+
+
+class HappyWanTaskCreationRequest(BaseModel):
+    model: str = Field(...)
+    input: Wan3InputField = Field(...)
+    parameters: HappyWanParametersField = Field(...)
+
+
 class TaskCreationOutputField(BaseModel):
     task_id: str = Field(...)
     task_status: str = Field(...)
-
-
-class TaskCreationResponse(BaseModel):
-    output: TaskCreationOutputField | None = Field(None)
-    request_id: str = Field(...)
-    code: str | None = Field(None, description="Error code for the failed request.")
-    message: str | None = Field(None, description="Details about the failed request.")
 
 
 class TaskResult(BaseModel):
@@ -238,6 +248,7 @@ class VideoTaskStatusOutputField(TaskCreationOutputField):
     task_id: str = Field(...)
     task_status: str = Field(...)
     video_url: str | None = Field(None)
+    last_frame_url: str | None = Field(None)
     code: str | None = Field(None)
     message: str | None = Field(None)
 

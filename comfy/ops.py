@@ -73,6 +73,16 @@ try:
                 SDPBackend.EFFICIENT_ATTENTION,
                 SDPBackend.MATH,
             ]
+            SDPA_PRIORITY_OVERRIDES = {}
+            if comfy.model_management.WINDOWS and comfy.model_management.is_nvidia():
+                for device in comfy.model_management.get_all_torch_devices():
+                    capability = torch.cuda.get_device_capability(device)
+                    if capability == (9, 0) or capability[0] == 10:
+                        SDPA_PRIORITY_OVERRIDES[device] = [
+                            SDPBackend.CUDNN_ATTENTION,
+                            SDPBackend.FLASH_ATTENTION,
+                            *SDPA_BACKEND_PRIORITY[2:],
+                        ]
 
             SDPA_CONTIGUOUS_KV_L2_SIZE = 0
             if comfy.model_management.is_amd():
@@ -89,7 +99,10 @@ try:
                     kwargs["enable_gqa"] = False
                 if SDPA_CONTIGUOUS_KV_L2_SIZE and sum(t.shape[-2] * t.shape[-1] for t in (k, v) if not t.is_contiguous()) * k.element_size() > SDPA_CONTIGUOUS_KV_L2_SIZE:
                     k, v = k.contiguous(), v.contiguous()
-                with sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True):
+                priority = SDPA_BACKEND_PRIORITY
+                if SDPA_PRIORITY_OVERRIDES:
+                    priority = SDPA_PRIORITY_OVERRIDES.get(q.device, priority)
+                with sdpa_kernel(priority, set_priority=True):
                     if kwargs.get("enable_gqa", False) and attn_mask is not None and q.shape[-3] != k.shape[-3]:
                         dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
                         is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
@@ -128,7 +141,7 @@ def cast_to_input(weight, input, non_blocking=False, copy=True):
 def materialize_meta_param(s, param_keys):
     for param_key in param_keys:
         param = getattr(s, param_key, None)
-        if param is not None and getattr(param, "is_meta", False):
+        if param is not None and getattr(param, "is_meta", False) and not hasattr(param.untyped_storage(), "_comfy_tensor_file_slice"):
             setattr(s, param_key, torch.nn.Parameter(torch.zeros(param.shape, dtype=param.dtype), requires_grad=param.requires_grad))
 
 
@@ -180,18 +193,48 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
         cast_buffer_offset += buffer_size
         return buffer
 
+    group_faults = set()
+    dropped_groups = []
     for s in comfy_modules:
-        signature = comfy_aimdo.model_vbar.vbar_fault(s._v)
-        resident = comfy_aimdo.model_vbar.vbar_signature_compare(signature, s._v_signature)
+        group = s._combined_linear
+        if group is not None and group._v_weight is not None and len(comfy_modules) == 1:
+            group._v_weight = None
+            for m in group.linears:
+                m._v_signature = None
+        if group is None or group._v_weight is None:
+            signature = comfy_aimdo.model_vbar.vbar_fault(s._v)
+            s._prefetch = {
+                "signature": signature,
+                "resident": comfy_aimdo.model_vbar.vbar_signature_compare(signature, s._v_signature),
+            }
+        else:
+            # A combined group's members hold each other's bytes, so one member's miss
+            # is a miss for all of them. Fault the peers now; each keeps that fault's
+            # pin as its own, so every member must be in comfy_modules. An uncombined
+            # group's members fault individually above, which also keeps the
+            # single-module cast path from pinning peers it never releases.
+            if s not in group_faults:
+                for m in group.linears:
+                    signature = comfy_aimdo.model_vbar.vbar_fault(m._v)
+                    m._prefetch = {
+                        "signature": signature,
+                        "resident": comfy_aimdo.model_vbar.vbar_signature_compare(signature, m._v_signature),
+                    }
+                    group_faults.add(m)
+                if not all(m._prefetch["resident"] for m in group.linears):
+                    # Dropped after the loop: a member that already holds its group fault
+                    # must not fall into the uncombined branch and take a second pin.
+                    dropped_groups.append(group)
+                    for m in group.linears:
+                        m._prefetch["resident"] = False
+            group_faults.remove(s)
+        prefetch = s._prefetch
+        signature = prefetch["signature"]
+        resident = prefetch["resident"]
         if return_faulted and (signature is None or not resident):
             fully_faulted = False
-        prefetch = {
-            "signature": signature,
-            "resident": resident,
-        }
 
         if resident:
-            s._prefetch = prefetch
             continue
 
         materialize_meta_param(s, ["weight", "bias"])
@@ -250,7 +293,8 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
                 pin = comfy.pinned_memory.get_pin(m, subset=subset)
             cast_maybe_lowvram_patch(source, pin, offload_stream, xfer_dest2=dest)
 
-        handle_pin(s, pin, xfer_source, xfer_dest, subset=subset, size=dest_size)
+        if not isinstance(s, WritableWeight) or s.read_before_write:
+            handle_pin(s, pin, xfer_source, xfer_dest, subset=subset, size=dest_size)
 
         for param_key in ("weight", "bias"):
             lowvram_source = getattr(s, param_key + "_lowvram_function", None)
@@ -276,8 +320,9 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
         prefetch["cast_dest"] = cast_dest
         prefetch["cast_geometry"] = cast_geometry
         prefetch["needs_cast"] = needs_cast
-        s._prefetch = prefetch
 
+    for group in dropped_groups:
+        group._v_weight = None
     if return_faulted:
         return offload_stream, fully_faulted
     return offload_stream
@@ -286,8 +331,9 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
 def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, want_requant, return_weights=True):
 
     prefetch = getattr(s, "_prefetch", None)
+    resident = prefetch["resident"]
 
-    if prefetch["resident"]:
+    if resident:
         weight = s._v_weight
         bias = s._v_bias
     else:
@@ -306,7 +352,8 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
         if prefetch["signature"] is not None:
             s._v_weight = weight
             s._v_bias = bias
-        s._v_signature = prefetch["signature"]
+            s._v_relayout = False
+        s._v_signature = None
 
     def post_cast(s, param_key, x, dtype, resident, update_weight):
         lowvram_fn = getattr(s, param_key + "_lowvram_function", None)
@@ -347,6 +394,8 @@ def resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, w
     if bias is not None:
         bias = post_cast(s, "bias", bias, bias_dtype, prefetch["resident"], update_weight)
 
+    if not resident:
+        s._v_signature = prefetch["signature"]
     if prefetch["signature"] is not None:
         prefetch["resident"] = True
 
@@ -359,10 +408,7 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
     # will add async-offload support to your cast and improve performance.
     if input is not None:
         if dtype is None:
-            if isinstance(input, QuantizedTensor):
-                dtype = input.params.orig_dtype
-            else:
-                dtype = input.dtype
+            dtype = input.dtype
         if bias_dtype is None:
             bias_dtype = dtype
         if device is None:
@@ -391,22 +437,28 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
     elif hasattr(s, "_v") and s.weight.device != device:
         prefetched = hasattr(s, "_prefetch")
         offload_stream = None
-        offload_device = None
-        if not prefetched:
-            offload_stream = cast_modules_with_vbar([s], dtype, device, bias_dtype, non_blocking)
-            comfy.model_management.sync_stream(device, offload_stream)
+        try:
+            if not prefetched:
+                offload_stream = cast_modules_with_vbar([s], dtype, device, bias_dtype, non_blocking)
+                comfy.model_management.sync_stream(device, offload_stream)
+            weight, bias = resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, want_requant)
+        except BaseException:
+            if not prefetched:
+                comfy.model_management.cleanup_cast_module(s)
+            raise
 
-        weight, bias = resolve_cast_module_with_vbar(s, dtype, device, bias_dtype, compute_dtype, want_requant)
-
+        offload_state = (offload_stream, None, None)
         if not prefetched:
-            if getattr(s, "_prefetch")["signature"] is not None:
-                offload_device = device
+            prefetch = s._prefetch
             for param_key in ("weight", "bias"):
                 lowvram_fn = getattr(s, param_key + "_lowvram_function", None)
                 if lowvram_fn is not None:
                     lowvram_fn.clear_prepared()
             delattr(s, "_prefetch")
-        return format_return((weight, bias, (offload_stream, offload_device, None)), offloadable)
+            if prefetch["signature"] is not None:
+                offload_state = (offload_stream, device, object())
+                comfy.model_management.PENDING_VBAR_CASTS[offload_state[2]] = (s._v, offload_state)
+        return format_return((weight, bias, offload_state), offloadable)
 
 
     if offloadable and (device != s.weight.device or
@@ -458,24 +510,7 @@ def cast_bias_weight(s, input=None, dtype=None, device=None, bias_dtype=None, of
 
 
 def uncast_bias_weight(s, weight, bias, offload_stream):
-    if offload_stream is None:
-        return
-    os, weight_a, bias_a = offload_stream
-    device=None
-    #FIXME: This is really bad RTTI
-    if weight_a is not None and not isinstance(weight_a, torch.Tensor):
-        comfy_aimdo.model_vbar.vbar_unpin(s._v)
-        device = weight_a
-    if os is None:
-        return
-    if device is None:
-        if weight_a is not None:
-            device = weight_a.device
-        else:
-            if bias_a is None:
-                return
-            device = bias_a.device
-    os.wait_stream(comfy.model_management.current_stream(device))
+    comfy.model_management.uncast_weights(offload_stream)
 
 class CastBiasWeightContext:
     # When initialized with no arguments or the first is None, the context
@@ -500,8 +535,51 @@ class CastBiasWeightContext:
 
 class CastWeightBiasOp:
     comfy_cast_weights = False
+    comfy_force_forward = False
     weight_function = []
     bias_function = []
+    _combined_linear = None
+
+class WritableWeight(torch.nn.Module, CastWeightBiasOp):
+    """One runtime tensor, either realized or cast from writable file backing."""
+    # False only when the next use overwrites the complete tensor before reading it.
+    read_before_write = True
+
+    def __init__(self, shape, dtype, device="meta"):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.empty(shape, dtype=dtype, device=device), requires_grad=False)
+        self.bias = None
+        self._pins = {}
+        self._pin_subset = None
+
+    @contextlib.contextmanager
+    def access(self, device, write=True):
+        if not self.comfy_cast_weights:
+            yield self.weight, None
+            return
+        assert hasattr(self, "_prefetch"), "Writable weights require prefetch"
+        with CastBiasWeightContext(self, dtype=self.weight.dtype, device=device, offloadable=True) as values:
+            try:
+                yield values
+            finally:
+                if write and self._v_signature is None:
+                    self.writeback(values[0])
+
+    def writeback(self, value):
+        subset = self._pin_subset
+        pin = comfy.pinned_memory.get_pin(self, subset) if subset is not None else None
+        if pin is None:
+            subset = "weights-fast" if self._pin_state["fast_disk"] else "weights-loaded" if self._v_signature is not None else "weights"
+            comfy.pinned_memory.pin_memory(self, subset=subset)
+            pin = comfy.pinned_memory.get_pin(self, subset)
+        if pin is not None:
+            dest = comfy.memory_management.interpret_gathered_like([self.weight], pin)[0]
+            dest.copy_(value, non_blocking=True)
+            #FIXME use offload streams
+            torch.cuda.current_stream(value.device).synchronize()
+            self._pins[subset]["dirty"] = True
+        else:
+            comfy.memory_management.write_tensor_file_slice(self.weight, value)
 
 class disable_weight_init:
     @staticmethod
@@ -582,20 +660,16 @@ class disable_weight_init:
         def reset_parameters(self):
             return None
 
-        def forward_comfy_cast_weights(self, input, input_act=None, act_weight=None, act_eps=0.0,
-                                       residual=None, residual_scale=None):
+        def forward_comfy_cast_weights(self, input):
             with CastBiasWeightContext(self, input, offloadable=True) as (weight, bias):
-                return linear_input_act_(input, weight, bias, input_act, act_weight, act_eps,
-                                         residual, residual_scale)
+                return torch.nn.functional.linear(input, weight, bias)
 
-        def forward(self, input, input_act=None, act_weight=None, residual=None, residual_scale=None):
+        def forward(self, *args, **kwargs):
             run_every_op()
             if self.comfy_cast_weights or len(self.weight_function) > 0 or len(self.bias_function) > 0:
-                return self.forward_comfy_cast_weights(input, input_act=input_act, act_weight=act_weight,
-                                                       residual=residual, residual_scale=residual_scale)
+                return self.forward_comfy_cast_weights(*args, **kwargs)
             else:
-                return linear_input_act_(input, self.weight, self.bias, input_act, act_weight,
-                                         residual=residual, residual_scale=residual_scale)
+                return super().forward(*args, **kwargs)
 
     class Conv1d(torch.nn.Conv1d, CastWeightBiasOp):
         def reset_parameters(self):
@@ -633,6 +707,8 @@ class disable_weight_init:
 
         def _conv_forward(self, input, weight, bias, autopad=None, *args, **kwargs):
             if autopad == "causal_zero":
+                if input.ndim == 5 and input.shape[2] == 1 and self.padding[0] == 0 and self.padding_mode == "zeros":
+                    return torch.nn.functional.conv2d(input.squeeze(2), weight[:, :, -1], bias, self.stride[1:], self.padding[1:], self.dilation[1:], self.groups).unsqueeze(2)
                 weight = weight[:, :, -input.shape[2]:, :, :]
             if NVIDIA_MEMORY_CONV_BUG_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
                 out = torch.cudnn_convolution(input, weight, self.padding, self.stride, self.dilation, self.groups, benchmark=False, deterministic=False, allow_tf32=True)
@@ -885,7 +961,8 @@ def fp8_linear(self, input):
     Legacy FP8 linear function for backward compatibility.
     Uses QuantizedTensor subclass for dispatch.
     """
-    dtype = self.weight.dtype
+    # With dynamic VRAM the weight is still in its file dtype here, use the dtype it gets cast to.
+    dtype = comfy.memory_management.tensors_to_geometries([self.weight])[0].dtype
     if dtype not in [torch.float8_e4m3fn]:
         return None
 
@@ -927,19 +1004,17 @@ class fp8_ops(manual_cast):
             self.scale_input = None
             return None
 
-        def forward_comfy_cast_weights(self, input, input_act=None, act_weight=None, act_eps=0.0,
-                                       residual=None, residual_scale=None):
-            input = _eager_input_act(input, input_act, act_weight, act_eps)
+        def forward_comfy_cast_weights(self, input):
             if len(self.weight_function) == 0 and len(self.bias_function) == 0:
                 try:
                     out = fp8_linear(self, input)
                     if out is not None:
-                        return _linear_residual(out, residual, residual_scale)
+                        return out
                 except Exception as e:
                     logging.info("Exception during fp8 op: {}".format(e))
 
             with CastBiasWeightContext(self, input, offloadable=True) as (weight, bias):
-                return _linear_residual(torch.nn.functional.linear(input, weight, bias), residual, residual_scale)
+                return torch.nn.functional.linear(input, weight, bias)
 
 CUBLAS_IS_AVAILABLE = False
 try:
@@ -958,14 +1033,12 @@ if CUBLAS_IS_AVAILABLE:
                 with CastBiasWeightContext(self, input, offloadable=True) as (weight, bias):
                     return cublas_half_matmul(input, weight, bias, self._epilogue_str, self.has_bias)
 
-            def forward(self, input, input_act=None, act_weight=None, residual=None, residual_scale=None):
+            def forward(self, *args, **kwargs):
                 run_every_op()
-                input = _eager_input_act(input, input_act, act_weight)
                 if self.comfy_cast_weights or len(self.weight_function) > 0 or len(self.bias_function) > 0:
-                    out = self.forward_comfy_cast_weights(input)
+                    return self.forward_comfy_cast_weights(*args, **kwargs)
                 else:
-                    out = super().forward(input)
-                return _linear_residual(out, residual, residual_scale)
+                    return super().forward(*args, **kwargs)
 
 # ==============================================================================
 # Mixed Precision Operations
@@ -975,7 +1048,6 @@ from .quant_ops import (
     QuantizedTensor,
     QUANT_ALGOS,
     TensorCoreFP8Layout,
-    TensorWiseINT8Layout,
     get_layout_class,
 )
 
@@ -984,9 +1056,16 @@ def _swiglu_eager(x):
     return torch.nn.functional.silu(gate).mul_(up)
 
 
+def _situ_eager(x):
+    # out of place: the training path runs through here
+    hidden, gate = x.chunk(2, dim=-1)
+    return (4.0 * torch.tanh(gate / 4.0) * torch.sigmoid(gate)) * (25.0 * torch.tanh(hidden / 25.0))
+
+
 INPUT_ACT_EAGER = {
     "gelu_tanh": lambda x: torch.nn.functional.gelu(x, approximate="tanh"),
     "swiglu": _swiglu_eager,
+    "situ": _situ_eager,
 }
 
 
@@ -1022,39 +1101,122 @@ def _fp16_linear_wanted(x):
             and x.dtype == torch.float16 and x.is_cuda)
 
 
+def _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps,
+                                   residual, residual_scale):
+    if comfy.model_management.in_training or not isinstance(weight, QuantizedTensor):
+        return NotImplemented
+    with _input_act_weight(x, input_act, act_weight, act_eps) as (act_weight, act_eps):
+        return weight.linear_input_act(
+            x, bias, input_act=input_act, input_act_weight=act_weight, input_act_eps=act_eps,
+            residual=residual, residual_scale=residual_scale,
+        )
+
+
+class CombinedLinear:
+    """A residency-scoped combination of consecutive VBAR linears, not a parameter-owning module.
+
+    All members must belong to one prefetch unit, so they fault, resolve and miss together.
+    Once combined, the members' weights are gone and the model is committed to the
+    combined weight until a miss reloads them. The model owns the split path.
+    """
+    # The model opts the combined weight into small-M layout, as it does per MixedPrecisionOp.
+    comfy_gemv_optimized = False
+
+    @property
+    def _full_precision_mm(self):
+        # The members' flag is live: a text encoder lifts it for generate (use_quantized_matmul)
+        # and restores it for encode, and the combined weight must follow the same contract.
+        return self.linears[0]._full_precision_mm
+
+    def __init__(self, linears):
+        self.linears = linears
+        self._v = None
+        self._v_weight = None
+        for linear in self.linears:
+            linear._combined_linear = self
+
+    def prepare(self, device):
+        """Concatenate the members' resident weights in place; they are gone afterwards."""
+        weights = []
+        for s in self.linears:
+            # FIXME: add bias support if ever needed
+            if (not isinstance(s, MixedPrecisionOp) or not isinstance(s._v_weight, QuantizedTensor)
+                    or s._full_precision_mm or s.comfy_force_forward or s.bias is not None):
+                return
+            # Other formats may concatenate but cannot run the combined linear_input_act path.
+            if s.quant_format not in ("int8_tensorwise", "asym_w4a8_int8", "w6a8_int8"):
+                return
+            weights.append(s._v_weight)
+        # Members are loaded back to back, so their VBAR allocations are consecutive in member order.
+        v = (self.linears[0]._v[0], min(s._v[1] for s in self.linears), sum(s._v[2] for s in self.linears))
+        weight = comfy.memory_management.cat_gathered(weights, comfy_aimdo.torch.aimdo_to_tensor(v, device))
+        if weight is None:
+            return
+        self._v = v
+        self._v_weight = weight
+        for s in self.linears:
+            s._v_weight = None
+
+    def forward(self, x):
+        return self.linear_input_act(x, None)
+
+    def linear_input_act(self, x, input_act, act_weight=None, act_eps=0.0,
+                         residual=None, residual_scale=None):
+        run_every_op()
+        if self._v_weight is None or (self._v is not None and not hasattr(self.linears[0], "_prefetch")):
+            return NotImplemented
+        if self._full_precision_mm:
+            x = _eager_input_act(x, input_act, act_weight, act_eps)
+            out = torch.nn.functional.linear(x, self._v_weight.to(dtype=x.dtype).dequantize())
+            return _linear_residual(out, residual, residual_scale)
+        return _try_quantized_linear_input_act(x, self._v_weight, None, input_act, act_weight, act_eps,
+                                               residual, residual_scale)
+
+
+def _has_linear_cast_hooks(linear):
+    if linear.weight_function or linear.bias_function:
+        return True
+    # Low-VRAM patches have already been applied to resident weights.
+    if hasattr(linear, "_prefetch") and linear._prefetch["resident"]:
+        return False
+    return (getattr(linear, "weight_lowvram_function", None) is not None
+            or getattr(linear, "bias_lowvram_function", None) is not None)
+
+
 def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                      residual=None, residual_scale=None):
+    if isinstance(linear, CombinedLinear):
+        return linear.linear_input_act(x, input_act, act_weight, act_eps, residual, residual_scale)
     run_every_op()
     weight = linear.weight
     quantized = isinstance(weight, QuantizedTensor)
-    if (comfy.model_management.in_training or getattr(linear, "_full_precision_mm", False)
-            or not ((quantized and weight._layout_cls == "TensorWiseINT8Layout"
-                     and not getattr(weight._params, "transposed", False))
-                    or (not quantized and _fp16_linear_wanted(x)))):
+    # A plain dtype change would dequantize the weight, fail the fused op's
+    # layout check and repeat the cast in the module's forward.
+    if (comfy.model_management.in_training or getattr(linear, "comfy_force_forward", False) or getattr(linear, "_full_precision_mm", False)
+            or (quantized and weight.dtype != x.dtype and not _has_linear_cast_hooks(linear))
+            or not (quantized or _fp16_linear_wanted(x))):
         out = linear(_eager_input_act(x, input_act, act_weight, act_eps))
         return _linear_residual(out, residual, residual_scale)
 
     with CastBiasWeightContext(linear, x, offloadable=True,
                                compute_dtype=x.dtype if quantized else None,
                                want_requant=quantized) as (weight, bias):
-        return linear_input_act_(x, weight, bias, input_act, act_weight, act_eps,
-                                 residual, residual_scale, fp16_accumulation=not quantized)
+        if not quantized:
+            return linear_input_act_(x, weight, bias, input_act, act_weight, act_eps,
+                                     residual, residual_scale)
+        out = _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps,
+                                              residual, residual_scale)
+        if out is not NotImplemented:
+            return out
+
+    # A tensor-level fallback cannot replace module-owned input processing.
+    out = linear(_eager_input_act(x, input_act, act_weight, act_eps))
+    return _linear_residual(out, residual, residual_scale)
 
 
 def linear_input_act_(x, weight, bias, input_act=None, act_weight=None, act_eps=0.0,
                       residual=None, residual_scale=None, *, fp16_accumulation=True):
-    """``linear(act(x))``, with ``act`` folded into an INT8 activation quantizer.
-
-    An INT8 linear quantizes its input anyway, so an elementwise activation can
-    ride along inside that kernel instead of writing a full-size intermediate to
-    HBM and reading it straight back. Worth it for an MLP's down-projection,
-    where the intermediate is several times the hidden size, and for a pre-norm
-    block's ``linear(rms_norm(x))`` ("rms_norm", which reads the norm's weight
-    and eps from act_weight/act_eps).
-
-    With ``residual``/``residual_scale`` the result is the pre-norm block's
-    addcmul, ``residual + residual_scale * linear(act(x))``, fused into the
-    INT8 GEMM epilogue where supported.
+    """``linear(act(x))`` with optional residual addcmul, fused where the weight supports it.
 
     Linear weights are already prepared. An RMSNorm module in act_weight owns
     its norm-weight cast context; a tensor uses the supplied act_eps directly.
@@ -1062,34 +1224,24 @@ def linear_input_act_(x, weight, bias, input_act=None, act_weight=None, act_eps=
     if input_act is None and residual is None:
         return torch.nn.functional.linear(x, weight, bias)
 
-    if (comfy.model_management.in_training
-            or not isinstance(weight, QuantizedTensor)
-            or weight._layout_cls != "TensorWiseINT8Layout"
-            or getattr(weight._params, "transposed", False)):
-        x = _eager_input_act(x, input_act, act_weight, act_eps)
-        if (not comfy.model_management.in_training
-                and not isinstance(weight, QuantizedTensor)
-                and fp16_accumulation and _fp16_linear_wanted(x)):
-            return quant_ops.ck.fp16_linear(x, weight, bias, residual=residual, residual_scale=residual_scale)
-        return _linear_residual(torch.nn.functional.linear(x, weight, bias), residual, residual_scale)
+    out = _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps,
+                                          residual, residual_scale)
+    if out is not NotImplemented:
+        return out
+    x = _eager_input_act(x, input_act, act_weight, act_eps)
 
-    qdata, scale = TensorWiseINT8Layout.get_plain_tensors(weight)
-    with _input_act_weight(x, input_act, act_weight, act_eps) as (act_weight, act_eps):
-        return quant_ops.ck.int8_linear(
-            x, qdata, scale, bias, x.dtype,
-            convrot=getattr(weight._params, "convrot", False),
-            convrot_groupsize=getattr(weight._params, "convrot_groupsize", 256),
-            input_act=input_act,
-            input_act_weight=act_weight,
-            input_act_eps=act_eps,
-            residual=residual,
-            residual_scale=residual_scale,
-        )
+    if (not comfy.model_management.in_training
+            and not isinstance(weight, QuantizedTensor)
+            and fp16_accumulation and _fp16_linear_wanted(x)):
+        return quant_ops.ck.fp16_linear(x, weight, bias, residual=residual, residual_scale=residual_scale)
+
+    return _linear_residual(torch.nn.functional.linear(x, weight, bias), residual, residual_scale)
 
 
 # Grouped-scale integer weights that run through the shared INT8 GEMM (comfy_kitchen
 # AsymW4A8Int8Layout): format -> code width, which also fixes the packed weight width K*bits/8.
-_GROUPED_INT8_FORMATS = {"asym_w4a8_int8": 4, "w6a8_int8": 6}
+_GROUPED_INT8_FORMATS = {"w3a8_int8": 3, "asym_w4a8_int8": 4, "w5a8_int8": 5, "w6a8_int8": 6}
+_INT8_COMPUTE_FORMATS = ("int8_tensorwise", "convrot_w4a4", *_GROUPED_INT8_FORMATS)
 
 
 class QuantLinearFunc(torch.autograd.Function):
@@ -1397,6 +1549,10 @@ def _quantized_weight_state_dict(module, sd, prefix, extra_quant_conf=None, extr
 
 class MixedPrecisionOp(CastWeightBiasOp):
     quant_format = None
+    # Prefer small-M execution; Kitchen owns the layout and preserves GEMM support.
+    # Keep opt-in until extensive testing allows unconditional relayout and a single
+    # resident layout/kernel path instead of parallel canonical and packed paths.
+    comfy_gemv_optimized = False
 
     def can_use_quantized_matmul(self, disabled_formats):
         return (self.quant_format in QUANT_ALGOS
@@ -1451,11 +1607,6 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 compute_dtype=None,
                 want_requant=False,
                 weight_only_quant=False,
-                *,
-                input_act=None,
-                act_weight=None,
-                residual=None,
-                residual_scale=None,
             ):
                 if not weight_only_quant:
                     with CastBiasWeightContext(
@@ -1467,10 +1618,6 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     ) as (weight, bias):
                         if self._full_precision_mm and isinstance(weight, QuantizedTensor):
                             weight = weight.dequantize()
-                        if input_act is not None or residual is not None:
-                            return linear_input_act_(input, weight, bias, input_act, act_weight,
-                                                     residual=residual, residual_scale=residual_scale,
-                                                     fp16_accumulation=not isinstance(self.weight, QuantizedTensor))
                         return self._forward(input, weight, bias)
 
                 with CastBiasWeightContext(
@@ -1486,18 +1633,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     weight = weight.to(dtype=input.dtype)
                     return self._forward(input, weight, bias)
 
-            def forward(self, input, input_act=None, act_weight=None, residual=None, residual_scale=None):
+            def forward(self, input, *args, **kwargs):
                 run_every_op()
-                if input_act is not None or residual is not None:
-                    quantized = isinstance(self.weight, QuantizedTensor)
-                    if (not comfy.model_management.in_training and not self._full_precision_mm
-                            and ((quantized and self.weight._layout_cls == "TensorWiseINT8Layout"
-                                  and not getattr(self.weight._params, "transposed", False))
-                                 or (not quantized and _fp16_linear_wanted(input)))):
-                        return self.forward_comfy_cast_weights(input, compute_dtype=input.dtype, want_requant=quantized,
-                                                               input_act=input_act, act_weight=act_weight,
-                                                               residual=residual, residual_scale=residual_scale)
-                    input = _eager_input_act(input, input_act, act_weight)
 
                 # ModelOpt AWQ-style smoothing
                 pre_quant_scale = getattr(self, 'pre_quant_scale', None)
@@ -1530,10 +1667,9 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         if scale is not None:
                             scale = comfy.model_management.cast_to_device(scale, input.device, None)
 
-                        output = QuantLinearFunc.apply(
+                        return QuantLinearFunc.apply(
                             input, weight, bias, self.layout_type, scale, compute_dtype
                         )
-                        return _linear_residual(output, residual, residual_scale)
 
                 # Inference path (unchanged)
                 if _use_quantized and quantize_input:
@@ -1562,7 +1698,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 if reshaped_nd:
                     output = output.reshape((*input_shape[:-1], self.weight.shape[0]))
 
-                return _linear_residual(output, residual, residual_scale)
+                return output
 
             def convert_weight(self, weight, inplace=False, **kwargs):
                 if isinstance(weight, QuantizedTensor):
@@ -1853,9 +1989,7 @@ def get_disabled_quant_formats(device=None):
         disabled.add("float8_e4m3fn")
         disabled.add("float8_e5m2")
     if not comfy.model_management.supports_int8_compute(device):
-        disabled.add("int8_tensorwise")
-        disabled.add("convrot_w4a4")
-        disabled.update(_GROUPED_INT8_FORMATS)
+        disabled.update(_INT8_COMPUTE_FORMATS)
     return disabled
 
 
