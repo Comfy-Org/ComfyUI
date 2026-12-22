@@ -3168,17 +3168,20 @@ class MovieRoll(BaseModel):
         window = 5 * movieroll.WINDOW if chunks == 1 else 4 * movieroll.WINDOW + 1
         return super().memory_required([b, c, window, h, w], cond_shapes) + kv_bytes
 
-    def generate(self, positive, shape, seed, device, options):
+    def generate(self, positive, shape, seed, device, options, model_sampling=None):
         context, extra = positive
         mask = extra.get("attention_mask")
         if mask is not None:
-            context = context[:, mask[0].to(device=context.device, dtype=torch.bool)]
+            mask = mask[0].to(device=context.device, dtype=torch.bool).reshape(-1)
+            if mask.shape[0] == context.shape[1] and mask.any():
+                context = context[:, mask]
         dtype = self.get_dtype_inference()
         context = context.to(device=device, dtype=dtype)
         byt5 = extra.get("conditioning_byt5small")
         if byt5 is not None:
             byt5 = byt5.to(device=device, dtype=dtype)
-        sigmas = self.model_sampling.sigma(torch.arange(1000, -1, -200, device=device, dtype=torch.float32))
+        sampling = self.model_sampling if model_sampling is None else model_sampling
+        sigmas = sampling.sigma(torch.arange(1000, -1, -200, device=device, dtype=torch.float32))
         progress = comfy.utils.ProgressBar((shape[2] - 1) // 4 + movieroll.WINDOW - 1)
         samples = movieroll.rollout(self.diffusion_model, context, byt5, shape, sigmas, seed, options, progress)
         return self.process_latent_out(samples)

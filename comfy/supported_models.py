@@ -2382,8 +2382,14 @@ class MovieRoll(HunyuanVideo15):
     sampling_settings = {"shift": 5.0}
 
     def get_model(self, state_dict, prefix="", device=None):
-        if prefix + "adaln_basis" in state_dict or any(k.startswith(prefix + "double_blocks.") and k.endswith(".weight_scale") for k in state_dict):
-            raise ValueError("Use the original MovieRoll distilled/t2v checkpoint without INT8 or folded AdaLN.")
+        has_unwrapped_scale = any(
+            k.startswith(prefix + "double_blocks.")
+            and k.endswith(".weight_scale")
+            and (k[:-len(".weight_scale")] + ".comfy_quant") not in state_dict
+            for k in state_dict
+        )
+        if prefix + "adaln_basis" in state_dict or has_unwrapped_scale:
+            raise ValueError("Use the original MovieRoll distilled/t2v checkpoint without MovieRoll INT8 or folded AdaLN.")
         return model_base.MovieRoll(self, device=device)
 
 

@@ -114,9 +114,10 @@ class MovieRollDistilledT2V(io.ComfyNode):
         comfy.model_management.load_models_gpu([model], memory_required=model.model.memory_required(shape))
         options = model.model_options["transformer_options"].copy()
         options["prefetch_dynamic_vbars"] = model.is_dynamic()
+        model_sampling = model.get_model_object("model_sampling")
         try:
             model.pre_run()
-            samples = model.model.generate(positive[0], shape, seed, model.load_device, options)
+            samples = model.model.generate(positive[0], shape, seed, model.load_device, options, model_sampling=model_sampling)
         finally:
             model.cleanup()
         return io.NodeOutput({"samples": samples.to(comfy.model_management.intermediate_device()), "downscale_ratio_spacial": 16})

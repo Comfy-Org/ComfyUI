@@ -110,6 +110,7 @@ class MovieRoll(HunyuanVideo):
             return img.view(b, frames, h, w, self.out_channels).movedim(-1, 1)
 
 
+@torch.no_grad()
 def rollout(dit, context, byt5, shape, sigmas, seed, options, progress):
     batch, channels, frames, h, w = shape
     device, dtype = context.device, context.dtype
