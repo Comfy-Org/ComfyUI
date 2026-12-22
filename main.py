@@ -195,7 +195,6 @@ def execute_prestartup_script():
             return True
         except Exception as e:
             logging.error(f"Failed to execute startup-script: {script_path} / {e}")
-            return False
         return False
 
     node_paths = folder_paths.get_folder_paths("custom_nodes")
@@ -239,23 +238,23 @@ def execute_prestartup_script():
             logging.info("{:6.1f} seconds{}: {}".format(n[0], import_message, n[1]))
         logging.info("")
 
-    governance.initialize()
-    apply_custom_paths()
-    init_mime_types()
+governance.initialize()
+apply_custom_paths()
+init_mime_types()
 
-    if args.enable_manager:
-        if importlib.util.find_spec("comfyui_manager"):
-            import comfyui_manager
+if args.enable_manager:
+    if importlib.util.find_spec("comfyui_manager"):
+        import comfyui_manager
 
-            if not comfyui_manager.__file__ or not comfyui_manager.__file__.endswith('__init__.py'):
-                handle_comfyui_manager_unavailable()
-        else:
+        if not comfyui_manager.__file__ or not comfyui_manager.__file__.endswith('__init__.py'):
             handle_comfyui_manager_unavailable()
+    else:
+        handle_comfyui_manager_unavailable()
 
-    if args.enable_manager:
-        comfyui_manager.prestartup()
+if args.enable_manager:
+    comfyui_manager.prestartup()
 
-    execute_prestartup_script()
+execute_prestartup_script()
 
 
 # Main code
@@ -281,31 +280,22 @@ import app.logger
 import hook_breaker_ac10a0
 
 if args.cuda_blocking_sync:
-    import ctypes
-    import sys
     try:
-        if sys.platform == "win32":
-            cuda = ctypes.CDLL("nvcuda.dll")
-        else:
-            cuda = ctypes.CDLL("libcuda.so.1")
-
-        class CUctx_config(ctypes.Structure):
-            _fields_ = [
-                ("Flags", ctypes.c_uint),
-                ("stream", ctypes.c_void_p),
-            ]
-
-        ctx = ctypes.c_void_p()
-        if cuda.cuCtxGetCurrent(ctypes.byref(ctx)) == 0:  # CUDA_SUCCESS
-            config = CUctx_config()
-            config.Flags = 0x00000004  # CU_CTX_SCHED_BLOCKING_SYNC
-            config.stream = None
-            if cuda.cuCtxSetConfig(ctypes.byref(config)) == 0:
-                logging.info("CUDA blocking sync enabled (CU_CTX_SCHED_BLOCKING_SYNC)")
+        import ctypes
+        if torch.cuda.is_available():
+            torch.cuda.init()  # make sure the primary CUDA context exists
+            cuda_driver = ctypes.CDLL("nvcuda.dll") if sys.platform == "win32" else ctypes.CDLL("libcuda.so.1")
+            flags = ctypes.c_uint(0)
+            if cuda_driver.cuCtxGetFlags(ctypes.byref(flags)) == 0:  # CUDA_SUCCESS
+                # Replace only the scheduling bits (CU_CTX_SCHED_MASK = 0x07) with
+                # CU_CTX_SCHED_BLOCKING_SYNC (0x04); keep any unrelated context flags.
+                new_flags = (flags.value & ~0x07) | 0x04
+                if cuda_driver.cuCtxSetFlags(new_flags) == 0:
+                    logging.info("CUDA blocking sync enabled (CU_CTX_SCHED_BLOCKING_SYNC)")
+                else:
+                    logging.warning("Could not set CUDA blocking sync context flags")
             else:
-                logging.warning(f"Failed to set CUDA blocking sync config")
-        else:
-            logging.warning("Failed to get current CUDA context for blocking sync")
+                logging.warning("Could not read current CUDA context flags for blocking sync")
     except Exception as e:
         logging.warning(f"Could not enable CUDA blocking sync: {e}")
 
@@ -576,7 +566,7 @@ def setup_database(asset_manager):
         asset_manager.startup()
     except Exception as e:
         failure, message = database_failure_message(e, get_database_url())
-        if failure != "unsupported_url":  # that error repeats the URL, which may carry a password
+        if failure != "unsupported_url":  # that error repeats the URL, which can carry a password
             logging.debug("Asset database startup failed", exc_info=True)
         stop_startup(failure, message)
 
@@ -594,7 +584,7 @@ def database_failure_message(error, db_url):
     """The kind of failure that stopped the asset database from opening, and how to fix it."""
     if not (db_url.startswith("sqlite:///") or db_url == "sqlite://"):
         return "unsupported_url", ("--database-url must start with sqlite:///, like sqlite:///path/to/comfyui.db, "
-                                    f"or be left out to use the default database.\n{WITHOUT_ASSETS}")
+                                   f"or be left out to use the default database.\n{WITHOUT_ASSETS}")
     location = get_db_path() if db_url.startswith("sqlite:///") else db_url
     kind = error_kind(error)
     detail = getattr(error, "orig", None) or error
@@ -622,12 +612,12 @@ def database_failure_message(error, db_url):
     elif kind == "database_corrupt":
         failure = "corrupt"
         what = f"The asset database '{location}' is corrupt ({detail})."
-        fix = ("Move that file aside, or delete it, and start again: ComfyUI creates a new "
-               "database and rebuilds the asset catalog by rescanning your files.")
+        fix = ("Move that file aside, or delete it, and start again: ComfyUI creates a new database "
+               "and rebuilds the asset catalog by rescanning your files.")
     else:
         failure = "other"
         what = f"Could not open or upgrade the asset database '{location}': {detail}"
-        fix = ("If the database is damaged, move that file aside, and start again: ComfyUI creates a new "
+        fix = ("If the database is damaged, move that file aside and start again: ComfyUI creates a new "
                "database and rebuilds the asset catalog by rescanning your files. Run with --verbose DEBUG for the full error.")
     lines = [what, fix]
     if failure in ("in_use", "locked") and args.database_url is None:
@@ -722,6 +712,7 @@ def start_comfyui(asyncio_loop=None):
         def start_agent(scheme, address, port):
             if open_browser is not None:
                 open_browser(scheme, address, port)
+            app.agent_host.start(prompt_server, scheme, address, port)
         call_on_start = start_agent
 
     async def start_all():
