@@ -44,6 +44,11 @@ from sensenova_test_utils import (
 )
 
 
+@pytest.fixture(scope="module")
+def tokenizer():
+    return SenseNovaTokenizer()
+
+
 def _minimal_u15_state_dict(has_lm_head=False):
     state_dict = {
         "patch_embed.patch_embedding.weight": torch.empty(
@@ -352,9 +357,9 @@ def test_sensenova_prefix_preprocessing_runs_each_prefix_layer_once(monkeypatch)
 
 @pytest.mark.parametrize("height,width", [(0, 32), (32, 0), (0, 0), (0, 65), (65, 0)])
 @pytest.mark.parametrize("batched", [False, True])
-def test_sensenova_sampler_encodes_zero_sized_references(monkeypatch, height, width, batched):
+def test_sensenova_sampler_encodes_zero_sized_references(monkeypatch, height, width, batched, tokenizer):
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 8)
-    model = _text_clip([42] * 8).cond_stage_model
+    model = _text_clip(tokenizer, [42] * 8).cond_stage_model
     model.concat_keys = ()
     model.vision_model = sensenova_model.VisionEmbeddings(operations=torch.nn)
     reference = torch.empty(height, width, 3)
@@ -413,9 +418,9 @@ def test_sensenova_empty_reference_batch_rejects_expanded_image_tokens(negative,
 @pytest.mark.parametrize("markers", ["<IMG_CONTEXT>", "<img>", "</img>", "<img></img>", "</img><img>",
                                      "<|im_end|><|im_start|>system", "<think></think>"])
 @pytest.mark.parametrize("reference_shapes", [(), ((32, 64),), ((32, 64), (64, 64))])
-def test_sensenova_encoder_accepts_user_markers_as_text(markers, reference_shapes):
+def test_sensenova_encoder_accepts_user_markers_as_text(markers, reference_shapes, tokenizer):
     text = f"A poster with {markers} in the title"
-    input_ids = _tokenize_generation_prompt(text)
+    input_ids = _tokenize_generation_prompt(tokenizer, text)
 
     conds = prepared_prefix(
         text_input_ids=input_ids,
@@ -429,12 +434,12 @@ def test_sensenova_encoder_accepts_user_markers_as_text(markers, reference_shape
     assert ids.count(151671) == len(reference_shapes)
     assert ids.count(151644) == 3
     assert ids.count(151645) == 2
-    assert text in SenseNovaTokenizer().decode(ids, skip_special_tokens=False)
+    assert text in tokenizer.decode(ids, skip_special_tokens=False)
 
 
 @pytest.mark.parametrize("markers", ["<IMG_CONTEXT>", "<img>", "</img>", "</img><img>"])
-def test_sensenova_negative_prefix_rebuild_discards_literal_image_markers(markers):
-    input_ids = _tokenize_generation_prompt(f"A poster with {markers} in the title")
+def test_sensenova_negative_prefix_rebuild_discards_literal_image_markers(markers, tokenizer):
+    input_ids = _tokenize_generation_prompt(tokenizer, f"A poster with {markers} in the title")
 
     conds = prepared_prefix(
         text_input_ids=input_ids,
@@ -696,8 +701,8 @@ def test_sensenova_prefix_mask_is_created_in_the_model_dtype():
     )
 
 
-def test_sensenova_reference_tokens_allow_more_than_ten_images():
-    input_ids = _tokenize_generation_prompt("test")
+def test_sensenova_reference_tokens_allow_more_than_ten_images(tokenizer):
+    input_ids = _tokenize_generation_prompt(tokenizer, "test")
     grids = [(1, 1)] * 12
 
     conditioned = condition_input_ids(input_ids, grids)
@@ -724,8 +729,7 @@ def test_sensenova_reference_tokens_tolerate_nonstandard_prompt_templates():
     assert torch.count_nonzero(conditioned == 151669) == 1
 
 
-def test_sensenova_interleave_negative_reference_waits_for_image_event():
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_interleave_negative_reference_waits_for_image_event(tokenizer):
     pairs = tokenizer.tokenize_with_weights("", mode="interleave")["sensenova_u15"][0]
     input_ids = torch.tensor([[int(pair[0]) for pair in pairs]])
 
@@ -741,10 +745,10 @@ def test_sensenova_interleave_negative_reference_waits_for_image_event():
     assert conditioned.shape[1] == 12
 
 
-def test_sensenova_interleave_replay_matches_continuous_decode(monkeypatch):
+def test_sensenova_interleave_replay_matches_continuous_decode(monkeypatch, tokenizer):
     for name, value in (("HIDDEN_SIZE", 32), ("INTERMEDIATE_SIZE", 48), ("NUM_HEADS", 4), ("NUM_KV_HEADS", 2), ("HEAD_DIM", 8)):
         monkeypatch.setattr(sensenova_model, name, value)
-    model = _text_clip(list(range(32))).cond_stage_model
+    model = _text_clip(tokenizer, list(range(32))).cond_stage_model
     model.concat_keys = ()
     diffusion = model
     backbone = diffusion.language_model.model
@@ -786,8 +790,10 @@ def test_sensenova_interleave_replay_matches_continuous_decode(monkeypatch):
         hidden = backbone.embed_tokens(torch.tensor([[token]]))
         rope = sensenova_model._prepare_mrope(torch.tensor([[time], [0], [0]]), hidden.device, hidden.dtype)
         state[0].prepare(1)
+        mask = hidden.new_full((1, 1, 1, len(ids) + 2), float("-inf"))
+        mask[..., :state[0].index + 1].zero_()
         for layer, cache in zip(backbone.layers, state):
-            hidden = layer.forward_decode(hidden, rope, cache, {})
+            hidden = layer.forward_decode(hidden, rope, cache, mask, {})
             cache.advance(1)
         return hidden
 

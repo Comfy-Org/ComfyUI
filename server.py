@@ -8,6 +8,7 @@ import time
 import nodes
 import folder_paths
 import execution
+from comfy_execution.utils import current_prompt_id
 from comfy_execution.jobs import (
     JobStatus,
     get_job,
@@ -60,7 +61,7 @@ if dependencies_available():
     from app.asset_export import AssetExportManager
 
 from app import agent_host
-from app.user_manager import UserManager
+from app.user_manager import UserManager, user_css_file_response
 from app.model_manager import ModelFileManager
 from app.custom_node_manager import CustomNodeManager
 from app.subgraph_manager import SubgraphManager
@@ -124,6 +125,8 @@ async def send_socket_catch_exception(function, message):
 
 # Track deprecated paths that have been warned about to only warn once per file
 _deprecated_paths_warned = set()
+# Routes also served without the /api prefix, filled in by PromptServer.add_routes.
+_unprefixed_api_routes = set()
 
 @web.middleware
 async def deprecation_warning(request: web.Request, handler):
@@ -138,6 +141,14 @@ async def deprecation_warning(request: web.Request, handler):
                 f"[DEPRECATION WARNING] Detected import of deprecated legacy API: {path}. "
                 f"This is likely caused by a custom node extension using outdated APIs. "
                 f"Please update your extensions or contact the extension author for an updated version."
+            )
+    elif request.match_info.route.resource is not None:
+        route_path = request.match_info.route.resource.canonical
+        if route_path in _unprefixed_api_routes and route_path not in _deprecated_paths_warned:
+            _deprecated_paths_warned.add(route_path)
+            logging.warning(
+                f"[DEPRECATION WARNING] {request.method} {route_path} was called without the /api prefix. "
+                f"Unprefixed API routes are deprecated and will be removed; use /api{route_path} instead."
             )
 
     response: web.Response = await handler(request)
@@ -328,8 +339,9 @@ class PromptServer():
         routes = web.RouteTableDef()
         self.routes = routes
         self.last_node_id = None
+        self.last_prompt_id = None
         self.client_id = None
-        self.workflow_metadata = {}
+        self.workflow_metadata = {} # prompt_id -> metadata merged into that prompt's messages
 
         self.on_prompt_handlers = []
 
@@ -1281,13 +1293,13 @@ class PromptServer():
                         break
 
                 if should_interrupt:
-                    nodes.interrupt_processing()
+                    self.prompt_queue.interrupt_prompt(prompt_id)
                 else:
                     logging.info(f"Prompt {prompt_id} is not currently running, skipping interrupt")
             else:
                 # No prompt_id provided, do a global interrupt
                 logging.info("Global interrupt (no prompt_id specified)")
-                nodes.interrupt_processing()
+                self.prompt_queue.interrupt_prompt(None)
 
             return web.Response(status=200)
 
@@ -1326,6 +1338,10 @@ class PromptServer():
         # router freezes in start_multi_address().
         if args.enable_agent:
             agent_host.register(self.app)
+            agent_host.check_frontend(
+                FrontendManager.served_version(self.web_root), args.front_end_version, args.front_end_root,
+                bundled=FrontendManager.serves_bundled(self.web_root),
+            )
         self.user_manager.add_routes(self.routes)
         self.model_file_manager.add_routes(self.routes)
         self.custom_node_manager.add_routes(self.routes, self.app, nodes.LOADED_MODULE_DIRS.items())
@@ -1336,8 +1352,9 @@ class PromptServer():
         # Prefix every route with /api for easier matching for delegation.
         # This is very useful for frontend dev server, which need to forward
         # everything except serving of static files.
-        # Currently both the old endpoints without prefix and new endpoints with
-        # prefix are supported.
+        # The old endpoints without prefix are still served but deprecated: the
+        # deprecation_warning middleware logs once per route when one is used.
+        # The index page and the websocket stay unprefixed.
         api_routes = web.RouteTableDef()
         for route in self.routes:
             # Custom nodes might add extra static routes. Only process non-static
@@ -1345,7 +1362,10 @@ class PromptServer():
             if isinstance(route, web.RouteDef):
                 api_routes.route(route.method, "/api" + route.path)(route.handler, **route.kwargs)
         self.app.add_routes(api_routes)
-        self.app.add_routes(self.routes)
+        for route in self.app.add_routes(self.routes):
+            path = route.resource.canonical
+            if not isinstance(route.resource, web.StaticResource) and path not in ("/", "/ws") and not path.startswith("/api/"):
+                _unprefixed_api_routes.add(path)
         # Registered after the /api duplication above, so these exist only under /api.
         self.deploy_to_cloud_routes.add_routes(self.app)
 
@@ -1386,6 +1406,9 @@ class PromptServer():
                 web.static('/docs', embedded_docs_path)
             ])
 
+        async def get_user_css(request):
+            return user_css_file_response(os.path.join(self.web_root, "user.css"))
+        self.app.router.add_get("/user.css", get_user_css)
         self.app.add_routes([
             web.static('/', self.web_root),
         ])
@@ -1502,7 +1525,7 @@ class PromptServer():
     def send_sync(self, event, data, sid=None):
         if self.workflow_metadata:
             if isinstance(data, dict) and "prompt_id" in data:
-                data = {**self.workflow_metadata, **data}
+                data = {**self.workflow_metadata.get(data["prompt_id"], {}), **data}
             elif (
                 event == BinaryEventTypes.PREVIEW_IMAGE_WITH_METADATA
                 and isinstance(data, tuple)
@@ -1511,10 +1534,9 @@ class PromptServer():
                 and "prompt_id" in data[1]
             ):
                 # Merged here rather than at publication: messages wait in the
-                # queue, so by the time publish_loop sends a preview the next
-                # prompt may already have replaced workflow_metadata, and the
-                # frame would carry the wrong workflow.
-                data = (data[0], {**self.workflow_metadata, **data[1]})
+                # queue, so by the time publish_loop sends a preview the
+                # prompt may already have finished and dropped its metadata.
+                data = (data[0], {**self.workflow_metadata.get(data[1]["prompt_id"], {}), **data[1]})
 
         self.loop.call_soon_threadsafe(
             self.messages.put_nowait, (event, data, sid))
@@ -1601,5 +1623,12 @@ class PromptServer():
 
         # Pack the node_id length as a 4-byte unsigned integer, followed by the node_id bytes
         message = struct.pack(">I", len(node_id_bytes)) + node_id_bytes + text
+        # Clients that opt in get the prompt id prepended, so they can tell concurrent prompts apart.
+        prompt_id_bytes = (current_prompt_id.get() or "").encode("utf-8")
+        message_with_prompt = struct.pack(">I", len(prompt_id_bytes)) + prompt_id_bytes + message
 
-        self.send_sync(BinaryEventTypes.TEXT, message, sid)
+        for target in ([sid] if sid is not None else list(self.sockets.keys())):
+            supported = feature_flags.supports_feature(
+                self.sockets_metadata, target, "supports_progress_text_metadata"
+            )
+            self.send_sync(BinaryEventTypes.TEXT, message_with_prompt if supported else message, target)

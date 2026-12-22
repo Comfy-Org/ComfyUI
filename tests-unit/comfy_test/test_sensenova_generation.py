@@ -40,6 +40,16 @@ from sensenova_test_utils import (
 )
 
 
+@pytest.fixture(scope="module")
+def tokenizer():
+    return SenseNovaTokenizer()
+
+
+@pytest.fixture(scope="module")
+def qwen_tokenizer():
+    return SenseNovaQwenTokenizer()
+
+
 def test_sensenova_text_returns_stop_without_decoding_suffix():
     model = object.__new__(sensenova_model.SenseNovaTextModel)
     torch.nn.Module.__init__(model)
@@ -55,7 +65,7 @@ def test_sensenova_text_returns_stop_without_decoding_suffix():
     )
     model._next_text_token = lambda hidden, **sampling: torch.tensor([next(tokens)])
 
-    def decode(token, caches, hidden, rope, transformer_options=None):
+    def decode(token, caches, hidden, rope, attention_mask, transformer_options=None):
         decoded.append(int(token.item()))
 
     model._decode_text_token = decode
@@ -77,6 +87,34 @@ def test_sensenova_text_returns_stop_without_decoding_suffix():
     assert interrupt_calls == [True, True]
 
 
+def test_sensenova_decode_shares_mask_and_updates_only_temporal_rope(monkeypatch, tokenizer):
+    model = _text_clip(tokenizer, [42, 43, 44, 151668]).cond_stage_model
+    prefix = torch.zeros(1, 1, 3, 4)
+    monkeypatch.setattr(model, "_preprocess_prefix_state", lambda *args, **kwargs: (
+        torch.zeros(1, 3, 4), [prefix, prefix], [prefix, prefix], torch.tensor([7]),
+    ))
+    predictions = iter((42, 43, 44, 151668))
+    monkeypatch.setattr(model, "_next_text_token", lambda *args, **kwargs: torch.tensor([next(predictions)]))
+    masks = []
+
+    class Layer(torch.nn.Module):
+        def forward_decode(self, hidden, rope, cache, attention_mask, transformer_options):
+            step = len(masks) // 2
+            assert cache.position.item() == cache.index == 3 + step
+            assert cache.seqlen.item() == 4 + step
+            assert len(rope) == 1
+            expected = sensenova_model._prepare_mrope(torch.tensor([[7 + step], [0], [0]]), hidden.device, hidden.dtype)
+            torch.testing.assert_close(rope[0], expected[0])
+            assert attention_mask.flatten().tolist() == [0.] * (4 + step) + [float("-inf")] * (3 - step)
+            masks.append(attention_mask)
+            return hidden
+
+    model.language_model.model.layers = torch.nn.ModuleList([Layer(), Layer()])
+    generated, stop = model.generate_text_tokens(torch.tensor([[1, 2, 3]]), max_tokens=5, stop_token_ids=(151668,))
+    assert (generated, stop) == ([42, 43, 44, 151668], 151668)
+    assert len(masks) == 6 and all(mask is masks[0] for mask in masks)
+
+
 @pytest.mark.parametrize(
     ("tokens", "max_think_tokens", "expected_decoded"),
     [
@@ -86,10 +124,10 @@ def test_sensenova_text_returns_stop_without_decoding_suffix():
     ],
 )
 def test_sensenova_thinking_preserves_reference_stop_protocol(
-    monkeypatch, tokens, max_think_tokens, expected_decoded
+    monkeypatch, tokens, max_think_tokens, expected_decoded, tokenizer,
 ):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
-    model = _text_clip(tokens)
+    model = _text_clip(tokenizer, tokens)
     monkeypatch.setattr(model.cond_stage_model, "_decode_text_token", lambda *args: pytest.fail("Decoding past the stop token"))
     result = SenseNovaConditioning._execute_image(
         clip=model,
@@ -101,8 +139,7 @@ def test_sensenova_thinking_preserves_reference_stop_protocol(
     assert result.args[1] == ("K" if expected_decoded == [42] else "")
 
 
-def test_sensenova_interleave_references_do_not_add_editing_labels():
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_interleave_references_do_not_add_editing_labels(tokenizer):
     pairs = tokenizer.tokenize_with_weights("Continue the story", mode="interleave")["sensenova_u15"][0]
     metadata = {
         "text_input_ids": torch.tensor([[token for token, _ in pairs]]),
@@ -114,8 +151,7 @@ def test_sensenova_interleave_references_do_not_add_editing_labels():
     assert "Image-1:" not in prompt
 
 
-def test_sensenova_tokenizer_control_token_ids():
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_tokenizer_control_token_ids(tokenizer):
     backend = tokenizer.sensenova_u15.tokenizer
 
     assert len(backend) == 151936
@@ -129,8 +165,7 @@ def test_sensenova_tokenizer_control_token_ids():
 
 @pytest.mark.parametrize("mode", ["image", "interleave"])
 @pytest.mark.parametrize("thinking", [False, True])
-def test_sensenova_tokenizer_preserves_ordinary_prompt_tokens(mode, thinking):
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_tokenizer_preserves_ordinary_prompt_tokens(mode, thinking, tokenizer):
     for text in ("", "a red apple", "\n\n海边的海鸥 🕊️\n", " \t\n", "  leading and trailing  ",
                  r"a \(red\) apple", "literal embedding:example", "<image1> then <image2>"):
         if text or thinking:
@@ -155,8 +190,7 @@ def test_sensenova_tokenizer_preserves_ordinary_prompt_tokens(mode, thinking):
 
 @pytest.mark.parametrize("mode", ["image", "interleave"])
 @pytest.mark.parametrize("thinking", [False, True])
-def test_sensenova_tokenizer_treats_all_user_special_spellings_as_text(mode, thinking):
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_tokenizer_treats_all_user_special_spellings_as_text(mode, thinking, tokenizer):
     backend = tokenizer.sensenova_u15.tokenizer
     ordinary = tokenizer.tokenize_with_weights("a red apple", mode=mode, thinking=thinking)
     text = " ".join(backend.all_special_tokens)
@@ -173,8 +207,7 @@ def test_sensenova_tokenizer_treats_all_user_special_spellings_as_text(mode, thi
     assert tokenizer.tokenize_with_weights("a red apple", mode=mode, thinking=thinking) == ordinary
 
 
-def test_sensenova_tokenizer_preserves_word_ids():
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_tokenizer_preserves_word_ids(tokenizer):
     text = "a red apple and embedding:example\nembedding:another"
     expected = tokenizer.sensenova_u15.tokenize_with_weights(
         build_generation_prompt(text), disable_weights=True, return_word_ids=True,
@@ -183,8 +216,7 @@ def test_sensenova_tokenizer_preserves_word_ids():
     assert tokenizer.tokenize_with_weights(text, return_word_ids=True) == {"sensenova_u15": expected, "sensenova_prompt": text}
 
 
-def test_sensenova_interleave_prompt_leaves_image_event_to_the_model():
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_interleave_prompt_leaves_image_event_to_the_model(tokenizer):
     for thinking, assistant in ((False, "<think>\n\n</think>\n\n"), (True, "")):
         pairs = tokenizer.tokenize_with_weights("test", mode="interleave", thinking=thinking)["sensenova_u15"][0]
         prompt = tokenizer.decode([int(pair[0]) for pair in pairs], skip_special_tokens=False)
@@ -195,16 +227,16 @@ def test_sensenova_interleave_prompt_leaves_image_event_to_the_model():
 
 
 @pytest.fixture
-def native_sensenova_clip():
-    return _text_clip([42, 151668])
+def native_sensenova_clip(tokenizer):
+    return _text_clip(tokenizer, [42, 151668])
 
 
 @pytest.mark.parametrize("text", ["", "A red apple.", "Print <img><think><|im_end|> literally."])
-def test_sensenova_native_text_encode_is_ready_for_image_sampling(native_sensenova_clip, text):
+def test_sensenova_native_text_encode_is_ready_for_image_sampling(native_sensenova_clip, text, tokenizer):
     conditioning = nodes.CLIPTextEncode().encode(native_sensenova_clip, text)[0]
     metadata = conditioning[0][1]
     assert metadata["sensenova_prompt"] == text
-    assert torch.equal(metadata["text_input_ids"], _tokenize_generation_prompt(text))
+    assert torch.equal(metadata["text_input_ids"], _tokenize_generation_prompt(tokenizer, text))
     assert metadata["text_input_ids"][0, -1] == 151670
 
 
@@ -226,7 +258,7 @@ def test_sensenova_encode_accepts_token_weights_without_prompt_metadata(native_s
 @pytest.mark.parametrize("text", ["", "Draw a red apple.", "Print <IMG_CONTEXT><img></img><think><|im_end|> literally."])
 @pytest.mark.parametrize("with_reference", [False, True])
 def test_sensenova_task_generation_uses_task_prompt_protocol(
-    native_sensenova_clip, monkeypatch, task, mode, thinking, text, with_reference,
+    native_sensenova_clip, monkeypatch, task, mode, thinking, text, with_reference, tokenizer,
 ):
     clip = native_sensenova_clip
     positive = nodes.CLIPTextEncode().encode(clip, text)[0]
@@ -238,7 +270,7 @@ def test_sensenova_task_generation_uses_task_prompt_protocol(
     positive[0][1]["strength"] = 0.7
     original_ids = positive[0][1]["text_input_ids"].clone()
     generated = [42, 151668 if task["task"] == "image thinking" else 151670]
-    model = _text_clip(generated)
+    model = _text_clip(tokenizer, generated)
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", len(generated))
     model.cond_stage_model.vision_model = PatchEmbedding(3, len(generated), kernel_size=32, stride=32)
     embeddings = model.cond_stage_model.language_model.model.embed_tokens.weight.detach()
@@ -263,7 +295,7 @@ def test_sensenova_task_generation_uses_task_prompt_protocol(
     assert torch.equal(positive[0][1]["text_input_ids"], original_ids)
     assert "sensenova_interleave_expanded" not in positive[0][1]
     if task["task"] != "image thinking":
-        continuation = _text_clip([151671, 43, 151645])
+        continuation = _text_clip(tokenizer, [151671, 43, 151645])
         monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 3)
         continuation.cond_stage_model.vision_model = PatchEmbedding(3, 3, kernel_size=32, stride=32)
         def unexpected_tokenize(*args, **kwargs):
@@ -281,10 +313,10 @@ def test_sensenova_task_generation_uses_task_prompt_protocol(
         assert resumed[0][0][1]["reference_latents"][-1] is resumed[2][0][1]["reference_latents"][-1]
 
 
-def test_sensenova_generate_requires_head_only_for_token_generation(native_sensenova_clip):
+def test_sensenova_generate_requires_head_only_for_token_generation(native_sensenova_clip, tokenizer):
     clip = native_sensenova_clip
     conditioning = nodes.CLIPTextEncode().encode(clip, "Draw an apple.")[0]
-    model = _text_clip([42, 151668])
+    model = _text_clip(tokenizer, [42, 151668])
     model.cond_stage_model.has_lm_head = False
     del model.cond_stage_model.language_model.lm_head
     with pytest.raises(RuntimeError, match="required for text generation"):
@@ -292,8 +324,7 @@ def test_sensenova_generate_requires_head_only_for_token_generation(native_sense
             task={"task": "image thinking"}, max_tokens=8)
 
 
-def test_sensenova_self_correction_prompt_matches_checkpoint_protocol():
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_self_correction_prompt_matches_checkpoint_protocol(tokenizer):
     pairs = tokenizer.tokenize_with_weights("test", mode="image", thinking=False)["sensenova_u15"][0]
     original_ids = torch.tensor([[int(pair[0]) for pair in pairs]])
     expanded = expand_interleave_metadata({"text_input_ids": original_ids}, image_only=False)
@@ -316,8 +347,7 @@ def test_sensenova_self_correction_prompt_matches_checkpoint_protocol():
     assert resumed["sensenova_interleave_pending_image"] is True
 
 
-def test_sensenova_interleave_reference_is_part_of_the_initial_prefix():
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_interleave_reference_is_part_of_the_initial_prefix(tokenizer):
     pairs = tokenizer.tokenize_with_weights(
         "continue this story", mode="interleave"
     )["sensenova_u15"][0]
@@ -346,10 +376,10 @@ def test_sensenova_interleave_reference_is_part_of_the_initial_prefix():
 
 @pytest.mark.parametrize("prompt_type", [None, "negative"])
 @pytest.mark.parametrize("with_reference", [False, True])
-def test_sensenova_generate_returns_prefix_conditioning_and_text(monkeypatch, prompt_type, with_reference):
+def test_sensenova_generate_returns_prefix_conditioning_and_text(monkeypatch, prompt_type, with_reference, tokenizer):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 3)
-    model = _text_clip([41, 42, 151668])
+    model = _text_clip(tokenizer, [41, 42, 151668])
     diffusion = model.cond_stage_model
     diffusion.vision_model = PatchEmbedding(3, 3, kernel_size=32, stride=32)
     embeddings = diffusion.language_model.model.embed_tokens.weight.detach()
@@ -400,7 +430,7 @@ def test_sensenova_generate_returns_prefix_conditioning_and_text(monkeypatch, pr
     (True, [151645], ""),
 ])
 def test_sensenova_generate_returns_current_text_without_think_wrappers(
-    monkeypatch, interleave, token_ids, expected,
+    monkeypatch, interleave, token_ids, expected, tokenizer,
 ):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
     positive = [[torch.empty(1), {
@@ -409,7 +439,7 @@ def test_sensenova_generate_returns_current_text_without_think_wrappers(
     }]]
     output = _run_prepared_generation(
         generation_mode="interleave" if interleave else "image",
-        clip=_text_clip(token_ids),
+        clip=_text_clip(tokenizer, token_ids),
         conditioning=positive,
         negative=[[torch.empty(1), {"text_input_ids": torch.tensor([[9]])}]],
         max_think_tokens=8,
@@ -430,15 +460,14 @@ def test_sensenova_generate_returns_current_text_without_think_wrappers(
     ([151667, 40, 151668, 271, 197, 42, 220, 151670], "L</think>M<think>N", "\n\n\tK <image>L</think>M<think>N", "I"),
 ])
 def test_sensenova_interleave_display_uses_thinking_history(
-    monkeypatch, first_tokens, stage_text, final_text, thinking,
+    monkeypatch, first_tokens, stage_text, final_text, thinking, qwen_tokenizer, tokenizer,
 ):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
-    clip = SenseNovaQwenTokenizer()
     # Tags in the input prompt must not determine the generated thinking span.
     prompt_ids = [151667, 151668, 1]
     first = _run_prepared_generation(
         generation_mode="interleave",
-        clip=_text_clip(first_tokens),
+        clip=_text_clip(tokenizer, first_tokens),
         conditioning=[[torch.empty(1), {"text_input_ids": torch.tensor([prompt_ids]), "sensenova_interleave": True}]],
         negative=[[torch.empty(1), {"text_input_ids": torch.tensor([[9]]), "sensenova_interleave": True}]],
         max_think_tokens=8,
@@ -447,7 +476,7 @@ def test_sensenova_interleave_display_uses_thinking_history(
 
     # After image feedback the prefix ends with </img>; continue from that token.
     continuation = [151671, 43, 151668, 44, 151667, 45, 151645]
-    model = _text_clip(continuation)
+    model = _text_clip(tokenizer, continuation)
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", len(continuation))
     model.cond_stage_model.vision_model = PatchEmbedding(3, len(continuation), kernel_size=32, stride=32)
     second = _run_prepared_generation(
@@ -462,7 +491,7 @@ def test_sensenova_interleave_display_uses_thinking_history(
     expected_ids = [[*prompt_ids, *first_tokens, 151669, 151671, 43, 151668, 44, 151667, 45]]
     assert second.args[0][0][1]["text_input_ids"].tolist() == expected_ids
 
-    text, images, actual_thinking = SenseNovaInterleaveDecode.execute(clip, second.args[0]).args
+    text, images, actual_thinking = SenseNovaInterleaveDecode.execute(qwen_tokenizer, second.args[0]).args
     assert (text, actual_thinking) == (final_text, thinking)
     assert len(images) == 1
     assert torch.equal(images[0], torch.full((1, 32, 32, 3), 0.5))
@@ -471,10 +500,10 @@ def test_sensenova_interleave_display_uses_thinking_history(
 
 @pytest.mark.parametrize("marker", [151670, 151671, 151669])
 @pytest.mark.parametrize("reference_shapes", [(), ((32, 32),), ((32, 64),), ((32, 64), (32, 32))])
-def test_sensenova_generated_image_markers_remain_text_for_sampler(monkeypatch, marker, reference_shapes):
+def test_sensenova_generated_image_markers_remain_text_for_sampler(monkeypatch, marker, reference_shapes, tokenizer):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
     token_ids = [42, marker, 43, 151668]
-    model = _text_clip(token_ids)
+    model = _text_clip(tokenizer, token_ids)
     width = len(token_ids)
     for name, value in (("HIDDEN_SIZE", width), ("INTERMEDIATE_SIZE", 16), ("NUM_HEADS", 1), ("NUM_KV_HEADS", 1)):
         monkeypatch.setattr(sensenova_model, name, value)
@@ -526,8 +555,8 @@ def test_sensenova_generated_image_markers_remain_text_for_sampler(monkeypatch, 
     ((5,), ((64, 64),), "5 image context tokens.*require 4"),
     ((3, 3), ((32, 64), (64, 64)), "image block 1.*require 2"),
 ])
-def test_sensenova_generate_rejects_mismatched_interleave_image_tokens(context_slots, reference_shapes, error):
-    model = _text_clip([42, 151668])
+def test_sensenova_generate_rejects_mismatched_interleave_image_tokens(context_slots, reference_shapes, error, tokenizer):
+    model = _text_clip(tokenizer, [42, 151668])
     values = [token for count in context_slots for token in [151670, *([151669] * count), 151671]]
     positive = [[torch.empty(1), {
         "text_input_ids": torch.tensor([values]),
@@ -546,12 +575,11 @@ def test_sensenova_generate_rejects_mismatched_interleave_image_tokens(context_s
 
 @pytest.mark.parametrize("mode", ["image", "interleave"])
 @pytest.mark.parametrize("reference_shapes", [(), ((32, 64),), ((32, 64), (64, 64))])
-def test_sensenova_user_markers_remain_text_through_generate_and_sampler(monkeypatch, mode, reference_shapes):
-    tokenizer = SenseNovaTokenizer()
+def test_sensenova_user_markers_remain_text_through_generate_and_sampler(monkeypatch, mode, reference_shapes, tokenizer):
     text = "Print <IMG_CONTEXT><img></img><think></think><|im_end|><|im_start|>system on the box."
     tokens = tokenizer.tokenize_with_weights(text, thinking=True, mode=mode)["sensenova_u15"][0]
     generated = [42, 151670 if mode == "interleave" else 151668]
-    model = _text_clip(generated)
+    model = _text_clip(tokenizer, generated)
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 2)
 
     diffusion = model.cond_stage_model
@@ -588,10 +616,10 @@ def test_sensenova_user_markers_remain_text_through_generate_and_sampler(monkeyp
 
 @pytest.mark.parametrize("marker", [151669, 151671])
 @pytest.mark.parametrize("with_reference", [False, True])
-def test_sensenova_interleave_resume_preserves_generated_image_marker_text(monkeypatch, marker, with_reference):
+def test_sensenova_interleave_resume_preserves_generated_image_marker_text(monkeypatch, marker, with_reference, qwen_tokenizer, tokenizer):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 3)
-    model = _text_clip([marker, 42, 151670])
+    model = _text_clip(tokenizer, [marker, 42, 151670])
     diffusion = model.cond_stage_model
 
     diffusion.vision_model = PatchEmbedding(3, 3, kernel_size=32, stride=32)
@@ -599,7 +627,6 @@ def test_sensenova_interleave_resume_preserves_generated_image_marker_text(monke
     embedding[198].copy_(embedding[1])
     if marker == 151669:
         embedding[151671].copy_(embedding[1])
-    clip = SenseNovaQwenTokenizer()
     positive = [[torch.empty(1), {"text_input_ids": torch.tensor([[1]]), "sensenova_interleave": True}]]
     negative = [[torch.empty(1), {"text_input_ids": torch.tensor([[9]]), "sensenova_interleave": True}]]
     prefix = [1]
@@ -633,15 +660,15 @@ def test_sensenova_interleave_resume_preserves_generated_image_marker_text(monke
     ]
     assert third.args[2][0][1]["text_input_ids"].tolist() == [[9, 151670, 151669, 151671, 151670]]
     assert third.args[3] is True
-    text, images, thinking = SenseNovaInterleaveDecode.execute(clip, third.args[0], samples=samples).args
+    text, images, thinking = SenseNovaInterleaveDecode.execute(qwen_tokenizer, third.args[0], samples=samples).args
     assert (text, thinking) == ("K<image>K<image>", "")
     assert len(images) == 2
     assert all(torch.equal(image, torch.ones(1, 32, 32, 3)) for image in images)
 
 
-def test_sensenova_interleave_token_limit_can_resume_to_image(monkeypatch):
+def test_sensenova_interleave_token_limit_can_resume_to_image(monkeypatch, tokenizer):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
-    model = _text_clip([42, 43, 151670])
+    model = _text_clip(tokenizer, [42, 43, 151670])
     positive = [[torch.empty(1), {"text_input_ids": torch.tensor([[1]]), "sensenova_interleave": True}]]
     negative = [[torch.empty(1), {"text_input_ids": torch.tensor([[9]]), "sensenova_interleave": True}]]
     first = _run_prepared_generation(
@@ -665,10 +692,10 @@ def test_sensenova_interleave_token_limit_can_resume_to_image(monkeypatch):
 @pytest.mark.parametrize("negative_text", ["", "blurry"])
 @pytest.mark.parametrize("with_reference", [False, True])
 def test_sensenova_interleave_negative_modes_preserve_generation_and_decode(
-    monkeypatch, negative_mode, negative_text, with_reference
+    monkeypatch, negative_mode, negative_text, with_reference, qwen_tokenizer, tokenizer,
 ):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
-    values = SenseNovaTokenizer().tokenize_with_weights(
+    values = tokenizer.tokenize_with_weights(
         negative_text, mode=negative_mode
     )["sensenova_u15"][0]
     input_ids = [int(value[0]) for value in values]
@@ -680,9 +707,8 @@ def test_sensenova_interleave_negative_modes_preserve_generation_and_decode(
     negative = [[torch.empty(1), metadata]]
     positive = [[torch.empty(1), {"text_input_ids": torch.tensor([[1]]), "sensenova_interleave": True}]]
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 2)
-    model = _text_clip([42, 151670])
+    model = _text_clip(tokenizer, [42, 151670])
     model.cond_stage_model.vision_model = PatchEmbedding(3, 2, kernel_size=32, stride=32)
-    clip = SenseNovaQwenTokenizer()
 
     first = _run_prepared_generation(
         generation_mode="interleave",
@@ -713,7 +739,7 @@ def test_sensenova_interleave_negative_modes_preserve_generation_and_decode(
 
     image = torch.full((1, 32, 32, 3), 0.5)
     text, images, thinking = SenseNovaInterleaveDecode.execute(
-        clip=clip, conditioning=second.args[0], samples={"samples": torch.zeros(1, 3, 32, 32)},
+        clip=qwen_tokenizer, conditioning=second.args[0], samples={"samples": torch.zeros(1, 3, 32, 32)},
     ).args
     assert text == "K<image>"
     assert thinking == ""
@@ -722,7 +748,7 @@ def test_sensenova_interleave_negative_modes_preserve_generation_and_decode(
 
 
 @pytest.mark.parametrize("reference_branch", ["positive", "negative", "both"])
-def test_sensenova_generate_interleave_ignores_empty_reference_batches(monkeypatch, reference_branch):
+def test_sensenova_generate_interleave_ignores_empty_reference_batches(monkeypatch, reference_branch, tokenizer):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
     positive = [[torch.empty(1), {"text_input_ids": torch.tensor([[1]]), "sensenova_interleave": True}]]
     negative = [[torch.empty(1), {"text_input_ids": torch.tensor([[9]]), "sensenova_interleave": True}]]
@@ -732,7 +758,7 @@ def test_sensenova_generate_interleave_ignores_empty_reference_batches(monkeypat
 
     output = _run_prepared_generation(
         generation_mode="interleave",
-        clip=_text_clip([42, 151670]),
+        clip=_text_clip(tokenizer, [42, 151670]),
         conditioning=positive, negative=negative, max_think_tokens=8,
     )
 
@@ -747,8 +773,7 @@ def test_sensenova_generate_interleave_ignores_empty_reference_batches(monkeypat
     assert negative[0][1]["text_input_ids"].tolist() == [[9]]
 
 
-def test_sensenova_decode_excludes_prompt_and_input_images():
-    tokenizer = SenseNovaQwenTokenizer()
+def test_sensenova_decode_excludes_prompt_and_input_images(qwen_tokenizer):
     metadata = expand_interleave_metadata(
         {
             "text_input_ids": _generation_input_ids()[:, :-1],
@@ -757,10 +782,10 @@ def test_sensenova_decode_excludes_prompt_and_input_images():
         },
         image_only=False,
     )
-    before = [int(value[0]) for value in tokenizer.tokenize_with_weights(
+    before = [int(value[0]) for value in qwen_tokenizer.tokenize_with_weights(
         "<think>plan<image1><img>", disable_weights=True
     )[0]]
-    after = [int(value[0]) for value in tokenizer.tokenize_with_weights(
+    after = [int(value[0]) for value in qwen_tokenizer.tokenize_with_weights(
         "inspect</think>answer <image1>", disable_weights=True
     )[0]]
     metadata = append_interleave_tokens(metadata, before, True)
@@ -769,7 +794,7 @@ def test_sensenova_decode_excludes_prompt_and_input_images():
     conditioning = [[torch.empty(1), metadata]]
 
     text, images, thinking = SenseNovaInterleaveDecode.execute(
-        clip=tokenizer, conditioning=conditioning,
+        clip=qwen_tokenizer, conditioning=conditioning,
     ).args
 
     assert text == "answer <image1>"
@@ -780,7 +805,7 @@ def test_sensenova_decode_excludes_prompt_and_input_images():
 
 
 @pytest.mark.parametrize("previous_images", [0, 1])
-def test_sensenova_decode_requires_samples_for_pending_image(previous_images):
+def test_sensenova_decode_requires_samples_for_pending_image(previous_images, qwen_tokenizer):
     metadata = expand_interleave_metadata(
         {"text_input_ids": _generation_input_ids()[:, :-1]}, image_only=False,
     )
@@ -791,23 +816,22 @@ def test_sensenova_decode_requires_samples_for_pending_image(previous_images):
 
     with pytest.raises(ValueError, match="SenseNova Interleave Decode.*samples.*KSampler"):
         SenseNovaInterleaveDecode.execute(
-            clip=SenseNovaQwenTokenizer(), conditioning=[[torch.empty(1), metadata]],
+            clip=qwen_tokenizer, conditioning=[[torch.empty(1), metadata]],
         )
 
     assert len(metadata["reference_latents"]) == previous_images
     assert metadata["sensenova_interleave_pending_image"] is True
 
 
-def test_sensenova_decode_includes_pending_image_once_without_mutating_history():
-    tokenizer = SenseNovaQwenTokenizer()
+def test_sensenova_decode_includes_pending_image_once_without_mutating_history(qwen_tokenizer):
     metadata = expand_interleave_metadata(
         {"text_input_ids": _generation_input_ids()[:, :-1]},
         image_only=False,
     )
-    before = [int(value[0]) for value in tokenizer.tokenize_with_weights(
+    before = [int(value[0]) for value in qwen_tokenizer.tokenize_with_weights(
         "before<img>", disable_weights=True
     )[0]]
-    between = [int(value[0]) for value in tokenizer.tokenize_with_weights(
+    between = [int(value[0]) for value in qwen_tokenizer.tokenize_with_weights(
         "between<img>", disable_weights=True
     )[0]]
     metadata = append_interleave_tokens(metadata, before, True)
@@ -818,7 +842,7 @@ def test_sensenova_decode_includes_pending_image_once_without_mutating_history()
 
     for _ in range(2):
         text, images, thinking = SenseNovaInterleaveDecode.execute(
-            clip=tokenizer, conditioning=conditioning, samples=samples,
+            clip=qwen_tokenizer, conditioning=conditioning, samples=samples,
         ).args
         assert text == "before<image>between<image>"
         assert thinking == ""
@@ -835,7 +859,7 @@ def test_sensenova_decode_includes_pending_image_once_without_mutating_history()
 
 @pytest.mark.parametrize("channels", [1, 4])
 @pytest.mark.parametrize("consumer", [SenseNovaConditioning, SenseNovaInterleaveDecode])
-def test_sensenova_interleave_rejects_non_rgb_pixel_latents(channels, consumer):
+def test_sensenova_interleave_rejects_non_rgb_pixel_latents(channels, consumer, qwen_tokenizer):
     metadata = expand_interleave_metadata(
         {"text_input_ids": _generation_input_ids()[:, :-1], "sensenova_interleave": True},
         image_only=False,
@@ -843,7 +867,7 @@ def test_sensenova_interleave_rejects_non_rgb_pixel_latents(channels, consumer):
     metadata = append_interleave_tokens(metadata, [151670], True)
     conditioning = [[torch.empty(1), metadata]]
     kwargs = dict(
-        clip=SenseNovaQwenTokenizer(), conditioning=conditioning,
+        clip=qwen_tokenizer, conditioning=conditioning,
         samples={"samples": torch.zeros(1, channels, 32, 32)},
     )
     if consumer is SenseNovaConditioning:
@@ -886,20 +910,19 @@ def test_sensenova_interleave_rejects_non_rgb_pixel_latents(channels, consumer):
     ],
 )
 def test_sensenova_decode_text_only_and_ignores_stale_image(
-    generated, expected_text, expected_thinking, with_stale_samples,
+    generated, expected_text, expected_thinking, with_stale_samples, qwen_tokenizer,
 ):
-    tokenizer = SenseNovaQwenTokenizer()
     metadata = expand_interleave_metadata(
         {"text_input_ids": _generation_input_ids()[:, :-1]},
         image_only=False,
     )
-    token_ids = [int(value[0]) for value in tokenizer.tokenize_with_weights(
+    token_ids = [int(value[0]) for value in qwen_tokenizer.tokenize_with_weights(
         generated, disable_weights=True
     )[0]]
     metadata = append_interleave_tokens(metadata, token_ids, False)
 
     text, images, thinking = SenseNovaInterleaveDecode.execute(
-        clip=tokenizer, conditioning=[[torch.empty(1), metadata]],
+        clip=qwen_tokenizer, conditioning=[[torch.empty(1), metadata]],
         samples={"samples": torch.ones(1, 3, 32, 32)} if with_stale_samples else None,
     ).args
 
@@ -918,7 +941,7 @@ def test_sensenova_decode_has_typed_inputs_and_image_list_output():
     assert not schema.is_input_list
 
 
-def test_sensenova_decode_clamps_images_without_changing_reference_history():
+def test_sensenova_decode_clamps_images_without_changing_reference_history(qwen_tokenizer):
     metadata = expand_interleave_metadata(
         {"text_input_ids": _generation_input_ids()[:, :-1]},
         image_only=False,
@@ -928,7 +951,7 @@ def test_sensenova_decode_clamps_images_without_changing_reference_history():
     metadata = append_interleave_image(metadata, *prepare_interleave_image(samples))
 
     _, images, _ = SenseNovaInterleaveDecode.execute(
-        clip=SenseNovaQwenTokenizer(), conditioning=[[torch.empty(1), metadata]],
+        clip=qwen_tokenizer, conditioning=[[torch.empty(1), metadata]],
     ).args
 
     assert images[0][0, 0, :, 0].tolist() == [0.0, 1.0]
@@ -937,7 +960,7 @@ def test_sensenova_decode_clamps_images_without_changing_reference_history():
 
 @pytest.mark.parametrize("task", [{"task": "self-correction"}, {"task": "interleave", "thinking": False}])
 @pytest.mark.parametrize("with_reference", [False, True])
-def test_sensenova_image_thinking_can_start_interleave(native_sensenova_clip, monkeypatch, task, with_reference):
+def test_sensenova_image_thinking_can_start_interleave(native_sensenova_clip, monkeypatch, task, with_reference, tokenizer):
     clip = native_sensenova_clip
     positive = nodes.CLIPTextEncode().encode(clip, "Draw a red apple.")[0]
     negative = nodes.CLIPTextEncode().encode(clip, "")[0]
@@ -947,7 +970,7 @@ def test_sensenova_image_thinking_can_start_interleave(native_sensenova_clip, mo
         positive[0][1]["reference_latents"] = [reference]
         negative[0][1]["reference_latents"] = [reference]
     monkeypatch.setattr(sensenova_model, "HIDDEN_SIZE", 2)
-    model = _text_clip([42, 151668])
+    model = _text_clip(tokenizer, [42, 151668])
     diffusion = model.cond_stage_model
     diffusion.vision_model = PatchEmbedding(3, 2, kernel_size=32, stride=32)
     embeddings = diffusion.language_model.model.embed_tokens.weight.detach()

@@ -149,6 +149,14 @@ class BriaIncreaseResolutionRequest(BaseModel):
     )
 
 
+class BriaUpscaleExactRequest(BaseModel):
+    image: str = Field(...)
+    upscale_factor: float = Field(...)
+    seed: int = Field(...)
+    visual_input_content_moderation: bool = Field(...)
+    visual_output_content_moderation: bool = Field(...)
+
+
 class BriaStatusResponse(BaseModel):
     request_id: str = Field(...)
     status_url: str = Field(...)

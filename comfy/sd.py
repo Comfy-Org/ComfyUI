@@ -27,6 +27,7 @@ import comfy.ldm.cogvideo.vae
 import comfy.ldm.hunyuan_video.vae
 import comfy.ldm.mmaudio.vae.autoencoder
 import comfy.ldm.audio.vae_sa3
+import comfy.ldm.ace.music_flash_decoder
 import comfy.ldm.minimax_music.dav
 import comfy.ldm.modules.diffusionmodules.model
 import comfy.pixel_space_convert
@@ -102,6 +103,7 @@ import comfy.text_encoders.fibo2
 import comfy.text_encoders.pan2
 
 import comfy.model_patcher
+import comfy.model_state
 import comfy.lora
 import comfy.lora_convert
 import comfy.hooks
@@ -483,15 +485,22 @@ class CLIP:
     def get_key_patches(self):
         return self.patcher.get_key_patches()
 
-    def generate(self, tokens, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.95, min_p=0.0, repetition_penalty=1.0, seed=None, presence_penalty=0.0, mtp=True):
+    def generate(self, tokens, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.95, min_p=0.0, repetition_penalty=1.0, seed=None, presence_penalty=0.0, mtp=True, state=None):
+        """Generate tokens into a model state, reusing the CLIP's managed state model."""
         self.cond_stage_model.reset_clip_options()
+        self.cond_stage_model.set_clip_options({"mtp": mtp})
 
         self.load_model(tokens)
         device = self.patcher.load_device
         self.cond_stage_model.set_clip_options({"layer": None})
         self.cond_stage_model.set_clip_options({"execution_device": device})
 
+        if state is None:
+            state = comfy.model_state.ModelState()
+            model_management.register_ephemeral_model(state)
+        state.owner = self.patcher
         with model_management.cuda_device_context(device), comfy.ops.use_quantized_matmul(self.cond_stage_model, device):
+            self.cond_stage_model.set_clip_options({"model_state": state})
             return self.cond_stage_model.generate(tokens, do_sample=do_sample, max_length=max_length, temperature=temperature, top_k=top_k, top_p=top_p, min_p=min_p, repetition_penalty=repetition_penalty, seed=seed, presence_penalty=presence_penalty, mtp=mtp)
 
     def decode(self, token_ids, skip_special_tokens=True):
@@ -500,7 +509,11 @@ class CLIP:
     def is_dynamic(self):
         return self.patcher.is_dynamic()
 
+SEAMLESS_PAD = 18  # latent cells wrapped around each tiling edge
+
 class VAE:
+    seamless_tiling = (False, False)  # (y, x) edges that wrap around
+
     def __init__(self, sd=None, device=None, config=None, dtype=None, metadata=None, no_init=False):
         if no_init:
             return
@@ -553,6 +566,19 @@ class VAE:
                 self.memory_used_decode = lambda shape, dtype: (shape[-1] * 512 * 1400 + 800_000_000) * model_management.dtype_size(dtype)
                 def _no_encode(*args, **kwargs):
                     raise RuntimeError("MiniMax Music3 DAV cannot encode audio")
+                self.memory_used_encode = _no_encode
+            elif "bottleneck_block.act.inverse_beta" in sd and "pre_split_block.transposed_conv.weight" in sd:
+                self.first_stage_model = comfy.ldm.ace.music_flash_decoder.AceMusicFlashDecoder(comfy.ops.disable_weight_init)
+                self.latent_channels = 128
+                self.output_channels = 2
+                self.upscale_ratio = self.downscale_ratio = 1920
+                self.audio_sample_rate = 48000
+                self.latent_dim = 1
+                self.process_input = self.process_output = lambda audio: audio
+                self.working_dtypes = [torch.float16, torch.float32]
+                self.memory_used_decode = lambda shape, dtype: min(128, shape[-1]) * 4 * 2048 * 512 * model_management.dtype_size(dtype)
+                def _no_encode(*args, **kwargs):
+                    raise RuntimeError("ACE Music Flash provides a decode-only audio model")
                 self.memory_used_encode = _no_encode
             elif "decoder.mid.block_1.mix_factor" in sd:
                 encoder_config = {'double_z': True, 'z_channels': 4, 'resolution': 256, 'in_channels': 3, 'out_ch': 3, 'ch': 128, 'ch_mult': [1, 2, 4, 4], 'num_res_blocks': 2, 'attn_resolutions': [], 'dropout': 0.0}
@@ -1227,6 +1253,7 @@ class VAE:
         n.device = self.device
         n.vae_dtype = self.vae_dtype
         n.output_device = self.output_device
+        n.seamless_tiling = self.seamless_tiling
         if hasattr(self, "conv_out_channels"):
             n.conv_out_channels = self.conv_out_channels
         if hasattr(self, "audio_sample_rate_output"):
@@ -1271,6 +1298,22 @@ class VAE:
 
                 pixels = torch.nn.functional.pad(pixels, (0, self.output_channels - pixels.shape[-1]), mode=mode, value=value)
         return pixels
+
+    def seamless_pad(self, x, dims, scale):
+        # wrap the tiling edges around past the VAE's receptive field so the cropped result is periodic
+        for dim, tile in zip(dims, self.seamless_tiling):
+            if tile:
+                pad = SEAMLESS_PAD * scale
+                x = x.index_select(dim, torch.arange(-pad, x.shape[dim] + pad, device=x.device) % x.shape[dim])
+        return x
+
+    def seamless_crop(self, x, dims, scale):
+        if not any(self.seamless_tiling):
+            return x
+        for dim, tile in zip(dims, self.seamless_tiling):
+            if tile:
+                x = x.narrow(dim, SEAMLESS_PAD * scale, x.shape[dim] - 2 * SEAMLESS_PAD * scale)
+        return x.contiguous()
 
     def vae_output_dtype(self):
         return model_management.intermediate_dtype()
@@ -1364,6 +1407,7 @@ class VAE:
 
     def decode(self, samples_in, vae_options={}):
         self.throw_exception_if_invalid()
+        samples_in = self.seamless_pad(samples_in, (-2, -1), 1)
         pixel_samples = None
         do_tile = False
         if self.latent_dim == 2 and samples_in.ndim == 5:
@@ -1453,7 +1497,7 @@ class VAE:
                         pixel_samples = self.decode_tiled_3d(samples_in, tile_t=tile_t, tile_x=tile, tile_y=tile, overlap=(1, overlap, overlap))
 
         pixel_samples = pixel_samples.to(self.output_device).movedim(1,-1)
-        return pixel_samples
+        return self.seamless_crop(pixel_samples, (-3, -2), self.spacial_compression_decode())
 
     def prepare_decode(self, sample_shape, memory_required=None):
         """For VAEs whose real decode entry point bypasses decode()"""
@@ -1485,6 +1529,7 @@ class VAE:
 
     def decode_tiled(self, samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
         self.throw_exception_if_invalid()
+        samples = self.seamless_pad(samples, (-2, -1), 1)
         memory_used = self.memory_used_decode(self._tile_bounded_shape(samples.shape, tile_x, tile_y, tile_t), self.vae_dtype)
         model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
         dims = samples.ndim - 2
@@ -1513,11 +1558,12 @@ class VAE:
                     args["tile_t"] = max(2, tile_t)
 
                 output = self.decode_tiled_3d(samples, **args)
-        return output.movedim(1, -1)
+        return self.seamless_crop(output.movedim(1, -1), (-3, -2), self.spacial_compression_decode())
 
     def encode(self, pixel_samples):
         self.throw_exception_if_invalid()
         pixel_samples = self.vae_encode_crop_pixels(pixel_samples)
+        pixel_samples = self.seamless_pad(pixel_samples, (-3, -2), self.spacial_compression_encode())
         pixel_samples = pixel_samples.movedim(-1, 1)
         do_tile = False
         if self.latent_dim == 3 and pixel_samples.ndim < 5:
@@ -1569,6 +1615,7 @@ class VAE:
                 else:
                     samples = self.encode_tiled_(pixel_samples)
 
+        samples = self.seamless_crop(samples, (-2, -1), 1)
         if self.format_encoded is not None:
             samples = self.format_encoded(samples)
         return samples
@@ -1576,6 +1623,7 @@ class VAE:
     def encode_tiled(self, pixel_samples, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
         self.throw_exception_if_invalid()
         pixel_samples = self.vae_encode_crop_pixels(pixel_samples)
+        pixel_samples = self.seamless_pad(pixel_samples, (-3, -2), self.spacial_compression_encode())
         dims = self.latent_dim
         pixel_samples = pixel_samples.movedim(-1, 1)
         if dims == 3 and pixel_samples.ndim < 5:
@@ -1621,6 +1669,7 @@ class VAE:
 
                     samples = self.encode_tiled_3d(pixel_samples[:,:,:maximum], **args)
 
+        samples = self.seamless_crop(samples, (-2, -1), 1)
         if self.format_encoded is not None:
             samples = self.format_encoded(samples)
         return samples
@@ -1919,6 +1968,7 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         if clip_type == CLIPType.YUE2 and "yue2_tokenizer_json" in clip_data[0]:
             tokenizer_data["yue2_tokenizer_json"] = clip_data[0].pop("yue2_tokenizer_json")
             detect = comfy.text_encoders.hunyuan_video.llama_detect(clip_data[0])
+            detect["num_hidden_layers"] = comfy.text_encoders.yue2.layer_count(clip_data[0])
             clip_target.clip = comfy.text_encoders.yue2.te(**detect)
             clip_target.tokenizer = comfy.text_encoders.yue2.YuE2Tokenizer
         elif clip_type == CLIPType.MINIMAX and "model.audio_decoder.projection.weight" in clip_data[0]:
@@ -2090,7 +2140,8 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
             else:
                 qwen35_type = {TEModel.QWEN35_08B: "qwen35_08b", TEModel.QWEN35_2B: "qwen35_2b", TEModel.QWEN35_4B: "qwen35_4b", TEModel.QWEN35_9B: "qwen35_9b", TEModel.QWEN35_27B: "qwen35_27b"}[te_model]
                 clip_target.clip = comfy.text_encoders.qwen35.te(**llama_detect(clip_data), model_type=qwen35_type, mtp="mtp.fc.weight" in clip_data[0],
-                    vocab_size=clip_data[0]["model.embed_tokens.weight"].shape[0], tokenizer_json=tokenizer_data.get("{}_tokenizer_json".format(qwen35_type)))
+                    vocab_size=clip_data[0]["model.embed_tokens.weight"].shape[0], tokenizer_json=tokenizer_data.get("{}_tokenizer_json".format(qwen35_type)),
+                    dflash_config=clip_data[0].get("dflash.config"))
                 clip_target.tokenizer = comfy.text_encoders.qwen35.tokenizer(model_type=qwen35_type)
         elif te_model in (TEModel.QWEN3VL_2B, TEModel.QWEN3VL_4B, TEModel.QWEN3VL_8B):
             if clip_type == CLIPType.IDEOGRAM4 and te_model == TEModel.QWEN3VL_8B:  # Ideogram4 reuses the full Qwen3-VL-8B (13-layer tap for conditioning + multimodal generate).

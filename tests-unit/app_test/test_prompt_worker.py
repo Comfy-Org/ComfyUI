@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -57,6 +59,9 @@ class Server:
     last_prompt_id = None
     client_id = None
 
+    def __init__(self) -> None:
+        self.workflow_metadata = {}
+
 
 class AssetManager:
     def __init__(self, resume_error: RuntimeError | None = None) -> None:
@@ -72,18 +77,29 @@ class AssetManager:
             raise self.resume_error
 
 
+class Run:
+    history_result = {}
+    success = True
+    status_messages = []
+    client_id = None
+
+
 class Executor:
     def __init__(self, *args, **kwargs) -> None:
-        self.history_result = {}
-        self.success = True
-        self.status_messages = []
+        pass
 
-    def execute(self, *args, **kwargs) -> None:
-        return None
+    def interrupt(self, prompt_id=None) -> None:
+        pass
+
+    async def wait_for_start(self) -> None:
+        pass
+
+    async def execute_async(self, *args, **kwargs) -> Run:
+        return Run()
 
 
 class ExecuteFailureExecutor(Executor):
-    def execute(self, *args, **kwargs) -> None:
+    async def execute_async(self, *args, **kwargs) -> Run:
         raise RuntimeError("forced execute failure")
 
 
@@ -155,3 +171,21 @@ def test_prompt_worker_resumes_scan_once_the_queue_is_empty(monkeypatch) -> None
 
 def test_prompt_worker_keeps_scan_paused_while_prompts_are_queued(monkeypatch) -> None:
     assert _paused_when_the_worker_asks_for_the_next_prompt(monkeypatch, queued_after_first=1) == [True]
+
+
+def test_final_executing_event_has_workflow_metadata(monkeypatch):
+    server = Mock(workflow_metadata={})
+    queue = main.execution.PromptQueue(server)
+    queue.put((0, "prompt-id", {}, {"workflow_metadata": {"workflow_id": "workflow"}}, [], {}))
+    monkeypatch.setattr(main.execution, "PromptExecutor", Executor)
+    monkeypatch.setattr(Run, "client_id", "client")
+
+    def send(event, data, sid):
+        assert (event, data, sid) == ("executing", {"node": None, "prompt_id": "prompt-id"}, "client")
+        assert server.workflow_metadata[data["prompt_id"]] == {"workflow_id": "workflow"}
+        raise LoopEscape
+
+    server.send_sync.side_effect = send
+    with pytest.raises(LoopEscape):
+        main.prompt_worker(queue, server, AssetManager())
+    assert server.workflow_metadata == {}

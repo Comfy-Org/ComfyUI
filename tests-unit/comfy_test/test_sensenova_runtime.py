@@ -20,6 +20,7 @@ import comfy.model_detection
 import comfy.supported_models
 import comfy.model_management
 import comfy.model_patcher
+import comfy.model_state
 import comfy.quant_ops
 import comfy.model_prefetch
 import comfy.ops
@@ -37,8 +38,13 @@ from sensenova_test_utils import (
 )
 
 
-def _prefix_dtype_clip(monkeypatch, storage_dtype, compute_dtype, offloaded):
-    model = _text_clip([42, 43, 151668])
+@pytest.fixture(scope="module")
+def tokenizer():
+    return comfy.text_encoders.sensenova.SenseNovaTokenizer()
+
+
+def _prefix_dtype_clip(tokenizer, monkeypatch, storage_dtype, compute_dtype, offloaded):
+    model = _text_clip(tokenizer, [42, 43, 151668])
     _add_identity_decoder_layers(monkeypatch, model)
     model.cond_stage_model.to(dtype=compute_dtype)
     diffusion = model.cond_stage_model
@@ -68,9 +74,9 @@ def _prefix_dtype_clip(monkeypatch, storage_dtype, compute_dtype, offloaded):
 @pytest.mark.parametrize("storage_dtype", [torch.float8_e4m3fn, torch.bfloat16])
 @pytest.mark.parametrize("with_reference", [False, True])
 def test_sensenova_sampler_prefix_uses_inference_dtype(
-    monkeypatch, storage_dtype, compute_dtype, offloaded, with_reference,
+    monkeypatch, storage_dtype, compute_dtype, offloaded, with_reference, tokenizer,
 ):
-    model = _prefix_dtype_clip(monkeypatch, storage_dtype, compute_dtype, offloaded)
+    model = _prefix_dtype_clip(tokenizer, monkeypatch, storage_dtype, compute_dtype, offloaded)
     metadata = {
         "text_input_ids": _generation_input_ids(),
         "reference_latents": [torch.ones(1, 32, 32, 3)] if with_reference else [],
@@ -91,10 +97,10 @@ def test_sensenova_sampler_prefix_uses_inference_dtype(
 @pytest.mark.parametrize("with_reference", [False, True])
 @pytest.mark.parametrize("interleave", [False, True])
 def test_sensenova_generate_uses_inference_dtype(
-    monkeypatch, compute_dtype, offloaded, with_reference, interleave,
+    monkeypatch, compute_dtype, offloaded, with_reference, interleave, tokenizer,
 ):
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models, **kwargs: None)
-    model = _prefix_dtype_clip(monkeypatch, torch.float8_e4m3fn, compute_dtype, offloaded)
+    model = _prefix_dtype_clip(tokenizer, monkeypatch, torch.float8_e4m3fn, compute_dtype, offloaded)
     if interleave:
         head = model.cond_stage_model.language_model.lm_head.weight.detach()
         head[151670].copy_(head[151668])
@@ -195,15 +201,18 @@ def test_sensenova_decode_attention_uses_configured_backend(monkeypatch, storage
     ).view(1, 1, 128).expand(1, 8, 128)
     prefix = torch.ones(1, 8, 2, 128, dtype=compute_dtype)
     cache = sensenova_model.FixedKV(
-        torch.zeros(1, 5, 8, 128, dtype=compute_dtype), torch.zeros(1, 5, 8, 128, dtype=compute_dtype), 2,
-        torch.empty(1, dtype=torch.int64), torch.tensor([2], dtype=torch.int32),
+        torch.zeros(1, 5, 8, 128, dtype=compute_dtype), torch.zeros(1, 5, 8, 128, dtype=compute_dtype),
+        2, torch.empty(1, dtype=torch.int64), torch.tensor([2], dtype=torch.int32),
     )
+    mask = hidden.new_full((1, 1, 1, 5), float("-inf"))
+    mask[..., :2].zero_()
     cache.key[:, :2].copy_(prefix.transpose(1, 2))
     cache.value[:, :2].copy_(prefix.transpose(1, 2))
     for position in (2, 3):
         hidden.fill_(position - 1)
         cache.prepare(1)
-        output = attention.forward_decode(hidden, rope, cache, {})
+        mask[..., cache.index].zero_()
+        output = attention.forward_decode(hidden, rope, cache, mask, {})
         cache.advance(1)
 
         assert output.dtype == compute_dtype
@@ -234,7 +243,7 @@ def test_sensenova_plain_cpu_fp8_uses_native_embedding_for_prefill_and_decode(mo
     expected = torch.nn.functional.embedding(ids, embed.weight.float()).bfloat16()
     assert torch.equal(prefix, expected)
     hidden = torch.empty(1, 1, 4, dtype=torch.bfloat16)
-    sensenova_model.SenseNovaTextModel._decode_text_token(model, ids[:, 0], [], hidden, None)
+    sensenova_model.SenseNovaTextModel._decode_text_token(model, ids[:, 0], [], hidden, None, None)
     assert torch.equal(hidden, expected[:, :1])
     assert embed.weight.dtype == storage_dtype
 
@@ -268,7 +277,7 @@ def test_sensenova_quantized_embedding_preserves_native_lookup(quant_format, con
     prefix, _, _, _ = sensenova_model.SenseNovaTextModel._prepare_prefix(model, ids, None, None, None, compute_dtype=torch.bfloat16)
     assert torch.equal(prefix, expected)
     hidden = torch.empty(1, 1, 256, dtype=torch.bfloat16)
-    sensenova_model.SenseNovaTextModel._decode_text_token(model, ids[:, 0], [], hidden, None)
+    sensenova_model.SenseNovaTextModel._decode_text_token(model, ids[:, 0], [], hidden, None, None)
     assert torch.equal(hidden, expected[:, :1])
     assert isinstance(embed.weight, comfy.quant_ops.QuantizedTensor)
 
@@ -316,6 +325,8 @@ def test_sensenova_checkpoint_and_clip_round_trip(small_sensenova, monkeypatch, 
         state, model_options=options, te_model_options=options, disable_dynamic=True,
     )
     assert model is not None and clip is not None and vae is not None
+    for layer in model.model.diffusion_model.layers:
+        assert layer.self_attn.combined_qkv is None and layer.mlp.combined_gate_up is None
     assert state == {}
     assert set(model.model.diffusion_model.state_dict()) == set(image_sd)
     assert set(clip.get_sd()) == set(text_sd)
@@ -387,8 +398,8 @@ def test_sensenova_partial_checkpoint_loading(small_sensenova, monkeypatch, comp
     assert "missing:" not in caplog.text and "unexpected:" not in caplog.text
 
 
-def test_sensenova_native_sampling_and_generation_node():
-    clip = _text_clip([42, 43, 151645])
+def test_sensenova_native_sampling_and_generation_node(tokenizer):
+    clip = _text_clip(tokenizer, [42, 43, 151645])
     tokens = {"text_input_ids": torch.tensor([[1]])}
     assert clip.generate(tokens, do_sample=False, max_length=8) == [42, 43, 151645]
     assert clip.generate(tokens, top_k=1, max_length=8, seed=7) == [42, 43, 151645]
@@ -397,7 +408,8 @@ def test_sensenova_native_sampling_and_generation_node():
     embed = clip.cond_stage_model.language_model.model.embed_tokens.weight.detach()
     embed[271].copy_(embed[1])
     result = TextGenerateV2.execute(clip=clip, prompt="Say hello", max_length=8, sampling_mode={"sampling_mode": "off"})
-    assert result.args == ("KL", "")
+    assert result.args[:2] == ("KL", "")
+    assert isinstance(result.args[2], comfy.model_state.ModelState)
     raw = clip.tokenize("literal <img>", skip_template=True)
     assert clip.decode([pair[0] for pair in raw["sensenova_u15"][0]], skip_special_tokens=False) == "literal <img>"
     custom = clip.tokenize("hello", skip_template=False, system_prompt="Be concise.")
@@ -410,8 +422,8 @@ def test_sensenova_native_sampling_and_generation_node():
     ([42, 151668], 8, [42, 151668]),
     ([42, 43, 44], 2, [42, 43]),
 ])
-def test_sensenova_text_progress_reaches_ui_and_console(monkeypatch, capsys, generated, limit, expected):
-    clip = _text_clip(generated)
+def test_sensenova_text_progress_reaches_ui_and_console(monkeypatch, capsys, generated, limit, expected, tokenizer):
+    clip = _text_clip(tokenizer, generated)
     updates = []
     monkeypatch.setattr(comfy.utils, "PROGRESS_BAR_HOOK", lambda value, total, preview, **kw: updates.append((value, total)))
     monkeypatch.setattr(comfy.utils, "PROGRESS_THROTTLE_MIN_INTERVAL", 0)
@@ -428,8 +440,8 @@ def test_sensenova_text_progress_reaches_ui_and_console(monkeypatch, capsys, gen
 
 
 @pytest.mark.parametrize("phase", ["prefill", "decode", "encode"])
-def test_sensenova_clip_cancellation_releases_prefetch_and_can_retry(monkeypatch, phase):
-    clip = _text_clip([42, 43, 151668])
+def test_sensenova_clip_cancellation_releases_prefetch_and_can_retry(monkeypatch, phase, tokenizer):
+    clip = _text_clip(tokenizer, [42, 43, 151668])
     _add_identity_decoder_layers(monkeypatch, clip)
     monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda *a, **kw: None)
     monkeypatch.setattr(comfy.model_management, "NUM_STREAMS", 1)
@@ -463,8 +475,8 @@ def test_sensenova_clip_cancellation_releases_prefetch_and_can_retry(monkeypatch
     assert comfy.model_prefetch.PREFETCH_QUEUES == []
 
 
-def test_sensenova_clip_uses_native_weight_hooks():
-    clip = _text_clip([42, 43, 151668])
+def test_sensenova_clip_uses_native_weight_hooks(tokenizer):
+    clip = _text_clip(tokenizer, [42, 43, 151668])
     embed = clip.cond_stage_model.language_model.model.embed_tokens.weight.detach().clone()
     delta = torch.zeros_like(embed)
     delta[1] = embed[42] - embed[1]
@@ -533,6 +545,10 @@ def test_sensenova_clip_loader_preserves_quantized_weights(small_sensenova, monk
     for key in quant_keys:
         weight = comfy.utils.get_attr(clip.cond_stage_model, key + ".weight")
         assert isinstance(weight, comfy.quant_ops.QuantizedTensor)
+    for layer in clip.cond_stage_model.language_model.model.layers:
+        attn, mlp = layer.self_attn, layer.mlp
+        assert attn.combined_qkv.linears == (attn.q_proj, attn.k_proj, attn.v_proj)
+        assert mlp.combined_gate_up.linears == (mlp.gate_proj, mlp.up_proj)
     conditioning = clip.encode_from_tokens_scheduled({"text_input_ids": torch.tensor([[1, 2, 3]])})
     assert all(torch.isfinite(key).all() for key in conditioning[0][1]["prefix_keys"])
 
