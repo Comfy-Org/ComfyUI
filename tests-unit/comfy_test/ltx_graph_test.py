@@ -55,7 +55,7 @@ def test_ltxav_forward_scopes_preparation_and_not_outputs(monkeypatch, stg, grap
         return [value.clone() for value in x]
 
     model._process_output = output
-    x = torch.empty(1, 2, 3)
+    x = torch.arange(6, dtype=torch.float32).reshape(1, 2, 3)
     result = model([x, x], torch.ones(1), x, attention_mask=None,
                    transformer_options={"stg_self_attn_blocks": (0,)} if stg else {})
     assert torch.equal(result[0], x)
