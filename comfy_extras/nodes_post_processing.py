@@ -241,7 +241,7 @@ class ImageScaleToTotalPixels(io.ComfyNode):
             category="image/upscaling",
             inputs=[
                 io.Image.Input("image"),
-                io.Combo.Input("upscale_method", options=cls.upscale_methods),
+                io.Combo.Input("upscale_method", options=cls.upscale_methods, default="area"),
                 io.Float.Input("megapixels", default=1.0, min=0.01, max=16.0, step=0.01),
                 io.Int.Input("resolution_steps", default=1, min=1, max=256, advanced=True),
             ],
