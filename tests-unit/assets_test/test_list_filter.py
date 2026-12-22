@@ -364,7 +364,9 @@ async def test_list_optional_total(route_database, include_total, sort, order):
         assert response.status == 200
         body = _asset_list_body(response)
         assert sum("count(" in sql.lower() for sql in statements) == (include_total != "false")
-        assert body["total"] == (0 if include_total == "false" else 5)
+        rows = len(body["assets"])
+        lower_bound = offset + rows + body["has_more"] if rows else 0
+        assert body["total"] == (lower_bound if include_total == "false" else 5)
         assert body["assets"] == baseline["assets"]
         assert body["has_more"] == baseline["has_more"]
         assert body.get("next_cursor") == baseline.get("next_cursor")
@@ -392,7 +394,7 @@ async def test_cursor_without_total(route_database, sort, order):
         assert response.status == 200
         body = _asset_list_body(response)
         ids.extend(asset["id"] for asset in body["assets"])
-        assert body["total"] == 0
+        assert body["total"] == (3, 3, 1)[index], "a cursor page counts from its cursor"
         assert body["has_more"] is (index < 2)
         cursor = body.get("next_cursor")
         assert bool(cursor) is (index < 2)
