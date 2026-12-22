@@ -15,8 +15,10 @@ import comfy_kitchen
 
 from .diffusionmodules.util import AlphaBlender, timestep_embedding
 from .sub_quadratic_attention import efficient_dot_product_attention
+from .torus import torus_match, torus_joint_attention
 
 from comfy import model_management
+from comfy.configurable import ConfigurableModule
 
 if model_management.xformers_enabled():
     import xformers
@@ -73,15 +75,22 @@ def get_attention_function(name: str, default: Any=...) -> Union[Callable, None]
     return REGISTERED_ATTENTION_FUNCTIONS[name]
 
 
-class ComfyAttention(nn.Module):
+class ComfyAttention(ConfigurableModule):
     def __init__(self):
         super().__init__()
         self.config = None
         self.function = None
+        self.method = None
+
+    def with_config(self, encoded_config):
+        attention = ComfyAttention()
+        attention.load_state_dict({"config": encoded_config})
+        return attention
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
         self.config = None
         self.function = None
+        self.method = None
         metadata = state_dict.pop(prefix + "config", None)
         if metadata is not None:
             self.config = json.loads(metadata.numpy().tobytes())
@@ -94,9 +103,16 @@ class ComfyAttention(nn.Module):
                 elif method == "comfy_kitchen_sol":
                     if comfy_kitchen.sol_attn_is_available(model_management.get_torch_device()):
                         self.function = functools.partial(attention_comfy_kitchen_sol, tau=config.get("tau", 1.0))
+                elif method == "comfy_kitchen_spark":
+                    if comfy_kitchen.sol_attn_is_available(model_management.get_torch_device()):
+                        keep_percent = config.get("keep_percent", 20.0)
+                        if not 0 < keep_percent < 100:
+                            raise ValueError("comfy_kitchen_spark keep_percent must be greater than 0 and less than 100")
+                        self.function = functools.partial(attention_comfy_kitchen_sol, spark_topk_ratio=keep_percent / 100.0)
                 else:
                     logging.warning(f"Ignoring unknown attention method {method!r} for {prefix.rstrip('.')}")
                 if self.function is not None:
+                    self.method = method
                     break
         super()._load_from_state_dict(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
 
@@ -217,6 +233,15 @@ def wrap_attn(func):
         try:
             if "_inside_attn_wrapper" not in kwargs:
                 transformer_options = kwargs.get("transformer_options", None)
+                if transformer_options is not None and transformer_options.get("torus"):
+                    # seamless tiling
+                    q, k = (arg.peek() if containers is not None else arg for arg in args[:2])
+                    dim = 2 if kwargs.get("skip_reshape", False) else 1
+                    layout = torus_match(transformer_options["torus"], q.shape[dim], k.shape[dim])
+                    if layout is not None:
+                        if containers is not None:
+                            args = tuple(container.take() for container in containers) + args[3:]
+                        return torus_joint_attention(func, wrapper, layout, *args, **kwargs)
                 remove_attn_wrapper_key = True
                 kwargs["_inside_attn_wrapper"] = True
                 if transformer_options is not None:
@@ -227,7 +252,8 @@ def wrap_attn(func):
                                 return optimized_attention_override.container_function(*args, **kwargs)
                             args = tuple(container.take() for container in containers) + args[3:]
                         return optimized_attention_override(func, *args, **kwargs)
-                if preferred_attention is not None:
+                # Checkpoint-selected low precision kernels are inference only.
+                if preferred_attention is not None and not model_management.in_training:
                     attention = preferred_attention.function
                     if attention is not None:
                         return attention(*args, **kwargs)
@@ -687,7 +713,7 @@ attention_comfy_kitchen_int8.container_function = _attention_comfy_kitchen_int8_
 
 
 @wrap_attn
-def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, *, tau=1.0, **kwargs):
+def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, *, tau=1.0, spark_topk_ratio=0.0, **kwargs):
     if mask is not None:
         return attention_pytorch(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
 
@@ -697,7 +723,8 @@ def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, 
         q, k, v = map(lambda t: t.transpose(1, 2), (q, k, v))
     else:
         q, k, v = _reshape_qkv_to_heads(q, k, v, b, heads, dim_head)
-    out = comfy_kitchen.sol_attn(q, k, v, tau=tau, scale=kwargs.get("scale"))
+    out = comfy_kitchen.sol_attn(q, k, v, tau=tau, scale=kwargs.get("scale"),
+                                 topk_ratio=spark_topk_ratio, key_order_from=0 if spark_topk_ratio else None)
     if skip_output_reshape:
         return out.transpose(1, 2)
     return out.reshape(b, -1, heads * dim_head)

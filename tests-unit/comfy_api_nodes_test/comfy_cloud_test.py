@@ -632,7 +632,7 @@ def _stub_download_session(monkeypatch, responses):
     seen_allow_redirects = []
 
     class Session:
-        def __init__(self, timeout):
+        def __init__(self, timeout, trust_env):
             pass
 
         async def get(self, url, headers, allow_redirects=True):
@@ -818,6 +818,59 @@ def test_disabled_provider_message_reaches_the_user_verbatim():
         "message": "Comfy Cloud is currently unavailable. Please try again later.",
     }
     assert client._friendly_http_message(503, body) == body["message"]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            {
+                "error": "budget_exceeded",
+                "error_type": "budget_exceeded",
+                "message": "Payment Required: a workspace budget has been reached.",
+            },
+            "Payment Required: a workspace budget has been reached.",
+        ),
+        (
+            {
+                "detail": "Payment Required: a workspace budget has been reached.",
+                "error_type": "budget_exceeded",
+            },
+            "Payment Required: a workspace budget has been reached.",
+        ),
+        (
+            {"detail": "A workspace budget has been reached.", "error_type": "budget_exceeded"},
+            "A workspace budget has been reached.",
+        ),
+        (
+            {
+                "error": "insufficient_credits",
+                "error_type": "insufficient_credits",
+                "message": "Payment Required: this team API key bills your team workspace, which has no credits.",
+            },
+            None,
+        ),
+        ({"error_type": "budget_exceeded"}, "Payment Required: a workspace budget has been reached."),
+        (
+            {"error_type": "budget_exceeded", "message": {"text": "over budget"}},
+            "Payment Required: a workspace budget has been reached.",
+        ),
+        (
+            {"error_type": "budget_exceeded", "detail": [{"loc": None, "msg": "over budget"}]},
+            "Payment Required: a workspace budget has been reached.",
+        ),
+        ({"message": "Payment Required"}, None),
+        ("Payment Required", None),
+        (None, None),
+    ],
+)
+def test_payment_required_shows_the_servers_reason_for_a_budget_refusal(body, expected):
+    """A budget refusal shows comfy-api's sentence, or a fixed budget sentence when it sends none.
+    Every other 402 keeps the sentence the frontend opens its credits dialog on."""
+    from comfy_api_nodes.util import client
+
+    msg = client._friendly_http_message(402, body)
+    assert msg == (expected or "Payment Required: Please add credits to your account to use this node.")
 
 
 def test_disabled_provider_is_not_retried():
