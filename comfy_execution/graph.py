@@ -204,6 +204,10 @@ class TopologicalSort:
     def get_ready_nodes(self):
         return [node_id for node_id in self.pendingNodes if self.blockCount[node_id] == 0]
 
+    def is_blocked(self):
+        """True when staging would wait for an external block to be released."""
+        return self.externalBlocks > 0 and len(self.get_ready_nodes()) == 0
+
     def pop_node(self, unique_id):
         del self.pendingNodes[unique_id]
         for blocked_node_id in self.blocking[unique_id]:
@@ -219,10 +223,12 @@ class ExecutionList(TopologicalSort):
     ExecutionList implements a topological dissolve of the graph. After a node is staged for execution,
     it can still be returned to the graph after having further dependencies added.
     """
-    def __init__(self, dynprompt, output_cache, output_link_callback=None):
+    def __init__(self, dynprompt, output_cache, output_link_callback=None, force_rerun=None):
         super().__init__(dynprompt)
         self.output_cache = output_cache
         self.output_link_callback = output_link_callback
+        # Optional predicate: node ids that must run again even with a cached result.
+        self.force_rerun = force_rerun
         self.staged_node_id = None
         self.execution_cache = {}
         self.execution_cache_listeners = {}
@@ -230,6 +236,8 @@ class ExecutionList(TopologicalSort):
         self.completed = set() # Nodes that have finished executing, or were inhibited, in this prompt
 
     def is_cached(self, node_id):
+        if self.force_rerun is not None and self.force_rerun(node_id):
+            return False
         return self.output_cache.get_local(node_id) is not None
 
     def cache_link(self, from_node_id, to_node_id, from_socket=None):
