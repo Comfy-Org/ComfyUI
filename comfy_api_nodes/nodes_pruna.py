@@ -1,14 +1,17 @@
 import uuid
 from io import BytesIO
 
+import av
 from typing_extensions import override
 
 from comfy_api.latest import IO, ComfyExtension, Input, Types
 from comfy_api_nodes.apis.pruna import (
     PrunaAvatarInput,
+    PrunaLipsyncInput,
     PrunaPredictionRequest,
     PrunaPredictionStatusResponse,
     PrunaReferenceVideoInput,
+    PrunaReplaceInput,
     PrunaUpscaleInput,
     PrunaUpscaleRequest,
     PrunaVideoInput,
@@ -24,6 +27,7 @@ from comfy_api_nodes.util import (
     validate_audio_duration,
     validate_images_aspect_ratio_closeness,
     validate_string,
+    validate_video_duration,
 )
 
 VIDEO_MODELS = ["p-video-2"]
@@ -44,6 +48,9 @@ MAX_REFERENCE_SECONDS = 15.0
 MAX_REFERENCE_VIDEO_PIXELS = 1920 * 1080
 PRO_RESOLUTIONS = ["480p", "768p", "1080p", "2k", "4k"]
 MAX_AVATAR_SECONDS = {"2k": 150.0, "4k": 60.0}
+MAX_REPLACE_SECONDS = 120
+MAX_LIPSYNC_SECONDS = 60
+LIPSYNC_MAX_VIDEO_BYTES = 200_000_000
 AVATAR_VOICES = [
     "Achernar (Female)",
     "Achird (Male)",
@@ -816,6 +823,180 @@ class PrunaAvatarNode(IO.ComfyNode):
         )
 
 
+class PrunaReplaceNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="PrunaReplaceNode",
+            display_name="Pruna P-Video-2 Pro Replace",
+            category="partner/video/Pruna",
+            description="Replace one or two people in a video with the people from your photos using Pruna "
+            "P-Video-2 Pro Replace, keeping the motion, camera and sound of the video. The output is 24 fps.",
+            inputs=[
+                IO.Video.Input(
+                    "video",
+                    tooltip=f"Source video, 1 to {MAX_REPLACE_SECONDS} seconds long, "
+                    "with an aspect ratio from 1:4 to 4:1.",
+                ),
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(IO.Image.Input("image"), names=["image_1", "image_2"], min=1),
+                    tooltip="One photo per new person. Two photos are for two people: without a prompt they "
+                    "replace the people from left to right, and if the video shows only one person, "
+                    "a second one is added.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    default="",
+                    tooltip="Optional: who becomes whom. If the video has several people or cuts, say whom to replace "
+                    "in every shot, e.g. 'In every shot, replace only the young woman with the woman from image 1. "
+                    f"Keep the old man unchanged.' Up to {MAX_PROMPT_LENGTH} characters.",
+                ),
+                IO.Combo.Input("resolution", options=PRO_RESOLUTIONS, default="768p"),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    step=1,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
+                expr="""
+                (
+                  $rates := {"480p": 0.0715, "768p": 0.143, "1080p": 0.1716, "2k": 0.2002, "4k": 0.2574};
+                  {"type":"usd","usd": $lookup($rates, widgets.resolution),"format": {"suffix": "/second"}}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        video: Input.Video,
+        images: IO.Autogrow.Type,
+        prompt: str,
+        resolution: str,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_string(prompt, max_length=MAX_PROMPT_LENGTH)
+        photos = [image for image in images.values() if image is not None]
+        if not photos:
+            raise ValueError("Connect at least one photo of the new person.")
+        validate_video_duration(video, min_duration=1, max_duration=MAX_REPLACE_SECONDS)
+        width, height = video.get_dimensions()
+        if not 0.25 <= width / height <= 4:
+            raise ValueError(f"Video aspect ratio must be between 1:4 and 4:1, got {width}x{height}.")
+        video_bytes = BytesIO()
+        video.save_to(video_bytes, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
+        video_bytes.seek(0)
+        with av.open(video_bytes) as container:
+            has_audio = bool(container.streams.audio)
+        video_url = await upload_file_to_comfyapi(cls, video_bytes, f"{uuid.uuid4()}.mp4", "video/mp4", "Uploading video")
+        image_urls = [
+            await upload_image_to_comfyapi(cls, image, mime_type="image/png", wait_label=f"Uploading image {i}")
+            for i, image in enumerate(photos, 1)
+        ]
+        return await _generate_video(
+            cls,
+            "p-video-2-pro-replace",
+            PrunaPredictionRequest(
+                input=PrunaReplaceInput(
+                    video=video_url,
+                    images=image_urls,
+                    instruction_prompt=prompt.strip() or None,
+                    resolution=resolution,
+                    save_audio=has_audio,
+                    seed=seed,
+                )
+            ),
+        )
+
+
+class PrunaLipsyncNode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="PrunaLipsyncNode",
+            display_name="Pruna P-Video-2 Pro Lipsync",
+            category="partner/video/Pruna",
+            description="Sync the lips of a person in a video to new speech using Pruna P-Video-2 Pro Lipsync. "
+            "The speech becomes the soundtrack. The output is 24 fps.",
+            inputs=[
+                IO.Video.Input(
+                    "video",
+                    tooltip="Video with a visible face, at least 1 second long and up to 200 MB as H.264 MP4. "
+                    "With several faces only one is synced. Video larger than 1080p is scaled down.",
+                ),
+                IO.Audio.Input(
+                    "audio",
+                    tooltip="New speech, at least 1 second long. The output is as long as the shorter of the video "
+                    f"and the audio; at least one of them must be {MAX_LIPSYNC_SECONDS} seconds or shorter.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    step=1,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed for the generation. The same seed repeats the result.",
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(expr="""{"type":"usd","usd":0.03575,"format":{"suffix":"/second"}}"""),
+        )
+
+    @classmethod
+    async def execute(cls, video: Input.Video, audio: Input.Audio, seed: int) -> IO.NodeOutput:
+        validate_video_duration(video, min_duration=1)
+        validate_audio_duration(audio, MIN_AUDIO_DURATION)
+        video_seconds = video.get_duration()
+        audio_seconds = audio["waveform"].shape[-1] / audio["sample_rate"]
+        if min(video_seconds, audio_seconds) > MAX_LIPSYNC_SECONDS:
+            raise ValueError(
+                f"The video ({video_seconds:.2f} s) and the audio ({audio_seconds:.2f} s) are both longer than "
+                f"{MAX_LIPSYNC_SECONDS} seconds. Shorten at least one of them."
+            )
+        video_bytes = BytesIO()
+        video.save_to(video_bytes, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
+        video_size = video_bytes.getbuffer().nbytes
+        if video_size > LIPSYNC_MAX_VIDEO_BYTES:
+            raise ValueError(f"The video is {video_size / 1_000_000:.1f} MB as H.264 MP4, the limit is 200 MB.")
+        audio_url = await _upload_audio(cls, audio)
+        video_url = await upload_file_to_comfyapi(cls, video_bytes, f"{uuid.uuid4()}.mp4", "video/mp4", "Uploading video")
+        return await _generate_video(
+            cls,
+            "p-video-2-pro-lipsync",
+            PrunaPredictionRequest(input=PrunaLipsyncInput(video=video_url, audio=audio_url, seed=seed)),
+        )
+
+
 class PrunaExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -825,6 +1006,8 @@ class PrunaExtension(ComfyExtension):
             PrunaPVideoUpscaleNode,
             PrunaReferenceToVideoNode,
             PrunaAvatarNode,
+            PrunaReplaceNode,
+            PrunaLipsyncNode,
         ]
 
 
