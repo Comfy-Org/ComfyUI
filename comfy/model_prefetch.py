@@ -203,19 +203,19 @@ def _ensure_prefetch_ring_pool(device):
     with torch.cuda.device(dev):
         buf0 = torch.empty((PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64, device=dev)
         buf1 = torch.empty((PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64, device=dev)
-        host = torch.empty((2, PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64).pin_memory()
+        host = comfy.model_management.allocate_pinned_host((2, PREFETCH_RING_POOL_CAPACITY, 3), torch.int64, pin=True)
         copied = [torch.cuda.Event(), torch.cuda.Event()]
         oneshot_dev = [
             torch.empty((PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64, device=dev),
             torch.empty((PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64, device=dev),
         ]
-        oneshot_host = torch.empty((2, PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64).pin_memory()
+        oneshot_host = comfy.model_management.allocate_pinned_host((2, PREFETCH_RING_POOL_CAPACITY, 3), torch.int64, pin=True)
         oneshot_copied = [torch.cuda.Event(), torch.cuda.Event()]
         staged_dev = [
             torch.empty((PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64, device=dev),
             torch.empty((PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64, device=dev),
         ]
-        staged_host = torch.empty((2, PREFETCH_RING_POOL_CAPACITY, 3), dtype=torch.int64).pin_memory()
+        staged_host = comfy.model_management.allocate_pinned_host((2, PREFETCH_RING_POOL_CAPACITY, 3), torch.int64, pin=True)
         staged_copied = [torch.cuda.Event(), torch.cuda.Event()]
     pool = {
         "dev": [buf0, buf1],
@@ -446,7 +446,7 @@ def _submit_prefetch_once_locked(clean, dev, *, max_bytes=0, chunk_bytes=PREFETC
         host.copy_(cpu_desc)
         dst = pool["oneshot_dev"][next_parity][:count]
         with torch.cuda.device(dev):
-            dst.copy_(host, non_blocking=True)
+            dst.copy_(host, non_blocking=bool(host.is_pinned()))
             oneshot_copied[next_parity].record(torch.cuda.current_stream(dev))
             # Mark device tracked BEFORE native launch so partial failure still triggers retire.
             ACTIVE_ONESHOT_DEVICES.add(dev)
@@ -607,7 +607,7 @@ def build_prefetch_once_table(
             dst = pool["staged_dev"][next_parity][:total]
             with torch.cuda.device(dev):
                 build_stream = torch.cuda.current_stream(dev)
-                dst.copy_(host, non_blocking=True)
+                dst.copy_(host, non_blocking=bool(host.is_pinned()))
                 h2d_done_event = staged_copied[next_parity]
                 h2d_done_event.record(build_stream)
             build_stream_id = getattr(build_stream, "cuda_stream", id(build_stream))
@@ -929,12 +929,12 @@ class CompiledPrefetchRing:
         dev0 = pool["dev"][0][:count]
         with torch.cuda.device(self.device):
             stream = torch.cuda.current_stream(self.device)
-            dev0.copy_(host[0], non_blocking=True)
+            dev0.copy_(host[0], non_blocking=bool(host[0].is_pinned()))
             copied[0].record(stream)
             if self.kv_rows is not None:
                 host[1].copy_(self._regions_cpu)
                 dev1 = pool["dev"][1][:count]
-                dev1.copy_(host[1], non_blocking=True)
+                dev1.copy_(host[1], non_blocking=bool(host[1].is_pinned()))
                 copied[1].record(stream)
                 self.descriptors_bufs = [dev0, dev1]
                 self.host = host
@@ -1044,7 +1044,7 @@ class CompiledPrefetchRing:
         dst = self.descriptors_bufs[next_parity]
         if self.device.type == "cuda":
             with torch.cuda.device(self.device):
-                dst.copy_(host, non_blocking=True)
+                dst.copy_(host, non_blocking=bool(host.is_pinned()))
                 self.copied[next_parity].record(torch.cuda.current_stream(self.device))
         else:
             dst.copy_(host)

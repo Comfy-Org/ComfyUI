@@ -10,6 +10,8 @@ from concurrent.futures import Future
 
 import torch
 
+import comfy.model_management
+
 
 DEFAULT_CACHE_BYTES = 16 << 20
 
@@ -64,6 +66,7 @@ class HostPLEStagingCache:
         self.hits = self.misses = self.evictions = 0
         self._slots = OrderedDict()
         self._hot = self._staging = None
+        self._staging_pin_requested = False
         self._copy_done = None
         self._lock = threading.Lock()
         self._pending = self._shutdown = None
@@ -101,6 +104,7 @@ class HostPLEStagingCache:
             self._wait_copy()
             self._slots.clear()
             self._hot = self._staging = None
+            self._staging_pin_requested = False
             self.hits = self.misses = self.evictions = 0
 
     def prefetch_tokens(self, key, prepare, read_rows, dtype, pin=False):
@@ -162,15 +166,17 @@ class HostPLEStagingCache:
         # Reclaim space for hot rows after a large prompt fills the budget.
         size = min(limit, max(16, 1 << (n - 1).bit_length()))
         if (not self._can_write(self._staging, dtype) or len(self._staging) < n
-                or (pin and not self._staging.is_pinned())
+                or (pin and not self._staging_pin_requested and not self._staging.is_pinned())
                 or (len(self._staging) > size and len(self._hot) < self.capacity)):
             count = min(self.capacity, limit - size)
             self._staging = None
+            self._staging_pin_requested = False
             if not self._can_write(self._hot, dtype) or len(self._hot) != count:
                 self._slots.clear()
                 self._hot = None
                 self._hot = torch.empty((count, self.row_dim), dtype=dtype, device="cpu")
-            self._staging = torch.empty((size, self.row_dim), dtype=dtype, device="cpu", pin_memory=pin)
+            self._staging = comfy.model_management.allocate_pinned_host((size, self.row_dim), dtype, pin=pin)
+            self._staging_pin_requested = bool(pin)
         rows = self._staging[:n]
         if len(self._hot):
             self._gather(ids, rows, read_rows)

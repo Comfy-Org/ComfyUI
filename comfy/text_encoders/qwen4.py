@@ -2102,8 +2102,13 @@ class PerExpertClockSlabCache:
         route_experts = cold_experts if total_experts is None else max(int(total_experts), cold_experts)
         self.cold_experts = cold_experts
         self.num_experts = route_experts
-        self.routes = torch.empty(2 * route_experts + 1, dtype=torch.int32, device="cpu", pin_memory=device.type == "cuda")
-        self.slot_ids = torch.empty_like(self.routes[:route_experts], pin_memory=device.type == "cuda")
+        pin_host = device.type == "cuda"
+        self.routes = comfy.model_management.allocate_pinned_host(
+            (2 * route_experts + 1,), torch.int32, pin=pin_host
+        )
+        self.slot_ids = comfy.model_management.allocate_pinned_host(
+            (route_experts,), self.routes.dtype, pin=pin_host
+        )
         self.route_array = memoryview(self.routes.numpy())
         self.slot_array = memoryview(self.slot_ids.numpy())
         self._dst_views = [tuple(t[slot] for t in self.slabs) for slot in range(capacity)]
@@ -2128,7 +2133,7 @@ class PerExpertClockSlabCache:
     def read_routes(self, ids, offsets, hot):
         # The blocking offsets copy also fences the previous slot upload on this stream.
         n = len(ids) - hot
-        self.routes[:n].copy_(ids[hot:], non_blocking=True)
+        self.routes[:n].copy_(ids[hot:], non_blocking=bool(self.routes.is_pinned()))
         self.routes[n:n + len(offsets)].copy_(offsets)
         data = self.route_array
         bounds = data[n:n + len(offsets)]
@@ -2141,7 +2146,7 @@ class PerExpertClockSlabCache:
         end = first + len(routes)
         for i, eid in enumerate(routes, first):
             self.slot_array[i] = slots[eid]
-        ids[first:end].copy_(self.slot_ids[first:end], non_blocking=True)
+        ids[first:end].copy_(self.slot_ids[first:end], non_blocking=bool(self.slot_ids.is_pinned()))
 
     def resolve(self, ids, counters=None):
         # Protect all current routes before advancing the eviction hand.
@@ -2186,7 +2191,7 @@ class PerExpertClockSlabCache:
                 if sources is None:
                     sources = self._src_views[eid] = tuple(t[eid] for t in self.host)
                 for dst, src in zip(self._dst_views[slot], sources):
-                    dst.copy_(src, non_blocking=True)
+                    dst.copy_(src, non_blocking=bool(src.is_pinned()))
             except Exception:
                 slots[:] = [-1] * len(slots)
                 owners[:] = [-1] * self.capacity
@@ -3964,7 +3969,7 @@ def _prefetch_verify_commit(caches, ple, device):
 
 def _read_tokens(host, tokens):
     result = host[:tokens.numel()]
-    result.copy_(tokens, non_blocking=True)
+    result.copy_(tokens, non_blocking=bool(result.is_pinned()))
     if tokens.is_cuda:
         torch.cuda.current_stream(tokens.device).synchronize()
     return result.tolist()
@@ -4665,7 +4670,7 @@ class Qwen4Transformer(nn.Module):
             hm[5] = int(rope_pos_int)
             hm[6] = max(0, int(kv_seqlen) - int(sink_len))
             hm[7] = 0
-            entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
+            entry_dict["static_meta_gpu"].copy_(hm, non_blocking=bool(hm.is_pinned()))
             if ple_mod is not None:
                 ple_mod.prepare_host_embedding(
                     entry_dict["static_meta_gpu"][:1], ple_state, host_token_ids=[int(host_tok_id)], target_device=dev,
@@ -4706,7 +4711,9 @@ class Qwen4Transformer(nn.Module):
         warm = self._whole_graph_warmed
         if warm is None or warm["sig"] != full_sig:
             with torch.inference_mode(False), torch.no_grad():
-                host_meta_i32 = torch.zeros((8,), dtype=torch.int32, device="cpu", pin_memory=True)
+                host_meta_i32 = comfy.model_management.allocate_pinned_host(
+                    (8,), torch.int32, pin=True, zero=True
+                )
                 static_meta_gpu = torch.zeros((8,), dtype=torch.int32, device=dev)
                 static_ple_emb = (
                     torch.empty((1, 1, self.config.ple_n_heads * self.config.ple_head_dim), dtype=exec_dtype, device=dev)
@@ -4917,7 +4924,7 @@ class Qwen4Transformer(nn.Module):
                 hm[3 * verify_m + 3 * s + 1] = rp
                 hm[3 * verify_m + 3 * s + 2] = rp
                 hm[6 * verify_m + s] = max(0, int(kv_pos_start + s + 1) - int(sink_len))
-            entry_dict["static_meta_gpu"].copy_(hm, non_blocking=True)
+            entry_dict["static_meta_gpu"].copy_(hm, non_blocking=bool(hm.is_pinned()))
             if isinstance(cand_tok_ids, torch.Tensor):
                 entry_dict["static_meta_gpu"][:verify_m].copy_(cand_tok_ids)
 
@@ -4980,7 +4987,9 @@ class Qwen4Transformer(nn.Module):
         if warm is None or warm["sig"] != full_sig:
             with torch.inference_mode(False), torch.no_grad():
                 meta_len = ((7 * verify_m + 7) // 8) * 8
-                host_meta_i32 = torch.zeros((meta_len,), dtype=torch.int32, device="cpu", pin_memory=True)
+                host_meta_i32 = comfy.model_management.allocate_pinned_host(
+                    (meta_len,), torch.int32, pin=True, zero=True
+                )
                 static_meta_gpu = torch.zeros((meta_len,), dtype=torch.int32, device=dev)
                 static_ple_emb = (
                     torch.empty((1, verify_m, self.config.ple_n_heads * self.config.ple_head_dim), dtype=exec_dtype, device=dev)
@@ -7797,7 +7806,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
                 gc.collect()
             with torch.inference_mode(False):
                 meta = torch.empty((4, batch), device=device, dtype=torch.int32)
-                host = torch.empty_like(meta, device="cpu", pin_memory=device.type == "cuda")
+                host = comfy.model_management.allocate_pinned_host(
+                    meta.shape, meta.dtype, pin=device.type == "cuda"
+                )
                 torch.arange(batch, out=host[3])
                 buffers = {"host": host, "meta": meta, "copied": None}
             self.model._slot_buffers = buffers
@@ -7809,7 +7820,7 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             host[0].copy_(input_ids[:, 0])
             host[1].copy_(seq_lens)
             torch.sub(host[1], 1, out=host[2])
-            meta.copy_(host, non_blocking=True)
+            meta.copy_(host, non_blocking=bool(host.is_pinned()))
             if device.type == "cuda":
                 if buffers["copied"] is None:
                     buffers["copied"] = torch.cuda.Event()
@@ -7929,9 +7940,11 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
             return tokens.flatten().tolist()
         if "readback" not in buffers:
             with torch.inference_mode(False):
-                buffers["readback"] = torch.empty_like(tokens, device="cpu", pin_memory=True)
+                buffers["readback"] = comfy.model_management.allocate_pinned_host(
+                    tokens.shape, tokens.dtype, pin=True
+                )
         host = buffers["readback"]
-        host.copy_(tokens, non_blocking=True)
+        host.copy_(tokens, non_blocking=bool(host.is_pinned()))
         torch.cuda.current_stream(tokens.device).synchronize()
         return host.flatten().tolist()
 
@@ -8166,7 +8179,9 @@ class Qwen4(BaseLlama, BaseGenerate, torch.nn.Module):
         pending_mtp = None
         readback = None
         if draft is not None or mtp_enabled or suffix:
-            readback = torch.empty(16, dtype=torch.long, device="cpu", pin_memory=device.type == "cuda")
+            readback = comfy.model_management.allocate_pinned_host(
+                (16,), torch.long, pin=device.type == "cuda"
+            )
         mtp_active = mtp_enabled
         policy = width_policy = None
         if mtp_enabled and mtp_adaptive:

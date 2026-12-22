@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import math
 import psutil
 import logging
 from enum import Enum
@@ -2038,6 +2039,197 @@ class HostWriter:
             self.stream.synchronize()
         for buffer in self.staging:
             unpin_memory(buffer)
+
+
+DEFAULT_WDDM_PIN_BUDGET_MIB = 3072
+_WDDM_PIN_LOCK = threading.Lock()
+_WDDM_PINNED_BYTES = 0
+_WDDM_PIN_WARNED_BUDGET = False
+_WDDM_PIN_WARNED_ERROR = False
+_WDDM_PIN_ERROR_MARKERS = (
+    "already mapped",
+    "cuda_error_already_mapped",
+    "already registered",
+    "out of memory",
+    "cudaerror",
+    "cuda error",
+    "no cuda",
+    "pinned memory",
+    "pin_memory",
+)
+
+
+def get_wddm_pin_budget_bytes(pin_budget_mib=None) -> int:
+    """Return the Windows WDDM pinned-host memory budget in bytes.
+
+    Controlled by `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB = 3.0 GiB,
+    safely below the ~3.5 GB Windows WDDM `CUDA_ERROR_ALREADY_MAPPED` cliff).
+    Set to 0 / off / false / none to disable pinning on Windows.
+    """
+    if pin_budget_mib is not None:
+        return max(0, int(float(pin_budget_mib) * 1024 * 1024))
+    raw = os.environ.get("COMFY_WDDM_PIN_BUDGET_MIB")
+    if raw is None or not raw.strip():
+        return DEFAULT_WDDM_PIN_BUDGET_MIB * 1024 * 1024
+    val = raw.strip().lower()
+    if val in ("0", "off", "false", "none"):
+        return 0
+    try:
+        return max(0, int(float(val) * 1024 * 1024))
+    except ValueError:
+        logging.warning(
+            "Invalid COMFY_WDDM_PIN_BUDGET_MIB=%r; falling back to %d MiB.",
+            raw,
+            DEFAULT_WDDM_PIN_BUDGET_MIB,
+        )
+        return DEFAULT_WDDM_PIN_BUDGET_MIB * 1024 * 1024
+
+
+def get_wddm_pinned_bytes() -> int:
+    """Return currently tracked live pinned host bytes under the Windows WDDM guard."""
+    with _WDDM_PIN_LOCK:
+        return _WDDM_PINNED_BYTES
+
+
+def _is_wddm_pin_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _WDDM_PIN_ERROR_MARKERS)
+
+
+def _reserve_wddm_pin_bytes(nbytes: int, pin_budget_mib=None) -> bool:
+    global _WDDM_PINNED_BYTES, _WDDM_PIN_WARNED_BUDGET
+    budget = get_wddm_pin_budget_bytes(pin_budget_mib)
+    with _WDDM_PIN_LOCK:
+        if budget <= 0 or _WDDM_PINNED_BYTES + nbytes > budget:
+            if not _WDDM_PIN_WARNED_BUDGET:
+                _WDDM_PIN_WARNED_BUDGET = True
+                logging.warning(
+                    "Windows WDDM pin_memory budget reached (live=%.1f MiB, requested=%.1f MiB, budget=%.1f MiB); "
+                    "keeping tensor on pageable CPU memory (override with COMFY_WDDM_PIN_BUDGET_MIB).",
+                    _WDDM_PINNED_BYTES / (1024 * 1024),
+                    nbytes / (1024 * 1024),
+                    budget / (1024 * 1024),
+                )
+            else:
+                logging.debug(
+                    "Skipping Windows WDDM pin_memory (live=%d, requested=%d, budget=%d).",
+                    _WDDM_PINNED_BYTES,
+                    nbytes,
+                    budget,
+                )
+            return False
+        _WDDM_PINNED_BYTES += nbytes
+        return True
+
+
+def _release_wddm_pin_bytes(nbytes: int) -> None:
+    global _WDDM_PINNED_BYTES
+    with _WDDM_PIN_LOCK:
+        _WDDM_PINNED_BYTES = max(0, _WDDM_PINNED_BYTES - nbytes)
+
+
+def _log_wddm_pin_error(exc: BaseException) -> None:
+    global _WDDM_PIN_WARNED_ERROR
+    with _WDDM_PIN_LOCK:
+        first = not _WDDM_PIN_WARNED_ERROR
+        _WDDM_PIN_WARNED_ERROR = True
+    if first:
+        logging.warning(
+            "Windows WDDM pin_memory failed (%s); falling back to pageable CPU memory.",
+            exc,
+        )
+    else:
+        logging.debug("Windows WDDM pin_memory fallback: %s", exc)
+
+
+def _track_wddm_pinned_tensor(tensor: torch.Tensor, nbytes: int) -> None:
+    target = tensor
+    if hasattr(tensor, "untyped_storage"):
+        try:
+            target = tensor.untyped_storage()
+        except Exception:
+            target = tensor
+    try:
+        fin = weakref.finalize(target, _release_wddm_pin_bytes, nbytes)
+    except TypeError:
+        fin = weakref.finalize(tensor, _release_wddm_pin_bytes, nbytes)
+    fin.atexit = False
+
+
+def safe_pin_tensor(tensor: torch.Tensor, *, pin_budget_mib=None) -> torch.Tensor:
+    """Pin a CPU tensor with Windows WDDM budget/error guard; pass-through on non-Windows.
+
+    On Linux (`os.name != "nt"`), behaves identically to `tensor.pin_memory()` with
+    zero budget cap and zero locking overhead. On Windows (`os.name == "nt"`), caps
+    live pinned bytes to `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB) using weakref
+    finalizers to release budget when tensors are freed, and falls back to pageable
+    CPU memory on `CUDA_ERROR_ALREADY_MAPPED` / CUDA OOM / pin errors.
+    """
+    if tensor is None or tensor.device.type != "cpu" or tensor.is_pinned():
+        return tensor
+    if os.name != "nt":
+        return tensor.pin_memory()
+    nbytes = int(tensor.nbytes)
+    if nbytes <= 0:
+        return tensor
+    if not _reserve_wddm_pin_bytes(nbytes, pin_budget_mib=pin_budget_mib):
+        return tensor
+    try:
+        pinned = tensor.pin_memory()
+    except (RuntimeError, MemoryError) as exc:
+        _release_wddm_pin_bytes(nbytes)
+        if _is_wddm_pin_error(exc):
+            _log_wddm_pin_error(exc)
+            return tensor
+        raise
+    _track_wddm_pinned_tensor(pinned, nbytes)
+    return pinned
+
+
+def allocate_pinned_host(
+    shape,
+    dtype: torch.dtype,
+    *,
+    pin: bool = True,
+    zero: bool = False,
+    pin_budget_mib=None,
+) -> torch.Tensor:
+    """Allocate a CPU host tensor, optionally pinned with Windows WDDM guard.
+
+    On Linux (`os.name != "nt"`), directly calls `torch.zeros`/`torch.empty` with
+    `pin_memory=pin` (zero extra allocation or behavioral change). On Windows
+    (`os.name == "nt"`), enforces `COMFY_WDDM_PIN_BUDGET_MIB` and falls back to a
+    pageable CPU tensor if the budget is exceeded or pinning raises a CUDA/WDDM error.
+    Callers should pair transfers with `non_blocking=bool(tensor.is_pinned())`.
+    """
+    alloc = torch.zeros if zero else torch.empty
+    if not pin:
+        return alloc(shape, dtype=dtype, device="cpu")
+    if os.name != "nt":
+        return alloc(shape, dtype=dtype, device="cpu", pin_memory=True)
+    dims = (shape,) if isinstance(shape, int) else tuple(shape)
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize is None:
+        itemsize = torch.empty((), dtype=dtype).element_size()
+    nbytes = int(math.prod(dims)) * int(itemsize)
+    if nbytes <= 0:
+        return alloc(dims, dtype=dtype, device="cpu")
+    if not _reserve_wddm_pin_bytes(nbytes, pin_budget_mib=pin_budget_mib):
+        return alloc(dims, dtype=dtype, device="cpu")
+    try:
+        tensor = alloc(dims, dtype=dtype, device="cpu", pin_memory=True)
+    except (RuntimeError, MemoryError) as exc:
+        _release_wddm_pin_bytes(nbytes)
+        if _is_wddm_pin_error(exc):
+            _log_wddm_pin_error(exc)
+            return alloc(dims, dtype=dtype, device="cpu")
+        raise
+    _track_wddm_pinned_tensor(tensor, nbytes)
+    return tensor
 
 def sage_attention_enabled():
     return args.use_sage_attention
