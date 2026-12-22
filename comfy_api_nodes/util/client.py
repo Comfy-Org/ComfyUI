@@ -1219,7 +1219,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                         )
                         continue
                     if resp.status == 429 and not rate_limit_attempts and (detail := _response_detail(body)):
-                        msg = f"API Error: {detail}"
+                        msg = f"Rate Limit Exceeded: {detail}"
                     else:
                         msg = _friendly_http_message(resp.status, body)
                     request_logger.log_request_response(
