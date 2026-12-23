@@ -905,12 +905,12 @@ class Tencent3DPartNode(IO.ComfyNode):
             category="partner/3d/Tencent",
             search_aliases=["Hunyuan3D"],
             description="Detect the parts of a 3D model and split it into separate objects. "
-            "The GLB has one object per part, each in its own color. Original textures are not kept.",
+            "The GLB has one object per part, each in its own color. Original textures and rigging are not kept.",
             inputs=[
                 IO.MultiType.Input(
                     "model_3d",
-                    types=[IO.File3DFBX, IO.File3DAny],
-                    tooltip="3D model in FBX format. Model should have less than 30000 faces.",
+                    types=[IO.File3DGLB, IO.File3DFBX, IO.File3DAny],
+                    tooltip="3D model in GLB or FBX format. Model should have less than 30000 faces.",
                 ),
                 IO.Int.Input(
                     "seed",
@@ -943,8 +943,8 @@ class Tencent3DPartNode(IO.ComfyNode):
     ) -> IO.NodeOutput:
         _ = seed
         file_format = model_3d.format.lower()
-        if file_format != "fbx":
-            raise ValueError(f"Unsupported file format: '{file_format}'. Only FBX format is supported.")
+        if file_format not in ("glb", "fbx"):
+            raise ValueError(f"Unsupported file format: '{file_format}'. Only GLB and FBX formats are supported.")
         model_url = await upload_3d_model_to_comfyapi(cls, model_3d, file_format)
         response = await sync_op(
             cls,
