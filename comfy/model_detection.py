@@ -1116,6 +1116,16 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
         return dit_config
 
+    kandinsky_imagesr_keys = ('visual_embeddings.in_layer.bias', 'visual_transformer_blocks.0.feed_forward.in_layer.weight', 'visual_transformer_blocks.0.visual_modulation_table')
+    if all('{}{}'.format(key_prefix, k) in state_dict_keys for k in kandinsky_imagesr_keys): # text-free Kandinsky 5 with baked modulation
+        dit_config = {}
+        dit_config["image_model"] = "kandinsky5"
+        dit_config["use_text"] = False
+        dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
+        dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        return dit_config
+
     if '{}encoder.lyric_encoder.layers.0.input_layernorm.weight'.format(key_prefix) in state_dict_keys:
         dit_config = {}
         dit_config["audio_model"] = "ace1.5"

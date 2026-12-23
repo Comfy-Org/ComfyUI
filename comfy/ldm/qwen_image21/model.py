@@ -10,31 +10,18 @@ import comfy.model_prefetch
 import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
-import comfy.rmsnorm
-from comfy.cli_args import args, PerformanceFeature
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.lightricks.model import TimestepEmbedding
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+from comfy.ldm.modules.torus import torus_layout
 from comfy.ldm.wan.model_animate2 import PoseBranchCache, quantize_cache
-
-
-class ZeroCenteredRMSNorm(nn.Module):
-    # stored weight is scale - 1, applied in fp32
-    def __init__(self, dim, eps=1e-6, dtype=None, device=None):
-        super().__init__()
-        self.weight = nn.Parameter(torch.empty(dim, dtype=dtype, device=device))
-        self.eps = eps
-
-    def forward(self, x):
-        w = comfy.model_management.cast_to(self.weight, dtype=torch.float32, device=x.device) + 1.0
-        return comfy.rmsnorm.rms_norm(x.float(), w, self.eps).to(x.dtype)
 
 
 class TextProjection(nn.Module):
     def __init__(self, in_dim, hidden_size, eps=1e-6, dtype=None, device=None, operations=None):
         super().__init__()
-        self.text_norm = ZeroCenteredRMSNorm(in_dim, eps=eps, dtype=dtype, device=device)
+        self.text_norm = operations.CenteredRMSNorm(in_dim, eps=eps, dtype=dtype, device=device)
         self.in_layer = operations.Linear(in_dim, hidden_size, bias=False, dtype=dtype, device=device)
         self.out_layer = operations.Linear(hidden_size, hidden_size, bias=False, dtype=dtype, device=device)
 
@@ -130,6 +117,8 @@ def _modulated_norm(norm, x, scale, prefix_len, zero):
 
 def _gated_residual(x, y, gate, prefix_len):
     g_prefix, g_target = gate
+    if comfy.model_management.in_training:
+        x = x.clone()
     x[:, prefix_len:].addcmul_(y[:, prefix_len:], g_target)
     if prefix_len:
         x[:, :prefix_len].addcmul_(y[:, :prefix_len], g_prefix)
@@ -323,7 +312,7 @@ class QwenImage21Transformer2DModel(nn.Module):
     ):
         super().__init__()
         self.dtype = dtype
-        self.diffusion_graphs = PerformanceFeature.DiffusionGraphs in args.fast
+        self.diffusion_graphs = comfy.model_prefetch.diffusion_graphs_enabled()
         self.out_channels = out_channels
         self.inner_dim = num_attention_heads * attention_head_dim
 
@@ -358,7 +347,7 @@ class QwenImage21Transformer2DModel(nn.Module):
         patches = transformer_options.get("patches", {})
         hooked = (transformer_options.get("patches_replace", {}).get("dit") or patches.get("post_input")
                   or patches.get("single_block") or patches.get("attn1_patch"))
-        return self.prefix_cache_enabled and not hooked
+        return self.prefix_cache_enabled and not comfy.model_management.in_training and not hooked
 
     def select_prefix_cache(self, key, cache_bytes, device, options):
         # returns (cache with the slot to read or fill selected, whether the slot is filled), or (None, False) to recompute
@@ -447,6 +436,15 @@ class QwenImage21Transformer2DModel(nn.Module):
         temb = self.time_text_embed(torch.cat([t, t.new_zeros(1)]), dtype)
         scale1, gate1, scale2, gate2 = self.modulation(temb).chunk(4, dim=-1)
         mod = (_split_rows(scale1), _split_rows(gate1.tanh()), _split_rows(scale2), _split_rows(gate2.tanh()), torch.zeros_like(scale1[:1, None]))
+
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # only the target segment has every key and matches the layout
+            image_starts = [start for start, _, mask in segments if mask is None]
+            grids = [(prefix_len, 1)] + [(start, 1) for start, ref in zip(image_starts, ref_latents) if ref.shape[-2:] == (H, W)]
+            texts = [(start, end) for start, end, mask in segments if mask is not None]
+            # a copy: layout tensors left in the caller's dict would outlive the memory compiler region
+            transformer_options = {**transformer_options, "torus": [torus_layout(hidden_states.shape[1], grids, texts, (1, H, W), tiling, pe[0, -H * W:, 0], q_start=prefix_len)]}
 
         blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
         cache, cached = None, False

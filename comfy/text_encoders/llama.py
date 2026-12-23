@@ -20,7 +20,76 @@ from . import qwen_vl
 from .token_stream import report_generated_tokens
 
 # widest speculative verify (draft chain or tree rows) the decode caches serve in one step
-SPEC_ROWS = 8
+SPEC_ROWS = comfy_kitchen.gated_delta_slot_max
+
+
+def get_graph_owner(module, graph_owners):
+    if graph_owners is None:
+        return module
+    if module not in graph_owners:
+        graph_owners[module] = nn.Module()
+    owner = graph_owners[module]
+    owner._v_block = getattr(module, "_v_block", None)
+    return owner
+
+
+class VerifyTree:
+    """Verification rows and their root-to-row attention paths."""
+
+    def __init__(self, spec, capacity, device):
+        self.device = device
+        self.rows = capacity
+        self.mask = self.positions = None
+        self.update(spec)
+
+    def update(self, spec):
+        # Equal-row topology changes retain the addresses captured by CUDA graphs.
+        self.parent, self.children, self.depth = [], [], []
+
+        def add(node, parent):
+            r = len(self.parent)
+            self.parent.append(parent)
+            self.children.append([])
+            self.depth.append(0 if parent < 0 else self.depth[parent] + 1)
+            if parent >= 0:
+                self.children[parent].append(r)
+            for child in node:
+                add(child, r)
+
+        add(spec, -1)
+        count = len(self.parent)
+        self.chain = 0
+        while self.children[self.chain]:
+            self.chain = self.children[self.chain][0]
+        self.fanout = max(len(c) for c in self.children)
+        self.parent.extend([-1] * (self.rows - count))
+        self.children.extend([] for _ in range(self.rows - count))
+        self.depth.extend([0] * (self.rows - count))
+        # Bit t of row r's mask lets it attend row t.
+        mask = []
+        for r in range(self.rows):
+            bits, a = 0, r
+            while a >= 0:
+                bits |= 1 << a
+                a = self.parent[a]
+            mask.append(bits)
+        mask = torch.tensor(mask, dtype=torch.int32, device=self.device)
+        if self.mask is None:
+            self.mask = mask
+        else:
+            self.mask.copy_(mask)
+        # Deferred DeltaNet commits a chain row (bit 5) after its child leaves.
+        prog = []
+        for r in range(self.chain + 1):
+            prog.append(r | (32 if self.children[r] else 0))
+            prog.extend(self.children[r][1:])
+        sm = comfy_kitchen.gated_delta_slot_max
+        self.ctl = torch.tensor(self.parent + [-1] * (sm - self.rows) + prog + list(range(count, sm)), dtype=torch.int32)
+        positions = torch.tensor([self.depth], dtype=torch.long, device=self.device)
+        if self.positions is None:
+            self.positions = positions
+        else:
+            self.positions.copy_(positions)
 
 
 @dataclass
@@ -73,6 +142,9 @@ class FixedKV:
 class FixedKVState(FixedKV):
     tracker: dict = None
 
+    def set_verification_tree(self, tree):
+        self.tracker["tree"] = tree
+
     def restore_state(self, state):
         super().restore_state(state)
         self.tracker["step"] = None
@@ -84,7 +156,10 @@ class FixedKVState(FixedKV):
         self.tracker["step"] = (self.index, num_tokens, tree)
         torch.arange(self.index, self.index + self.position.shape[0], out=self.position)
         # A tree verify attends the committed prefix, then folds in its own rows.
-        self.seqlen.fill_(self.index if tree is not None else self.index + num_tokens)
+        self.seqlen.fill_(self.index if tree is not None else self._attention_length(num_tokens))
+
+    def _attention_length(self, num_tokens):
+        return self.index + num_tokens
 
     def commit_path(self, base, path):
         # the accepted tree rows path[1:] become tokens base + 1, ...; a row never sits above its
@@ -123,6 +198,9 @@ class FixedKVCache(FixedKVState):
         self.key.index_copy_(2, position, xk)
         self.value.index_copy_(2, position, xv)
 
+    def can_write_in_place(self, seq_len):
+        return self.index + seq_len <= self.key.shape[2]
+
     def attend(self, xq, xk, xv):
         tree = self.tracker["tree"]
         if tree is not None:
@@ -131,16 +209,45 @@ class FixedKVCache(FixedKVState):
             return comfy_kitchen.flash_attention_decode_tree_merge(out, lse, xq, xk, xv, tree.mask, torch.empty_like(out))
         return comfy_kitchen.flash_attention_decode_gqa(xq, self.key, self.value, self.seqlen)
 
-    def mask(self, seq):
-        # additive [B, 1, seq, capacity] mask with attend()'s visibility, for a generic attention over the
+    def _mask_visible(self, seq):
+        # [B, 1, seq, capacity] visibility for generic attention over the
         # whole cache: a chain row sees slots up to its own, a tree row the prefix plus its ancestors and itself
-        rel = torch.arange(self.key.shape[2], device=self.key.device) - self.seqlen.view(-1, 1, 1, 1)
+        slots = self.tracker.get("slots")
+        if slots is None:
+            slots = torch.arange(self.key.shape[2], device=self.position.device)
+        rel = slots - self.seqlen.view(-1, 1, 1, 1)
         tree = self.tracker["tree"]
         if tree is not None:
             visible = (rel < 0) | ((rel < seq) & ((tree.mask.view(seq, 1) >> rel.clamp(0, seq - 1)) & 1).bool())
         else:
-            visible = rel < torch.arange(1 - seq, 1, device=self.key.device).view(seq, 1)
-        return torch.zeros(visible.shape, device=self.key.device, dtype=self.key.dtype).masked_fill_(~visible, float("-inf"))
+            visible = rel < torch.arange(1 - seq, 1, device=self.position.device).view(seq, 1)
+        return visible
+
+    def mask(self, seq, out=None):
+        visible = self._mask_visible(seq)
+        if out is None:
+            out = torch.empty(visible.shape, device=self.position.device, dtype=self.key.dtype)
+        return out.zero_().masked_fill_(~visible, float("-inf"))
+
+    def prepare_mask(self, seq, dtype):
+        # Eager preparation keeps one stable mask per geometry/width for graphed layers.
+        t = self.tracker
+        previous = t.get("mask_step")
+        if previous is not None and previous[0] is t["step"] and previous[1] == dtype:
+            return
+        masks = t.setdefault("masks", {})
+        key = (seq, dtype)
+        if "slots" not in t or key not in masks:
+            with comfy.model_prefetch.pause_malloc_graph():
+                if "slots" not in t:
+                    t["slots"] = torch.arange(self.key.shape[2], device=self.position.device)
+                if key not in masks:
+                    masks[key] = torch.empty((self.seqlen.shape[0], 1, seq, self.key.shape[2]), device=self.position.device, dtype=dtype)
+        self.mask(seq, out=masks[key])
+        t["mask_step"] = (t["step"], dtype)
+
+    def get_mask(self, seq, dtype):
+        return self.tracker["masks"][(seq, dtype)]
 
 
 class Int8FixedKVCache(FixedKVState):
@@ -214,6 +321,10 @@ class KVCacheModel(nn.Module):
     def restore_state(self, state):
         for cache, saved in zip(self.caches + self.extra_caches, state, strict=True):
             cache.restore_state(saved)
+
+    def set_verification_tree(self, tree):
+        for cache in self.caches:
+            cache.set_verification_tree(tree)
 
 @dataclass
 class Llama2Config:
@@ -1072,7 +1183,7 @@ class Llama2_(nn.Module):
                                     device=device)
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None, final_layer_norm_intermediate=True,
-                dtype=None, position_ids=None, embeds_info=[], past_key_values=None, input_ids=None,deepstack_embeds=None, visual_pos_masks=None, decode_buffers=None, freqs_cis=None):
+                dtype=None, position_ids=None, embeds_info=[], past_key_values=None, input_ids=None,deepstack_embeds=None, visual_pos_masks=None, decode_buffers=None, freqs_cis=None, graph_owners=None):
         if embeds is not None:
             x = embeds
         else:
@@ -1137,7 +1248,9 @@ class Llama2_(nn.Module):
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
                 if only_layers is None or (i in only_layers):
-                    all_intermediate.append(x.unsqueeze(1).clone())
+                    # Snapshots outlive the current block's allocation scope.
+                    with comfy.model_prefetch.pause_malloc_graph():
+                        all_intermediate.append(x.unsqueeze(1).clone())
 
             past_kv = None
             if past_key_values is not None:
@@ -1167,7 +1280,7 @@ class Llama2_(nn.Module):
                     next_key_values[i] = current_kv
 
             comfy.model_prefetch.prefetch_queue_pop(
-                prefetch_queue, x.device, layer, x.dtype, core=core, enable_graph=enable_graph,
+                prefetch_queue, x.device, get_graph_owner(layer, graph_owners), x.dtype, core=core, enable_graph=enable_graph,
                 malloc_scope="block"
             )
             if fixed_kv:
@@ -1269,22 +1382,27 @@ def generate_dtype(device):
 
 class BaseGenerate:
     def logits(self, x):
-        input = x[:, -1:]
+        return self._logits(x[:, -1:])
+
+    def _logits(self, input):
         if hasattr(self.model, "lm_head"):
             module = self.model.lm_head
         else:
             module = self.model.embed_tokens
 
         if not module.comfy_cast_weights:
-            return torch.nn.functional.linear(input, module.weight.to(x), None)
+            return torch.nn.functional.linear(input, module.weight.to(input), None)
         with comfy.ops.CastBiasWeightContext(module, input, offloadable=True) as (weight, _bias):
             return torch.nn.functional.linear(input, weight, None)
 
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype):
         return self.model.init_kv_cache(batch, max_cache_len, device, execution_dtype)
 
-    def prefill(self, embeds, past_key_values, position_ids=None, **kwargs):
-        return self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+    def prefill(self, embeds, past_key_values, position_ids=None, intermediate_tail=None, **kwargs):
+        x, intermediate, caches = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+        if intermediate is not None and intermediate_tail is not None and intermediate.shape[2] > intermediate_tail:
+            intermediate = intermediate[:, :, -intermediate_tail:].clone()
+        return x, intermediate, caches
 
     def cache_capacity(self, needed, state):
         """The cache length for a generation that needs this many tokens on top of the state's."""

@@ -26,12 +26,14 @@ ANTHROPIC_IMAGE_MAX_PIXELS = 1568 * 1568
 CLAUDE_MAX_IMAGES = 20
 
 CLAUDE_MODELS: dict[str, str] = {
+    "Opus 5.6": "claude-opus-5-6",
     "Opus 5.5": "claude-opus-5-5",
     "Opus 5": "claude-opus-5",
     "Opus 4.8": "claude-opus-4-8",
     "Fable 5.2": "claude-fable-5-2",
     "Fable 5.1": "claude-fable-5-1",
     "Fable 5": "claude-fable-5",
+    "Sonnet 5.6": "claude-sonnet-5-6",
     "Sonnet 5.5": "claude-sonnet-5-5",
     "Sonnet 5": "claude-sonnet-5",
     "Opus 4.7": "claude-opus-4-7",
@@ -42,12 +44,12 @@ CLAUDE_MODELS: dict[str, str] = {
 
 _THINKING_UNSUPPORTED = {"Haiku 4.5"}
 _MAX_PROMPT_LENGTHS = {"Haiku 4.5": (100000, 20000)}
-_ALWAYS_THINKING_MODELS = {"Opus 5.5", "Opus 5", "Fable 5.2", "Fable 5.1", "Fable 5"}
-_XHIGH_EFFORT_MODELS = {"Opus 5.5", "Opus 5", "Opus 4.8", "Fable 5.2", "Fable 5.1", "Fable 5", "Sonnet 5.5", "Sonnet 5", "Opus 4.7"}
+_ALWAYS_THINKING_MODELS = {"Opus 5.6", "Opus 5.5", "Opus 5", "Fable 5.2", "Fable 5.1", "Fable 5", "Sonnet 5.6"}
+_XHIGH_EFFORT_MODELS = {"Opus 5.6", "Opus 5.5", "Opus 5", "Opus 4.8", "Fable 5.2", "Fable 5.1", "Fable 5", "Sonnet 5.6", "Sonnet 5.5", "Sonnet 5", "Opus 4.7"}
 _MAX_EFFORT_MODELS = _XHIGH_EFFORT_MODELS | {"Opus 4.6", "Sonnet 4.6"}
 _EXPLICIT_THINKING_OFF_MODELS = {"Sonnet 5.5": "between_tools", "Sonnet 5": "disabled"}
-_NO_TEMPERATURE_MODELS = {"Opus 5.5", "Opus 5", "Opus 4.8", "Fable 5.2", "Fable 5.1", "Fable 5", "Sonnet 5.5", "Sonnet 5"}
-_MAX_TOKENS_MIN = {"Opus 5.5": 1024, "Sonnet 5.5": 1024, "Fable 5.2": 8192}
+_NO_TEMPERATURE_MODELS = {"Opus 5.6", "Opus 5.5", "Opus 5", "Opus 4.8", "Fable 5.2", "Fable 5.1", "Fable 5", "Sonnet 5.6", "Sonnet 5.5", "Sonnet 5"}
+_MAX_TOKENS_MIN = {"Opus 5.6": 1024, "Opus 5.5": 1024, "Sonnet 5.6": 1024, "Sonnet 5.5": 1024, "Fable 5.2": 8192}
 _REASONING_EFFORTS = ["off", "low", "medium", "high"]
 
 
@@ -221,7 +223,7 @@ class ClaudeNode(IO.ComfyNode):
                     "usd": [0.00286, 0.0143],
                     "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
                   }
-                  : $contains($m, "opus 5.5") ? {
+                  : $contains($m, "opus 5.") ? {
                     "type": "list_usd",
                     "usd": [0.00572, 0.0286],
                     "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }

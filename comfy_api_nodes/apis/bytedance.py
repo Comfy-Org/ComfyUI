@@ -360,6 +360,15 @@ SEEDANCE2_REF_VIDEO_PIXEL_LIMITS = {
         "480p": {"min": 407_696, "max": 8_295_044},
         "720p": {"min": 407_696, "max": 8_295_044},
     },
+    "dreamina-seedance-2-6-261215": {
+        "720p": {"min": 407_696, "max": 8_847_360},
+        "1080p": {"min": 407_696, "max": 8_847_360},
+        "4k": {"min": 407_696, "max": 8_847_360},
+    },
+    "dreamina-seedance-2-6-flash-261215": {
+        "720p": {"min": 407_696, "max": 8_847_360},
+        "1080p": {"min": 407_696, "max": 8_847_360},
+    },
 }
 
 SEEDANCE2_REFERENCE_LIMITS_DEFAULT = {
@@ -376,6 +385,18 @@ SEEDANCE2_REFERENCE_LIMITS = {
         "max_total_seconds": 30.1,
     },
     "dreamina-seedance-2-5-flash-261115": {
+        "max_images": 10,
+        "max_videos": 5,
+        "max_audios": 5,
+        "max_total_seconds": 30.1,
+    },
+    "dreamina-seedance-2-6-261215": {
+        "max_images": 30,
+        "max_videos": 10,
+        "max_audios": 10,
+        "max_total_seconds": 30.1,
+    },
+    "dreamina-seedance-2-6-flash-261215": {
         "max_images": 10,
         "max_videos": 5,
         "max_audios": 5,
@@ -542,6 +563,30 @@ class SeedTTS3Event(BaseModel):
     text: str | None = Field(None)
     words: list[SeedTTS3Word] = Field(default_factory=list)
     error: SeedTTS3Error | None = Field(None)
+
+
+class Seed3DImageContent(BaseModel):
+    type: str = Field("image_url")
+    image_url: TaskImageContentUrl = Field(...)
+    role: str = Field(...)
+
+
+class Seed3DRequest(BaseModel):
+    content: list[Seed3DImageContent] = Field(...)
+    geometry_quality: str = Field(...)
+    face: int = Field(...)
+    geometry_detail: str | None = Field(None)
+    texture: bool = Field(...)
+    texture_resolution: str | None = Field(None)
+    file_format: str = Field(...)
+
+
+class Seed3DResultContent(BaseModel):
+    file_url: str = Field(...)
+
+
+class Seed3DResponse(BaseModel):
+    content: Seed3DResultContent = Field(...)
 
 
 class MediaKitVideoEnhanceRequest(BaseModel):

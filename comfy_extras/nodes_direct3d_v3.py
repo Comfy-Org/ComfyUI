@@ -25,10 +25,16 @@ CELL_CHUNK = 1 << 20  # cells tested at once
 SDF_CHUNK = 1 << 22  # samples given their closest surface point at once
 SDF_UNIT = 2.0  # the model's SDF is the signed distance in units of 2 samples, clamped to [-1, 1], negative inside
 STAGES = (512, 1024, 1536)
-# the views besides the front: the quarter turns about +y that bring their camera to +z (the model's turn), and their camera direction
-VIEWS = {"left": (1, (1.0, 0.0, 0.0)), "back": (2, (0.0, 0.0, -1.0)), "right": (3, (-1.0, 0.0, 0.0))}
+# the views besides the front: the rotation that brings their camera to +z (the model's turn: new axis i is old axis axes[i],
+# mirrored where flips[i]), their camera direction, and how their image shows the subject. Top and bottom are the poles
+# Create Camera Orbit adds around the front camera.
+VIEWS = {"left": (((2, 1, 0), (True, False, False)), (1.0, 0.0, 0.0), "left side, seen square on"),
+         "back": (((0, 1, 2), (True, False, True)), (0.0, 0.0, -1.0), "back side, seen square on"),
+         "right": (((2, 1, 0), (False, False, True)), (-1.0, 0.0, 0.0), "right side, seen square on"),
+         "top": (((0, 2, 1), (False, True, False)), (0.0, 1.0, 0.0), "top, seen from straight above with its back at the top of the image"),
+         "bottom": (((0, 2, 1), (True, True, True)), (0.0, -1.0, 0.0), "underside, seen from straight below with its back at the top of the image")}
 VIEW_SHARPNESS = 8  # power of the facing cosine in the view weights: views blend within about 10 degrees of the diagonals
-FRONT_FLOOR = 1e-4  # weight of the front view, so it takes the patches no view faces (tops, undersides)
+FRONT_FLOOR = 1e-4  # weight of the front view, so it takes the patches no given view faces
 FLOAT_MAX = torch.finfo(torch.float32).max
 
 
@@ -316,10 +322,10 @@ class Direct3DV3Conditioning(IO.ComfyNode):
                 IO.Image.Input("front_image", tooltip="The front image, aligned with the mesh. Clay renders or normal-map images give the most surface detail; detail "
                                                     "that is only painted in a colour photo is mostly lost."),
                 IO.Mask.Input("front_mask", optional=True, tooltip="Foreground mask, e.g. from Remove Background. Without one the whole image is the subject."),
-            ] + [input for side in VIEWS for input in (
+            ] + [input for side, (_, _, seen) in VIEWS.items() for input in (
                 IO.Image.Input(f"{side}_image", optional=True, advanced=True,
-                               tooltip=f"The character's {side} side, seen square on, framed (same scale and height) and lit like the front image. Every "
-                                       "step also predicts the mesh from each extra view, blended in where the surface faces that view."),
+                               tooltip=f"The character's {seen}, lit like the front image. Every step also predicts the mesh from each extra "
+                                       "view, blended in where the surface faces that view."),
                 IO.Mask.Input(f"{side}_mask", optional=True, advanced=True, tooltip=f"Foreground mask of the {side} image."))],
             outputs=[
                 IO.Conditioning.Output(display_name="positive"),
