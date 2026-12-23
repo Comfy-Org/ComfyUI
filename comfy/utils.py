@@ -983,10 +983,15 @@ def convert_sd_to(state_dict, dtype):
 def safetensors_header(safetensors_path, max_size=100*1024*1024):
     with open(safetensors_path, "rb") as f:
         header = f.read(8)
-        length_of_header = struct.unpack('<Q', header)[0]
-        if length_of_header > max_size:
+        if len(header) < 8:
             return None
-        return f.read(length_of_header)
+        length_of_header = struct.unpack('<Q', header)[0]
+        if length_of_header == 0 or length_of_header > max_size:
+            return None
+        header = f.read(length_of_header)
+        if len(header) < length_of_header:
+            return None
+        return header
 
 ATTR_UNSET={}
 
