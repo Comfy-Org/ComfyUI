@@ -544,3 +544,40 @@ def test_tokenizer_image_placeholders_and_escaping():
     idx = next(i for i, x in enumerate(ids3) if isinstance(x, dict))
     assert ids3[idx - 1] == 5 and ids3[idx + 1] == 6
     assert float(ids3[idx]["data"].sum()) > 0.0
+
+
+def test_infer_vision_config_ignores_packed_adapter_width():
+    sd = {
+        "visual.layers.0.attn.q_proj.weight": torch.zeros((16, 16)),
+        "visual.ln_pre.weight": torch.zeros((1536,)),
+        "visual.adapter.fc1.weight": torch.zeros((4096, 3072), dtype=torch.uint8),  # packed 4-bit half width
+        "visual.projection.weight": torch.zeros((6656, 4096)),
+    }
+    vc = muse._infer_vision_config(sd)
+    assert vc["out_hidden_size"] == 1536 * 2 * 2
+    assert vc["projector_hidden_size"] == 4096
+
+
+def test_vision_encoder_precomputes_per_frame_spans_without_tolist():
+    cfg = muse.MuseGlimmerVisionConfig(
+        hidden_size=16, intermediate_size=32, num_hidden_layers=2, num_attention_heads=2,
+        patch_size=2, patch_temporal=1, merge_size=2, pos_emb_height=4, pos_emb_width=4,
+        out_hidden_size=64, projector_hidden_size=32, text_hidden_size=16,
+    )
+    enc = muse.MuseGlimmerVision(cfg, device="cpu", dtype=torch.float32, operations=comfy.ops.disable_weight_init)
+    seen = []
+    orig_attn = enc.layers[0].attn.forward
+
+    def spy_attn(x, cos, sin, cu_seqlens, attention):
+        assert isinstance(cu_seqlens, tuple)
+        seen.append(cu_seqlens)
+        return orig_attn(x, cos, sin, cu_seqlens, attention)
+
+    enc.layers[0].attn.forward = spy_attn
+    enc.layers[1].attn.forward = spy_attn
+    # t=2 frames of 4x4 patches -> two distinct 16-token full_attention spans: (0, 16), (16, 32).
+    grid_thw = torch.tensor([[2, 4, 4]], dtype=torch.long)
+    patches = torch.randn(32, 3 * 1 * 2 * 2)
+    out = enc(patches, grid_thw)
+    assert out.shape == (8, 16)
+    assert seen[1] == ((0, 16), (16, 32))

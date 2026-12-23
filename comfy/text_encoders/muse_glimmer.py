@@ -547,12 +547,20 @@ class MuseGlimmerVisionAttention(nn.Module):
         k = (kf * cos_f + _vision_rotate_half(kf) * sin_f).to(x.dtype)
 
         q, k, v = (t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
-        starts = cu_seqlens[:-1].tolist()
-        ends = cu_seqlens[1:].tolist()
+        if isinstance(cu_seqlens, torch.Tensor):
+            starts = cu_seqlens[:-1].tolist()
+            ends = cu_seqlens[1:].tolist()
+            spans = zip(starts, ends)
+        else:
+            spans = cu_seqlens
         outs = [
-            attention(q[:, :, s:e], k[:, :, s:e], v[:, :, s:e], self.num_heads, skip_reshape=True,
-                      preferred_attention=self.comfy_attention)
-            for s, e in zip(starts, ends)
+            attention(
+                AttentionTensorContainer(q[:, :, s:e]),
+                AttentionTensorContainer(k[:, :, s:e]),
+                AttentionTensorContainer(v[:, :, s:e]),
+                self.num_heads, skip_reshape=True, preferred_attention=self.comfy_attention,
+            )
+            for s, e in spans
         ]
         out = torch.cat(outs, dim=1).reshape(seq_len, dim)
         return self.proj(out)
@@ -649,17 +657,25 @@ class MuseGlimmerVision(nn.Module):
             grid_thw, window_size=window_size, spatial_merge_size=1, patch_size=self.config.patch_size
         )
         window_index = window_index.to(device=device)
-        cu_window = torch.unique_consecutive(torch.tensor(cu_window_list, device=device, dtype=torch.int32))
-        cu_full = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(dim=0, dtype=torch.int32)
-        cu_full = F.pad(cu_full, (1, 0), value=0).to(device=device)
+        dedup_window = [cu_window_list[0]]
+        for val in cu_window_list[1:]:
+            if val != dedup_window[-1]:
+                dedup_window.append(val)
+        cu_window_spans = tuple(zip(dedup_window[:-1], dedup_window[1:]))
+        full_offsets = [0]
+        for t, h, w in grid_thw.tolist():
+            hw = int(h) * int(w)
+            for _ in range(int(t)):
+                full_offsets.append(full_offsets[-1] + hw)
+        cu_full_spans = tuple(zip(full_offsets[:-1], full_offsets[1:]))
 
         x = x[window_index]
         cos, sin = self._rotary_pos_emb(grid_thw, window_index, device, x.dtype)
         attention = optimized_attention_for_device(device, mask=False, small_input=False)
 
         for layer, layer_type in zip(self.layers, self.config.layer_types):
-            cu = cu_full if layer_type == "full_attention" else cu_window
-            x = layer(x, cos, sin, cu, attention)
+            spans = cu_full_spans if layer_type == "full_attention" else cu_window_spans
+            x = layer(x, cos, sin, spans, attention)
 
         x = x[torch.argsort(window_index)]
         x = self.ln_post(x)
@@ -1081,7 +1097,9 @@ def _infer_vision_config(sd):
     if "visual.layers.0.mlp.fc1.weight" in sd:
         vc["intermediate_size"] = int(sd["visual.layers.0.mlp.fc1.weight"].shape[0])
     if "visual.adapter.fc1.weight" in sd:
-        vc["out_hidden_size"] = int(sd["visual.adapter.fc1.weight"].shape[1])
+        if "hidden_size" in vc:
+            merge_size = MuseGlimmerVisionConfig.merge_size
+            vc["out_hidden_size"] = vc["hidden_size"] * merge_size * merge_size
         vc["projector_hidden_size"] = int(sd["visual.adapter.fc1.weight"].shape[0])
     if "visual.projection.weight" in sd:
         vc["text_hidden_size"] = int(sd["visual.projection.weight"].shape[0])
