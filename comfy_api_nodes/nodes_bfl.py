@@ -1791,7 +1791,7 @@ class FluxVideoUpscaleNodeV2(IO.ComfyNode):
     def define_schema(cls) -> IO.Schema:
         return IO.Schema(
             node_id="FluxVideoUpscaleNodeV2",
-            display_name="Flux Video Upscale",
+            display_name="Flux Video Upscale V2",
             category="partner/video/BFL",
             description="Upscales a video to 1080p, 2K or 4K, or 1 to 5 times, with FLUX Video Upscaler V2, "
             "either preserving the source precisely or creatively enhancing its detail.",
