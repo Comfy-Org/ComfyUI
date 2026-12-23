@@ -3,7 +3,7 @@ import contextlib
 import itertools
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -1019,11 +1019,23 @@ def muse_glimmer_te(dtype_llama=None, llama_quantization_metadata=None, config=N
         def get_dynamic_vram__modules(self):
             return self.muse_glimmer.transformer.get_dynamic_vram__modules()
 
+        def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+            state_dict.pop(prefix + "muse_glimmer_config", None)
+            super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+        def _save_to_state_dict(self, destination, prefix, keep_vars):
+            super()._save_to_state_dict(destination, prefix, keep_vars)
+            transformer = self.muse_glimmer.transformer
+            cfg = asdict(transformer.model.config)
+            if transformer.visual is not None:
+                cfg["vision"] = asdict(transformer.visual.config)
+            destination[prefix + "muse_glimmer_config"] = torch.tensor(list(json.dumps(cfg).encode("utf-8")), dtype=torch.uint8)
+
     return MuseTE
 
 
 def is_muse_state_dict(sd):
-    for prefix in ("model.", "model.language_model."):
+    for prefix in ("model.", "model.language_model.", "muse_glimmer.transformer.model."):
         if all(prefix + key in sd for key in ("layers.0.self_attn.gate_proj.weight", "layers.0.post_feedforward_layernorm.weight", "norm.weight")):
             return True
     return False
@@ -1032,6 +1044,8 @@ def is_muse_state_dict(sd):
 def normalize_state_dict(sd):
     out = {}
     for key, value in sd.items():
+        if key.startswith("muse_glimmer.transformer."):
+            key = key[len("muse_glimmer.transformer."):]
         if key.startswith("model.language_model."):
             key = "model." + key[len("model.language_model."):]
         elif key.startswith("model.vision_tower."):

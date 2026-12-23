@@ -1082,3 +1082,6 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
                 assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected_base
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+
