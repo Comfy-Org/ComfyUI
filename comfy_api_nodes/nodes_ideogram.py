@@ -1172,7 +1172,7 @@ def _ideogram_text_to_image_price_badge() -> IO.PriceBadge:
               : $q = "low" ? ($big ? 0.0858 : 0.0429)
               : $q = "high" ? ($big ? 0.286 : 0.143)
               : ($big ? 0.1716 : 0.0858)}
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
+          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.143 : 0.0858}
         )
         """,
     )
@@ -1199,7 +1199,7 @@ def _ideogram_edit_price_badge() -> IO.PriceBadge:
                     ? $lookup(widgets, "model.width") * $lookup(widgets, "model.height") > 4194304
                     : $contains($string($s), "(4k)")
                 ) ? $p[1] : $p[0]}
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
+          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.3146 : 0.0858}
         )
         """,
     )
@@ -1217,7 +1217,7 @@ def _ideogram_precise_edit_price_badge() -> IO.PriceBadge:
               "min_usd": $q = "low" ? 0.0429 : $q = "high" ? 0.3146 : 0.0858,
               "max_usd": $q = "low" ? 0.0858 : $q = "high" ? 0.858 : 0.286
             }
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
+          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.3146 : 0.0858}
         )
         """,
     )
