@@ -1,4 +1,5 @@
 import torch
+import math
 from PIL import Image
 from comfy.cli_args import args, LatentPreviewMethod
 from comfy.taesd.taesd import TAESD
@@ -27,6 +28,40 @@ def preview_to_image(latent_image, do_scale=True):
 
         return Image.fromarray(latents_ubyte.numpy())
 
+def calculate_best_grid(n, w, h, target_ratio=None):
+    """
+    Calculates the optimal grid layout (cols, rows) for n images of size w x h
+    to get as close to a target aspect ratio as possible.
+    """
+    if target_ratio is None:
+        target_ratio = w/h
+    best_cols = n
+    best_rows = 1
+    min_diff = float('inf')
+
+    # Check all possible row counts from 1 up to n
+    for rows in range(1, n + 1):
+        # Calculate matching columns needed to fit all n images
+        cols = math.ceil(n / rows)
+
+        # Calculate the resulting grid aspect ratio
+        grid_ratio = (cols * w) / (rows * h)
+
+        # Measure deviation from the target 16:9 ratio
+        diff = abs(grid_ratio - target_ratio)
+
+        # Track the configuration with the smallest error
+        if diff < min_diff:
+            min_diff = diff
+            best_cols = cols
+            best_rows = rows
+
+        # Optional optimization: stop early if cols drop to 1
+        if cols == 1:
+            break
+
+    return best_cols, best_rows
+
 class LatentPreviewer:
     def decode_latent_to_preview(self, x0):
         pass
@@ -40,6 +75,34 @@ class TAESDPreviewerImpl(LatentPreviewer):
         self.taesd = taesd
 
     def decode_latent_to_preview(self, x0):
+        if args.preview_full_batch:
+            # For 5-D (video) latents [bs, C, T, H, W], select the first temporal
+            # frame of every batch item so the TAESD decoder (Conv2d) receives a
+            # valid 4-D [1, C, H, W] input
+            if x0.ndim == 5:
+                x0 = x0[:, :, 0]
+            # Decode each batch item with TAESD and tile them into a single grid preview
+            x0_clone = x0.clone().detach()
+            samples = []
+            for i in range(x0_clone.shape[0]):
+                samples.append(self.taesd.decode(x0_clone[i:i+1])[0, :3].movedim(0, 2).clone())
+
+            # samples[i] has shape [h, w, 3]
+            h, w = samples[0].shape[0], samples[0].shape[1]
+
+            # Compute a grid layout that fits all items, as close to the aspect ratio
+            # of the images as possible
+            layout_x, layout_y = calculate_best_grid(len(samples), w, h)
+
+            grid = torch.zeros((layout_y * h, layout_x * w, 3), device=samples[0].device, dtype=samples[0].dtype)
+            for i, sample in enumerate(samples):
+                x = i % layout_x
+                y = i // layout_x
+                grid[y*h:(y+1)*h, x*w:(x+1)*w, :] = sample
+
+            return preview_to_image(grid)
+
+        # Default (no --preview-full-batch): preview only the first batch member
         # RGB only: previews are JPEG
         x_sample = self.taesd.decode(x0[:1])[0, :3].movedim(0, 2)
         return preview_to_image(x_sample)
@@ -50,6 +113,33 @@ class TAEHVPreviewerImpl(TAESDPreviewerImpl):
         self.compile_preview = compile_preview
 
     def decode_latent_to_preview(self, x0):
+        if args.preview_full_batch:
+            # For 5-D (video) latents [bs, C, T, H, W], select the first temporal
+            # frame of every batch item so the TAE decoder (Conv2d) receives a
+            # valid 4-D [1, C, H, W] input
+            if x0.ndim == 5:
+                x0 = x0[:, :, :1]
+            # Decode each batch item with TAEHV and tile them into a single grid preview
+            samples = []
+            for i in range(x0.shape[0]):
+                samples.append(self.taesd.decode(x0[i:i+1])[0].movedim(0, 2))
+
+            # samples[i] has shape [h, w, 3]
+            h, w = samples[0].shape[0], samples[0].shape[1]
+
+            # Compute a grid layout that fits all items, as close to the aspect ratio
+            # of the images as possible
+            layout_x, layout_y = calculate_best_grid(len(samples), w, h)
+
+            grid = torch.zeros((layout_y * h, layout_x * w, 3), device=samples[0].device, dtype=samples[0].dtype)
+            for i, sample in enumerate(samples):
+                x = i % layout_x
+                y = i // layout_x
+                grid[y*h:(y+1)*h, x*w:(x+1)*w, :] = sample
+
+            return preview_to_image(grid, do_scale=False)
+
+        # Default (no --preview-full-batch): preview only the first batch member, first frame
         samples = x0[:1, :, :1]
         if self.compile_preview and comfy.model_prefetch.malloc_graph_enabled(self.taesd.device):
             comfy.model_prefetch.malloc_graph_begin(self.taesd.device)
@@ -72,14 +162,43 @@ class Latent2RGBPreviewer(LatentPreviewer):
         if self.latent_rgb_factors_bias is not None:
             self.latent_rgb_factors_bias = self.latent_rgb_factors_bias.to(dtype=x0.dtype, device=x0.device)
 
+        if args.preview_full_batch:
+            # For 5-D (video) latents [bs, C, T, H, W], take the first temporal
+            # frame of every batch item, matching the default path's x0[0, :, 0]
+            if x0.ndim == 5:
+                x0 = x0[:, :, 0]
+            # Project each batch item to RGB and tile them into a single grid preview
+            samples = []
+            for i in range(x0.shape[0]):
+                samples.append(
+                    torch.nn.functional.linear(x0[i].movedim(0, -1), self.latent_rgb_factors, bias=self.latent_rgb_factors_bias))
+
+            # samples[i] has shape [h, w, 3]
+            h, w = samples[0].shape[0], samples[0].shape[1]
+
+            # Compute a grid layout that fits all items, as square as possible
+            layout_x = 1
+            layout_y = 1
+            while (layout_x * layout_y) < x0.shape[0]:
+                if ((layout_x + 1) * w) <= ((layout_y + 1) * h):
+                    layout_x = layout_x + 1
+                else:
+                    layout_y = layout_y + 1
+
+            grid = torch.zeros((layout_y * h, layout_x * w, 3), device=samples[0].device, dtype=samples[0].dtype)
+            for i, sample in enumerate(samples):
+                x = i % layout_x
+                y = i // layout_x
+                grid[y*h:(y+1)*h, x*w:(x+1)*w, :] = sample
+
+            return preview_to_image(grid)
+
+        # Default (no --preview-full-batch): preview only the first batch member
         if x0.ndim == 5:
             x0 = x0[0, :, 0]
         else:
             x0 = x0[0]
-
         latent_image = torch.nn.functional.linear(x0.movedim(0, -1), self.latent_rgb_factors, bias=self.latent_rgb_factors_bias)
-        # latent_image = x0[0].permute(1, 2, 0) @ self.latent_rgb_factors
-
         return preview_to_image(latent_image)
 
 
