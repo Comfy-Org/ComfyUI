@@ -6,6 +6,7 @@ HTTP status and code the handler should return.
 """
 
 import json
+import re
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Any, Literal
@@ -59,6 +60,9 @@ class ParsedUpload:
     provided_preview_id: str | None = None
 
 
+_RFC_3339_DATE_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)", re.IGNORECASE)
+
+
 class ListAssetsQuery(BaseModel):
     # Deprecated spellings: include_tags ≡ tags_all, exclude_tags ≡ tags_none.
     include_tags: list[str] = Field(default_factory=list, deprecated=True)
@@ -108,8 +112,8 @@ class ListAssetsQuery(BaseModel):
     def _created_after_is_a_date_or_absent(cls, v):
         if v == "":
             return None
-        # Pydantic would read a bare number as a Unix timestamp; the contract is RFC 3339.
-        if isinstance(v, str) and v.strip().lstrip("+-").replace(".", "", 1).isdigit():
+        # Pydantic also reads Unix timestamps and times without seconds; the contract is RFC 3339.
+        if isinstance(v, str) and not _RFC_3339_DATE_TIME.fullmatch(v):
             raise ValueError("created_after must be an RFC 3339 date-time with an offset")
         return v
 

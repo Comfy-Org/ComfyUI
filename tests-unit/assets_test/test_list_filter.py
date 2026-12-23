@@ -507,6 +507,8 @@ async def test_media_type_and_created_after_combine_with_tags_and_cursor(
         "media_type=image,unknown",
         "created_after=" + urllib.parse.quote("2026-03-01T12:00:00"),
         "created_after=2026-03-01",
+        "created_after=" + urllib.parse.quote("2026-03-01T12:00Z"),
+        "created_after=" + urllib.parse.quote("2026-03-01 12:00:00Z"),
         "created_after=yesterday",
         "created_after=1772366400",
         "created_after=" + urllib.parse.quote("0001-01-01T00:00:00+09:00"),
