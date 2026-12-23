@@ -9,7 +9,7 @@ import torch
 import comfy_aimdo.malloc_graph
 import comfy_aimdo.model_vbar
 import comfy_aimdo.torch
-from comfy.cli_args import args
+from comfy.cli_args import args, PerformanceFeature
 import comfy.memory_management
 import comfy.model_management
 import comfy.ops
@@ -22,6 +22,7 @@ MALLOC_GRAPHS = {}
 MALLOC_GRAPH_BREAKS = 0
 MALLOC_GRAPH_ROGUES = 0
 MALLOC_GRAPH_USED = False
+DIFFUSION_GRAPHS_WARNED = False
 
 def _malloc_graph_break():
     global MALLOC_GRAPH_BREAKS
@@ -30,6 +31,23 @@ def _malloc_graph_break():
 
 def malloc_graph_enabled(device):
     return not args.disable_comfy_compiler and comfy.memory_management.aimdo_enabled and comfy.model_management.is_device_cuda(device)
+
+def diffusion_graphs_enabled():
+    global DIFFUSION_GRAPHS_WARNED
+    if PerformanceFeature.DiffusionGraphs not in args.fast:
+        return False
+    # Block graphs replay into inputs that are reallocated every step. Only cudaMallocAsync routes
+    # those allocations through the allocation graph that keeps their addresses stable.
+    try:
+        backend = torch.cuda.get_allocator_backend()
+    except Exception:
+        backend = None
+    if backend == "cudaMallocAsync":
+        return True
+    if not DIFFUSION_GRAPHS_WARNED:
+        DIFFUSION_GRAPHS_WARNED = True
+        logging.warning("--fast diffusion_graphs requires the cudaMallocAsync allocator (--cuda-malloc), disabling it.")
+    return False
 
 class _PauseMallocGraph:
     def __init__(self, sync=False):
@@ -67,6 +85,12 @@ def malloc_graph_scope(device):
 def malloc_graph_recording():
     return threading.get_ident() in MALLOC_GRAPHS
 
+def _warmup_blas(device):
+    with torch.cuda.device(device):
+        torch.cuda.current_blas_handle()
+        one = torch.empty((2, 2), device=device)
+        torch.addmm(one[0], one, one)
+
 def malloc_graph_begin(device):
     global MALLOC_GRAPH_USED
     if not malloc_graph_enabled(device):
@@ -74,6 +98,13 @@ def malloc_graph_begin(device):
     thread_id = threading.get_ident()
     graph = MALLOC_GRAPHS.get(thread_id)
     if graph is None:
+        # Keep PyTorch's persistent BLAS workspaces outside the allocation graph.
+        _warmup_blas(device)
+        capture_stream = GRAPH_CAPTURE_STREAMS.get(device)
+        if capture_stream is not None:
+            # CUDAGraph.reset() releases workspaces even when its stream is retained.
+            with torch.cuda.stream(capture_stream):
+                _warmup_blas(device)
         graph = comfy_aimdo.malloc_graph.record(
             comfy.model_management.current_stream(device), args.assert_graph_breaks
         )
@@ -144,9 +175,12 @@ def pin_modules(comfy_modules, device, dtype=None):
             relayout.append(group)
         relayout.append(s)
     for s in relayout:
-        # FIXME: Make this non_gemv_specific.
-        if isinstance(s, (comfy.ops.MixedPrecisionOp, comfy.ops.CombinedLinear)) and s.comfy_gemv_optimized and isinstance(s._v_weight, QuantizedTensor) and not s._full_precision_mm:
-            s._v_weight = s._v_weight.optimize_for_gemv(comfy_aimdo.torch.aimdo_to_tensor(s._v, device))
+        if isinstance(s, (comfy.ops.MixedPrecisionOp, comfy.ops.CombinedLinear)) and isinstance(s._v_weight, QuantizedTensor) and not s._full_precision_mm:
+            storage = comfy_aimdo.torch.aimdo_to_tensor(s._v, device)
+            if s.comfy_gemv_optimized:
+                s._v_weight = s._v_weight.optimize_for_gemv(storage)
+            else:
+                s._v_weight = s._v_weight.optimize_for_gemm(storage)
     return offload_stream, fully_faulted
 
 def cleanup_prefetched_modules(module, comfy_modules):
@@ -159,16 +193,33 @@ def cleanup_prefetched_modules(module, comfy_modules):
         except Exception as e:
             if first_error is None:
                 first_error = e
-    if getattr(module, "_v_block_faulted", False):
+    for block in getattr(module, "_v_blocks_faulted", ()):
         try:
-            comfy_aimdo.model_vbar.vbar_unpin(module._v_block)
+            comfy_aimdo.model_vbar.vbar_unpin(block)
         except Exception as e:
             if first_error is None:
                 first_error = e
-        finally:
-            del module._v_block_faulted
+    if hasattr(module, "_v_blocks_faulted"):
+        del module._v_blocks_faulted
     if first_error is not None:
         raise first_error
+
+def fault_graph_blocks(module, blocks):
+    signatures = []
+    pinned = []
+    try:
+        for block in blocks:
+            signature = comfy_aimdo.model_vbar.vbar_fault(block)
+            if signature is None:
+                return None
+            pinned.append(block)
+            signatures.append(signature)
+        module._v_blocks_faulted = pinned
+        pinned = []
+        return signatures
+    finally:
+        for block in pinned:
+            comfy_aimdo.model_vbar.vbar_unpin(block)
 
 def _drop_graph(module):
     graph = getattr(module, "_comfy_graph", None)
@@ -223,13 +274,15 @@ def cleanup_prefetch_queues():
     if first_error is not None:
         raise first_error
 
-def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None):
+def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None, malloc_close_scope=False):
     malloc_graph = MALLOC_GRAPHS.get(threading.get_ident())
     if malloc_graph is not None and not malloc_graph._comfy_active:
         malloc_graph = None
     enable_graph = enable_graph and malloc_graph is not None and not args.disable_cuda_graphs and comfy.model_management.is_device_cuda(device) and getattr(module, "_v_block", None) is not None
     if queue is None:
         if malloc_graph is not None and malloc_scope is not None:
+            if malloc_close_scope and module is not None and malloc_graph.iterate(None):
+                _malloc_graph_break()
             if malloc_graph.iterate(malloc_scope if module is not None else None):
                 _malloc_graph_break()
         if core is not None:
@@ -244,22 +297,24 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
             # Keep PyTorch's persistent BLAS workspaces outside the allocation graph.
             malloc_graph.pause()
             with torch.cuda.stream(capture_stream):
-                torch.cuda.current_blas_handle()
-                one = torch.empty((2, 2), device=device)
-                torch.addmm(one[0], one, one)
+                _warmup_blas(device)
             malloc_graph.resume()
             GRAPH_CAPTURE_STREAMS[device] = capture_stream
 
-    signature = None
+    prefetch = queue[1]
+    prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
+    blocks = [root._v_block for root in prefetch_modules if getattr(root, "_v_block", None) is not None] if enable_graph else []
+    signatures = None
     graph_hit = False
     graph = getattr(module, "_comfy_graph", None) if enable_graph else None
     if graph is not None:
-        signature = comfy_aimdo.model_vbar.vbar_fault(module._v_block)
-        if signature is not None:
-            module._v_block_faulted = True
-            graph_hit = comfy_aimdo.model_vbar.vbar_signature_compare(signature, graph["signature"])
+        signatures = fault_graph_blocks(module, blocks)
+        if signatures is not None:
+            graph_hit = all(comfy_aimdo.model_vbar.vbar_signature_compare(a, b) for a, b in zip(signatures, graph["signatures"]))
 
     if malloc_graph is not None and malloc_scope is not None:
+        if malloc_close_scope and module is not None and not graph_hit and malloc_graph.iterate(None):
+            _malloc_graph_break()
         if malloc_graph.iterate(malloc_scope if module is not None and not graph_hit else None):
             _malloc_graph_break()
 
@@ -278,10 +333,8 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
         return
 
     fully_faulted = False
-    prefetch = queue[0]
     if prefetch is not None:
         comfy_modules = []
-        prefetch_modules = prefetch if isinstance(prefetch, (list, tuple)) else (prefetch,)
         for root in prefetch_modules:
             for s in root.modules():
                 if hasattr(s, "_v"):
@@ -294,13 +347,14 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
 
     if core is not None:
         if enable_graph and fully_faulted and module in GRAPH_WARMED_MODULES:
-            if signature is None:
-                signature = comfy_aimdo.model_vbar.vbar_fault(module._v_block)
-                if signature is not None:
-                    module._v_block_faulted = True
-            if signature is not None:
+            if signatures is None:
+                signatures = fault_graph_blocks(module, blocks)
+            if signatures is not None:
                 _drop_graph(module)
                 malloc_graph.pause()
+                if graph is not None:
+                    with torch.cuda.stream(capture_stream):
+                        _warmup_blas(device)
                 graph = torch.cuda.CUDAGraph()
                 if generator is not None:
                     graph.register_generator_state(generator)
@@ -317,7 +371,7 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
                 malloc_graph.resume(sync=True)
                 comfy.model_management.current_stream(device).wait_stream(capture_stream)
                 graph.replay()
-                module._comfy_graph = {"graph": graph, "signature": signature}
+                module._comfy_graph = {"graph": graph, "signatures": signatures}
                 malloc_graph._comfy_cuda_graph_modules.add(module)
                 return
         if capture_stream is None:

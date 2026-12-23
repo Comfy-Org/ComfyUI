@@ -1,7 +1,8 @@
 import torch
 import torch.nn as nn
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Any, Tuple
+import contextlib
 import math
 from tqdm import tqdm
 import comfy.utils
@@ -19,7 +20,76 @@ from . import qwen_vl
 from .token_stream import report_generated_tokens
 
 # widest speculative verify (draft chain or tree rows) the decode caches serve in one step
-SPEC_ROWS = 8
+SPEC_ROWS = comfy_kitchen.gated_delta_slot_max
+
+
+def get_graph_owner(module, graph_owners):
+    if graph_owners is None:
+        return module
+    if module not in graph_owners:
+        graph_owners[module] = nn.Module()
+    owner = graph_owners[module]
+    owner._v_block = getattr(module, "_v_block", None)
+    return owner
+
+
+class VerifyTree:
+    """Verification rows and their root-to-row attention paths."""
+
+    def __init__(self, spec, capacity, device):
+        self.device = device
+        self.rows = capacity
+        self.mask = self.positions = None
+        self.update(spec)
+
+    def update(self, spec):
+        # Equal-row topology changes retain the addresses captured by CUDA graphs.
+        self.parent, self.children, self.depth = [], [], []
+
+        def add(node, parent):
+            r = len(self.parent)
+            self.parent.append(parent)
+            self.children.append([])
+            self.depth.append(0 if parent < 0 else self.depth[parent] + 1)
+            if parent >= 0:
+                self.children[parent].append(r)
+            for child in node:
+                add(child, r)
+
+        add(spec, -1)
+        count = len(self.parent)
+        self.chain = 0
+        while self.children[self.chain]:
+            self.chain = self.children[self.chain][0]
+        self.fanout = max(len(c) for c in self.children)
+        self.parent.extend([-1] * (self.rows - count))
+        self.children.extend([] for _ in range(self.rows - count))
+        self.depth.extend([0] * (self.rows - count))
+        # Bit t of row r's mask lets it attend row t.
+        mask = []
+        for r in range(self.rows):
+            bits, a = 0, r
+            while a >= 0:
+                bits |= 1 << a
+                a = self.parent[a]
+            mask.append(bits)
+        mask = torch.tensor(mask, dtype=torch.int32, device=self.device)
+        if self.mask is None:
+            self.mask = mask
+        else:
+            self.mask.copy_(mask)
+        # Deferred DeltaNet commits a chain row (bit 5) after its child leaves.
+        prog = []
+        for r in range(self.chain + 1):
+            prog.append(r | (32 if self.children[r] else 0))
+            prog.extend(self.children[r][1:])
+        sm = comfy_kitchen.gated_delta_slot_max
+        self.ctl = torch.tensor(self.parent + [-1] * (sm - self.rows) + prog + list(range(count, sm)), dtype=torch.int32)
+        positions = torch.tensor([self.depth], dtype=torch.long, device=self.device)
+        if self.positions is None:
+            self.positions = positions
+        else:
+            self.positions.copy_(positions)
 
 
 @dataclass
@@ -29,6 +99,33 @@ class FixedKV:
     index: int
     position: torch.Tensor
     seqlen: torch.Tensor
+    storage: Any = field(default=None, init=False)
+
+    def state_tensors(self):
+        return {"key": (self, "key"), "value": (self, "value")}
+
+    def checkpoint_state(self):
+        return {"index": self.index}
+
+    def restore_state(self, state):
+        self.index = state["index"]
+
+    @contextlib.contextmanager
+    def cast(self, device):
+        if self.storage is None:
+            yield
+            return
+        fields = self.state_tensors()
+        originals = {key: getattr(owner, name) for key, (owner, name) in fields.items()}
+        with contextlib.ExitStack() as stack:
+            try:
+                for key, (owner, name) in fields.items():
+                    value, _ = stack.enter_context(self.storage[key].access(device))
+                    setattr(owner, name, value)
+                yield
+            finally:
+                for key, (owner, name) in fields.items():
+                    setattr(owner, name, originals[key])
 
     def prepare(self, num_tokens):
         self.position.copy_(self.seqlen)
@@ -45,6 +142,13 @@ class FixedKV:
 class FixedKVState(FixedKV):
     tracker: dict = None
 
+    def set_verification_tree(self, tree):
+        self.tracker["tree"] = tree
+
+    def restore_state(self, state):
+        super().restore_state(state)
+        self.tracker["step"] = None
+
     def prepare(self, num_tokens):
         tree = self.tracker["tree"]
         if self.tracker["step"] == (self.index, num_tokens, tree):
@@ -52,7 +156,10 @@ class FixedKVState(FixedKV):
         self.tracker["step"] = (self.index, num_tokens, tree)
         torch.arange(self.index, self.index + self.position.shape[0], out=self.position)
         # A tree verify attends the committed prefix, then folds in its own rows.
-        self.seqlen.fill_(self.index if tree is not None else self.index + num_tokens)
+        self.seqlen.fill_(self.index if tree is not None else self._attention_length(num_tokens))
+
+    def _attention_length(self, num_tokens):
+        return self.index + num_tokens
 
     def commit_path(self, base, path):
         # the accepted tree rows path[1:] become tokens base + 1, ...; a row never sits above its
@@ -91,6 +198,9 @@ class FixedKVCache(FixedKVState):
         self.key.index_copy_(2, position, xk)
         self.value.index_copy_(2, position, xv)
 
+    def can_write_in_place(self, seq_len):
+        return self.index + seq_len <= self.key.shape[2]
+
     def attend(self, xq, xk, xv):
         tree = self.tracker["tree"]
         if tree is not None:
@@ -99,20 +209,52 @@ class FixedKVCache(FixedKVState):
             return comfy_kitchen.flash_attention_decode_tree_merge(out, lse, xq, xk, xv, tree.mask, torch.empty_like(out))
         return comfy_kitchen.flash_attention_decode_gqa(xq, self.key, self.value, self.seqlen)
 
-    def mask(self, seq):
-        # additive [B, 1, seq, capacity] mask with attend()'s visibility, for a generic attention over the
+    def _mask_visible(self, seq):
+        # [B, 1, seq, capacity] visibility for generic attention over the
         # whole cache: a chain row sees slots up to its own, a tree row the prefix plus its ancestors and itself
-        rel = torch.arange(self.key.shape[2], device=self.key.device) - self.seqlen.view(-1, 1, 1, 1)
+        slots = self.tracker.get("slots")
+        if slots is None:
+            slots = torch.arange(self.key.shape[2], device=self.position.device)
+        rel = slots - self.seqlen.view(-1, 1, 1, 1)
         tree = self.tracker["tree"]
         if tree is not None:
             visible = (rel < 0) | ((rel < seq) & ((tree.mask.view(seq, 1) >> rel.clamp(0, seq - 1)) & 1).bool())
         else:
-            visible = rel < torch.arange(1 - seq, 1, device=self.key.device).view(seq, 1)
-        return torch.zeros(visible.shape, device=self.key.device, dtype=self.key.dtype).masked_fill_(~visible, float("-inf"))
+            visible = rel < torch.arange(1 - seq, 1, device=self.position.device).view(seq, 1)
+        return visible
+
+    def mask(self, seq, out=None):
+        visible = self._mask_visible(seq)
+        if out is None:
+            out = torch.empty(visible.shape, device=self.position.device, dtype=self.key.dtype)
+        return out.zero_().masked_fill_(~visible, float("-inf"))
+
+    def prepare_mask(self, seq, dtype):
+        # Eager preparation keeps one stable mask per geometry/width for graphed layers.
+        t = self.tracker
+        previous = t.get("mask_step")
+        if previous is not None and previous[0] is t["step"] and previous[1] == dtype:
+            return
+        masks = t.setdefault("masks", {})
+        key = (seq, dtype)
+        if "slots" not in t or key not in masks:
+            with comfy.model_prefetch.pause_malloc_graph():
+                if "slots" not in t:
+                    t["slots"] = torch.arange(self.key.shape[2], device=self.position.device)
+                if key not in masks:
+                    masks[key] = torch.empty((self.seqlen.shape[0], 1, seq, self.key.shape[2]), device=self.position.device, dtype=dtype)
+        self.mask(seq, out=masks[key])
+        t["mask_step"] = (t["step"], dtype)
+
+    def get_mask(self, seq, dtype):
+        return self.tracker["masks"][(seq, dtype)]
 
 
 class Int8FixedKVCache(FixedKVState):
     # INT8 prefix with a bounded BF16 window for page updates and speculative commits.
+    def state_tensors(self):
+        return {**super().state_tensors(), **{"packed_" + name: (self.packed, name) for name in ("key", "value", "key_scale", "value_scale")}}
+
     @classmethod
     def zeros(cls, batch, kv_heads, capacity, head_dim, device, dtype, shared):
         packed = Int8DecodeCache(batch, kv_heads, capacity, device)
@@ -121,7 +263,7 @@ class Int8FixedKVCache(FixedKVState):
         key = torch.zeros((batch, kv_heads, window, head_dim), device=device, dtype=dtype)
         cache = cls(key, torch.zeros_like(key), 0, *shared)
         cache.packed = packed
-        cache.chain_mask = torch.tensor([(1 << (r + 1)) - 1 for r in range(SPEC_ROWS)], dtype=torch.int32, device=device)
+        cache.chain_mask = torch.tensor([(1 << (r + 1)) - 1 for r in range(SPEC_ROWS)], dtype=torch.int32, device=cache.position.device)
         return cache
 
     def append(self, xk, xv):
@@ -148,6 +290,41 @@ class Int8FixedKVCache(FixedKVState):
         tree = self.tracker["tree"]
         mask = tree.mask if tree is not None else self.chain_mask[:seq]
         return comfy_kitchen.flash_attention_decode_tree_merge(out, lse, xq, xk, xv, mask, torch.empty_like(out))
+
+class KVCacheModel(nn.Module):
+    comfy_writable = True
+
+    def __init__(self, caches, extra_caches=()):
+        super().__init__()
+        self.caches = caches
+        self.extra_caches = list(extra_caches)
+        self.layers = nn.ModuleList()
+        for cache in self.caches + self.extra_caches:
+            layer = nn.ModuleDict({key: comfy.ops.WritableWeight(getattr(owner, name).shape, getattr(owner, name).dtype)
+                                  for key, (owner, name) in cache.state_tensors().items()})
+            self.layers.append(layer)
+            cache.storage = layer
+
+    def get_dynamic_vram__units(self):
+        return self.layers, []
+
+    def load(self, state, device):
+        model = state.load(self, device)
+        model.caches, model.extra_caches = self.caches, self.extra_caches
+        for cache, layer in zip(model.caches + model.extra_caches, model.layers, strict=True):
+            cache.storage = layer
+        return model
+
+    def checkpoint_state(self):
+        return [cache.checkpoint_state() for cache in self.caches + self.extra_caches]
+
+    def restore_state(self, state):
+        for cache, saved in zip(self.caches + self.extra_caches, state, strict=True):
+            cache.restore_state(saved)
+
+    def set_verification_tree(self, tree):
+        for cache in self.caches:
+            cache.set_verification_tree(tree)
 
 @dataclass
 class Llama2Config:
@@ -1006,7 +1183,7 @@ class Llama2_(nn.Module):
                                     device=device)
 
     def forward(self, x, attention_mask=None, embeds=None, num_tokens=None, intermediate_output=None, final_layer_norm_intermediate=True,
-                dtype=None, position_ids=None, embeds_info=[], past_key_values=None, input_ids=None,deepstack_embeds=None, visual_pos_masks=None, decode_buffers=None, freqs_cis=None):
+                dtype=None, position_ids=None, embeds_info=[], past_key_values=None, input_ids=None,deepstack_embeds=None, visual_pos_masks=None, decode_buffers=None, freqs_cis=None, graph_owners=None):
         if embeds is not None:
             x = embeds
         else:
@@ -1065,12 +1242,15 @@ class Llama2_(nn.Module):
             elif intermediate_output < 0:
                 intermediate_output = len(self.layers) + intermediate_output
 
-        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None})
+        prefetch_modules = [(layer, kv.storage) if kv.storage is not None else layer for layer, kv in zip(self.layers, past_key_values)] if fixed_kv else list(self.layers)
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None})
         next_key_values = list(past_key_values) if past_key_values is not None else []
         for i, layer in enumerate(self.layers):
             if all_intermediate is not None:
                 if only_layers is None or (i in only_layers):
-                    all_intermediate.append(x.unsqueeze(1).clone())
+                    # Snapshots outlive the current block's allocation scope.
+                    with comfy.model_prefetch.pause_malloc_graph():
+                        all_intermediate.append(x.unsqueeze(1).clone())
 
             past_kv = None
             if past_key_values is not None:
@@ -1084,13 +1264,14 @@ class Llama2_(nn.Module):
                 # Plain FixedKV shares GPU counters; prepare once, eager or graph-replayed.
                 if i == 0 and type(past_kv) is FixedKV:
                     past_kv.prepare(seq_len)
-                output, current_kv = layer(
-                    x=x,
-                    attention_mask=mask,
-                    freqs_cis=freqs_cis,
-                    optimized_attention=optimized_attention,
-                    past_key_value=past_kv,
-                )
+                with past_kv.cast(x.device) if fixed_kv else contextlib.nullcontext():
+                    output, current_kv = layer(
+                        x=x,
+                        attention_mask=mask,
+                        freqs_cis=freqs_cis,
+                        optimized_attention=optimized_attention,
+                        past_key_value=past_kv,
+                    )
                 if enable_graph:
                     x.copy_(output)
                 else:
@@ -1099,7 +1280,7 @@ class Llama2_(nn.Module):
                     next_key_values[i] = current_kv
 
             comfy.model_prefetch.prefetch_queue_pop(
-                prefetch_queue, x.device, layer, x.dtype, core=core, enable_graph=enable_graph,
+                prefetch_queue, x.device, get_graph_owner(layer, graph_owners), x.dtype, core=core, enable_graph=enable_graph,
                 malloc_scope="block"
             )
             if fixed_kv:
@@ -1117,12 +1298,14 @@ class Llama2_(nn.Module):
             malloc_scope="block"
         )
 
+        if only_layers is not None and (i + 1) in only_layers:  # explicit layer taps read the raw last layer output
+            all_intermediate.append(x.unsqueeze(1).clone())
+
         if self.norm is not None:
             x = self.norm(x)
 
-        if all_intermediate is not None:
-            if only_layers is None or ((i + 1) in only_layers):
-                all_intermediate.append(x.unsqueeze(1).clone())
+        if all_intermediate is not None and only_layers is None:  # "all" follows transformers' hidden_states: the last one is normalized
+            all_intermediate.append(x.unsqueeze(1).clone())
 
         if all_intermediate is not None:
             intermediate = torch.cat(all_intermediate, dim=1)
@@ -1199,21 +1382,46 @@ def generate_dtype(device):
 
 class BaseGenerate:
     def logits(self, x):
-        input = x[:, -1:]
+        return self._logits(x[:, -1:])
+
+    def _logits(self, input):
         if hasattr(self.model, "lm_head"):
             module = self.model.lm_head
         else:
             module = self.model.embed_tokens
 
         if not module.comfy_cast_weights:
-            return torch.nn.functional.linear(input, module.weight.to(x), None)
+            return torch.nn.functional.linear(input, module.weight.to(input), None)
         with comfy.ops.CastBiasWeightContext(module, input, offloadable=True) as (weight, _bias):
             return torch.nn.functional.linear(input, weight, None)
 
     def init_kv_cache(self, batch, max_cache_len, device, execution_dtype):
         return self.model.init_kv_cache(batch, max_cache_len, device, execution_dtype)
 
-    def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, initial_tokens=[], execution_dtype=None, min_tokens=0, presence_penalty=0.0, initial_input_ids=None, position_ids=None, deepstack_embeds=None, visual_pos_masks=None, embeds_info=None):
+    def prefill(self, embeds, past_key_values, position_ids=None, intermediate_tail=None, **kwargs):
+        x, intermediate, caches = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, position_ids=position_ids, **kwargs)
+        if intermediate is not None and intermediate_tail is not None and intermediate.shape[2] > intermediate_tail:
+            intermediate = intermediate[:, :, -intermediate_tail:].clone()
+        return x, intermediate, caches
+
+    def cache_capacity(self, needed, state):
+        """The cache length for a generation that needs this many tokens on top of the state's."""
+        return needed
+
+    def restore_generation_state(self, state, cache, generator):
+        if "caches" in state:
+            cache.restore_state(state["caches"])
+        if generator is not None and "rng" in state:
+            generator.set_state(torch.tensor(state["rng"], dtype=torch.uint8))
+
+    def save_generation_state(self, state, cache, ids, generator, capacity, position):
+        # pending is the last sampled token, fed at position on the next turn
+        state.update(length=cache.caches[0].index, capacity=capacity, pending=ids[-1:], position=position, caches=cache.checkpoint_state(),
+                     penalty_tokens=sorted(set(state.get("penalty_tokens", []) + ids)))
+        if generator is not None:
+            state["rng"] = generator.get_state().tolist()
+
+    def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, initial_tokens=[], execution_dtype=None, min_tokens=0, presence_penalty=0.0, initial_input_ids=None, position_ids=None, deepstack_embeds=None, visual_pos_masks=None, embeds_info=None, model_state=None):
         device = embeds.device
 
         if stop_tokens is None:
@@ -1226,10 +1434,15 @@ class BaseGenerate:
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
-        max_cache_len = embeds.shape[1] + max_length
-        past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
-
+        state = {} if model_state is None else model_state.metadata
+        max_cache_len = self.cache_capacity(state.get("length", 0) + embeds.shape[1] + max_length, state)
+        initial_tokens = state.get("penalty_tokens", initial_tokens)
         generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
+        cache = past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
+        if isinstance(cache, KVCacheModel):
+            cache = cache.load(model_state, device)
+            self.restore_generation_state(state, cache, generator)
+            past_key_values = cache.caches
 
         generated_token_ids = []
         pbar = comfy.utils.ProgressBar(max_length)
@@ -1275,7 +1488,10 @@ class BaseGenerate:
                 if step == 0 and deepstack_embeds is not None:
                     extra["deepstack_embeds"] = deepstack_embeds
                     extra["visual_pos_masks"] = visual_pos_masks
-                x, _, past_key_values = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, input_ids=current_input_ids, position_ids=position_ids, **extra, embeds_info=(embeds_info if step == 0 else None))
+                if step == 0:
+                    x, _, past_key_values = self.prefill(embeds, past_key_values, position_ids=position_ids, input_ids=current_input_ids, **extra, embeds_info=embeds_info)
+                else:
+                    x, _, past_key_values = self.model.forward(None, embeds=embeds, attention_mask=None, past_key_values=past_key_values, input_ids=current_input_ids, position_ids=position_ids, **extra, embeds_info=None)
                 logits = self.logits(x)[:, -1]
                 if penalty_mask is None and penalize:
                     # allocated on the (unbracketed) first step; later steps only index_fill_ it
@@ -1310,6 +1526,8 @@ class BaseGenerate:
         finally:
             comfy.model_prefetch.cleanup_prefetch_queues()
 
+        if isinstance(cache, KVCacheModel):
+            self.save_generation_state(state, cache, generated_token_ids, generator, max_cache_len, cache.caches[0].index if next_pos is None else next_pos)
         return generated_token_ids
 
     def processed_probs(self, logits, temperature, top_k, top_p, min_p):

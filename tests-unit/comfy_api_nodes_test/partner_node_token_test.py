@@ -276,6 +276,19 @@ def test_other_credentials_are_never_renewed(monkeypatch, auth_token, api_key, e
     assert sent_headers == [f"Bearer {auth_token}" if auth_token else api_key]
 
 
+def test_budget_refusal_surfaces_comfy_apis_sentence(monkeypatch):
+    api = FakeComfyApi(accepted=set(), renewed_token=None)
+
+    async def partner(request: web.Request) -> web.Response:
+        body = {"error_type": "budget_exceeded", "message": "Payment Required: a workspace budget has been reached."}
+        return web.json_response(body, status=402)
+
+    api.partner = partner
+
+    with pytest.raises(Exception, match="Payment Required: a workspace budget has been reached."):
+        asyncio.run(_with_server(api, monkeypatch, lambda: _generate(_node(api_key="comfyui-api-key"))))
+
+
 def test_concurrent_requests_share_one_renewal(monkeypatch):
     old, fresh = _partner_token(60), _partner_token(5400, generation=1)
     api = FakeComfyApi(accepted={old}, renewed_token=fresh)

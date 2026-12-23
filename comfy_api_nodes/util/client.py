@@ -14,7 +14,7 @@ from typing import Any, Literal, TypeVar
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
-from aiohttp.client_exceptions import ClientError, ContentTypeError
+from aiohttp.client_exceptions import ClientConnectorError, ClientError, ContentTypeError
 from pydantic import BaseModel
 
 from comfy import utils
@@ -85,6 +85,7 @@ class _RequestConfig:
     response_header_validator: Callable[[dict[str, str]], None] | None = None
     idempotency_key: str | None = None
     asset_urls: bool = False
+    read_timeout: float | None = None
 
 
 @dataclass
@@ -307,6 +308,7 @@ async def sync_op_raw(
     response_header_validator: Callable[[dict[str, str]], None] | None = None,
     idempotent: bool = True,
     asset_urls: bool = False,
+    read_timeout: float | None = None,
 ) -> dict[str, Any] | bytes:
     """
     Make a single network request.
@@ -342,6 +344,7 @@ async def sync_op_raw(
         response_header_validator=response_header_validator,
         idempotency_key=uuid.uuid4().hex if idempotent and endpoint.method != "GET" else None,
         asset_urls=asset_urls,
+        read_timeout=read_timeout,
     )
     return await _request_base(cfg, expect_binary=as_binary)
 
@@ -630,7 +633,7 @@ async def router_op_raw(
     return await sync_op_raw(
         cls,
         ApiEndpoint(path=path),
-        timeout=120.0,
+        read_timeout=120.0,
         max_retries=0 if failed else 10,
         retry_backoff=1.4,
         max_retries_on_rate_limit=0 if failed else 16,
@@ -848,12 +851,20 @@ def _friendly_http_message(status: int, body: Any) -> str:
     if status == 401:
         return "Unauthorized: Please login first to use this node."
     if status == 402:
+        if isinstance(body, dict) and body.get("error_type") == "budget_exceeded":
+            for key in ("detail", "message"):
+                if isinstance(body.get(key), str) and body[key]:
+                    return body[key]
+            return "Payment Required: a workspace budget has been reached."
         return "Payment Required: Please add credits to your account to use this node."
     if status == 409 and not (isinstance(body, dict) and body.get("error_type")):
         return "There is a problem with your account. Please contact support@comfy.org."
     if status == 429:
         return "Rate Limit Exceeded: The server returned 429 after all retry attempts. Please wait and try again."
     if isinstance(body, dict) and body.get("error_type") == "service_unavailable":
+        detail = body.get("detail")
+        if isinstance(detail, str) and detail and "Idempotency" not in detail and "same key" not in detail:
+            return f"API Error: {detail}"
         return "The API server could not verify this request right now. Please try again in a moment."
     try:
         if isinstance(body, dict):
@@ -1014,6 +1025,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
         attempt_ts = time.monotonic()
         stop_event = asyncio.Event()
         monitor_task: asyncio.Task | None = None
+        req_task: asyncio.Task | None = None
         sess: aiohttp.ClientSession | None = None
 
         operation_id = _generate_operation_id(method, cfg.endpoint.path, attempt)
@@ -1042,7 +1054,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
             if cfg.monitor_progress:
                 monitor_task = asyncio.create_task(_monitor(stop_event, start_time))
 
-            timeout = aiohttp.ClientTimeout(total=cfg.timeout)
+            timeout = aiohttp.ClientTimeout(total=cfg.timeout, sock_read=cfg.read_timeout)
             sess = aiohttp.ClientSession(timeout=timeout, trust_env=True)
 
             if cfg.content_type == "multipart/form-data" and method != "GET":
@@ -1330,6 +1342,14 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 request_data=request_body_log,
                 error_message=f"ApiServerError: {str(e)}",
             )
+            if rate_limit_attempts and isinstance(e, ClientConnectorError):
+                throttling_host = urlparse(url)
+                raise ApiServerError(
+                    f"Rate Limit Exceeded: The server at {throttling_host.scheme}://{throttling_host.netloc} "
+                    f"rate-limited this request, then the connection to it failed. "
+                    f"Too many API requests are probably running at once. "
+                    f"Run fewer API nodes at the same time, wait a minute, and try again."
+                ) from e
             raise ApiServerError(
                 f"The API server at {default_base_url()} is currently unreachable. "
                 f"The service may be experiencing issues."
@@ -1340,6 +1360,10 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                 monitor_task.cancel()
                 with contextlib.suppress(Exception):
                     await monitor_task
+            if req_task and not req_task.done():
+                req_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await req_task
             if sess:
                 with contextlib.suppress(Exception):
                     await sess.close()

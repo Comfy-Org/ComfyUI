@@ -253,7 +253,3 @@ class RunwayAleph2Request(BaseModel):
         None,
         description="Up to 5 image keyframes for guiding the edit at specific points in the output video.",
     )
-
-
-class RunwayAleph2Response(BaseModel):
-    id: str | None = Field(None, description="Task ID")
