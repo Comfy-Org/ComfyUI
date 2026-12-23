@@ -94,6 +94,7 @@ import comfy.ldm.minimax.audio_vae
 import comfy.text_encoders.boogu
 import comfy.text_encoders.ernie
 import comfy.text_encoders.gemma4
+import comfy.text_encoders.muse_glimmer
 import comfy.text_encoders.cogvideo
 import comfy.text_encoders.sa3
 import comfy.text_encoders.gpt_oss
@@ -1829,6 +1830,7 @@ class TEModel(Enum):
     WEVISONE_2B = 39
     WEVISONE_4B = 40
     QWEN3VL_2B = 41
+    MUSE_GLIMMER_30B = 42
 
 
 def detect_te_model(sd):
@@ -1857,6 +1859,8 @@ def detect_te_model(sd):
         return TEModel.T5_BASE
     if "model.encoder.layers.0.pre_self_attn_layernorm.weight" in sd:
         return TEModel.T5_GEMMA
+    if comfy.text_encoders.muse_glimmer.is_muse_state_dict(sd):
+        return TEModel.MUSE_GLIMMER_30B
     if 'model.layers.0.post_feedforward_layernorm.weight' in sd:
         if 'model.layers.59.self_attn.q_norm.weight' in sd:
             return TEModel.GEMMA_4_31B
@@ -1953,6 +1957,8 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         pass
 
     for i in range(len(clip_data)):
+        if comfy.text_encoders.muse_glimmer.is_muse_state_dict(clip_data[i]):
+            clip_data[i] = comfy.text_encoders.muse_glimmer.normalize_state_dict(clip_data[i])
         if "transformer.resblocks.0.ln_1.weight" in clip_data[i]:
             clip_data[i] = comfy.utils.clip_text_transformers_convert(clip_data[i], "", "")
         else:
@@ -1984,6 +1990,11 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
             clip_target.clip = comfy.text_encoders.sensenova.SenseNovaTextEncoder
             clip_target.tokenizer = comfy.text_encoders.sensenova.SenseNovaTokenizer
             clip_target.params = comfy.text_encoders.sensenova.clip_parameters(clip_data[0])
+        elif te_model == TEModel.MUSE_GLIMMER_30B:
+            tokenizer_data["tokenizer_json"] = clip_data[0].pop("tokenizer_json", tokenizer_data.get("tokenizer_json"))
+            config = comfy.text_encoders.muse_glimmer.checkpoint_config(clip_data[0])
+            clip_target.clip = comfy.text_encoders.muse_glimmer.muse_glimmer_te(**llama_detect(clip_data), config=config, dflash_config=clip_data[0].get("dflash.config"))
+            clip_target.tokenizer = comfy.text_encoders.muse_glimmer.MuseGlimmerTokenizer
         elif te_model == TEModel.CLIP_G:
             if clip_type == CLIPType.STABLE_CASCADE:
                 clip_target.clip = sdxl_clip.StableCascadeClipModel

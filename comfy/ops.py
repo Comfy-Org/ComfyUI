@@ -707,6 +707,8 @@ class disable_weight_init:
 
         def _conv_forward(self, input, weight, bias, autopad=None, *args, **kwargs):
             if autopad == "causal_zero":
+                if input.ndim == 5 and input.shape[2] == 1 and self.padding[0] == 0 and self.padding_mode == "zeros":
+                    return torch.nn.functional.conv2d(input.squeeze(2), weight[:, :, -1], bias, self.stride[1:], self.padding[1:], self.dilation[1:], self.groups).unsqueeze(2)
                 weight = weight[:, :, -input.shape[2]:, :, :]
             if NVIDIA_MEMORY_CONV_BUG_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
                 out = torch.cudnn_convolution(input, weight, self.padding, self.stride, self.dilation, self.groups, benchmark=False, deterministic=False, allow_tf32=True)
@@ -792,6 +794,17 @@ class disable_weight_init:
                 return self.forward_comfy_cast_weights(*args, **kwargs)
             else:
                 return super().forward(*args, **kwargs)
+
+    class CenteredRMSNorm(RMSNorm):
+        def forward_comfy_cast_weights(self, input):
+            x = input.float()
+            with self.cast_weight(x) as (weight, _):
+                weight = weight + 1.0 if weight is not None else None
+                return torch.nn.functional.rms_norm(x, self.normalized_shape, weight, self.eps).to(input.dtype)
+
+        def forward(self, input):
+            run_every_op()
+            return self.forward_comfy_cast_weights(input)
 
     class ConvTranspose2d(torch.nn.ConvTranspose2d, CastWeightBiasOp):
         def reset_parameters(self):
@@ -948,6 +961,9 @@ class manual_cast(disable_weight_init):
         comfy_cast_weights = True
 
     class RMSNorm(disable_weight_init.RMSNorm):
+        comfy_cast_weights = True
+
+    class CenteredRMSNorm(disable_weight_init.CenteredRMSNorm):
         comfy_cast_weights = True
 
     class Embedding(disable_weight_init.Embedding):
