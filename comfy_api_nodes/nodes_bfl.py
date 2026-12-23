@@ -1654,7 +1654,7 @@ async def _flux_video_upscale(
         video = downscale_video_to_max_pixels(video, max_pixels)
     else:
         video = bake_video_rotation(video)
-    width, height = video.get_dimensions()
+    width, height = (side // 2 * 2 for side in video.get_dimensions())
     if box is None:
         upscale_factor = round(target_resolution["upscale_factor"], 1)
     else:
