@@ -564,3 +564,56 @@ def test_generate_dflash_cleans_up_prefetch_queues_if_prefill_raises(monkeypatch
     with pytest.raises(RuntimeError, match="prefill failure"):
         target.generate(torch.randn(1, 5, 64), max_length=8, mtp="dflash8")
     assert cleaned == [True]
+
+
+def test_dflash_width_switch_uses_persistent_scratch_buffers(monkeypatch):
+    import contextlib
+
+    monkeypatch.setattr(qwen35, "SPEC_ROWS", 16)
+    monkeypatch.setattr(dflash, "SPEC_ROWS", 16)
+    target = _tiny_model(monkeypatch)
+    target.mtp = None
+    embeds = torch.randn(1, 5, 64)
+    expected = target.generate(embeds.clone(), max_length=289, stop_tokens=[], do_sample=False, mtp=False)
+    calls = 0
+    switches = []
+    allocs = []
+    seen_buffers = []
+    cleanup_calls = []
+
+    class Draft:
+        window = 16
+        mask_token_id = 0
+        target_layers = [1, 2]
+
+        def init_cache(self, batch, device, dtype, block_size):
+            return [torch.full((2, batch, 1, self.window + block_size, 1), -1, device=device, dtype=dtype)]
+
+        def init_scratch_buffers(self, batch, device, dtype, block_size):
+            allocs.append(block_size)
+            return ("buf", block_size)
+
+        def __call__(self, x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners=None, buffers=None):
+            nonlocal calls
+            rows = x.shape[1]
+            if not switches or switches[-1] != rows:
+                switches.append(rows)
+            if calls > 0:
+                seen_buffers.append((rows, buffers, len(cleanup_calls)))
+            index = pos - embeds.shape[1] + 1
+            tokens = (expected[index:index + rows - 1] + [0] * rows)[:rows - 1]
+            if 4 <= calls < 20:
+                tokens[0] = (tokens[0] + 1) % 97
+            calls += 1
+            return torch.tensor([tokens], device=x.device)
+
+    target.dflash = Draft()
+    monkeypatch.setattr(comfy.model_prefetch, "malloc_graph_enabled", lambda device: True)
+    monkeypatch.setattr(comfy.model_prefetch, "malloc_graph_scope", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(comfy.model_prefetch, "cleanup_malloc_graph", lambda: cleanup_calls.append(True))
+
+    actual = target.generate(embeds.clone(), max_length=289, stop_tokens=[], do_sample=False, mtp="dflash auto")
+    assert actual == expected
+    assert switches[:3] == [8, 16, 8]
+    assert allocs == [8, 16]
+    assert all(buf == ("buf", rows) and cleanups == 0 for rows, buf, cleanups in seen_buffers)
