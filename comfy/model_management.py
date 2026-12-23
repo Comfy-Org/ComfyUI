@@ -1025,7 +1025,8 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
             loaded_memory = loaded_model.model_loaded_memory()
             current_free_mem = get_free_memory(torch_dev) + loaded_memory
 
-            lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * MIN_WEIGHT_MEMORY_RATIO, current_free_mem - minimum_inference_memory()))
+            min_weight_ratio = 0.0 if args.reserve_vram is not None else MIN_WEIGHT_MEMORY_RATIO
+            lowvram_model_memory = max(0, (current_free_mem - minimum_memory_required), min(current_free_mem * min_weight_ratio, current_free_mem - minimum_inference_memory()))
             lowvram_model_memory = lowvram_model_memory - loaded_memory
 
             if lowvram_model_memory == 0:
