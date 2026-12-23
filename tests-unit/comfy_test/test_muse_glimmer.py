@@ -1084,4 +1084,12 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
 
 
-
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8])
+def test_lazy_casting_params_disable_requires_grad(dtype):
+    tensor = torch.zeros((4, 4), dtype=dtype)
+    param = comfy.model_patcher.LazyCastingParam(None, "weight", tensor)
+    piece = comfy.model_patcher.LazyCastingParamPiece(None, "weight", tensor)
+    assert param.requires_grad is False
+    assert piece.requires_grad is False
+    assert param.dtype == dtype
+    assert piece.dtype == dtype
