@@ -1,6 +1,10 @@
+import colorsys
+import json
+import struct
 import zipfile
 from io import BytesIO
 
+import numpy as np
 import torch
 from typing_extensions import override
 
@@ -17,6 +21,7 @@ from comfy_api_nodes.apis.hunyuan3d import (
     TaskFile3DInput,
     TextureEditTaskRequest,
     To3DPartTaskRequest,
+    To3DPartTaskResultResponse,
     To3DProTaskCreateResponse,
     To3DProTaskQueryRequest,
     To3DProTaskRequest,
@@ -26,6 +31,7 @@ from comfy_api_nodes.apis.hunyuan3d import (
 from comfy_api_nodes.util import (
     ApiEndpoint,
     bytesio_to_image_tensor,
+    download_url_as_bytesio,
     download_url_to_bytesio,
     download_url_to_file_3d,
     download_url_to_image_tensor,
@@ -38,6 +44,7 @@ from comfy_api_nodes.util import (
     validate_image_dimensions,
     validate_string,
 )
+from comfy_extras.mesh3d.fileio.gltf_read import load_gltf
 
 
 def _is_tencent_rate_limited(status: int, body: object) -> bool:
@@ -119,6 +126,73 @@ def get_file_from_response(
     if raise_if_not_found:
         raise ValueError(f"'{file_type}' file type is not found in the response.")
     return None
+
+
+def split_glb_into_parts(glb: bytes, part_info: bytes) -> BytesIO:
+    primitives = load_gltf(glb, None, lambda *_: None)[2]
+    labels = np.frombuffer(part_info[12:] if part_info[:4] == b"LSEG" else b"", np.uint8)
+    if len(primitives) != 1 or len(labels) != len(primitives[0]["faces"]):
+        raise ValueError("Tencent returned part data that does not match the 3D model.")
+    vertices, faces = primitives[0]["positions"], primitives[0]["faces"]
+
+    gltf = {
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": []}],
+        "nodes": [],
+        "meshes": [],
+        "materials": [{"doubleSided": True, "pbrMetallicRoughness": {"metallicFactor": 0.0, "roughnessFactor": 1.0}}],
+        "accessors": [],
+        "bufferViews": [],
+    }
+    chunks = bytearray()
+
+    def add_accessor(data: np.ndarray, target: int, **fields) -> int:
+        gltf["bufferViews"].append(
+            {"buffer": 0, "byteOffset": len(chunks), "byteLength": data.nbytes, "target": target}
+        )
+        gltf["accessors"].append({"bufferView": len(gltf["bufferViews"]) - 1, **fields})
+        chunks.extend(data.tobytes())
+        return len(gltf["accessors"]) - 1
+
+    for i, label in enumerate(np.unique(labels)):
+        used, indices = np.unique(faces[labels == label].reshape(-1), return_inverse=True)
+        positions = vertices[used]
+        rgb = colorsys.hsv_to_rgb(i * 0.618034 % 1.0, 0.75, 0.9)
+        colors = np.tile(np.array([*(round(c * 255) for c in rgb), 255], np.uint8), (len(used), 1))
+        attributes = {
+            "POSITION": add_accessor(
+                positions,
+                34962,
+                componentType=5126,
+                count=len(used),
+                type="VEC3",
+                min=positions.min(axis=0).tolist(),
+                max=positions.max(axis=0).tolist(),
+            ),
+            "COLOR_0": add_accessor(
+                colors, 34962, componentType=5121, normalized=True, count=len(used), type="VEC4"
+            ),
+        }
+        index = add_accessor(
+            indices.astype(np.uint32), 34963, componentType=5125, count=len(indices), type="SCALAR"
+        )
+        gltf["meshes"].append(
+            {"name": f"part_{i}", "primitives": [{"attributes": attributes, "indices": index, "material": 0}]}
+        )
+        gltf["nodes"].append({"name": f"part_{i}", "mesh": i})
+        gltf["scenes"][0]["nodes"].append(i)
+
+    gltf["buffers"] = [{"byteLength": len(chunks)}]
+    header = json.dumps(gltf, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 4)
+    return BytesIO(
+        struct.pack("<4sII", b"glTF", 2, 28 + len(header) + len(chunks))
+        + struct.pack("<I4s", len(header), b"JSON")
+        + header
+        + struct.pack("<I4s", len(chunks), b"BIN\0")
+        + chunks
+    )
 
 
 class TencentTextToModelNode(IO.ComfyNode):
@@ -830,7 +904,8 @@ class Tencent3DPartNode(IO.ComfyNode):
             display_name="Hy3D: 3D Part",
             category="partner/3d/Tencent",
             search_aliases=["Hunyuan3D"],
-            description="Automatically perform component identification and generation based on the model structure.",
+            description="Detect the parts of a 3D model and split it into separate objects. "
+            "The GLB has one object per part, each in its own color. Original textures are not kept.",
             inputs=[
                 IO.MultiType.Input(
                     "model_3d",
@@ -849,7 +924,7 @@ class Tencent3DPartNode(IO.ComfyNode):
                 ),
             ],
             outputs=[
-                IO.File3DFBX.Output(display_name="FBX"),
+                IO.File3DGLB.Output(display_name="GLB"),
             ],
             hidden=[
                 IO.Hidden.auth_token_comfy_org,
@@ -887,11 +962,15 @@ class Tencent3DPartNode(IO.ComfyNode):
             cls,
             ApiEndpoint(path="/proxy/tencent/hunyuan/3d-part/query", method="POST"),
             data=To3DProTaskQueryRequest(JobId=response.JobId),
-            response_model=To3DProTaskResultResponse,
+            response_model=To3DPartTaskResultResponse,
             status_extractor=lambda r: r.Status,
         )
+        if not result.PartSegmentationInfoUrl:
+            raise ValueError("Tencent returned no part data for this 3D model.")
+        glb = await download_url_to_file_3d(get_file_from_response(result.ResultFile3Ds, "glb").Url, "glb")
+        part_info = await download_url_as_bytesio(result.PartSegmentationInfoUrl)
         return IO.NodeOutput(
-            await download_url_to_file_3d(get_file_from_response(result.ResultFile3Ds, "fbx").Url, "fbx"),
+            Types.File3D(source=split_glb_into_parts(glb.get_bytes(), part_info.getvalue()), file_format="glb")
         )
 
 

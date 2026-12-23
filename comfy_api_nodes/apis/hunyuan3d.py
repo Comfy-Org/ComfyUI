@@ -95,6 +95,10 @@ class To3DProTaskResultResponse(BaseModel):
         return values
 
 
+class To3DPartTaskResultResponse(To3DProTaskResultResponse):
+    PartSegmentationInfoUrl: str = Field("")
+
+
 class To3DProTaskQueryRequest(BaseModel):
     JobId: str = Field(...)
 
