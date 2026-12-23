@@ -1525,8 +1525,12 @@ class VideoFromComponents(VideoInput):
             packet = video_stream.encode(None)
             output.mux(packet)
 
-            if audio_stream and self.__components.audio:
-                frame = av.AudioFrame.from_ndarray(waveform.float().cpu().contiguous().numpy(), format='fltp', layout=layout)
+                # Flush encoder
+                output.mux(audio_stream.encode(None))
+
+                if audio_stream and self.__components.audio:
+                clean_waveform = torch.nan_to_num(waveform.float(), nan=0.0, posinf=0.0, neginf=0.0).clamp(-1.0, 1.0)
+                frame = av.AudioFrame.from_ndarray(clean_waveform.cpu().contiguous().numpy(), format='fltp', layout=layout)
                 frame.sample_rate = source_audio_sample_rate
                 frame.pts = 0
                 frames = [frame] if audio_resampler is None else audio_resampler.resample(frame)
@@ -1538,6 +1542,7 @@ class VideoFromComponents(VideoInput):
 
                 # Flush encoder
                 output.mux(audio_stream.encode(None))
+
 
     def as_trimmed(
         self,
