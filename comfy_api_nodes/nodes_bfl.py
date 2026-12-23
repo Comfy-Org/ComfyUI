@@ -1652,9 +1652,9 @@ async def _flux_video_upscale(
                 "megapixels per frame. Enable auto_downscale or use a smaller video."
             )
         video = downscale_video_to_max_pixels(video, max_pixels)
-        width, height = video.get_dimensions()
     else:
         video = bake_video_rotation(video)
+    width, height = video.get_dimensions()
     if box is None:
         upscale_factor = round(target_resolution["upscale_factor"], 1)
     else:
