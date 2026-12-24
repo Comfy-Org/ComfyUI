@@ -612,7 +612,7 @@ class ResizeAndPadImage(IO.ComfyNode):
                 IO.Int.Input("target_width", default=512, min=1, max=nodes.MAX_RESOLUTION, step=1),
                 IO.Int.Input("target_height", default=512, min=1, max=nodes.MAX_RESOLUTION, step=1),
                 IO.Combo.Input("padding_color", options=["white", "black"], advanced=True),
-                IO.Combo.Input("interpolation", options=["area", "bicubic", "nearest-exact", "bilinear", "lanczos"], advanced=True),
+                IO.Combo.Input("interpolation", options=["area", "bicubic", "nearest-exact", "bilinear", "lanczos", "ravu"], advanced=True),
             ],
             outputs=[IO.Image.Output()],
         )
@@ -1009,7 +1009,7 @@ class ImageScaleToMaxDimension(IO.ComfyNode):
                 IO.Image.Input("image"),
                 IO.Combo.Input(
                     "upscale_method",
-                    options=["area", "lanczos", "bilinear", "nearest-exact", "bilinear", "bicubic"],
+                    options=["area", "lanczos", "bilinear", "nearest-exact", "bilinear", "bicubic", "ravu"],
                 ),
                 IO.Int.Input("largest_size", default=512, min=0, max=MAX_RESOLUTION, step=1),
             ],
