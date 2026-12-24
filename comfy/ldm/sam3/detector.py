@@ -22,12 +22,12 @@ def box_cxcywh_to_xyxy(x):
 
 
 def gen_sineembed_for_position(pos_tensor, num_feats=256):
-    """Per-coordinate sinusoidal embedding: (..., N) -> (..., N * num_feats)."""
+    """Per-coordinate sinusoidal embedding: (..., 4) -> (..., 4 * num_feats)."""
     assert num_feats % 2 == 0
     hdim = num_feats // 2
     freqs = 10000.0 ** (2 * (torch.arange(hdim, dtype=torch.float32, device=pos_tensor.device) // 2) / hdim)
     embeds = []
-    for c in range(pos_tensor.shape[-1]):
+    for c in (1, 0, 2, 3):  # (y, x, w, h)
         raw = (pos_tensor[..., c].float() * 2 * math.pi).unsqueeze(-1) / freqs
         embeds.append(torch.stack([raw[..., 0::2].sin(), raw[..., 1::2].cos()], dim=-1).flatten(-2))
     return torch.cat(embeds, dim=-1).to(pos_tensor.dtype)
@@ -423,11 +423,15 @@ class SAM3Detector(nn.Module):
                 points=None, boxes=None):
         """Shared detection: geometry encoding, transformer, scoring, segmentation."""
         B = features[0].shape[0]
-        # Scalp for encoder (use top-level feature), but keep all levels for segmentation head
-        seg_features = features
+        # Scalp the segmentation head inputs together with the encoder:
+        # SAM3 (non-multiplex) has 4 FPN levels but scalp=1 keeps only 3. Passing the
+        # 4th level (the smallest one) to SegmentationHead makes it replace that level
+        # with a spatially-wrong crop of encoder_visual, which biases all mask logits
+        # negative and produces empty masks. SAM3.1 (multiplex, scalp=0) is unaffected.
         if self.scalp > 0:
             features = features[:-self.scalp]
             positions = positions[:-self.scalp]
+        seg_features = features
         enc_feat, enc_pos = features[-1], positions[-1]
         _, _, H, W = enc_feat.shape
         img_flat = enc_feat.flatten(2).permute(0, 2, 1)

@@ -6,7 +6,7 @@ Qwen3-VL (layers 0,3,...,33,35), giving a 4096*13 = 53248-dim feature per token.
 
 import os
 
-from transformers import Qwen2Tokenizer
+from .tokenizer import Qwen2Tokenizer
 
 import comfy.text_encoders.llama
 import comfy.text_encoders.qwen3vl
@@ -102,10 +102,6 @@ class Ideogram4Qwen3VLTEModel(sd1_clip.SD1ClipModel):
 class Ideogram4Qwen3VLTokenizer(comfy.text_encoders.qwen3vl.Qwen3VLTokenizer):
     def __init__(self, embedding_directory=None, tokenizer_data={}):
         super().__init__(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data, model_type="qwen3vl_8b")
-
-    def tokenize_with_weights(self, text, return_word_ids=False, llama_template=None, images=[], prevent_empty_text=False, thinking=True, **kwargs):
-        # Ideogram 4 conditions on the no-think template; default thinking=True drops the empty think block qwen3vl adds.
-        return super().tokenize_with_weights(text, return_word_ids=return_word_ids, llama_template=llama_template, images=images, prevent_empty_text=prevent_empty_text, thinking=thinking, **kwargs)
 
 
 def te_qwen3vl(dtype_llama=None, llama_quantization_metadata=None):
