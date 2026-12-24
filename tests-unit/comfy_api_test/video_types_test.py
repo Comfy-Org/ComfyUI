@@ -1695,13 +1695,39 @@ def test_save_to_preset_transcodes_playable_output(tmp_path):
         os.unlink(source)
 
 
-def test_video_from_file_without_decoder_raises_instead_of_decoding(tmp_path):
-    svg_path = tmp_path / "vector.svg"
-    svg_path.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>')
+SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>'
+
+
+@pytest.mark.parametrize("name,content", [
+    ("vector.svg", SVG),
+    ("renamed.png", SVG),
+    ("prolog.svg", '<?xml version="1.0" encoding="UTF-8"?>\n' + SVG),
+])
+def test_video_from_file_without_decoder_raises_instead_of_decoding(tmp_path, name, content):
+    svg_path = tmp_path / name
+    svg_path.write_text(content)
     with av.open(str(svg_path)) as container:
         assert container.streams.video[0].codec_context is None  # decoding this segfaults av < 19
 
+    video = VideoFromFile(str(svg_path))
+    for read in (
+        video.get_components,
+        video.get_dimensions,
+        video.get_bit_depth,
+        video.get_color_space,
+        video.get_chroma_subsampling,
+        video.get_frame_count,
+        video.get_frame_rate,
+        lambda: video.as_cropped(0, 0, 4, 4),
+        VideoFromFile(str(svg_path), crop=(0, 0, 4, 4)).get_dimensions,
+        lambda: video.save_to(str(tmp_path / "out.mp4")),
+    ):
+        with pytest.raises(ValueError, match="no decoder is available"):
+            read()
+
+
+def test_video_from_file_without_decoder_get_duration_raises(tmp_path):
+    svg_path = tmp_path / "vector.svg"
+    svg_path.write_text(SVG)
     with pytest.raises(ValueError, match="no decoder is available"):
-        VideoFromFile(str(svg_path)).get_components()
-    with pytest.raises(ValueError, match="no decoder is available"):
-        VideoFromFile(str(svg_path))._get_display_dimensions()
+        VideoFromFile(str(svg_path)).get_duration()
