@@ -132,3 +132,22 @@ class SmartTopologyRequest(BaseModel):
     File3D: TaskFile3DInput = Field(...)
     PolygonType: str | None = Field(...)
     FaceLevel: str | None = Field(...)
+
+
+class Hunyuan3DPolygenMeshRequest(BaseModel):
+    glb_url: str | None = Field(None)
+    obj_url: str | None = Field(None)
+    fbx_url: str | None = Field(None)
+    polygon_type: str = Field(...)
+    num_of_faces: int = Field(...)
+    disable_normalization: bool = Field(...)
+
+
+class Hunyuan3DPolygenMeshFiles(BaseModel):
+    glb_url: str = Field(...)
+    obj_url: str = Field(...)
+    fbx_url: str = Field(...)
+
+
+class Hunyuan3DPolygenMeshResult(BaseModel):
+    data: list[Hunyuan3DPolygenMeshFiles] = Field(..., min_length=1)

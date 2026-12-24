@@ -14,6 +14,8 @@ from comfy_api_nodes.apis.hunyuan3d import (
     Hunyuan3D36Request,
     Hunyuan3D36Result,
     Hunyuan3D36ViewImage,
+    Hunyuan3DPolygenMeshRequest,
+    Hunyuan3DPolygenMeshResult,
     Hunyuan3DViewImage,
     InputGenerateType,
     ResultFile3D,
@@ -1069,6 +1071,110 @@ class TencentSmartTopologyNode(IO.ComfyNode):
         )
 
 
+class TencentHunyuan3DPolygenMesh30Node(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="TencentHunyuan3DPolygenMesh30Node",
+            display_name="Hy3D Polygen Mesh 3.0",
+            category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D", "smart topology", "retopology", "remesh", "low poly"],
+            description="Rebuild a 3D model with clean topology and a chosen polygon count. "
+            "Textures and UVs are not kept. "
+            "Input up to 2,000,000 faces and 150 MB.",
+            inputs=[
+                IO.MultiType.Input(
+                    "model_3d",
+                    types=[IO.File3DGLB, IO.File3DOBJ, IO.File3DFBX, IO.File3DAny],
+                    tooltip="3D model in GLB, OBJ or FBX format.",
+                ),
+                IO.Combo.Input(
+                    "polygon_type",
+                    options=["triangle", "quadrilateral"],
+                    tooltip="Only the OBJ and FBX outputs contain quads, with some triangles between them. "
+                    "The GLB output always has triangles.",
+                ),
+                IO.Int.Input(
+                    "face_count",
+                    default=20000,
+                    min=100,
+                    max=60000,
+                    tooltip="Approximate target, counted in triangles. A quad counts as two. "
+                    "Very low values drop small parts of a complex model.",
+                ),
+                IO.Boolean.Input(
+                    "keep_size",
+                    default=True,
+                    tooltip="Keep the size and position of the input model. "
+                    "Off scales it to about 1 unit and puts it on the ground. "
+                    "The unit of an FBX file is ignored: a model in centimeters comes out 100 times larger.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+            ],
+            outputs=[
+                IO.File3DGLB.Output(display_name="GLB"),
+                IO.File3DOBJ.Output(display_name="OBJ"),
+                IO.File3DFBX.Output(display_name="FBX"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(expr='{"type":"usd","usd":0.286}'),
+        )
+
+    SUPPORTED_FORMATS = {"glb", "obj", "fbx"}
+
+    @classmethod
+    async def execute(
+        cls,
+        model_3d: Types.File3D,
+        polygon_type: str,
+        face_count: int,
+        keep_size: bool,
+        seed: int,
+    ) -> IO.NodeOutput:
+        _ = seed
+        if model_3d is None:
+            raise ValueError("model_3d is empty; choose a model file in the linked loader.")
+        file_format = model_3d.format.lower()
+        if file_format not in cls.SUPPORTED_FORMATS:
+            raise ValueError(
+                f"Unsupported file format: '{file_format}'. "
+                f"Supported formats: {', '.join(sorted(cls.SUPPORTED_FORMATS))}."
+            )
+        model_url = await upload_3d_model_to_comfyapi(cls, model_3d, file_format)
+        result = await router_op(
+            cls,
+            "tencent/hy-3d-polygen-mesh-3.0",
+            response_model=Hunyuan3DPolygenMeshResult,
+            data=Hunyuan3DPolygenMeshRequest(
+                **{f"{file_format}_url": model_url},
+                polygon_type=polygon_type,
+                num_of_faces=face_count,
+                disable_normalization=keep_size,
+            ),
+        )
+        files = result.data[0]
+        return IO.NodeOutput(
+            await download_url_to_file_3d(files.glb_url, "glb"),
+            await download_url_to_file_3d(files.obj_url, "obj"),
+            await download_url_to_file_3d(files.fbx_url, "fbx"),
+        )
+
+
 class TencentHunyuan3DExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1081,6 +1187,7 @@ class TencentHunyuan3DExtension(ComfyExtension):
             Tencent3DTextureEditNode,
             Tencent3DPartNode,
             TencentSmartTopologyNode,
+            TencentHunyuan3DPolygenMesh30Node,
         ]
 
 
