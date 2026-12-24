@@ -2370,7 +2370,6 @@ class MovieRoll(HunyuanVideo15):
         "depth": 54,
         "depth_single_blocks": 0,
         "hidden_size": 2048,
-        "context_in_dim": 3584,
         "vec_in_dim": None,
         "vision_in_dim": None,
         "byt5": True,
@@ -2390,6 +2389,7 @@ class MovieRoll(HunyuanVideo15):
         )
         if prefix + "adaln_basis" in state_dict or has_unwrapped_scale:
             raise ValueError("Use the original MovieRoll distilled/t2v checkpoint without MovieRoll INT8 or folded AdaLN.")
+        self.unet_config["context_in_dim"] = 3584
         return model_base.MovieRoll(self, device=device)
 
 

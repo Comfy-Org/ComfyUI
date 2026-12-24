@@ -118,6 +118,14 @@ def test_movieroll_quant_detection():
     model = cfg.get_model(comfy_quant_sd, device="meta")
     assert model is not None
 
+    # 4-bit packed linear weights halve the second dimension; routing and logical width must still resolve to 3584.
+    packed_sd = dict(comfy_quant_sd)
+    packed_sd["txt_in.input_embedder.weight"] = torch.empty(2048, 1792, dtype=torch.uint8, device="meta")
+    packed_cfg = model_detection.model_config_from_unet(packed_sd, "")
+    assert type(packed_cfg) is supported_models.MovieRoll
+    packed_model = packed_cfg.get_model(packed_sd, device="meta")
+    assert packed_model.diffusion_model.txt_in.input_embedder.in_features == 3584
+
     # Raw MovieRoll INT8 (weight_scale without comfy_quant) and folded AdaLN must be rejected.
     raw_int8_sd = dict(sd)
     raw_int8_sd["double_blocks.0.img_attn_qkv.weight_scale"] = torch.empty(1, device="meta")
