@@ -3,7 +3,9 @@ API Nodes for Gemini Multimodal LLM Usage via Remote API
 See: https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference
 """
 
+import asyncio
 import base64
+import math
 import os
 import re
 from fnmatch import fnmatch
@@ -12,9 +14,11 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 import torch
+from PIL import Image
 from typing_extensions import override
 
 import folder_paths
+from comfy.utils import common_upscale
 from comfy_api.latest import IO, ComfyExtension, Input, InputImpl, Types
 from comfy_api_nodes.apis.gemini import (
     GeminiContent,
@@ -32,6 +36,8 @@ from comfy_api_nodes.apis.gemini import (
     GeminiImageConfig,
     GeminiImageGenerateContentRequest,
     GeminiImageGenerationConfig,
+    GeminiImageMetadata,
+    GeminiImageOutputOptions,
     GeminiInlineData,
     GeminiInteraction,
     GeminiInteractionGenerationConfig,
@@ -40,6 +46,7 @@ from comfy_api_nodes.apis.gemini import (
     GeminiInteractionResponseFormat,
     GeminiInteractionTextPart,
     GeminiInteractionVideoConfig,
+    GeminiMediaResolution,
     GeminiMimeType,
     GeminiMultiSpeakerVoiceConfig,
     GeminiPart,
@@ -62,16 +69,24 @@ from comfy_api_nodes.util import (
     audio_bytes_to_audio_input,
     audio_to_base64_string,
     bytesio_to_image_tensor,
+    convert_mask_to_image,
+    download_url_to_bytesio,
     download_url_to_image_tensor,
     download_url_to_video_output,
+    downscale_image_tensor,
     get_number_of_images,
     pad_images_to_common_channels,
+    pil_to_bytesio,
     poll_op,
+    resize_mask_to_image,
     router_op,
     sync_op,
     sync_op_raw,
     tensor_to_base64_string,
+    tensor_to_bytesio,
+    tensor_to_pil,
     upload_audio_to_comfyapi,
+    upload_file_to_comfyapi,
     upload_image_to_comfyapi,
     upload_images_to_comfyapi,
     upload_video_to_comfyapi,
@@ -79,9 +94,12 @@ from comfy_api_nodes.util import (
     validate_video_duration,
     video_to_base64_string,
 )
+from comfy_api_nodes.util.svg_layering import embed_fonts, embed_matched_layers, image_references
+from comfy_extras.nodes_images import SVG
 from server import PromptServer
 
 GEMINI_BASE_ENDPOINT = "/proxy/vertexai/gemini"
+GEMINI_FILE_URI_MAX_BYTES = 15 * 1024 * 1024
 GEMINI_INTERACTIONS_ENDPOINT = "/proxy/gemini-interactions"
 GEMINI_DECISIONS_ENDPOINT = "/proxy/gemini-decisions"
 GEMINI_MAX_INPUT_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
@@ -206,7 +224,7 @@ def get_parts_by_type(response: GeminiGenerateContentResponse, part_type: Litera
     blocked_reasons = []
     for candidate in response.candidates:
         if candidate.finishReason and candidate.finishReason.upper() == "IMAGE_PROHIBITED_CONTENT":
-            blocked_reasons.append(candidate.finishReason)
+            blocked_reasons.append(candidate.finishMessage or candidate.finishReason)
             continue
         if candidate.content is None or candidate.content.parts is None:
             continue
@@ -219,7 +237,7 @@ def get_parts_by_type(response: GeminiGenerateContentResponse, part_type: Litera
                 parts.append(part)
 
     if not parts and blocked_reasons:
-        raise ValueError(f"Gemini API blocked the request. Reasons: {blocked_reasons}")
+        raise ValueError(f"Gemini API blocked the request: {'; '.join(blocked_reasons)}")
 
     return parts
 
@@ -238,7 +256,7 @@ def get_text_from_response(response: GeminiGenerateContentResponse) -> str:
     return "\n".join([part.text for part in parts])
 
 
-async def get_image_from_response(response: GeminiGenerateContentResponse, thought: bool = False) -> Input.Image:
+async def get_images_from_response(response: GeminiGenerateContentResponse, thought: bool) -> list[Input.Image]:
     image_tensors: list[Input.Image] = []
     parts = get_parts_by_type(response, "image/*")
     for part in parts:
@@ -250,17 +268,22 @@ async def get_image_from_response(response: GeminiGenerateContentResponse, thoug
         else:
             returned_image = await download_url_to_image_tensor(part.fileData.fileUri)
         image_tensors.append(returned_image)
-    if len(image_tensors) == 0:
-        if not thought:
-            # No images generated --> extract text response for a meaningful error
-            model_message = get_text_from_response(response).strip()
-            if model_message:
-                raise ValueError(f"Gemini did not generate an image. Model response: {model_message}")
-            raise ValueError(
-                "Gemini did not generate an image. "
-                "Try rephrasing your prompt or changing the response modality to 'IMAGE+TEXT' "
-                "to see the model's reasoning."
-            )
+    if not image_tensors and not thought:
+        # No images generated --> extract text response for a meaningful error
+        model_message = get_text_from_response(response).strip()
+        if model_message:
+            raise ValueError(f"Gemini did not generate an image. Model response: {model_message}")
+        raise ValueError(
+            "Gemini did not generate an image. "
+            "Try rephrasing your prompt or changing the response modality to 'IMAGE+TEXT' "
+            "to see the model's reasoning."
+        )
+    return image_tensors
+
+
+async def get_image_from_response(response: GeminiGenerateContentResponse, thought: bool = False) -> Input.Image:
+    image_tensors = await get_images_from_response(response, thought)
+    if not image_tensors:
         return torch.zeros((1, 1024, 1024, 3))
     return torch.cat(pad_images_to_common_channels(image_tensors), dim=0)
 
@@ -460,8 +483,8 @@ async def build_gemini_media_parts(
                     f"Too much media to send inline (over {max_inline_bytes // (1024 * 1024)}MB{detail}). "
                     "Reduce the number or size of attached media."
                 )
-        if kind == "video" and video_processing == "agentic":
-            part.mediaProcessing = "AGENTIC"
+        if kind == "video" and video_processing in ("auto", "agentic"):
+            part.mediaProcessing = video_processing.upper()
         parts.append(part)
     return parts
 
@@ -670,7 +693,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
         "usd": [0.00572, 0.0286],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
       }
-      : ($contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
+      : ($contains($m, "helium") or $contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
         "type": "list_usd",
         "usd": [0.002145, 0.010725],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
@@ -691,6 +714,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
+    "Gemini Helium": "gemini-helium",
     "Gemini 4 Neon": "gemini-4-neon",
     "Gemini 4 Hydrogen": "gemini-4-hydrogen",
     "Gemini 4 Argon": "gemini-4-argon",
@@ -816,17 +840,19 @@ def _gemini_v3_model_inputs(
     max_output_tokens: int,
     sampling: bool = True,
     agentic_video: bool = False,
+    auto_video: bool = False,
 ) -> list[Input]:
     video_processing_inputs: list[Input] = (
         [
             IO.Combo.Input(
                 "video_processing",
-                options=["static", "agentic"],
+                options=["auto", "static", "agentic"] if auto_video else ["static", "agentic"],
                 default="static",
                 tooltip="How the model reads the attached video. "
-                "`static` samples frames at a fixed rate and sends all of them as context; "
+                + ("`auto` uses `static` up to about 5 minutes and `agentic` for longer videos; " if auto_video else "")
+                + "`static` samples frames at a fixed rate and sends all of them as context; "
                 "`agentic` lets the model navigate the timeline itself and load only the frames, "
-                "audio or transcript it needs, which costs far fewer input tokens on long videos.",
+                "audio or transcript it needs, which usually costs far fewer input tokens on long videos.",
             )
         ]
         if agentic_video
@@ -1027,6 +1053,17 @@ class GeminiNodeV3(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Gemini Helium",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                                auto_video=True,
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Gemini 4 Neon",
                             _gemini_v3_model_inputs(
@@ -1899,6 +1936,614 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
         )
 
 
+NANO_BANANA_3_ASPECT_RATIOS = [
+    "auto",
+    "1:1",
+    "2:3",
+    "3:2",
+    "3:4",
+    "4:3",
+    "4:5",
+    "5:4",
+    "9:16",
+    "16:9",
+    "21:9",
+    "1:4",
+    "4:1",
+    "1:8",
+    "8:1",
+]
+
+
+def _standard_aspect_ratio(image: Input.Image) -> str | None:
+    ratio = image.shape[2] / image.shape[1]
+    for name in NANO_BANANA_3_ASPECT_RATIOS[1:]:
+        width, height = name.split(":")
+        if abs(ratio * int(height) / int(width) - 1) < 0.01:
+            return name
+    return None
+
+
+def _fit_nano_banana_3_mask_base(image: Input.Image) -> Input.Image:
+    image = image[..., :3]
+    height, width = image.shape[1:3]
+    tiles = math.ceil(width / 32) * math.ceil(height / 32)
+    if tiles > 4096:
+        scale = math.sqrt(4096 * 32 * 32 / (width * height))
+        new_width, new_height = int(width * scale) // 32 * 32, int(height * scale) // 32 * 32
+        new_width, new_height = min(new_width, 8 * new_height), min(new_height, 8 * new_width)
+    elif tiles < 256:
+        scale = math.sqrt(256 * 32 * 32 / (width * height))
+        new_width, new_height = math.ceil(width * scale), math.ceil(height * scale)
+    else:
+        return image
+    return common_upscale(image.movedim(-1, 1), new_width, new_height, "lanczos", "disabled").movedim(1, -1)
+
+
+def _nano_banana_3_batches(images: list[Input.Image]) -> list[Input.Image]:
+    images = pad_images_to_common_channels(images)
+    first_size = images[0].shape[1:3]
+    if len(images) > 1 and all(image.shape[1:3] == first_size for image in images):
+        return [torch.cat(images, dim=0)]
+    return images
+
+
+def _nano_banana_3_preset(name: str) -> IO.DynamicCombo.Option:
+    return IO.DynamicCombo.Option(
+        name,
+        [
+            IO.Combo.Input(
+                "aspect_ratio",
+                options=NANO_BANANA_3_ASPECT_RATIOS,
+                default="auto",
+                tooltip="'auto' lets the model choose. At 2K and above with input images, it uses the first "
+                "image's ratio if it is in this list; otherwise the output follows the input's shape.",
+            ),
+        ],
+    )
+
+
+class GeminiNanoBanana3(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiNanoBanana3",
+            display_name="Gemini Nano Banana 3",
+            category="partner/image/Gemini",
+            description="Generate or edit images with Gemini Nano Banana 3.",
+            inputs=[
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, 15)],
+                        min=0,
+                    ),
+                    tooltip="Optional reference images, up to 14.",
+                ),
+                IO.Mask.Input(
+                    "mask",
+                    optional=True,
+                    tooltip="Paint what should change in image 1 in white, including shadows, and describe only "
+                    "that change. Gray above 50% counts as white, so soft edges have no effect, and the edit can "
+                    "blend slightly past the edge. The output keeps image 1's size, resized into the 512 x 512 to "
+                    "2048 x 2048 range if needed - resolution is ignored.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    tooltip="Text prompt describing the image to generate or the edits to apply.",
+                    default="",
+                ),
+                IO.DynamicCombo.Input(
+                    "resolution",
+                    options=[
+                        _nano_banana_3_preset("1K"),
+                        _nano_banana_3_preset("2K"),
+                        _nano_banana_3_preset("4K"),
+                        _nano_banana_3_preset("8K"),
+                        IO.DynamicCombo.Option(
+                            "custom",
+                            [
+                                IO.Int.Input("width", default=1536, min=512, max=5632, step=32),
+                                IO.Int.Input("height", default=1024, min=512, max=5632, step=32),
+                            ],
+                        ),
+                    ],
+                    tooltip="Output size. 'custom' sets exact pixels: width × height at most 2048 × 2048 pixels "
+                    "in total, aspect ratio up to 8:1.",
+                ),
+                IO.Combo.Input(
+                    "background",
+                    options=["auto", "opaque", "transparent"],
+                    default="auto",
+                    tooltip="'transparent' returns images with an alpha channel. 'auto' lets the model decide.",
+                ),
+                IO.Combo.Input(
+                    "thinking_level",
+                    options=["MINIMAL", "MEDIUM", "HIGH"],
+                    default="MEDIUM",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=0xFFFFFFFFFFFFFFFF,
+                    control_after_generate=True,
+                    tooltip="The model ignores the seed. Change it to run the node again with the same inputs.",
+                ),
+                IO.Combo.Input(
+                    "response_modalities",
+                    options=["IMAGE", "IMAGE+TEXT"],
+                    advanced=True,
+                ),
+                IO.String.Input(
+                    "system_prompt",
+                    multiline=True,
+                    default=GEMINI_IMAGE_SYS_PROMPT,
+                    optional=True,
+                    tooltip="Foundational instructions that dictate an AI's behavior. "
+                    "Not sent with a mask: Google's mask edits do not accept a system prompt.",
+                    advanced=True,
+                ),
+                IO.Combo.Input(
+                    "input_detail",
+                    options=["auto", "low", "medium", "high", "ultra_high"],
+                    default="auto",
+                    optional=True,
+                    tooltip="How much detail the model reads from each input image. It rarely changes results; "
+                    "higher levels cost slightly more. 'auto' uses Google's default (high). "
+                    "With a mask, image 1 always uses the default.",
+                    advanced=True,
+                ),
+            ],
+            outputs=[
+                IO.Image.Output(
+                    display_name="images",
+                    is_output_list=True,
+                    tooltip="Same-size images come out as one batch. If sizes differ, each image comes out "
+                    "separately and the next nodes run once per image.",
+                ),
+                IO.String.Output(display_name="text"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["resolution", "thinking_level"], inputs=["mask"]),
+                expr="""
+                (
+                  $image := {"1k": 0.048048, "2k": 0.072072, "4k": 0.162162, "8k": 0.486486, "custom": 0.072072};
+                  $thinking := {"minimal": 0, "medium": 0.010725, "high": 0.01769625};
+                  $t := $lookup($thinking, widgets.thinking_level);
+                  inputs.mask.connected
+                    ? {
+                        "type":"range_usd",
+                        "min_usd": 0.048048 + $t,
+                        "max_usd": 0.072072 + $t,
+                        "format":{"suffix":"/Image","approximate":true}
+                      }
+                    : {
+                        "type":"usd",
+                        "usd": $lookup($image, widgets.resolution) + $t,
+                        "format":{"suffix":"/Image","approximate":true}
+                      }
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        resolution: dict,
+        background: str,
+        thinking_level: str,
+        images: dict,
+        seed: int,
+        response_modalities: str,
+        mask: Input.Mask | None = None,
+        system_prompt: str = "",
+        input_detail: str = "auto",
+    ) -> IO.NodeOutput:
+        validate_string(prompt, strip_whitespace=True, min_length=1)
+        image_tensors = [t for t in images.values() if t is not None]
+        image_config = GeminiImageConfig(background=background.upper())
+        if mask is not None:
+            if not image_tensors:
+                raise ValueError("A mask needs image 1 to edit.")
+            height, width = image_tensors[0].shape[1:3]
+            if max(width, height) > 8 * min(width, height):
+                raise ValueError(f"Image 1 ({width}x{height}) is too elongated for a mask edit: the aspect ratio must not exceed 8:1.")
+            image_tensors[0] = _fit_nano_banana_3_mask_base(image_tensors[0])
+            mask = resize_mask_to_image(mask[:1], image_tensors[0][:1], allow_gradient=False)
+            if not mask.any():
+                raise ValueError("The mask is empty: paint the area to change in white.")
+        elif resolution["resolution"] == "custom":
+            width, height = resolution["width"], resolution["height"]
+            if width * height > 2048 * 2048:
+                raise ValueError(
+                    f"Custom size {width}x{height} is too large: width × height must not exceed 2048 × 2048 pixels."
+                )
+            if max(width, height) > 8 * min(width, height):
+                raise ValueError(
+                    f"Custom size {width}x{height} is too elongated: the aspect ratio must not exceed 8:1."
+                )
+            image_config.imageSize = f"{width}x{height}"
+        else:
+            image_config.imageSize = resolution["resolution"]
+            if resolution["aspect_ratio"] != "auto":
+                image_config.aspectRatio = resolution["aspect_ratio"]
+            elif image_tensors and resolution["resolution"] != "1K":
+                image_config.aspectRatio = _standard_aspect_ratio(image_tensors[0])
+
+        parts: list[GeminiPart] = [GeminiPart(text=prompt)]
+        if image_tensors:
+            image_parts = await create_image_parts(cls, image_tensors)
+            if input_detail != "auto":
+                for part in (image_parts[1:] if mask is not None else image_parts):
+                    part.mediaResolution = GeminiMediaResolution(level=f"MEDIA_RESOLUTION_{input_detail.upper()}")
+            if mask is not None:
+                image_parts[0].imageMetadata = GeminiImageMetadata(referenceType="BASE_IMAGE")
+                mask_image = convert_mask_to_image(mask)
+                image_parts.append(
+                    GeminiPart(
+                        inlineData=GeminiInlineData(
+                            mimeType=GeminiMimeType.image_png,
+                            data=tensor_to_base64_string(mask_image, total_pixels=None),
+                        ),
+                        imageMetadata=GeminiImageMetadata(referenceType="MASK"),
+                    )
+                )
+            parts.extend(image_parts)
+
+        gemini_system_prompt = None
+        if system_prompt and mask is None:
+            gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
+
+        response = await sync_op(
+            cls,
+            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            data=GeminiImageGenerateContentRequest(
+                contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
+                generationConfig=GeminiImageGenerationConfig(
+                    responseModalities=(["IMAGE"] if response_modalities == "IMAGE" else ["TEXT", "IMAGE"]),
+                    imageConfig=image_config,
+                    thinkingConfig=GeminiThinkingConfig(thinkingLevel=thinking_level),
+                ),
+                systemInstruction=gemini_system_prompt,
+            ),
+            response_model=GeminiGenerateContentResponse,
+        )
+        output_images = _nano_banana_3_batches(await get_images_from_response(response, thought=False))
+        return IO.NodeOutput(output_images, get_text_from_response(response))
+
+
+class GeminiNanoBanana3Upscale(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiNanoBanana3Upscale",
+            display_name="Gemini Nano Banana 3 Upscale",
+            category="partner/image/Gemini",
+            description="Upscale images with Gemini Nano Banana 3. The model redraws fine detail, "
+            "so small text and textures can change.",
+            inputs=[
+                IO.Image.Input("image", tooltip="Each image of a batch is upscaled and billed separately."),
+                IO.Combo.Input(
+                    "resolution",
+                    options=["2K", "4K", "8K"],
+                    default="4K",
+                    tooltip="2K: 2x, up to about 4 MP. 4K: 4x for inputs up to about 2 MP, otherwise 2x, up to "
+                    "about 16.7 MP. 8K: 4x, needs an input larger than about 2 MP or with a 4096 px long side. "
+                    "Inputs already at the limit come back at the limit size, which can be smaller than the input.",
+                ),
+            ],
+            outputs=[
+                IO.Image.Output(
+                    display_name="images",
+                    is_output_list=True,
+                    tooltip="Same-size images come out as one batch. If sizes differ, each image comes out "
+                    "separately and the next nodes run once per image.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["resolution"]),
+                expr="""
+                (
+                  $range := {"2k": [0.048048, 0.072072], "4k": [0.072072, 0.162162]};
+                  widgets.resolution = "8k"
+                    ? {"type":"usd","usd": 0.486486,"format":{"suffix":"/Image","approximate":true}}
+                    : {
+                        "type":"range_usd",
+                        "min_usd": $lookup($range, widgets.resolution)[0],
+                        "max_usd": $lookup($range, widgets.resolution)[1],
+                        "format":{"suffix":"/Image","approximate":true}
+                      }
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, image: Input.Image, resolution: str) -> IO.NodeOutput:
+        height, width = image.shape[1:3]
+        if max(width, height) > 8 * min(width, height):
+            raise ValueError(f"Image {width}x{height} is too elongated: the aspect ratio must not exceed 8:1.")
+        output_options = GeminiImageOutputOptions()
+        if resolution == "8K" and image.shape[-1] == 3:
+            output_options = GeminiImageOutputOptions(mimeType="image/jpeg", compressionQuality=95)
+        semaphore = asyncio.Semaphore(4)
+
+        async def upscale(frame: Input.Image) -> list[Input.Image]:
+            async with semaphore:
+                png = tensor_to_bytesio(frame, total_pixels=None)
+                while png.getbuffer().nbytes > GEMINI_FILE_URI_MAX_BYTES:
+                    pixels = frame.shape[1] * frame.shape[2] * GEMINI_FILE_URI_MAX_BYTES / png.getbuffer().nbytes
+                    frame = downscale_image_tensor(frame, total_pixels=int(pixels * 0.9))
+                    png = tensor_to_bytesio(frame, total_pixels=None)
+                image_url = await upload_file_to_comfyapi(cls, png, png.name, "image/png")
+                response = await sync_op(
+                    cls,
+                    ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+                    data=GeminiImageGenerateContentRequest(
+                        contents=[
+                            GeminiContent(
+                                role=GeminiRole.user,
+                                parts=[
+                                    GeminiPart(fileData=GeminiFileData(mimeType=GeminiMimeType.image_png, fileUri=image_url))
+                                ],
+                            )
+                        ],
+                        generationConfig=GeminiImageGenerationConfig(
+                            responseModalities=["IMAGE"],
+                            imageConfig=GeminiImageConfig(
+                                task="UPSCALE", imageSize=resolution, imageOutputOptions=output_options
+                            ),
+                        ),
+                    ),
+                    response_model=GeminiGenerateContentResponse,
+                )
+                if not response.candidates or not get_parts_by_type(response, "image/*"):
+                    reason = "no image returned"
+                    if response.candidates:
+                        first = response.candidates[0]
+                        reason = get_text_from_response(response).strip() or first.finishMessage or first.finishReason or reason
+                    elif response.promptFeedback and response.promptFeedback.blockReason:
+                        reason = response.promptFeedback.blockReasonMessage or response.promptFeedback.blockReason
+                    raise ValueError(f"Gemini did not upscale the image: {reason}")
+                return await get_images_from_response(response, thought=False)
+
+        tasks = [asyncio.create_task(upscale(image[i : i + 1])) for i in range(image.shape[0])]
+        try:
+            results = await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return IO.NodeOutput(_nano_banana_3_batches([output for outputs in results for output in outputs]))
+
+
+async def _image_from_part(part: GeminiPart) -> Image.Image:
+    if part.inlineData:
+        buf = BytesIO(base64.b64decode(part.inlineData.data))
+    else:
+        buf = BytesIO()
+        await download_url_to_bytesio(part.fileData.fileUri, buf)
+    image = Image.open(buf)
+    image.load()
+    return image
+
+
+def _view_box(svg: str) -> str:
+    match = re.search(r'viewBox\s*=\s*["\']([^"\']+)', svg)
+    return match.group(1) if match else ""
+
+
+async def _svg_from_part(part: GeminiPart) -> str:
+    if part.inlineData:
+        return base64.b64decode(part.inlineData.data).decode("utf-8")
+    buf = BytesIO()
+    await download_url_to_bytesio(part.fileData.fileUri, buf)
+    return buf.getvalue().decode("utf-8")
+
+
+async def _svg_layering_parts(
+    response: GeminiGenerateContentResponse,
+) -> tuple[list[str], list[GeminiPart], list[GeminiPart]]:
+    image_parts = [p for p in get_parts_by_type(response, "image/*") if not p.thought]
+    svg_parts = [p for p in image_parts if _mime_matches((p.inlineData or p.fileData).mimeType, "image/svg+xml")]
+    svg_ids = {id(p) for p in svg_parts}
+    raster_parts = [p for p in image_parts if id(p) not in svg_ids]
+    ordered = [p for c in response.candidates or [] if c.content for p in c.content.parts or []]
+    calls = [i for i, p in enumerate(ordered) if p.toolCall and "svg_code" in (p.toolCall.args or {})]
+    if not calls and not svg_parts:
+        reasons = [
+            c.finishMessage or c.finishReason
+            for c in response.candidates or []
+            if c.finishMessage or (c.finishReason and c.finishReason.upper() != "STOP")
+        ]
+        model_message = get_text_from_response(response).strip()[:500]
+        details = "; ".join(reasons) or (f"Model response: {model_message}" if model_message else "")
+        raise ValueError(f"Gemini did not return an SVG. {details}".strip())
+    position = {id(p): i for i, p in enumerate(ordered)}
+    if svg_parts:
+        boundary = position[id(svg_parts[0])]
+        passes = [await _svg_from_part(p) for p in svg_parts]
+    else:
+        boundary = calls[-1]
+        passes = [ordered[i].toolCall.args["svg_code"] for i in calls]
+    renders = [p for p in raster_parts if position[id(p)] > boundary]
+    if not renders:
+        raise ValueError("Gemini returned an SVG without its rendered preview, so the layers cannot be matched.")
+    picked, view_boxes = [], set()
+    for index in reversed(range(len(passes))):
+        if len(picked) < len(renders) and _view_box(passes[index]) not in view_boxes:
+            view_boxes.add(_view_box(passes[index]))
+            picked.append(index)
+    for index in reversed(range(len(passes))):
+        if len(picked) < len(renders) and index not in picked:
+            picked.append(index)
+    documents = [passes[i] for i in sorted(picked)]
+    return documents, [p for p in raster_parts if position[id(p)] < boundary], renders
+
+
+def _renders_for(documents: list[str], renders: list[Image.Image]) -> list[Image.Image]:
+    if len(documents) == 1:
+        return [renders[-1]]
+    remaining, paired = list(range(len(renders))), []
+    for svg in documents:
+        size = re.split(r"[\s,]+", _view_box(svg).strip())[2:4]
+        ratio = float(size[0]) / float(size[1]) if len(size) == 2 and float(size[1]) else None
+        index = min(remaining or range(len(renders)),
+                    key=lambda i, ratio=ratio: abs(renders[i].width / renders[i].height - ratio) if ratio else 0)
+        if index in remaining:
+            remaining.remove(index)
+        paired.append(renders[index])
+    return paired
+
+
+class GeminiNanoBanana3SVG(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="GeminiNanoBanana3SVG",
+            display_name="Gemini Nano Banana 3 SVG",
+            category="partner/image/Gemini",
+            description="Turn a design into an editable layered SVG, edit it, or create a new one from a prompt "
+            "with Gemini Nano Banana 3.",
+            inputs=[
+                IO.Autogrow.Input(
+                    "images",
+                    template=IO.Autogrow.TemplateNames(
+                        IO.Image.Input("image"),
+                        names=[f"image_{i}" for i in range(1, 15)],
+                        min=0,
+                    ),
+                    tooltip="Optional designs to convert or reference images, up to 14.",
+                ),
+                IO.String.Input(
+                    "prompt",
+                    multiline=True,
+                    tooltip="Describe the SVG to create, or the conversion and edits to apply to the input design.",
+                    default="",
+                ),
+                IO.Combo.Input(
+                    "resolution",
+                    options=["1K", "2K"],
+                    tooltip="Sharpness of the photos embedded in the SVG when zoomed in or printed. "
+                    "Both look the same at normal size.",
+                ),
+                IO.Combo.Input(
+                    "thinking_level",
+                    options=["MINIMAL", "MEDIUM", "HIGH"],
+                    default="MEDIUM",
+                    tooltip="Higher levels add more vector detail but take longer and cost more.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=0xFFFFFFFFFFFFFFFF,
+                    control_after_generate=True,
+                    tooltip="The model ignores the seed. Change it to run the node again with the same inputs.",
+                ),
+                IO.String.Input(
+                    "system_prompt",
+                    multiline=True,
+                    default=GEMINI_IMAGE_SYS_PROMPT,
+                    optional=True,
+                    tooltip="Foundational instructions that dictate an AI's behavior.",
+                    advanced=True,
+                ),
+            ],
+            outputs=[
+                IO.SVG.Output(display_name="svg"),
+                IO.Image.Output(
+                    display_name="image",
+                    is_output_list=True,
+                    tooltip="Google's own render of the final design.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["thinking_level"]),
+                expr="""
+                (
+                  $ranges := {"minimal": [0.05, 0.2], "medium": [0.18, 0.45], "high": [0.4, 0.9]};
+                  $range := $lookup($ranges, widgets.thinking_level);
+                  {"type":"range_usd","min_usd": $range[0],"max_usd": $range[1],"format":{"approximate":true}}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        prompt: str,
+        resolution: str,
+        thinking_level: str,
+        images: dict,
+        seed: int,
+        system_prompt: str = "",
+    ) -> IO.NodeOutput:
+        validate_string(prompt, strip_whitespace=True, min_length=1)
+        image_tensors = [t for t in images.values() if t is not None]
+        parts: list[GeminiPart] = [GeminiPart(text=prompt)]
+        if image_tensors:
+            parts.extend(await create_image_parts(cls, image_tensors))
+        gemini_system_prompt = None
+        if system_prompt:
+            gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
+        response = await sync_op(
+            cls,
+            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            data=GeminiImageGenerateContentRequest(
+                contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
+                generationConfig=GeminiImageGenerationConfig(
+                    responseModalities=["TEXT", "IMAGE"],
+                    imageConfig=GeminiImageConfig(imageSize=resolution, task="SVG_LAYERING"),
+                    thinkingConfig=GeminiThinkingConfig(thinkingLevel=thinking_level),
+                ),
+                systemInstruction=gemini_system_prompt,
+            ),
+            response_model=GeminiGenerateContentResponse,
+        )
+        documents, candidate_parts, render_parts = await _svg_layering_parts(response)
+        candidates = list(await asyncio.gather(*(_image_from_part(p) for p in candidate_parts)))
+        renders = list(await asyncio.gather(*(_image_from_part(p) for p in render_parts)))
+        if sum(len(image_references(svg)) for svg in documents) > len(candidates):
+            candidates += [tensor_to_pil(t[i], total_pixels=None) for t in image_tensors for i in range(t.shape[0])]
+        svgs, used_renders = [], []
+        for svg, render in zip(documents, _renders_for(documents, renders)):
+            if image_references(svg):
+                svg = await asyncio.to_thread(embed_matched_layers, svg, candidates, render)
+            svgs.append(BytesIO((await embed_fonts(svg)).encode("utf-8")))
+            used_renders.append(bytesio_to_image_tensor(pil_to_bytesio(render)))
+        if all(r.shape == used_renders[0].shape for r in used_renders):
+            used_renders = [torch.cat(used_renders, dim=0)]
+        return IO.NodeOutput(SVG(svgs), used_renders)
+
+
 OMNI_MAX_IMAGES = 14
 OMNI_MAX_VIDEOS = 3
 OMNI_URI_DELIVERY_RESOLUTIONS = ("1080p", "4k")
@@ -2377,6 +3022,7 @@ class GeminiVideoOmniV2(IO.ComfyNode):
         )
 
 
+GEMINI_DECISION_MODELS = ["gemini-decision-2", "gemini-decision-1"]
 GEMINI_DECISION_PRICE_BADGE = IO.PriceBadge(
     expr="""{"type":"usd","usd":0.143,"format":{"approximate":true,"suffix":" per 1M tokens"}}""",
 )
@@ -2476,7 +3122,7 @@ class GeminiDecisionYesNo(IO.ComfyNode):
             "Connect `result` to an If/Else Switch node to choose between two paths.",
             search_aliases=["if", "condition", "check", "filter", "classify", "verify", "yes no", "boolean"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -2492,7 +3138,8 @@ class GeminiDecisionYesNo(IO.ComfyNode):
                     max=0.99,
                     step=0.01,
                     tooltip="The answer is yes when the probability of yes is at least this value. "
-                    "Clear yes answers score about 0.85 to 0.92, so 0.9 or more rejects many of them.",
+                    "Clear yes answers score about 0.97 to 0.99 with gemini-decision-2 "
+                    "and about 0.85 to 0.92 with gemini-decision-1.",
                 ),
                 *_decision_inputs(),
             ],
@@ -2543,7 +3190,7 @@ class GeminiDecisionChoice(IO.ComfyNode):
             "Connect `choice` to a Branch node whose inputs carry the option names, or use `option_index`.",
             search_aliases=["classify", "category", "route", "select", "label", "choose"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -2613,7 +3260,7 @@ class GeminiDecisionPickImage(IO.ComfyNode):
             description="Pick one image from a batch. Connect `index` to Get Image from Batch to keep the picked image.",
             search_aliases=["pick best", "best image", "select image", "best of", "rank images"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -2683,7 +3330,7 @@ class GeminiDecisionScore(IO.ComfyNode):
             "Connect `result` to an If/Else Switch node to act on the score.",
             search_aliases=["rate", "rating", "quality", "grade", "judge", "evaluate"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -2697,7 +3344,7 @@ class GeminiDecisionScore(IO.ComfyNode):
                     max=10.0,
                     step=0.1,
                     tooltip="`result` is true when the score is at least this value. "
-                    "Clean, sharp images score about 7 to 8, badly damaged ones about 3 to 5.",
+                    "Clean, sharp images score about 7 to 8.5, badly damaged ones about 2 to 5.",
                 ),
                 *_decision_inputs(),
             ],
@@ -2974,6 +3621,9 @@ class GeminiExtension(ComfyExtension):
             GeminiImage2,
             GeminiNanoBanana2,
             GeminiNanoBanana2V2,
+            GeminiNanoBanana3,
+            GeminiNanoBanana3Upscale,
+            GeminiNanoBanana3SVG,
             GeminiVideoOmni,
             GeminiVideoOmniV2,
             GeminiInputFiles,

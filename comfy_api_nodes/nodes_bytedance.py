@@ -1,12 +1,16 @@
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import math
 import re
+import struct
 import uuid
+import zipfile
 from io import BytesIO
 
+import numpy as np
 import torch
 from typing_extensions import override
 
@@ -22,6 +26,9 @@ from comfy_api_nodes.apis.bytedance import (
     RECOMMENDED_PRESETS_SEEDREAM_5_PRO,
     SEEDANCE2_REF_VIDEO_PIXEL_LIMITS,
     SEEDREAM_AUTO_SIZES,
+    SEED_TTS_3_LANGUAGES,
+    SEED_TTS_3_SUBTITLE_LANGUAGES,
+    SEED_TTS_3_VOICES,
     VIDEO_TASKS_EXECUTION_TIME,
     GetAssetResponse,
     Image2VideoTaskCreationRequest,
@@ -31,6 +38,9 @@ from comfy_api_nodes.apis.bytedance import (
     MediaKitVideoEnhanceRequest,
     OmniHumanTaskRequest,
     OmniHumanTaskResponse,
+    Seed3DImageContent,
+    Seed3DRequest,
+    Seed3DResponse,
     SeedAudioConfig,
     SeedAudioReference,
     SeedAudioRequest,
@@ -44,6 +54,10 @@ from comfy_api_nodes.apis.bytedance import (
     SeedAudio15Request,
     SeedAudio15Response,
     SeedAudio15Subtitle,
+    SeedTTS3Event,
+    SeedTTS3OutputFormat,
+    SeedTTS3Request,
+    SeedTTS3VoiceSettings,
     Seedance2TaskCreationRequest,
     SeedanceCreateAssetRequest,
     SeedanceCreateAssetResponse,
@@ -85,6 +99,7 @@ from comfy_api_nodes.util import (
     poll_op,
     router_op,
     sync_op,
+    sync_op_raw,
     tensor_to_base64_string,
     upload_audio_to_comfyapi,
     upload_file_to_comfyapi,
@@ -133,6 +148,8 @@ BYTEPLUS_TASK_STATUS_ENDPOINT = "/proxy/byteplus/api/v3/contents/generations/tas
 BYTEPLUS_SEEDANCE2_TASK_STATUS_ENDPOINT = "/proxy/byteplus-seedance2/api/v3/contents/generations/tasks"  # + /{task_id}
 
 SEEDANCE_MODELS = {
+    "Seedance 2.6": "dreamina-seedance-2-6-261215",
+    "Seedance 2.6 Flash": "dreamina-seedance-2-6-flash-261215",
     "Seedance 2.5": "dreamina-seedance-2-5-260628",
     "Seedance 2.5 Draft": "dreamina-seedance-2-5-260628",
     "Seedance 2.5 Flash": "dreamina-seedance-2-5-flash-261115",
@@ -141,8 +158,17 @@ SEEDANCE_MODELS = {
     "Seedance 2.0 Mini": "dreamina-seedance-2-0-mini",
 }
 
+SEEDANCE_25_26_MODEL_IDS = (
+    "dreamina-seedance-2-6-261215",
+    "dreamina-seedance-2-6-flash-261215",
+    "dreamina-seedance-2-5-260628",
+    "dreamina-seedance-2-5-flash-261115",
+)
+
 SEEDANCE_MODEL_TOOLTIP = (
-    "Seedance 2.5 for the newest model, videos up to 30 seconds, 4k and mp4/mov output; "
+    "Seedance 2.6 for the newest model, 720p to 4k videos up to 30 seconds; "
+    "Seedance 2.6 Flash for lower-cost 480p to 1080p videos up to 30 seconds; "
+    "Seedance 2.5 for 480p to 4k videos up to 30 seconds; "
     "Seedance 2.5 Draft for a quick 480p preview whose draft_task_id renders the 1080p or 4k final "
     "in the Seedance 2.5 Draft to Final Video node; "
     "Seedance 2.5 Flash for 480p and 720p videos up to 30 seconds; "
@@ -2514,7 +2540,7 @@ _SEEDANCE2_PRICE_EXPR_TEMPLATE = """
   $hasVideo := __HAS_VIDEO__;
   $ready := $type($m) = "string" and $type($res) = "string" and ($auto or $type($dur) = "number");
   $ready ? (
-    $contains($m, "2.5") ? (
+    $contains($m, "2.5") or $contains($m, "2.6") ? (
       $is480 := $res = "480p";
       $is1080 := $res = "1080p";
       $is4k := $res = "4k";
@@ -2523,7 +2549,13 @@ _SEEDANCE2_PRICE_EXPR_TEMPLATE = """
                    $ratio = "3:4"  ? ($is480 ? 411.25   : $is1080 ? 2028      : $is4k ? 8100.6289 : 905.6719) :
                    $ratio = "21:9" ? ($is480 ? 418.5    : $is1080 ? 2037.9648 : $is4k ? 8100.2227 : 904.3945) :
                                      ($is480 ? 400.3125 : $is1080 ? 2025      : $is4k ? 8100      : 900);
-      $price := $contains($m, "flash") ? ($hasVideo ? 0.006149 : 0.01001) :
+      $price := $contains($m, "2.6 flash") ? ($is480  ? ($hasVideo ? 0.004576 : 0.007436) :
+                                              $is1080 ? ($hasVideo ? 0.003575 : 0.006006) :
+                                                        ($hasVideo ? 0.004004 : 0.006721)) :
+                $contains($m, "2.6") ? ($is4k   ? ($hasVideo ? 0.004576 : 0.007436) :
+                                        $is1080 ? ($hasVideo ? 0.011011 : 0.018304) :
+                                                  ($hasVideo ? 0.01001 : 0.016731)) :
+                $contains($m, "flash") ? ($hasVideo ? 0.006149 : 0.01001) :
                 $is4k   ? ($hasVideo ? 0.004147 : 0.006721) :
                 $is1080 ? ($hasVideo ? 0.01001 : 0.016731) :
                           ($hasVideo ? 0.009152 : 0.015301);
@@ -2575,6 +2607,7 @@ async def _seedance2_poll_video_task(
             response_model=TaskStatusResponse,
             status_extractor=lambda r: r.status,
             poll_interval=9,
+            max_poll_attempts=600,
         )
     except Exception as exc:
         if _SEEDANCE_AUDIO_POLICY_CODE in str(exc):
@@ -2646,13 +2679,15 @@ class ByteDance2TextToVideoNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="ByteDance2TextToVideoNode",
-            display_name="ByteDance Seedance 2.5 Text to Video",
+            display_name="ByteDance Seedance 2.6 Text to Video",
             category="partner/video/ByteDance",
-            description="Generate video using Seedance 2.5 or 2.0 models based on a text prompt.",
+            description="Generate video using Seedance 2.6, 2.5, or 2.0 models based on a text prompt.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option("Seedance 2.6", _seedance25_text_inputs(["720p", "1080p", "4k"])),
+                        IO.DynamicCombo.Option("Seedance 2.6 Flash", _seedance25_text_inputs(["480p", "720p", "1080p"])),
                         IO.DynamicCombo.Option("Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"])),
                         IO.DynamicCombo.Option("Seedance 2.5 Draft", _seedance25_text_inputs(["480p"])),
                         IO.DynamicCombo.Option("Seedance 2.5 Flash", _seedance25_text_inputs(["480p", "720p"])),
@@ -2731,14 +2766,20 @@ class ByteDance2FirstLastFrameNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="ByteDance2FirstLastFrameNode",
-            display_name="ByteDance Seedance 2.5 First-Last-Frame to Video",
+            display_name="ByteDance Seedance 2.6 First-Last-Frame to Video",
             category="partner/video/ByteDance",
-            description="Generate video using Seedance 2.5 or 2.0 from a first frame image "
+            description="Generate video using Seedance 2.6, 2.5, or 2.0 from a first frame image "
             "and optional last frame image.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6", _seedance25_text_inputs(["720p", "1080p", "4k"], with_ratio=False)
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6 Flash", _seedance25_text_inputs(["480p", "720p", "1080p"], with_ratio=False)
+                        ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"], with_ratio=False)
                         ),
@@ -2848,8 +2889,8 @@ class ByteDance2FirstLastFrameNode(IO.ComfyNode):
         if last_frame is not None and last_frame_asset_id:
             raise ValueError("Provide only one of last_frame or last_frame_asset_id, not both.")
 
-        if model_id in ("dreamina-seedance-2-5-260628", "dreamina-seedance-2-5-flash-261115"):
-            # 2.5 accepts ratio="adaptive" only here and keeps the first frame's own aspect
+        if model_id in SEEDANCE_25_26_MODEL_IDS:
+            # 2.5 and 2.6 accept ratio="adaptive" only here and keep the first frame's own aspect
             # (a 1920x1088 frame yields 850x482, not a grid ratio), so pre-sizing the frames to a
             # supported pixel pair would crop framing the model would otherwise have preserved.
             request_ratio = "adaptive"
@@ -3012,14 +3053,26 @@ class ByteDance2ReferenceNodeV2(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="ByteDance2ReferenceNodeV2",
-            display_name="ByteDance Seedance 2.5 Reference to Video",
+            display_name="ByteDance Seedance 2.6 Reference to Video",
             category="partner/video/ByteDance",
-            description="Generate, edit, or extend video using Seedance 2.5 or 2.0 with reference "
+            description="Generate, edit, or extend video using Seedance 2.6, 2.5, or 2.0 with reference "
             "images, videos, and audio. Supports multimodal reference, video editing, and video extension.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6",
+                            _seedance25_reference_inputs(
+                                ["720p", "1080p", "4k"], SEEDANCE_MODELS["Seedance 2.6"], with_task_type=True
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6 Flash",
+                            _seedance25_reference_inputs(
+                                ["480p", "720p", "1080p"], SEEDANCE_MODELS["Seedance 2.6 Flash"], with_task_type=True
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.5",
                             _seedance25_reference_inputs(
@@ -3112,9 +3165,7 @@ class ByteDance2ReferenceNodeV2(IO.ComfyNode):
         limits = seedance2_reference_limits(model_id)
 
         if not reference_images and not reference_videos and not reference_image_assets and not reference_video_assets:
-            if model_id not in ("dreamina-seedance-2-5-260628", "dreamina-seedance-2-5-flash-261115") or not (
-                reference_audios or reference_audio_assets
-            ):
+            if model_id not in SEEDANCE_25_26_MODEL_IDS or not (reference_audios or reference_audio_assets):
                 raise ValueError("At least one reference image or video or asset is required.")
 
         total_images = len(reference_images) + len(reference_image_assets)
@@ -3356,7 +3407,7 @@ class ByteDance2DraftToFinalVideoNode(IO.ComfyNode):
                 IO.String.Input(
                     "draft_task_id",
                     default="",
-                    tooltip="The draft_task_id output of a Seedance 2.5 node run with the Seedance 2.5 Draft "
+                    tooltip="The draft_task_id output of a Seedance node run with the Seedance 2.5 Draft "
                     "model, or a pasted draft task ID. Set that node's seed control to fixed, otherwise the "
                     "next run generates a new draft instead of reusing the one you reviewed. A draft can be "
                     "rendered for 7 days after it was created.",
@@ -4066,15 +4117,16 @@ async def _seed_audio_15_upload_video(cls: type[IO.ComfyNode], video: Input.Vide
 async def _seed_audio_15_generate(
     cls: type[IO.ComfyNode], request: SeedAudio15Request, prompt: str, no_speech_error: str
 ) -> SeedAudio15Response:
-    quoted = any(quote in prompt for quote in "\"“”「«")
-    for attempt in range(2):
+    retry_no_speech = any(quote in prompt for quote in "\"“”「«")
+    while True:
         try:
             return await router_op(cls, SEED_AUDIO_15_MODEL, response_model=SeedAudio15Response, data=request)
         except Exception as e:
             if SEED_AUDIO_15_NO_SPEECH not in str(e):
                 raise
-            if attempt or not quoted:
+            if not retry_no_speech:
                 raise ValueError(no_speech_error) from e
+            retry_no_speech = False
 
 
 async def _seed_audio_15_audio(cls: type[IO.ComfyNode], response: SeedAudio15Response) -> Input.Audio:
@@ -4467,6 +4519,479 @@ class ByteDanceSeedAudio15StemSeparationNode(IO.ComfyNode):
         return IO.NodeOutput(*(audio_bytes_to_audio_input(data.getvalue()) for data in downloads))
 
 
+SEED_TTS_3_VOICE_MAP = {label: voice_id for voice_id, label in SEED_TTS_3_VOICES}
+SEED_TTS_3_HAN = (
+    "[\\u2e80-\\u2fd5\\u3005\\u3007\\u3021-\\u3029\\u3038-\\u303b\\u3400-\\u4dbf\\u4e00-\\u9fff\\uf900-\\ufad9]"
+    "|[\\ud840-\\ud8bf][\\udc00-\\udfff]"
+)
+
+
+def _srt_timestamp(seconds: float) -> str:
+    ms = round(seconds * 1000)
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
+
+
+def _seed_tts_3_srt(segments: list[SeedTTS3Event]) -> str:
+    cues = []
+    for segment in segments:
+        text = (segment.text or "").strip()
+        if text and segment.words:
+            start, end = _srt_timestamp(segment.words[0].startTime), _srt_timestamp(segment.words[-1].endTime)
+            cues.append(f"{len(cues) + 1}\n{start} --> {end}\n{text}\n")
+    return "\n".join(cues)
+
+
+class ByteDanceSeedTTS3Node(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="ByteDanceSeedTTS3",
+            display_name="ByteDance Seed TTS 3.0",
+            category="partner/audio/ByteDance",
+            description=(
+                "Turn text into speech with ByteDance Seed TTS 3.0: 538 voices that speak 119 languages and dialects, "
+                "with audio tags such as [laughs] or [whispering] in the text to direct the delivery. "
+                "Returns the audio and SRT subtitles."
+            ),
+            inputs=[
+                IO.String.Input(
+                    "text",
+                    multiline=True,
+                    default="[happy] Welcome to ComfyUI! [laughs] Let's make something amazing together today.",
+                    tooltip=(
+                        "Up to 10,000 characters. Audio tags such as [excited], [whispering], [laughs] or [sighs] "
+                        "change the delivery from where they appear; anything in square brackets is never spoken."
+                    ),
+                ),
+                IO.Combo.Input(
+                    "voice",
+                    options=list(SEED_TTS_3_VOICE_MAP),
+                    default="Ryan (Male, English, American)",
+                    tooltip="Every voice can speak every language.",
+                ),
+                IO.Combo.Input(
+                    "language",
+                    options=list(SEED_TTS_3_LANGUAGES),
+                    default="auto",
+                    tooltip="Sets the accent or dialect; it does not translate the text. auto detects it from the text.",
+                ),
+                IO.Float.Input("speed", default=1.0, min=0.5, max=2.0, step=0.05),
+                IO.Float.Input("volume", default=1.0, min=0.5, max=2.0, step=0.05),
+                IO.Int.Input("pitch", default=0, min=-12, max=12, tooltip="Pitch shift in semitones."),
+                IO.Boolean.Input(
+                    "markdown_filter",
+                    default=True,
+                    tooltip="Removes Markdown such as # and ** so it is not read aloud.",
+                ),
+                _seed_audio_15_seed_input(),
+            ],
+            outputs=[
+                IO.Audio.Output(),
+                IO.String.Output(
+                    display_name="subtitles",
+                    tooltip="SRT, one cue per sentence. Empty for languages without subtitles and when ByteDance "
+                    "returns timings for only part of a long text.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["text"]),
+                expr=f"""
+                (
+                  $t := widgets.text;
+                  $type($t) = "string" and $length($t) > 0
+                    ? {{"type":"usd","usd": ($length($t) + $count($match($t, /{SEED_TTS_3_HAN}/))) * 0.0000286}}
+                    : {{"type":"usd","usd": 0.0286, "format":{{"suffix":"/1K chars"}}}}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        text: str,
+        voice: str,
+        language: str,
+        speed: float,
+        volume: float,
+        pitch: int,
+        markdown_filter: bool,
+        seed: int,
+    ) -> IO.NodeOutput:
+        validate_string(text, strip_whitespace=False, field_name="text", max_length=10000)
+        if not any(char.isalnum() for char in re.sub(r"\[[^\]]*\]", "", text)):
+            raise ValueError("The text has nothing to speak: write some words outside the [tags].")
+        language_code = SEED_TTS_3_LANGUAGES[language]
+        raw = await sync_op_raw(
+            cls,
+            ApiEndpoint(path="/v2/models/byteplus/dola-seed-tts-3.0", method="POST"),
+            data=SeedTTS3Request(
+                voice_id=SEED_TTS_3_VOICE_MAP[voice],
+                text=text,
+                language_code=language_code,
+                output_format=SeedTTS3OutputFormat(format="mp3", sample_rate=24000, bit_rate=160000),
+                voice_settings=SeedTTS3VoiceSettings(speed=speed, volume=volume, pitch=pitch),
+                enable_markdown_filter=markdown_filter,
+                enable_subtitle=language_code in SEED_TTS_3_SUBTITLE_LANGUAGES,
+            ),
+            as_binary=True,
+        )
+        audio = bytearray()
+        segments = []
+        finished = False
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            event = SeedTTS3Event.model_validate_json(line)
+            if event.event == "audio":
+                audio += base64.b64decode(event.audio)
+            elif event.event == "alignment":
+                segments.append(event)
+            elif event.event == "error":
+                raise ValueError(f"Seed TTS failed: {event.error.message}")
+            elif event.event == "final":
+                finished = True
+        if not finished:
+            raise ValueError("Seed TTS stopped before the end of the text. Split the text into shorter parts.")
+        output = audio_bytes_to_audio_input(bytes(audio))
+        timed_until = max((segment.words[-1].endTime for segment in segments if segment.words), default=0.0)
+        if output["waveform"].shape[-1] / output["sample_rate"] - timed_until > 5:
+            segments = []
+        return IO.NodeOutput(output, _seed_tts_3_srt(segments))
+
+
+SEED3D_MODEL = "byteplus/seed3d-3.0"
+SEED3D_VIEWS = ("front", "back", "left", "right", "top", "bottom")
+SEED3D_FACES = {
+    "low": (10_000, 500_000, 300_000),
+    "medium": (30_000, 1_000_000, 500_000),
+    "high": (30_000, 2_000_000, 1_500_000),
+    "xhigh": (1_500_000, 2_500_000, 2_000_000),
+    "ultra": (2_000_000, 3_500_000, 2_500_000),
+}
+SEED3D_STL_DTYPE = np.dtype([("normal", "<f4", 3), ("vertices", "<f4", (3, 3)), ("attribute", "<u2")])
+
+
+def _seed3d_seed_input() -> IO.Int.Input:
+    return IO.Int.Input(
+        "seed",
+        default=42,
+        min=0,
+        max=2147483647,
+        control_after_generate=True,
+        tooltip="Seed controls whether the node should re-run; results are non-deterministic regardless of seed.",
+    )
+
+
+def _seed3d_image_inputs() -> list[IO.Image.Input]:
+    return [
+        IO.Image.Input("image_front"),
+        *[IO.Image.Input(f"image_{view}", optional=True) for view in SEED3D_VIEWS[1:]],
+    ]
+
+
+def _seed3d_quality_option(quality: str) -> IO.DynamicCombo.Option:
+    min_faces, max_faces, default_faces = SEED3D_FACES[quality]
+    inputs = [
+        IO.Int.Input(
+            "face_count",
+            default=default_faces,
+            min=min_faces,
+            max=max_faces,
+            step=1000,
+            display_mode=IO.NumberDisplay.number,
+        ),
+    ]
+    if quality in ("high", "xhigh", "ultra"):
+        inputs.append(
+            IO.Combo.Input(
+                "geometry_detail",
+                options=["micro", "smooth"],
+                default="micro",
+                tooltip="micro keeps fine surface detail; smooth favours smoother surfaces.",
+            )
+        )
+    return IO.DynamicCombo.Option(quality, inputs)
+
+
+def _seed3d_quality_input() -> IO.DynamicCombo.Input:
+    return IO.DynamicCombo.Input(
+        "geometry_quality",
+        options=[_seed3d_quality_option(quality) for quality in SEED3D_FACES],
+        tooltip="Fine surface relief starts at high. Low and medium models are about 2 units across, "
+        "high and above about 1.",
+    )
+
+
+def _seed3d_fit_image(image: Input.Image) -> Input.Image:
+    samples = image[:1].movedim(-1, 1)
+    height, width = samples.shape[2], samples.shape[3]
+    if width > 2.5 * height:
+        pad = math.ceil(width / 2.5) - height
+        samples = torch.nn.functional.pad(samples, (0, 0, pad // 2, pad - pad // 2), value=1.0)
+    elif height > 2.5 * width:
+        pad = math.ceil(height / 2.5) - width
+        samples = torch.nn.functional.pad(samples, (pad // 2, pad - pad // 2), value=1.0)
+    short_side = min(samples.shape[2], samples.shape[3])
+    if short_side < 300:
+        samples = common_upscale(
+            samples,
+            samples.shape[3] * 300 // short_side,
+            samples.shape[2] * 300 // short_side,
+            "lanczos",
+            "disabled",
+        )
+    return samples.movedim(1, -1)
+
+
+async def _seed3d_generate(
+    cls: type[IO.ComfyNode],
+    images: dict[str, Input.Image | None],
+    geometry_quality: dict,
+    texture: bool,
+    texture_resolution: str | None,
+    file_format: str,
+) -> bytes:
+    content = []
+    for view, image in images.items():
+        if image is not None:
+            url = await upload_image_to_comfyapi(cls, _seed3d_fit_image(image), wait_label="Uploading image")
+            content.append(Seed3DImageContent(image_url=TaskImageContentUrl(url=url), role=f"{view}_view"))
+    response = await router_op(
+        cls,
+        SEED3D_MODEL,
+        response_model=Seed3DResponse,
+        data=Seed3DRequest(
+            content=content,
+            geometry_quality=geometry_quality["geometry_quality"],
+            face=geometry_quality["face_count"],
+            geometry_detail=geometry_quality.get("geometry_detail"),
+            texture=texture,
+            texture_resolution=texture_resolution,
+            file_format=file_format,
+        ),
+    )
+    archive = await download_url_as_bytesio(response.content.file_url, cls=cls)
+    with zipfile.ZipFile(archive) as files:
+        return files.read(f"model.{file_format}")
+
+
+def _seed3d_glb_image(gltf: dict, binary: memoryview, texture: dict) -> BytesIO:
+    view = gltf["bufferViews"][gltf["images"][gltf["textures"][texture["index"]]["source"]]["bufferView"]]
+    offset = view.get("byteOffset", 0)
+    return BytesIO(binary[offset : offset + view["byteLength"]])
+
+
+def _seed3d_maps(data: bytes, file_format: str) -> tuple[Input.Image, Input.Image, Input.Image]:
+    if file_format == "usdz":
+        with zipfile.ZipFile(BytesIO(data)) as usdz:
+            base_color = BytesIO(usdz.read("textures/image_000.png"))
+            packed = BytesIO(usdz.read("textures/image_001.png"))
+    else:
+        json_length = struct.unpack_from("<I", data, 12)[0]
+        gltf = json.loads(data[20 : 20 + json_length])
+        binary = memoryview(data)[28 + json_length :]
+        pbr = gltf["materials"][0]["pbrMetallicRoughness"]
+        base_color = _seed3d_glb_image(gltf, binary, pbr["baseColorTexture"])
+        packed = _seed3d_glb_image(gltf, binary, pbr["metallicRoughnessTexture"])
+    channels = bytesio_to_image_tensor(packed, mode="RGB")
+    return (
+        bytesio_to_image_tensor(base_color, mode="RGB"),
+        channels[..., 2:3].repeat(1, 1, 1, 3),
+        channels[..., 1:2].repeat(1, 1, 1, 3),
+    )
+
+
+def _seed3d_scale_stl(data: bytes, size_mm: int) -> bytes:
+    count = struct.unpack_from("<I", data, 80)[0]
+    triangles = np.frombuffer(data, dtype=SEED3D_STL_DTYPE, count=count, offset=84).copy()
+    vertices = triangles["vertices"].reshape(-1, 3)
+    triangles["vertices"] *= size_mm / (vertices.max(axis=0) - vertices.min(axis=0)).max()
+    return data[:84] + triangles.tobytes()
+
+
+def _seed3d_scale_3mf(data: bytes, size_mm: int) -> bytes:
+    output = BytesIO()
+    with zipfile.ZipFile(BytesIO(data)) as source, zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as target:
+        model = source.read("3D/3dmodel.model")
+        vertices = np.array(re.findall(rb'<vertex x="([^"]+)" y="([^"]+)" z="([^"]+)"', model), dtype=np.float64)
+        scale = f"{size_mm / (vertices.max(axis=0) - vertices.min(axis=0)).max():.9g}"
+        item = f'<item objectid="\\1" transform="{scale} 0 0 0 {scale} 0 0 0 {scale} 0 0 0"/>'.encode()
+        model = model.replace(b'unit="meter"', b'unit="millimeter"', 1)
+        model = re.sub(rb'<item objectid="(\d+)"\s*/>', item, model, count=1)
+        for info in source.infolist():
+            target.writestr(info, model if info.filename == "3D/3dmodel.model" else source.read(info))
+    return output.getvalue()
+
+
+class ByteDanceSeed3DImageToModelNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="ByteDanceSeed3DImageToModel",
+            display_name="ByteDance Seed3D 3.0: Image(s) to Model",
+            category="partner/3d/ByteDance",
+            search_aliases=["Seed3D"],
+            description="Turn photos of one object into a textured 3D model with ByteDance Seed3D 3.0. The front view "
+            "is required; a back view fixes the side the front can't show.",
+            inputs=[
+                *_seed3d_image_inputs(),
+                _seed3d_quality_input(),
+                IO.Combo.Input("texture_resolution", options=["4k", "8k"], default="4k"),
+                IO.Combo.Input("file_format", options=["glb", "usdz"], default="glb"),
+                _seed3d_seed_input(),
+            ],
+            outputs=[
+                IO.File3DAny.Output(display_name="model_3d"),
+                IO.Image.Output(display_name="base_color"),
+                IO.Image.Output(display_name="metallic"),
+                IO.Image.Output(display_name="roughness"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            is_output_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["geometry_quality", "texture_resolution"]),
+                expr="""
+                (
+                  $prices := {
+                    "low": [0.65208, 0.858],
+                    "medium": [0.72072, 0.92664],
+                    "high": [0.99528, 1.2012],
+                    "xhigh": [1.13256, 1.33848],
+                    "ultra": [3.53496, 3.74088]
+                  };
+                  $texture := widgets.texture_resolution = "8k" ? 1 : 0;
+                  {"type":"usd","usd": $lookup($prices, widgets.geometry_quality)[$texture]}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        image_front: Input.Image,
+        geometry_quality: dict,
+        texture_resolution: str,
+        file_format: str,
+        seed: int,
+        image_back: Input.Image | None = None,
+        image_left: Input.Image | None = None,
+        image_right: Input.Image | None = None,
+        image_top: Input.Image | None = None,
+        image_bottom: Input.Image | None = None,
+    ) -> IO.NodeOutput:
+        images = {
+            "front": image_front,
+            "back": image_back,
+            "left": image_left,
+            "right": image_right,
+            "top": image_top,
+            "bottom": image_bottom,
+        }
+        data = await _seed3d_generate(cls, images, geometry_quality, True, texture_resolution, file_format)
+        return IO.NodeOutput(Types.File3D(BytesIO(data), file_format=file_format), *_seed3d_maps(data, file_format))
+
+
+class ByteDanceSeed3DImageToMeshNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="ByteDanceSeed3DImageToMesh",
+            display_name="ByteDance Seed3D 3.0: Image(s) to Mesh",
+            category="partner/3d/ByteDance",
+            search_aliases=["Seed3D"],
+            description="Turn photos of one object into an untextured 3D mesh with ByteDance Seed3D 3.0, for 3D "
+            "printing or as a base model. The front view is required; a back view fixes the side the front can't show.",
+            inputs=[
+                *_seed3d_image_inputs(),
+                _seed3d_quality_input(),
+                IO.DynamicCombo.Input(
+                    "file_format",
+                    options=[
+                        IO.DynamicCombo.Option("glb", []),
+                        *[
+                            IO.DynamicCombo.Option(
+                                print_format,
+                                [
+                                    IO.Int.Input(
+                                        "size_mm",
+                                        default=100,
+                                        min=1,
+                                        max=1000,
+                                        tooltip="Length of the model's longest side in millimetres.",
+                                    ),
+                                ],
+                            )
+                            for print_format in ("stl", "3mf")
+                        ],
+                    ],
+                ),
+                _seed3d_seed_input(),
+            ],
+            outputs=[IO.File3DAny.Output(display_name="model_3d")],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            is_output_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(widgets=["geometry_quality"]),
+                expr="""
+                (
+                  $prices := {"low": 0.24024, "medium": 0.30888, "high": 0.58344, "xhigh": 0.72072, "ultra": 3.12312};
+                  {"type":"usd","usd": $lookup($prices, widgets.geometry_quality)}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        image_front: Input.Image,
+        geometry_quality: dict,
+        file_format: dict,
+        seed: int,
+        image_back: Input.Image | None = None,
+        image_left: Input.Image | None = None,
+        image_right: Input.Image | None = None,
+        image_top: Input.Image | None = None,
+        image_bottom: Input.Image | None = None,
+    ) -> IO.NodeOutput:
+        images = {
+            "front": image_front,
+            "back": image_back,
+            "left": image_left,
+            "right": image_right,
+            "top": image_top,
+            "bottom": image_bottom,
+        }
+        output_format = file_format["file_format"]
+        data = await _seed3d_generate(cls, images, geometry_quality, False, None, output_format)
+        if output_format == "stl":
+            data = _seed3d_scale_stl(data, file_format["size_mm"])
+        elif output_format == "3mf":
+            data = _seed3d_scale_3mf(data, file_format["size_mm"])
+        return IO.NodeOutput(Types.File3D(BytesIO(data), file_format=output_format))
+
+
 _VCUBE_ENHANCE_VIDEO_ENDPOINT = ApiEndpoint(path="/proxy/byteplusmediakit/api/v1/tools/enhance-video", method="POST")
 _VCUBE_TASK_ENDPOINT_PREFIX = "/proxy/byteplusmediakit/api/v1/tasks/"
 
@@ -4806,6 +5331,9 @@ class ByteDanceExtension(ComfyExtension):
             ByteDanceSeedAudio15VideoToAudioNode,
             ByteDanceSeedAudio15VideoTranslationNode,
             ByteDanceSeedAudio15StemSeparationNode,
+            ByteDanceSeedTTS3Node,
+            ByteDanceSeed3DImageToModelNode,
+            ByteDanceSeed3DImageToMeshNode,
             ByteDanceVideoEnhanceNode,
             ByteDanceTalkingAvatarNode,
         ]

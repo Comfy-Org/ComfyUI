@@ -1,6 +1,7 @@
 import json
 import types
 
+import comfy_kitchen
 import pytest
 import torch
 
@@ -325,6 +326,45 @@ def test_cache_mask_matches_attend(monkeypatch):
         torch.testing.assert_close(_masked_attention(xq, kv.key, kv.value, mask), expected, rtol=1e-4, atol=1e-5)
 
 
+@pytest.mark.parametrize("batch", [1, 2])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_prepared_cache_masks_share_buffers_and_refresh_after_restore(batch, dtype):
+    from comfy.text_encoders.llama import FixedKVCache
+    shared = FixedKVCache.shared(batch, "cpu")
+    caches = [FixedKVCache.zeros(batch, 1, 32, 64, "meta", dtype, shared) for _ in range(2)]
+    first, second = caches
+    for cache in caches:
+        cache.index = 9
+        cache.prepare(3)
+        cache.prepare_mask(3, dtype)
+    mask = first.get_mask(3, dtype)
+    assert mask is second.get_mask(3, dtype)
+    assert torch.equal(mask, first.mask(3))
+    assert first.can_write_in_place(23)
+    assert not first.can_write_in_place(24)
+    pointer = mask.data_ptr()
+    step = first.tracker["mask_step"]
+    second.prepare(3)
+    second.prepare_mask(3, dtype)
+    assert second.tracker["mask_step"] is step
+
+    # Even restoring the same index must invalidate prepared derived state.
+    mask.fill_(123)
+    first.restore_state({"index": 9})
+    first.prepare(3)
+    first.prepare_mask(3, dtype)
+    assert first.get_mask(3, dtype).data_ptr() == pointer
+    assert torch.equal(mask, first.mask(3))
+
+    first.advance(3)
+    first.rollback(2)
+    first.prepare(3)
+    first.prepare_mask(3, dtype)
+    assert first.get_mask(3, dtype).data_ptr() == pointer
+    assert torch.equal(mask, first.mask(3))
+    assert (mask == 0)[0, 0].sum(-1).tolist() == [11, 12, 13]
+
+
 def test_deferred_ctl_rows_wait_for_their_previous_copy(monkeypatch):
     from comfy.text_encoders.qwen35 import LinearKV
     log = []
@@ -343,7 +383,7 @@ def test_deferred_ctl_rows_wait_for_their_previous_copy(monkeypatch):
     tracker = LinearKV.deferred_tracker("cpu")
     tracker["copied"] = [Event(0), Event(1)]
     ctl = tracker["ctl"]
-    assert ctl.shape == (26,)  # {pending, parity, slots[8], parents[8], program[8]}
+    assert ctl.shape == (comfy_kitchen.gated_delta_ctl_ints,)
     layers = [LinearKV(torch.zeros(1), torch.zeros(1), 0, None, None, ctl=ctl, ctl_tracker=tracker) for _ in range(2)]
 
     def step(n, discard=0):
@@ -372,16 +412,19 @@ def _tree2s2():
 
 def test_verify_tree_shapes():
     from comfy.text_encoders.qwen35 import MTP_MODES, VerifyTree
+    slots = comfy_kitchen.gated_delta_slot_max
     tree = _tree2s2()
     assert (tree.rows, tree.chain, tree.fanout) == (8, 2, 3)
     assert tree.parent == [-1, 0, 1, 1, 1, 0, 0, -1] and tree.depth == [0, 1, 2, 2, 2, 1, 1, 0]
     assert tree.mask.tolist() == [1, 3, 7, 11, 19, 33, 65, 128]
-    assert tree.ctl.tolist() == [-1, 0, 1, 1, 1, 0, 0, -1, 32, 5, 6, 33, 3, 4, 2, 7]
+    assert tree.ctl[:slots].tolist() == tree.parent + [-1] * (slots - tree.rows)
+    assert tree.ctl[slots:].tolist() == [32, 5, 6, 33, 3, 4, 2, 7] + list(range(tree.rows, slots))
     tree = VerifyTree(MTP_MODES["tree4s1m8"][1], 8, "cpu")
     assert (tree.rows, tree.chain, tree.fanout) == (8, 4, 2)
     assert tree.parent == [-1, 0, 1, 2, 3, 2, 1, 0] and tree.depth == [0, 1, 2, 3, 4, 3, 2, 1]
     assert tree.mask.tolist() == [1, 3, 7, 15, 31, 39, 67, 129]
-    assert tree.ctl.tolist() == [-1, 0, 1, 2, 3, 2, 1, 0, 32, 7, 33, 6, 34, 5, 35, 4]
+    assert tree.ctl[:slots].tolist() == tree.parent + [-1] * (slots - tree.rows)
+    assert tree.ctl[slots:].tolist() == [32, 7, 33, 6, 34, 5, 35, 4] + list(range(tree.rows, slots))
     mask_ptr, pos_ptr = tree.mask.data_ptr(), tree.positions.data_ptr()
     tree.update([[[[[[[[]]]]]]]])
     assert tree.mask.tolist() == [1, 3, 7, 15, 31, 63, 127, 255]
@@ -400,7 +443,7 @@ def test_verify_tree_shapes():
         tree = VerifyTree(MTP_MODES[str(depth)][1], capacity, "cpu")
         assert tree.chain == depth and tree.rows == capacity
         assert tree.parent[depth + 1:] == [-1] * (capacity - depth - 1)
-        assert tree.ctl[8 + depth + 1:].tolist() == list(range(depth + 1, 8))
+        assert tree.ctl[slots + depth + 1:].tolist() == list(range(depth + 1, slots))
         assert all(not children for children in tree.children[depth:])
 
 
@@ -425,18 +468,21 @@ def test_tree_verify_cache_prefix_and_commit_path():
 
 def test_deferred_ctl_carries_accepted_path_and_tree_program():
     from comfy.text_encoders.qwen35 import LinearKV
+    slots = comfy_kitchen.gated_delta_slot_max
     tree = _tree2s2()
     tracker = LinearKV.deferred_tracker("cpu")
     tracker["tree"] = tree
     ctl = tracker["ctl"]
     kv = LinearKV(torch.zeros(1), torch.zeros(1), 5, None, None, ctl=ctl, ctl_tracker=tracker)
     kv.prepare(8)
-    assert ctl[2:10].tolist() == list(range(8)) and ctl[10:].tolist() == tree.ctl.tolist()
+    assert ctl[2:2 + slots].tolist() == list(range(slots))
+    assert torch.equal(ctl[2 + slots:], tree.ctl)
     kv.advance(8)
     kv.rollback(5)
     kv.commit_path(5, [0, 1, 4])
     kv.prepare(8)
-    assert ctl[0].item() == 3 and ctl[2:10].tolist() == [0, 1, 4, 3, 4, 5, 6, 7]
+    assert ctl[0].item() == 3
+    assert ctl[2:2 + slots].tolist() == [0, 1, 4] + list(range(3, slots))
     tracker["tree"] = None
     kv.advance(8)
     kv.prepare(1)
