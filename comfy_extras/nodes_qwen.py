@@ -131,6 +131,8 @@ class TextEncodeQwenImage21(io.ComfyNode):
                     ),
                     tooltip="Reference images, seen by the text encoder and spliced into the sequence as VAE latents.",
                 ),
+                io.Int.Input("targets", default=1, min=1, max=16, optional=True, advanced=True,
+                             tooltip="Number of target images generated together in one latent, for models trained to predict several aligned images jointly."),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="positive"),
@@ -141,7 +143,7 @@ class TextEncodeQwenImage21(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, clip, prompt, negative_prompt, vae=None, resolution=1024, images: io.Autogrow.Type = None) -> io.NodeOutput:
+    def execute(cls, clip, prompt, negative_prompt, vae=None, resolution=1024, images: io.Autogrow.Type = None, targets=1) -> io.NodeOutput:
         ref_latents = []
         images_vl = []
         images = images or {}
@@ -178,7 +180,10 @@ class TextEncodeQwenImage21(io.ComfyNode):
         if len(ref_latents) > 0:
             positive = node_helpers.conditioning_set_values(positive, {"reference_latents": ref_latents}, append=True)
             negative = node_helpers.conditioning_set_values(negative, {"reference_latents": ref_latents}, append=True)
-        latent = torch.zeros([1, 64, latent_h // 16, latent_w // 16], device=comfy.model_management.intermediate_device())
+        shape = [1, 64, latent_h // 16, latent_w // 16]
+        if targets > 1:
+            shape.insert(2, targets)
+        latent = torch.zeros(shape, device=comfy.model_management.intermediate_device())
         return io.NodeOutput(positive, negative, {"samples": latent})
 
 

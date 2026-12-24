@@ -366,6 +366,7 @@ SEEDANCE2_REF_VIDEO_PIXEL_LIMITS = {
         "4k": {"min": 407_696, "max": 8_847_360},
     },
     "dreamina-seedance-2-6-flash-261215": {
+        "480p": {"min": 407_696, "max": 8_847_360},
         "720p": {"min": 407_696, "max": 8_847_360},
         "1080p": {"min": 407_696, "max": 8_847_360},
     },
