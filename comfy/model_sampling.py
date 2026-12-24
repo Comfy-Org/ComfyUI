@@ -118,6 +118,27 @@ class IMG_TO_IMG_FLOW(CONST):
     def inverse_noise_scaling(self, sigma, latent):
         return 1.0 - latent
 
+class IMG_TO_IMG_VELOCITY(CONST):
+    def calculate_denoised(self, sigma, model_output, model_input):
+        return model_input - model_output
+
+    def noise_scaling(self, sigma, noise, latent_image, max_denoise=False):
+        return latent_image
+
+    def inverse_noise_scaling(self, sigma, latent):
+        return latent
+
+class CONST_NOISY_LATENT(CONST):
+    # the flow starts from the input latent mixed variance preserving with noise_scale noise, not from pure noise
+    def noise_scaling(self, sigma, noise, latent_image, max_denoise=False):
+        sigma = reshape_sigma(sigma, noise.ndim)
+        s = self.noise_scale
+        return sigma * (s * noise + math.sqrt(max(0.0, 1.0 - s * s)) * latent_image) + (1.0 - sigma) * latent_image
+
+    def inverse_noise_scaling(self, sigma, latent):
+        sigma = reshape_sigma(sigma, latent.ndim)
+        return latent / (1.0 - sigma + sigma * math.sqrt(max(0.0, 1.0 - self.noise_scale ** 2)))
+
 class COSMOS_RFLOW:
     def calculate_input(self, sigma, noise):
         sigma = (sigma / (sigma + 1))
