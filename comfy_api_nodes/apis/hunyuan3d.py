@@ -144,9 +144,9 @@ class Hunyuan3DPolygenMeshRequest(BaseModel):
 
 
 class Hunyuan3DPolygenMeshFiles(BaseModel):
-    glb_url: str = Field(...)
-    obj_url: str = Field(...)
-    fbx_url: str = Field(...)
+    glb_url: str | None = Field(None)
+    obj_url: str | None = Field(None)
+    fbx_url: str | None = Field(None)
 
 
 class Hunyuan3DPolygenMeshResult(BaseModel):

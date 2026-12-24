@@ -1081,7 +1081,7 @@ class TencentHunyuan3DPolygenMesh30Node(IO.ComfyNode):
             category="partner/3d/Tencent",
             search_aliases=["Hunyuan3D", "smart topology", "retopology", "remesh", "low poly"],
             description="Rebuild a 3D model with clean topology and a chosen polygon count. "
-            "Textures and UVs are not kept. "
+            "Textures, UVs and rigging are not kept. "
             "Input up to 2,000,000 faces and 150 MB.",
             inputs=[
                 IO.MultiType.Input(
@@ -1108,7 +1108,7 @@ class TencentHunyuan3DPolygenMesh30Node(IO.ComfyNode):
                     default=True,
                     tooltip="Keep the size and position of the input model. "
                     "Off scales it to about 1 unit and puts it on the ground. "
-                    "The unit of an FBX file is ignored: a model in centimeters comes out 100 times larger.",
+                    "When on, the unit of an FBX file is ignored: a model in centimeters comes out 100 times larger.",
                 ),
                 IO.Int.Input(
                     "seed",
@@ -1168,6 +1168,8 @@ class TencentHunyuan3DPolygenMesh30Node(IO.ComfyNode):
             ),
         )
         files = result.data[0]
+        if not (files.glb_url and files.obj_url and files.fbx_url):
+            raise ValueError("Tencent did not return all three model files.")
         return IO.NodeOutput(
             await download_url_to_file_3d(files.glb_url, "glb"),
             await download_url_to_file_3d(files.obj_url, "obj"),
