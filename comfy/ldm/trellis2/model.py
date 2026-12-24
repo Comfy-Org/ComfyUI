@@ -381,6 +381,7 @@ class SLatFlowModel(nn.Module):
         qk_rms_norm_cross: bool = False,
         image_attn_mode: Literal["global", "proj"] = "global",
         proj_in_channels: Optional[int] = None,
+        ml_in_channels: int = 0,
         dtype = None, device = None, operations = None,
     ):
         super().__init__()
@@ -397,8 +398,12 @@ class SLatFlowModel(nn.Module):
         self.qk_rms_norm_cross = qk_rms_norm_cross
         self.image_attn_mode = image_attn_mode
         self.proj_in_channels = proj_in_channels
+        self.ml_in_channels = ml_in_channels
         self.dtype = dtype
 
+        if ml_in_channels:
+            # SDForcer: multi-layer DINOv3 features, added to the low-resolution DINOv3 channels of the projection input
+            self.ml_adapter = operations.Linear(ml_in_channels, cond_channels, device=device, dtype=dtype)
         self.t_embedder = TimestepEmbedder(model_channels, device=device, dtype=dtype, operations=operations)
         if share_mod:
             self.adaLN_modulation = nn.Sequential(
@@ -430,6 +435,15 @@ class SLatFlowModel(nn.Module):
     def device(self) -> torch.device:
         return next(self.parameters()).device
 
+    def add_ml_feats(self, proj_feats, ml):
+        """SDForcer: add the weight term of ml_adapter to the low-resolution DINOv3 channels of the projection features,
+        once per sampling; forward adds the bias."""
+        weight, _, offload_stream = comfy.ops.cast_bias_weight(self.ml_adapter, ml, offloadable=True)
+        delta = F.linear(ml, weight)
+        comfy.ops.uncast_bias_weight(self.ml_adapter, weight, None, offload_stream)
+        low = self.cond_channels
+        return torch.cat([proj_feats[:, :low] + delta.to(proj_feats.dtype), proj_feats[:, low:]], dim=-1)
+
     def forward(
         self,
         x: SparseTensor,
@@ -443,6 +457,12 @@ class SLatFlowModel(nn.Module):
             x = sparse_cat([x, concat_cond], dim=-1)
         if isinstance(cond, list):
             cond = VarLenTensor.from_tensor_list(cond)
+        if self.ml_in_channels:
+            # upstream feeds zero features to the uncond rows, so the bias of ml_adapter goes to every row
+            proj, low = cond["proj"], self.cond_channels
+            weight, bias, offload_stream = comfy.ops.cast_bias_weight(self.ml_adapter, proj, offloadable=True)
+            cond = {"global": cond["global"], "proj": torch.cat([proj[:, :low] + bias, proj[:, low:]], dim=-1)}
+            comfy.ops.uncast_bias_weight(self.ml_adapter, weight, bias, offload_stream)
 
         h = self.input_layer(x)
         t_emb = self.t_embedder(t, out_dtype=t.dtype)
@@ -893,6 +913,93 @@ def compute_stage_proj_feats(
     return out.div_(num_views).to(proj.dtype)
 
 
+def _grid_points(coords: torch.Tensor, resolution: int) -> torch.Tensor:
+    # linspace values like SDForcer's ProjGrid buffer: the closed form differs in the last bit, which flips the depth ties
+    # of the visibility (token depths differ by whole cells, its tolerance is two cells)
+    return torch.linspace(-1.0, 1.0, resolution, device=coords.device)[coords[:, 1:].long()]
+
+
+def _project_object_tokens(proj_pack: dict, coords: torch.Tensor, points: torch.Tensor, image_resolution: int, view: int):
+    """Per object of the sparse batch: (token rows, pixels [n, K, 2], depth [n, K], camera index) in the given view of
+    points [N, K, 3] in the [-1, 1] units of the token grid."""
+    num_views = int(proj_pack.get("num_views", 1))
+    T = proj_pack["transform_matrix"][view::num_views].to(coords.device)
+    cam_angle = proj_pack["camera_angle_x"][view::num_views].to(coords.device)
+    mesh_scale = proj_pack["mesh_scale"].to(coords.device).reshape(-1)
+    world = points @ _PROJ_GRID_ROTATION.to(coords.device).T
+    batch_ids = coords[:, 0]
+    for b in batch_ids.unique().tolist():
+        rows = torch.nonzero(batch_ids == b).squeeze(1)
+        c = b % T.shape[0]  # multi-seed: latent sample b uses conditioning b % n_cond
+        p = world[rows] / mesh_scale[b % mesh_scale.numel()] / 2.0
+        uv, depth, _ = _project_points_to_image(p.reshape(1, -1, 3), T[c:c + 1], cam_angle[c:c + 1], image_resolution)
+        yield rows, uv.view(*p.shape[:2], 2), depth.view(p.shape[:2]), c
+
+
+def compute_stage_ml_feats(proj_pack: dict, stage: str, coords: torch.Tensor, coord_resolution: int, fourier_freqs: int = 4) -> torch.Tensor:
+    """SDForcer multi-layer DINOv3 features [N, C + 4 * fourier_freqs] at the token projections: the bilinearly sampled
+    layer maps and a Fourier code of the position inside the 16 px patch; views averaged."""
+    entry = proj_pack["stages"][stage]
+    ml_maps, image_resolution = entry["ml_maps"], int(entry["image_resolution"])
+    num_views = int(proj_pack.get("num_views", 1))
+    points = _grid_points(coords, coord_resolution).unsqueeze(1)
+    freqs = 2.0 ** torch.arange(fourier_freqs, device=coords.device, dtype=torch.float32) * torch.pi
+    out = torch.zeros((coords.shape[0], ml_maps.shape[1] + 4 * fourier_freqs), device=coords.device)
+    for v in range(num_views):
+        maps = ml_maps[v::num_views]
+        for rows, uv, _, c in _project_object_tokens(proj_pack, coords, points, image_resolution, v):
+            grid = ((uv + 0.5) / image_resolution * 2.0 - 1.0).view(1, -1, 1, 2)
+            sampled = F.grid_sample(maps[c:c + 1].to(coords.device, torch.float32), grid, mode="bilinear", padding_mode="border", align_corners=False)
+            ang = torch.frac(uv[:, 0] / 16.0).unsqueeze(-1) * freqs
+            out[rows] += torch.cat([sampled[0, :, :, 0].T, torch.cat([torch.sin(ang), torch.cos(ang)], dim=-1).flatten(1)], dim=-1)
+    return out.div_(num_views)
+
+
+def compute_stage_visibility(proj_pack: dict, coords: torch.Tensor, coord_resolution: int, image_resolution: int = 1024,
+                             bin_scale: float = 2.0, per_axis: int = 2, eps_cells: float = 2.0, max_rank: int = 4) -> torch.Tensor:
+    """SDForcer cascade visibility [N, 2] of the tokens against each other: rho = fraction of the cell's sub-points that are
+    front-most in their pixel bin, rank = token centres in front of the cell centre in its cell-sized bin / max_rank; views averaged."""
+    device = coords.device
+    num_views = int(proj_pack.get("num_views", 1))
+    R = coord_resolution
+    # depth tolerance in world units: one cell is 1 / ((R - 1) * mesh_scale)
+    mesh_scale = proj_pack["mesh_scale"].to(device).reshape(-1).float()
+    eps = eps_cells / ((R - 1) * mesh_scale)
+    ticks = (torch.arange(per_axis, device=device, dtype=torch.float32) + 0.5) / per_axis - 0.5
+    offsets = torch.stack(torch.meshgrid(ticks, ticks, ticks, indexing="ij"), dim=-1).reshape(-1, 3) * (2.0 / (R - 1))
+    centres = _grid_points(coords, R).unsqueeze(1)
+
+    def bin_keys(uv, bins):
+        ij = torch.floor(uv / image_resolution * bins).long()
+        inside = (ij >= 0).all(-1) & (ij < bins).all(-1)
+        return torch.where(inside, ij[..., 1].clamp(0, bins - 1) * bins + ij[..., 0].clamp(0, bins - 1), -1)
+
+    bins = max(1, round(R * bin_scale))
+    out = torch.zeros((coords.shape[0], 2), device=device)
+    for v in range(num_views):
+        T = proj_pack["transform_matrix"][v::num_views]
+        sub = _project_object_tokens(proj_pack, coords, centres + offsets, image_resolution, v)
+        centre = _project_object_tokens(proj_pack, coords, centres, image_resolution, v)
+        for (rows, uv, depth, c), (_, uv_c, depth_c, _) in zip(sub, centre):
+            e = eps[c % eps.numel()]
+            # z-buffer over the sub-points of the object's tokens
+            key = bin_keys(uv, bins)
+            zbuf = torch.full((bins * bins,), float("inf"), device=device)
+            valid = key >= 0
+            zbuf.scatter_reduce_(0, key[valid], depth[valid], reduce="amin")
+            rho = (valid & (depth <= zbuf[key.clamp_min(0)] + e)).float().mean(dim=1)
+            # token centres in front of the cell centre within its cell-sized bin
+            key_c, depth_c = bin_keys(uv_c[:, 0], R), depth_c[:, 0].double()
+            ok = key_c >= 0
+            span = float(T[c, :3, 3].norm()) * 4 + 16
+            comb = torch.sort(key_c[ok].double() * span + depth_c[ok])[0]
+            lo = torch.searchsorted(comb, key_c.double() * span)
+            hi = torch.searchsorted(comb, key_c.double() * span + (depth_c - e.double()))
+            rank = torch.where(ok, (hi - lo).clamp_min(0).float(), 0.0)
+            out[rows] += torch.stack([rho, (rank / max_rank).clamp(max=1.0)], dim=-1)
+    return out.div_(num_views)
+
+
 def _shape_proj_cond(global_cond: torch.Tensor, image_attn_mode: str,
                      proj_feats: Optional[torch.Tensor],
                      batch_ids: Optional[torch.Tensor] = None,
@@ -973,6 +1080,9 @@ class Trellis2(nn.Module):
                  proj_in_channels_shape: Optional[int] = None,
                  image_attn_mode_texture: str = "global",
                  proj_in_channels_texture: Optional[int] = None,
+                 ml_in_channels: int = 0,
+                 visibility_channels: int = 0,
+                 texture_guide_channels: int = 0,
                  dtype=None, device=None, operations=None, **kwargs):
 
         super().__init__()
@@ -985,20 +1095,42 @@ class Trellis2(nn.Module):
         self.image_attn_mode_structure = image_attn_mode_structure
         self.image_attn_mode_shape = image_attn_mode_shape
         self.image_attn_mode_texture = image_attn_mode_texture
-        shape_proj_kwargs = {"image_attn_mode": image_attn_mode_shape, "proj_in_channels": proj_in_channels_shape}
-        tex_proj_kwargs = {"image_attn_mode": image_attn_mode_texture, "proj_in_channels": proj_in_channels_texture}
+        # SDForcer: multi-layer DINOv3 features for the shape and texture models, cascade visibility appended to the
+        # projection input of the 512 shape model, the texture guide appended to the texture model input
+        self.ml_in_channels = ml_in_channels
+        self.visibility_channels = visibility_channels
+        self.texture_guide_channels = texture_guide_channels
+        shape_proj_kwargs = {"image_attn_mode": image_attn_mode_shape, "proj_in_channels": proj_in_channels_shape, "ml_in_channels": ml_in_channels}
+        tex_proj_kwargs = {"image_attn_mode": image_attn_mode_texture, "proj_in_channels": proj_in_channels_texture, "ml_in_channels": ml_in_channels}
+        shape_512_proj_kwargs = dict(shape_proj_kwargs)
+        if visibility_channels:
+            shape_512_proj_kwargs["proj_in_channels"] = proj_in_channels_shape + visibility_channels
         struct_proj_kwargs = {"image_attn_mode": image_attn_mode_structure, "proj_in_channels": proj_in_channels_structure}
         txt_only = kwargs.get("txt_only", False)
         if not txt_only:
             self.img2shape = SLatFlowModel(resolution=resolution, in_channels=in_channels, **shape_proj_kwargs, **args)
             self.shape2txt = None
             if init_txt_model:
-                self.shape2txt = SLatFlowModel(resolution=resolution, in_channels=in_channels*2, **tex_proj_kwargs, **args)
-            self.img2shape_512 = SLatFlowModel(resolution=32, in_channels=in_channels, **shape_proj_kwargs, **args)
+                self.shape2txt = SLatFlowModel(resolution=resolution, in_channels=in_channels*2 + texture_guide_channels, **tex_proj_kwargs, **args)
+            self.img2shape_512 = SLatFlowModel(resolution=32, in_channels=in_channels, **shape_512_proj_kwargs, **args)
             args.pop("out_channels")
             self.structure_model = SparseStructureFlowModel(resolution=16, in_channels=8, out_channels=8, **struct_proj_kwargs, **args)
         else:
-            self.shape2txt = SLatFlowModel(resolution=resolution, in_channels=in_channels*2, **tex_proj_kwargs, **args)
+            self.shape2txt = SLatFlowModel(resolution=resolution, in_channels=in_channels*2 + texture_guide_channels, **tex_proj_kwargs, **args)
+
+    def stage_proj_feats(self, mode, proj_feats, proj_pack, coords, coord_resolution):
+        """SDForcer: add the multi-layer DINOv3 features to the projection features of a sparse stage and append the
+        cascade visibility for the 512 shape model. Returns proj_feats unchanged for other models."""
+        if not self.ml_in_channels:
+            return proj_feats
+        stage, sub_model = {"shape_generation_512": ("shape_512", self.img2shape_512),
+                            "shape_generation": ("shape_1024", self.img2shape),
+                            "texture_generation": ("tex_1024", self.shape2txt)}[mode]
+        ml = compute_stage_ml_feats(proj_pack, stage, coords, coord_resolution)
+        proj_feats = sub_model.add_ml_feats(proj_feats.to(coords.device), ml)
+        if stage == "shape_512" and self.visibility_channels:
+            proj_feats = torch.cat([proj_feats, compute_stage_visibility(proj_pack, coords, coord_resolution).to(proj_feats.dtype)], dim=-1)
+        return proj_feats
 
     def forward(self, x, timestep, context, **kwargs):
         transformer_options = kwargs.get("transformer_options", {})
@@ -1116,6 +1248,11 @@ class Trellis2(nn.Module):
                 raise ValueError("shape_slat can't be None")
 
             slat_feats = slat
+            if self.texture_guide_channels:
+                texture_guide = kwargs.get("trellis2_texture_guide")
+                if texture_guide is None:
+                    texture_guide = slat.new_zeros((slat.shape[0], self.texture_guide_channels))
+                slat_feats = torch.cat([slat_feats, texture_guide], dim=-1)
             # Duplicate shape context if CFG is active
             if coord_counts is not None and B > coord_counts.shape[0]:
                 slat_feats = slat_feats.repeat(B // coord_counts.shape[0], 1)

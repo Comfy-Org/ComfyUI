@@ -186,7 +186,7 @@ def _crop_image_with_mask(item_image, item_mask, max_image_size=1024, pad_factor
 
     bg = torch.tensor(bg_rgb, dtype=cropped_img.dtype, device=cropped_img.device).view(1, 3, 1, 1)
     composite = (cropped_img * cropped_mask + bg * (1.0 - cropped_mask)).clamp(0, 1)
-    return composite, crop_bbox, scene_size
+    return composite, cropped_mask, crop_bbox, scene_size
 
 
 class ImageCropToMask(IO.ComfyNode):
@@ -211,7 +211,7 @@ class ImageCropToMask(IO.ComfyNode):
                 IO.Int.Input("grow_mask", default=0, min=-32, max=32, step=1, tooltip="Grow or shrink the mask by this many pixels before cropping."),
                 IO.Color.Input("background", default="#000000", tooltip="Background color behind the masked subject."),
             ],
-            outputs=[IO.Image.Output(display_name="images")],
+            outputs=[IO.Image.Output(display_name="images"), IO.Mask.Output(display_name="masks")],
         )
 
     @classmethod
@@ -227,20 +227,21 @@ class ImageCropToMask(IO.ComfyNode):
         if masks.shape[-2:] != images.shape[1:3]:
             masks = comfy.utils.common_upscale(masks.unsqueeze(1).float(), images.shape[2], images.shape[1], "bilinear", "disabled").squeeze(1)
 
-        out_images = []
+        out_images, out_masks = [], []
         for b in range(batch_size):
-            composite, _, _ = _crop_image_with_mask(
+            composite, cropped_mask, _, _ = _crop_image_with_mask(
                 images[b], masks[b], max_image_size=max(width, height), pad_factor=pad_factor,
                 mask_offset=grow_mask, bg_rgb=bg_rgb, aspect_ratio=width / height,
             )
             composite = comfy.utils.common_upscale(composite, width, height, "lanczos", "disabled")
             out_images.append(composite.movedim(-3, -1))
+            out_masks.append(comfy.utils.common_upscale(cropped_mask, width, height, "lanczos", "disabled").reshape(1, height, width).clamp(0, 1))
 
         result = torch.cat(out_images, dim=0).to(
             device=comfy.model_management.intermediate_device(),
             dtype=comfy.model_management.intermediate_dtype(),
         )
-        return IO.NodeOutput(result)
+        return IO.NodeOutput(result, torch.cat(out_masks, dim=0).to(comfy.model_management.intermediate_device()))
 
 
 class BoundingBox(IO.ComfyNode):
