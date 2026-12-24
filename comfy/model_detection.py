@@ -139,6 +139,10 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
             if key in state_dict_keys:
                 unet_config["image_attn_mode_{}".format(name)] = "proj"
                 unet_config["proj_in_channels_{}".format(name)] = proj_in_channels
+        if any('{}{}.ml_adapter.weight'.format(key_prefix, sub) in state_dict_keys for sub in ("img2shape", "shape2txt")):  # SDForcer
+            unet_config["ml_in_channels"] = 3088
+            unet_config["visibility_channels"] = 2
+            unet_config["texture_guide_channels"] = 34
         return unet_config
 
     if '{}transformer.rotary_pos_emb.inv_freq'.format(key_prefix) in state_dict_keys: #stable audio dit

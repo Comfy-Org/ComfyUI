@@ -81,7 +81,7 @@ class CreateVideoRequestSource(BaseModel):
     size: int = Field(..., description="Size of the video file in bytes")
     duration: int = Field(..., description="Duration of the video file in seconds")
     frameCount: int = Field(..., description="Total number of frames in the video")
-    frameRate: int = Field(...)
+    frameRate: int | float = Field(...)
     resolution: Resolution = Field(...)
 
 
@@ -112,14 +112,20 @@ class VideoEnhancementFilter(BaseModel):
     prompt: str | None = Field(None, description="Descriptive scene prompt (ast-2 only)")
     sharp: float | None = Field(None, description="ast-2 pre-enhance sharpness")
     realism: float | None = Field(None, description="ast-2 realism control")
+    sharpness: int | None = Field(None, description="sl-2.7 only, from 1 to 5")
+    quant_strength: float | None = Field(None, description="hbd-1 only, from 0 to 1")
+    noise_strength: float | None = Field(None, description="hbd-1 only, from 0 to 1")
+    compression_strength: float | None = Field(None, description="hbd-1 only, from 0 to 1")
 
 
 class OutputInformationVideo(BaseModel):
     resolution: Resolution = Field(...)
-    frameRate: int = Field(...)
+    frameRate: int | float = Field(...)
     audioCodec: Optional[str] = Field(..., description="Required if audioTransfer is Copy or Convert")
     audioTransfer: str = Field(..., description="Copy, Convert, None")
     dynamicCompressionLevel: str = Field(..., description="Low, Mid, High")
+    videoEncoder: str | None = Field(None)
+    videoProfile: str | None = Field(None)
 
 
 class Overrides(BaseModel):

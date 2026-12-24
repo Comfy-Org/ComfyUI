@@ -298,3 +298,42 @@ class IdeogramVectorSvg(BaseModel):
 class IdeogramVectorGenerationResponse(BaseModel):
     status: str | None = None
     data: list[IdeogramVectorSvg] | None = None
+
+
+class IdeogramLayerizeRequest(BaseModel):
+    prompt: str | None = None
+    resolution_tier: str
+
+
+class IdeogramLayerBox(BaseModel):
+    x: float
+    y: float
+
+
+class IdeogramLayerImage(BaseModel):
+    url: str | None = None
+
+
+class IdeogramLayer(BaseModel):
+    box: IdeogramLayerBox
+    image: IdeogramLayerImage | None = None
+
+
+class IdeogramLayerCanvas(BaseModel):
+    width: int
+    height: int
+
+
+class IdeogramLayerDocument(BaseModel):
+    canvas: IdeogramLayerCanvas
+    layers: list[IdeogramLayer]
+
+
+class IdeogramLayerizeData(BaseModel):
+    is_image_safe: bool | None = None
+    document: IdeogramLayerDocument | None = None
+
+
+class IdeogramLayerizeResponse(BaseModel):
+    error: str | None = None
+    data: list[IdeogramLayerizeData] | None = None

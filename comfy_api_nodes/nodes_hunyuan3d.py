@@ -494,11 +494,11 @@ class TencentHunyuan3D36TextToModelNode(IO.ComfyNode):
             is_api_node=True,
             is_output_node=True,
             price_badge=IO.PriceBadge(
-                depends_on=IO.PriceBadgeDepends(widgets=["generate_type"]),
+                depends_on=IO.PriceBadgeDepends(widgets=["generate_type", "generate_type.texture_resolution"]),
                 expr="""
                 widgets.generate_type = "geometry"
-                  ? {"type":"usd","usd":1.144}
-                  : {"type":"usd","usd":2.86}
+                  ? {"type":"usd","usd":0.858}
+                  : {"type":"usd","usd": $lookup(widgets, "generate_type.texture_resolution") = "8k" ? 2.145 : 2.002}
                 """,
             ),
         )
@@ -581,16 +581,17 @@ class TencentHunyuan3D36ImageToModelNode(IO.ComfyNode):
             is_output_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(
-                    widgets=["generate_type"],
+                    widgets=["generate_type", "generate_type.texture_resolution"],
                     inputs=["image_left", "image_right", "image_back"],
                 ),
                 expr="""
                 (
                   $multiview := inputs.image_left.connected or inputs.image_right.connected
                     or inputs.image_back.connected;
+                  $tex8k := $lookup(widgets, "generate_type.texture_resolution") = "8k";
                   widgets.generate_type = "geometry"
-                    ? {"type":"usd","usd": $multiview ? 1.144 : 0.858}
-                    : {"type":"usd","usd": $multiview ? 2.86 : 2.002}
+                    ? {"type":"usd","usd":0.715}
+                    : {"type":"usd","usd": $multiview ? ($tex8k ? 2.574 : 2.431) : ($tex8k ? 2.002 : 1.859)}
                 )
                 """,
             ),
