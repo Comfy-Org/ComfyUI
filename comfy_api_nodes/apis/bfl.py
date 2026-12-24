@@ -193,8 +193,8 @@ class Flux31ReferenceToVideoRequest(Flux31VideoRequest):
 class BFLFluxVideoUpscaleRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    input_video: str = Field(..., description="MP4 (URL or base64), 1 to 20 seconds.")
-    upscale_factor: float = Field(2.0, ge=1.5, le=3.0)
+    input_video: str = Field(..., description="MP4 (URL or base64), up to 60 seconds.")
+    upscale_factor: float = Field(2.0, ge=1.0, le=5.0, description="At most 3 when creativity is 0.")
     creativity: int = Field(1, description="0 preserves the source precisely, 1 enhances detail.")
     prompt: str | None = Field(None)
     safety_tolerance: int = Field(2, ge=0, le=4)

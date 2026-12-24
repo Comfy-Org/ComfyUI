@@ -74,6 +74,7 @@ class ListAssetsQuery(BaseModel):
     # Read only when the asset_management server feature is on; see list_assets_route.
     media_type: list[MediaKind] = Field(default_factory=list)
     created_after: AwareDatetime | None = None
+    include_total: bool = True
 
     limit: conint(ge=1, le=500) = 20
     offset: conint(ge=0) = 0
