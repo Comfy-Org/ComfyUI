@@ -9,7 +9,7 @@ from typing import Any
 import folder_paths
 
 logger = logging.getLogger(__name__)
-_SENSITIVE_HEADERS = {"authorization", "x-api-key"}
+_SENSITIVE_HEADERS = {"authorization", "x-api-key", "comfy-platform-job-id", "comfy-deployment-id"}
 
 
 def get_log_directory():

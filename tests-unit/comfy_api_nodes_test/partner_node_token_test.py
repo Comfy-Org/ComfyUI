@@ -34,7 +34,8 @@ def _partner_token(expires_in: float, sid: str = "session-1", generation: int = 
 
 def _node(auth_token: str | None = None, api_key: str | None = None) -> type:
     hidden = SimpleNamespace(
-        auth_token_comfy_org=auth_token, api_key_comfy_org=api_key, comfy_usage_source=None, unique_id="1"
+        auth_token_comfy_org=auth_token, api_key_comfy_org=api_key, comfy_usage_source=None, unique_id="1",
+        comfy_platform_job_id=None, comfy_deployment_id=None,
     )
     return type("FakeApiNode", (), {"hidden": hidden})
 
