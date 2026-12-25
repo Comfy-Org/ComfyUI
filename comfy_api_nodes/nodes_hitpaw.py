@@ -319,6 +319,7 @@ class HitPawVideoEnhance(IO.ComfyNode):
             response_model=TaskStatusResponse,
             status_extractor=lambda x: x.data.status,
             poll_interval=10.0,
+            max_poll_attempts=1440,
         )
         return IO.NodeOutput(await download_url_to_video_output(final_response.data.res_url))
 

@@ -50,6 +50,7 @@ class ChatInput(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="ChatInput", display_name="Chat Input", category="text/chat",
+            is_experimental=True,
             outputs=[io.String.Output(display_name="text"), io.ModelState.Output(display_name="model_state")],
             hidden=[io.Hidden.unique_id, io.Hidden.dynprompt],
             description="Receives one message from Chat and loads its saved model state.",
@@ -93,6 +94,7 @@ class Chat(io.ComfyNode):
     def define_schema(cls):
         return io.Schema(
             node_id="Chat", display_name="Chat", category="text/chat", is_output_node=True, is_input_list=True,
+            is_experimental=True,
             inputs=[
                 io.String.Input("text", force_input=True),
                 io.String.Input("filename", default="chat-001", socketless=True),
