@@ -1,5 +1,6 @@
+import asyncio
 import contextvars
-from typing import Optional, NamedTuple
+from typing import Callable, Optional, NamedTuple
 
 class ExecutionContext(NamedTuple):
     """
@@ -18,6 +19,15 @@ current_executing_context: contextvars.ContextVar[Optional[ExecutionContext]] = 
 # Set for the whole execution of a prompt, including the async tasks it spawns. Several prompts can
 # be in flight at once, so per-prompt state (caches, progress) is looked up through this.
 current_prompt_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("current_prompt_id", default=None)
+
+async_pending_callback: contextvars.ContextVar[Optional[Callable[[asyncio.Task, bool], None]]] = contextvars.ContextVar("async_pending_callback", default=None)
+
+
+def set_async_pending(pending):
+    callback = async_pending_callback.get()
+    if callback is not None:
+        callback(asyncio.current_task(), pending)
+
 
 def get_executing_context() -> Optional[ExecutionContext]:
     return current_executing_context.get(None)

@@ -359,6 +359,7 @@ def prompt_worker(q, server_instance, asset_manager):
 
     e = execution.PromptExecutor(server_instance, cache_type=cache_type, cache_args={ "lru" : args.cache_lru, "ram" : cache_ram, "ram_inactive" : cache_ram_inactive }, asset_manager=asset_manager )
     q.interrupt_prompt = e.interrupt
+    e.on_pending = q.set_pending
     with torch.inference_mode():
         asyncio.run(prompt_worker_loop(q, server_instance, asset_manager, e))
 

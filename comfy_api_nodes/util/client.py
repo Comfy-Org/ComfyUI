@@ -24,6 +24,7 @@ from comfy.model_management import (
     throw_exception_if_processing_interrupted,
 )
 from comfy_api.latest import IO
+from comfy_execution.utils import set_async_pending
 from server import PromptServer
 
 from . import request_logger
@@ -373,6 +374,7 @@ async def poll_op_raw(
     max_poll_interval: float | None = None,
     queue_position_extractor: Callable[[dict[str, Any]], int | None] | None = None,
     server_estimate_includes_queue: bool = True,
+    initial_status: str | int | None = None,
 ) -> dict[str, Any]:
     """
     Polls an endpoint until the task reaches a terminal state. Displays time while queued/processing,
@@ -468,6 +470,7 @@ async def poll_op_raw(
     interval = poll_interval
     last_status: str | int | None = None
     try:
+        set_async_pending(_normalize_status_value(initial_status) in queued_states)
         while consumed_attempts < max_poll_attempts:
             try:
                 resp_json = await sync_op_raw(
@@ -526,6 +529,7 @@ async def poll_op_raw(
 
             now_ts = time.monotonic()
             is_queued = status in queued_states
+            set_async_pending(is_queued)
 
             if is_queued:
                 if state.active_since is not None:  # If we just moved from active -> queued, close the active interval
@@ -598,6 +602,7 @@ async def poll_op_raw(
     except Exception as e:
         raise Exception(f"Polling aborted due to error: {e}") from e
     finally:
+        set_async_pending(False)
         stop_ticker.set()
         with contextlib.suppress(Exception):
             await ticker_task
@@ -628,6 +633,7 @@ async def router_op_raw(
         max_poll_interval=_ROUTER_MAX_POLL_INTERVAL,
         max_poll_attempts=max_poll_attempts,
         server_estimate_includes_queue=False,
+        initial_status=_ROUTER_QUEUE_STATUS.get(submit.get("status")),
         cancel_endpoint=ApiEndpoint(path=f"{path}/cancel", method="PUT"),
     )
     failed = bool(status.get("error_type"))
