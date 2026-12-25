@@ -5024,8 +5024,13 @@ paths:
                     type: string
                 - description: |
                     Maximum dimension (width or height) to resize the image to, preserving aspect ratio.
-                    The image is fit within a res x res box. Returns a JPEG thumbnail.
-                    Only applies to raster image files (PNG, JPEG, WebP, GIF).
+                    Local ComfyUI fits supported PNG and JPEG files within a res x res box without enlarging them.
+                    Eligible images larger than the box return JPEG, or WebP when preserving transparency.
+                    A preview parameter also encodes eligible smaller images without enlarging them.
+                    preview=webp or preview=jpeg selects a format, and an optional semicolon-delimited quality sets encoding quality.
+                    Transparent images use WebP. Small images without preview, unsupported PNG or JPEG variants, and images that exceed the thumbnail decode limit can return the full-resolution original.
+                    Files with other extensions and requests with a channel parameter continue through the legacy view path.
+                    The 8 MiB cache holds compressed thumbnails. Two workers can allocate decoder and resize buffers concurrently, outside the cache budget.
                   in: query
                   name: res
                   schema:
@@ -5038,7 +5043,12 @@ paths:
                     content:
                         image/jpeg:
                             schema:
-                                description: Resized JPEG thumbnail (returned when res parameter is used)
+                                description: JPEG file or resized JPEG preview
+                                format: binary
+                                type: string
+                        image/webp:
+                            schema:
+                                description: WebP file or resized WebP preview
                                 format: binary
                                 type: string
                         image/png:
@@ -5062,6 +5072,13 @@ paths:
                             description: Headers that affect response caching
                             schema:
                                 type: string
+                "304":
+                    description: Local ComfyUI. The requested representation has not changed; no response body is returned.
+                    headers:
+                        ETag:
+                            description: Entity tag of the unchanged representation
+                            schema:
+                                type: string
                 "400":
                     content:
                         application/json:
@@ -5080,6 +5097,18 @@ paths:
                             schema:
                                 $ref: '#/components/schemas/ErrorResponse'
                     description: Internal server error
+                "503":
+                    description: Local ComfyUI. Thumbnail admission is full for a res request. Retry after the indicated delay, or omit res and preview to request the original.
+                    headers:
+                        Retry-After:
+                            description: Seconds to wait before retrying
+                            schema:
+                                type: integer
+                        Cache-Control:
+                            description: The overload response must not be cached
+                            schema:
+                                type: string
+                                example: no-store
             security:
                 - ApiKeyAuth: []
                 - BearerAuth: []
