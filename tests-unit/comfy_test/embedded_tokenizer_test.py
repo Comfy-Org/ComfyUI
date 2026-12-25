@@ -13,7 +13,7 @@ if not torch.cuda.is_available():
 import comfy.sd
 from comfy import sd1_clip
 from comfy.supported_models_base import ClipTarget
-from comfy.text_encoders import longcat_image, qwen35, yue2
+from comfy.text_encoders import longcat_image, moss_image, qwen35, yue2
 from comfy_extras.nodes_model_merging import CLIPSave
 
 
@@ -128,6 +128,11 @@ def test_qwen_uses_embedded_special_ids_and_reduced_geometry():
     inner = model.qwen35_27b
     assert inner.transformer.model.embed_tokens.weight.shape == (9, 5120)
     assert inner.transformer.model.lm_head.weight.shape == (9, 5120)
+    assert inner.special_tokens == {"pad": 2}
+    assert inner.transformer.model.config.stop_tokens == [2, 3]
+
+    inner = moss_image.te(vocab_size=9, tokenizer_json=data)(device="meta", dtype=torch.float32).qwen35_9b
+    assert inner.transformer.model.embed_tokens.weight.shape == (9, 4096)
     assert inner.special_tokens == {"pad": 2}
     assert inner.transformer.model.config.stop_tokens == [2, 3]
 
