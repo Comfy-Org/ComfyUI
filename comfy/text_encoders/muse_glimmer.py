@@ -26,7 +26,6 @@ from comfy.text_encoders.llama import (
     FixedKVCache,
     KVCacheModel,
     apply_rope,
-    generate_dtype,
     get_graph_owner,
     precompute_freqs_cis,
     rope_matrix,
