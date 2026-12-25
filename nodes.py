@@ -2365,10 +2365,10 @@ async def init_external_custom_nodes():
         except FileNotFoundError:
             logging.warning("Skipping missing custom nodes directory: %s", custom_node_path)
             continue
-        if "__pycache__" in possible_modules:
-            possible_modules.remove("__pycache__")
 
         for possible_module in possible_modules:
+            if possible_module in ("__pycache__", ".ipynb_checkpoints"):
+                continue
             module_path = os.path.join(custom_node_path, possible_module)
             if os.path.isfile(module_path) and os.path.splitext(module_path)[1] != ".py":
                 continue
