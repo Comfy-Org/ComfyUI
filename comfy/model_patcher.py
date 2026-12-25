@@ -2287,6 +2287,14 @@ class ModelPatcherDynamic(ModelPatcher):
     def get_non_dynamic_delegate(self):
         model_patcher = self.clone(disable_dynamic=True, model_override=self.non_dynamic_delegate_model)
         self.non_dynamic_delegate_model = model_patcher.get_clone_model_override()
+        if comfy.memory_management.aimdo_enabled:
+            # The delegate's model is still built by the lazy loader (ops.py picks it
+            # from the process-wide aimdo flag), which keeps each weight in the
+            # checkpoint's storage dtype and leaves casting to forward time. Only the
+            # dynamic patcher sets that up; without it a bf16 checkpoint run in fp16
+            # fails in the first Linear ("mat1 and mat2 must have the same dtype")
+            # whenever a conditioning has hooks.
+            model_patcher.force_cast_weights = True
         return model_patcher
 
 
