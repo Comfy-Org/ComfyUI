@@ -14,26 +14,33 @@ QUOTE_PATTERN = "|".join(
         for q1, q2 in QUOTE_PAIRS
     ]
 )
-WORD_INTERNAL_QUOTE_RE = re.compile(r"[a-zA-Z]+'[a-zA-Z]+")
+WORD_INTERNAL_QUOTE_RE = re.compile(r"(?<![a-zA-Z])[a-zA-Z]+(?:'[a-zA-Z]+)+")
 
 
 def split_quotation(prompt):
-    matches = WORD_INTERNAL_QUOTE_RE.findall(prompt)
-    mapping = []
-    for i, word_src in enumerate(set(matches)):
-        word_tgt = "longcat_$##$_longcat" * (i + 1)
-        prompt = prompt.replace(word_src, word_tgt)
-        mapping.append((word_src, word_tgt))
+    # Find the quoted spans with word-internal apostrophes (can't, man's, rock'n'roll)
+    # masked out, then cut the original prompt at the same positions, so the prompt
+    # text itself is never rewritten.
+    def mask(m):
+        word = m.group(0)
+        start, end = m.span()
+        # A word that follows an opening quote keeps its last apostrophe when no other
+        # quote comes after it, because that apostrophe closes the quote: 'it's'beautiful
+        if prompt[start - 1:start] == "'" and not prompt[start - 2:start - 1].isalpha() and prompt[end:end + 1] != "'" and word.count("'") > 1:
+            cut = word.rindex("'")
+            return word[:cut].replace("'", " ") + word[cut:]
+        return word.replace("'", " ")
 
-    parts = re.split(f"({QUOTE_PATTERN})", prompt)
+    masked = WORD_INTERNAL_QUOTE_RE.sub(mask, prompt)
     result = []
-    for part in parts:
-        for word_src, word_tgt in mapping:
-            part = part.replace(word_tgt, word_src)
-        if not part:
-            continue
-        is_quoted = bool(re.match(QUOTE_PATTERN, part))
-        result.append((part, is_quoted))
+    pos = 0
+    for match in re.finditer(QUOTE_PATTERN, masked):
+        if match.start() > pos:
+            result.append((prompt[pos:match.start()], False))
+        result.append((prompt[match.start():match.end()], True))
+        pos = match.end()
+    if pos < len(prompt):
+        result.append((prompt[pos:], False))
     return result
 
 
