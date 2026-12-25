@@ -436,6 +436,10 @@ def format_value(x):
         if x.is_nested:
             # Nested tensors raise RuntimeError on .shape/.sizes.
             return f"Tensor(nested, dtype={x.dtype}, device={x.device})"
+        if isinstance(x, (torch.nn.parameter.UninitializedParameter,
+                          torch.nn.parameter.UninitializedBuffer)):
+            # Uninitialized tensors raise RuntimeError on .shape.
+            return f"Tensor(uninitialized, dtype={x.dtype}, device={x.device})"
         return f"Tensor(shape={tuple(x.shape)}, dtype={x.dtype}, device={x.device})"
     else:
         return str(x)
