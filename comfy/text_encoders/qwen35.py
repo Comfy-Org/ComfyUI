@@ -317,7 +317,7 @@ class GatedDeltaNet(nn.Module):
 
         self.norm = RMSNormGated(self.value_head_dim, eps=config.rms_norm_eps, device=device, dtype=dtype)
 
-    def forward(self, x, past_key_value=None, delta_rule=torch_chunk_gated_delta_rule, **kwargs):
+    def forward(self, x, past_key_value=None, delta_rule=None, **kwargs):
         batch_size, seq_len, _ = x.shape
 
         # Projections (shared)
@@ -374,12 +374,16 @@ class GatedDeltaNet(nn.Module):
         query = query.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         key = key.reshape(batch_size, seq_len, self.num_key_heads, self.key_head_dim)
         value = value.reshape(batch_size, seq_len, self.num_value_heads, self.value_head_dim)
-        if self.num_value_heads != self.num_key_heads:
-            rep = self.num_value_heads // self.num_key_heads
-            query = query.repeat_interleave(rep, dim=2)
-            key = key.repeat_interleave(rep, dim=2)
 
-        # Delta rule
+        # The native rule handles grouped heads directly. Custom rules expect expanded Q/K.
+        if (delta_rule is None and hasattr(comfy_kitchen, "gated_delta_rule_is_available")
+                and comfy_kitchen.gated_delta_rule_is_available(x.device, self.key_head_dim, self.value_head_dim)):
+            delta_rule = comfy_kitchen.gated_delta_rule
+        else:
+            if delta_rule is None:
+                delta_rule = torch_chunk_gated_delta_rule
+            query, key = comfy.ops.repeat_kv_for_gqa(query, key, self.num_value_heads, 2)
+
         core_attn_out, last_recurrent_state = delta_rule(
             query, key, value, g=g, beta=beta,
             initial_state=None,

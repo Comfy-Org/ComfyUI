@@ -900,18 +900,45 @@ class disable_weight_init:
             self.bias = None
             return None
 
+        def _can_use_host_rows(self, input, weight):
+            return (
+                weight.device.type == "cpu"
+                and input.device.type not in ("cpu", "meta")
+                and input.numel() * 16 < self.num_embeddings
+                and getattr(self, "_v_weight", None) is None
+                and getattr(self, "_prefetch", None) is None
+                and getattr(self, "weight_lowvram_function", None) is None
+                and weight.untyped_storage().nbytes() > 0
+                and (input.device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+            )
+
         def forward_comfy_cast_weights(self, input, out_dtype=None):
             output_dtype = out_dtype
+            if (
+                not self.weight_function
+                and self.padding_idx is None
+                and self.max_norm is None
+                and not self.scale_grad_by_freq
+                and not self.sparse
+                and self.weight.dtype not in comfy.model_management.FLOAT8_TYPES
+                and self._can_use_host_rows(input, self.weight)
+            ):
+                return self._host_rows(input, out_dtype=output_dtype)
             if self.weight.dtype == torch.float16 or self.weight.dtype == torch.bfloat16:
                 out_dtype = None
             with CastBiasWeightContext(self, device=input.device, dtype=out_dtype, offloadable=True) as (weight, bias):
                 return torch.nn.functional.embedding(input, weight, self.padding_idx, self.max_norm, self.norm_type, self.scale_grad_by_freq, self.sparse).to(dtype=output_dtype)
 
-        def host_rows(self, input, out_dtype=None):
+        def _host_rows(self, input, out_dtype=None):
             # table not resident: gather the rows from the host copy instead of streaming the table
-            x = self.weight[input.reshape(-1).cpu()].to(input.device)
-            x = x.view(*input.shape, x.shape[-1])
-            return x if out_dtype is None else x.to(dtype=out_dtype)
+            x = torch.nn.functional.embedding(input.cpu(), self.weight)
+            model_dtype = getattr(self.weight, "_model_dtype", None)
+            if model_dtype is not None:
+                x = x.to(dtype=model_dtype)
+            return x.to(device=input.device, dtype=out_dtype, non_blocking=comfy.model_management.device_supports_non_blocking(input.device))
+
+        def host_rows(self, input, out_dtype=None):
+            return self._host_rows(input, out_dtype=out_dtype)
 
         def forward(self, *args, **kwargs):
             run_every_op()
@@ -1944,27 +1971,30 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 sd = destination if destination is not None else {}
                 return _quantized_weight_state_dict(self, sd, prefix)
 
-            def host_rows(self, input, out_dtype=None):
+            def _host_rows(self, input, out_dtype=None):
                 weight = self.weight
                 if not isinstance(weight, QuantizedTensor):
-                    return super().host_rows(input, out_dtype=out_dtype)
-                if self.quant_format != "int8_tensorwise":
-                    # TODO: fp8 tables still stream through the cast buffer
+                    return super()._host_rows(input, out_dtype=out_dtype)
+                if self.quant_format != "int8_tensorwise" or weight._params.tiled:
                     return self.forward_comfy_cast_weights(input, out_dtype=out_dtype)
                 idx = input.reshape(-1).cpu()
-                params = weight._params
-                scale = params.scale[idx] if params.scale.dim() >= 2 else params.scale  # per-row scale is [vocab, 1], as dequantize_embedding expects
-                params = dataclasses.replace(params, scale=scale.to(input.device))
-                rows = weight._qdata[idx].to(input.device)
-                x = get_layout_class(self.layout_type).dequantize_embedding(rows, params, torch.arange(idx.numel(), device=input.device))
-                x = x.view(*input.shape, x.shape[-1])
-                return x if out_dtype is None else x.to(dtype=out_dtype)
+                rows = torch.index_select(weight._qdata, 0, idx)
+                scale = weight._params.scale
+                if scale.dim() >= 2:
+                    scale = torch.index_select(scale, 0, idx)
+                non_blocking = comfy.model_management.device_supports_non_blocking(input.device)
+                rows = rows.to(input.device, non_blocking=non_blocking)
+                params = dataclasses.replace(weight._params, scale=scale.to(input.device, non_blocking=non_blocking), orig_shape=tuple(rows.shape))
+                x = get_layout_class(self.layout_type).dequantize(rows, params)
+                return x.view(*input.shape, x.shape[-1]).to(dtype=out_dtype)
 
             def forward_comfy_cast_weights(self, input, out_dtype=None):
                 weight = self.weight
 
                 # Optimized path: lookup in fp8/int8, dequantize only the selected rows.
                 if isinstance(weight, QuantizedTensor) and len(self.weight_function) == 0:
+                    if self.quant_format == "int8_tensorwise" and not weight._params.tiled and self._can_use_host_rows(input, weight._qdata):
+                        return self._host_rows(input, out_dtype=out_dtype)
                     with CastBiasWeightContext(self, device=input.device, dtype=weight.dtype, offloadable=True) as (qdata, _bias):
                         if isinstance(qdata, QuantizedTensor):
                             params = qdata._params
