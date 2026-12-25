@@ -268,6 +268,30 @@ def create_block_external_middleware():
     return block_external_middleware
 
 
+def _explicit_accept_quality(accept: str, media_type: str) -> float | None:
+    qualities = []
+    for entry in accept.split(","):
+        name, *parameters = entry.lower().split(";")
+        if name.strip() != media_type:
+            continue
+        quality = 1.0
+        for parameter in parameters:
+            key, sep, value = parameter.partition("=")
+            if sep and key.strip() == "q":
+                try:
+                    quality = float(value)
+                except ValueError:
+                    quality = 0.0
+                break
+        qualities.append(quality if 0.0 <= quality <= 1.0 else 0.0)
+    return max(qualities, default=None)
+
+
+def _wildcard_accept_quality(accept: str) -> float | None:
+    image_quality = _explicit_accept_quality(accept, "image/*")
+    return _explicit_accept_quality(accept, "*/*") if image_quality is None else image_quality
+
+
 class PromptServer():
     def __init__(self, loop, asset_manager: "AssetManager"):
         PromptServer.instance = self
@@ -657,24 +681,59 @@ class PromptServer():
 
                 if os.path.isfile(file):
                     if 'preview' in request.rel_url.query:
-                        with Image.open(file) as img:
-                            preview_info = request.rel_url.query['preview'].split(';')
-                            image_format = preview_info[0]
-                            if image_format not in ['webp', 'jpeg'] or 'a' in request.rel_url.query.get('channel', ''):
-                                image_format = 'webp'
+                        is_jxl = file.lower().endswith(".jxl")
+                        prefer_jxl = is_jxl and request.rel_url.query.get("prefer_original") == "jxl" and request.rel_url.query["preview"].split(";")[0] == "webp"
+                        if is_jxl:
+                            accept = ",".join(request.headers.getall("Accept", ())) if prefer_jxl else ""
+                            jxl_quality = _explicit_accept_quality(accept, "image/jxl")
+                            webp_quality = _explicit_accept_quality(accept, "image/webp")
+                            wildcard_quality = _wildcard_accept_quality(accept)
+                            use_original = bool(jxl_quality)
+                            if not use_original:
+                                if prefer_jxl and (webp_quality if webp_quality is not None else wildcard_quality) == 0:
+                                    raise web.HTTPNotAcceptable(headers={"Vary": "Accept"})
+                                try:
+                                    node_helpers.require_jxl()
+                                except RuntimeError as exc:
+                                    if not prefer_jxl:
+                                        raise web.HTTPUnsupportedMediaType(text=str(exc)) from exc
+                                    if (jxl_quality if jxl_quality is not None else wildcard_quality) == 0:
+                                        raise web.HTTPNotAcceptable(headers={"Vary": "Accept"}) from exc
+                                    use_original = True
+                            if use_original:
+                                query = request.rel_url.query.copy()
+                                del query["preview"]
+                                del query["prefer_original"]
+                                raise web.HTTPFound(
+                                    location=request.rel_url.with_query(query),
+                                    headers={"Vary": "Accept", "Cache-Control": "no-store"},
+                                )
+                        try:
+                            with Image.open(file) as img:
+                                preview_info = request.rel_url.query['preview'].split(';')
+                                image_format = preview_info[0]
+                                if image_format not in ['webp', 'jpeg'] or 'a' in request.rel_url.query.get('channel', ''):
+                                    image_format = 'webp'
 
-                            quality = 90
-                            if preview_info[-1].isdigit():
-                                quality = int(preview_info[-1])
+                                quality = 90
+                                if preview_info[-1].isdigit():
+                                    quality = int(preview_info[-1])
 
-                            buffer = BytesIO()
-                            if image_format in ['jpeg'] or request.rel_url.query.get('channel', '') == 'rgb':
-                                img = img.convert("RGB")
-                            img.save(buffer, format=image_format, quality=quality)
-                            buffer.seek(0)
+                                buffer = BytesIO()
+                                if image_format in ['jpeg'] or request.rel_url.query.get('channel', '') == 'rgb':
+                                    img = img.convert("RGB")
+                                img.save(buffer, format=image_format, quality=quality)
+                                buffer.seek(0)
 
-                            return web.Response(body=buffer.read(), content_type=f'image/{image_format}',
-                                                headers={"Content-Disposition": f"filename=\"{filename}\""})
+                                headers = {"Content-Disposition": f"filename=\"{filename}\""}
+                                if prefer_jxl:
+                                    headers["Vary"] = "Accept"
+                                return web.Response(body=buffer.read(), content_type=f'image/{image_format}', headers=headers)
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            if not is_jxl:
+                                raise
+                            headers = {"Vary": "Accept"} if prefer_jxl else None
+                            raise web.HTTPUnprocessableEntity(text="Unable to decode JPEG XL preview", headers=headers) from exc
 
                     if 'channel' not in request.rel_url.query:
                         channel = 'rgba'

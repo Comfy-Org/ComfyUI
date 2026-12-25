@@ -1,5 +1,6 @@
 import nodes
 import folder_paths
+import node_helpers
 
 import av
 import io
@@ -22,7 +23,7 @@ from av.video.reformatter import ColorPrimaries, ColorRange, ColorTrc
 from enum import Enum
 from fractions import Fraction
 from typing import TypedDict
-from PIL.Image import Exif
+from PIL import Image
 
 from server import PromptServer
 from comfy_api.latest import ComfyExtension, IO, UI
@@ -1717,8 +1718,8 @@ def _bmff_boxes(data: bytes, start: int, end: int) -> list[tuple[int, int, bytes
     return boxes
 
 
-def _avif_exif(metadata: dict) -> bytes:
-    exif = Exif()
+def _bmff_exif(metadata: dict) -> bytes:
+    exif = Image.Exif()
     if "prompt" in metadata:
         exif[0x0110] = f"prompt:{json.dumps(metadata['prompt'])}"
     next_tag = 0x010F
@@ -1843,7 +1844,7 @@ def inject_avif_metadata(path: str, metadata: dict) -> None:
     """Add a ComfyUI-compatible EXIF item without loading media data into memory."""
     if not metadata:
         return
-    exif = _avif_exif(metadata)
+    exif = _bmff_exif(metadata)
     file_size = os.path.getsize(path)
     top_level_boxes = []
     with open(path, "rb") as source:
@@ -2032,6 +2033,15 @@ def _encode_image(
     return b"".join(bytes(p) for p in packets)
 
 
+def _encode_jxl(image: torch.Tensor, effort: int, exif: bytes | None) -> bytes:
+    if image.ndim == 3 and image.shape[-1] == 1:
+        image = image.squeeze(-1)
+    pixels = (image * 255).clamp(0, 255).to(torch.uint8).cpu().numpy()
+    buffer = io.BytesIO()
+    Image.fromarray(pixels).save(buffer, format="JXL", lossless=True, effort=effort, exif=exif, compress_metadata=False)
+    return buffer.getvalue()
+
+
 def _set_avif_color_properties(target, colorspace: str) -> None:
     color_primaries, color_trc, yuv_colorspace = _AVIF_COLOR_PROPERTIES[colorspace]
     target.color_primaries = color_primaries
@@ -2192,6 +2202,15 @@ class SaveImageAdvanced(IO.ComfyNode):
                                 ],
                             ),
                         ]),
+                        IO.DynamicCombo.Option("jxl", [
+                            IO.Int.Input(
+                                "effort",
+                                default=7,
+                                min=1,
+                                max=9,
+                                tooltip="Lossless 8-bit JPEG XL requires pillow-jxl-plugin. Higher effort trades encoding time for smaller files.",
+                            ),
+                        ]),
                     ],
                     tooltip="The file format in which to save the image.",
                 ),
@@ -2202,9 +2221,19 @@ class SaveImageAdvanced(IO.ComfyNode):
         )
 
     @classmethod
+    def validate_inputs(cls, format: dict | None = None) -> bool | str:
+        if format and format.get("format") == "jxl":
+            try:
+                node_helpers.require_jxl()
+            except RuntimeError as exc:
+                return str(exc)
+        return True
+
+    @classmethod
     def execute(cls, images, filename_prefix: str, format: dict) -> IO.NodeOutput:
         file_format = format["format"]
-        bit_depth = format["bit_depth"]
+        if file_format == "jxl":
+            node_helpers.require_jxl()
         colorspace = format.get("input_color_space", "sRGB")
 
         output_dir = folder_paths.get_output_directory()
@@ -2219,14 +2248,15 @@ class SaveImageAdvanced(IO.ComfyNode):
         write_metadata = not args.disable_metadata
 
         results = []
+        metadata = None
+        if file_format in ("avif", "jxl") and write_metadata:
+            metadata = {}
+            if prompt is not None:
+                metadata["prompt"] = prompt
+            if extra_pnginfo:
+                metadata.update(extra_pnginfo)
+
         if file_format == "avif":
-            metadata = None
-            if write_metadata:
-                metadata = {}
-                if prompt is not None:
-                    metadata["prompt"] = prompt
-                if extra_pnginfo:
-                    metadata.update(extra_pnginfo)
             save_mode = format["save_mode"]
             animated = save_mode["save_mode"] == "animated"
             batches = [images] if animated else images.unsqueeze(1)
@@ -2236,7 +2266,7 @@ class SaveImageAdvanced(IO.ComfyNode):
                 _save_avif(
                     batch,
                     os.path.join(full_output_folder, file),
-                    bit_depth,
+                    format["bit_depth"],
                     colorspace,
                     format["crf"],
                     fps=save_mode.get("fps", 1.0),
@@ -2250,6 +2280,7 @@ class SaveImageAdvanced(IO.ComfyNode):
                 ui["animated"] = (True,)
             return IO.NodeOutput(images, ui=ui)
 
+        jxl_exif = _bmff_exif(metadata) if file_format == "jxl" and metadata else None
         write_previews = file_format == "exr" and PromptServer.instance.asset_manager.enabled
         for batch_number, image in enumerate(images):
             if file_format == "png":
@@ -2269,7 +2300,10 @@ class SaveImageAdvanced(IO.ComfyNode):
                 if image.ndim == 2:
                     image = image.unsqueeze(-1)  # before conversion, which reads a 4-wide last dim as RGBA
                 image = _to_scene_linear(image, colorspace)
-            encoded = _encode_image(image, file_format, bit_depth, "linear" if file_format == "exr" else colorspace)
+            if file_format == "jxl":
+                encoded = _encode_jxl(image, format["effort"], jxl_exif)
+            else:
+                encoded = _encode_image(image, file_format, format["bit_depth"], "linear" if file_format == "exr" else colorspace)
 
             if write_metadata:
                 if file_format == "png":
