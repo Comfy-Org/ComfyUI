@@ -1400,10 +1400,13 @@ def prefetch_ring_begin(layers, device, seq_len, caches):
             )
             static_sigs = []
             if caches is not None:
+                ring_mod = getattr(ck, "prefetch_ring", None)
+                credit_kv = ring_mod.CREDIT_KV if ring_mod is not None else 1
                 for cache_idx, cache in enumerate(caches):
                     if cache_idx in kv_group_set or cache is None or not hasattr(cache, "prefetch_credit"):
                         continue
-                    if not _prefetch_ring_credit(cache):
+                    credit_bit = _prefetch_ring_credit(cache)
+                    if not credit_bit or not (credits & credit_bit) or credit_bit == credit_kv:
                         continue
                     if hasattr(cache, "prefetch_region_state"):
                         st = cache.prefetch_region_state(seq_len, dev)

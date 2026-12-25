@@ -959,3 +959,117 @@ def test_staged_prefetch_once_table_live_cuda_cross_stream(monkeypatch):
                 mp._STAGED_ONESHOT_POOL_OWNER[dev] = prev_owner
             if not had_pool:
                 mp._PREFETCH_RING_POOLS.pop(dev, None)
+
+
+def test_static_cache_sigs_skip_ungrouped_kv_cache_and_keep_delta_cache(monkeypatch):
+    """Ungrouped QSAKVCache (inheriting prefetch_credit='kv' from FixedKVCache) excluded from
+    kv_groups must NOT enter _static_cache_sigs even when row_bytes grows across steps (and even
+    when another layer sets CREDIT_KV in `credits`), while a credited non-KV cache (CREDIT_DELTA)
+    stays tracked and still invalidates the ring when its state changes."""
+    import threading
+    import weakref
+
+    dev = torch.device("cpu")
+    allocation = SimpleNamespace(_comfy_active=True, pause=lambda **kw: None, resume=lambda **kw: None)
+    monkeypatch.setattr(mp, "MALLOC_GRAPHS", {threading.get_ident(): allocation})
+    monkeypatch.setattr(mp.args, "disable_cuda_graphs", False)
+    monkeypatch.setattr(mp.ck, "prefetch_ring", SimpleNamespace(CREDIT_KV=1, CREDIT_DELTA=2, SELF_CREDIT=1), raising=False)
+    monkeypatch.setattr(mp.ck, "prefetch_ring_is_available", lambda d=None: True, raising=False)
+    monkeypatch.setattr(mp.ck, "configure_prefetch_ring", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(mp.ck, "start_prefetch_ring", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(mp.ck, "disable_prefetch_ring", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(mp.ck, "retire_prefetch_ring", lambda *a, **kw: None, raising=False)
+    monkeypatch.setattr(mp, "prefetch_ring_lookahead", lambda d: (60 << 20, 16 << 20))
+    monkeypatch.setattr(mp, "ACTIVE_PREFETCH_RING", None)
+    monkeypatch.setattr(mp, "ACTIVE_PREFETCH_RING_OWNER", None)
+    monkeypatch.setattr(mp, "ACTIVE_PREFETCH_RING_STREAM", None)
+    monkeypatch.setattr(mp, "PREFETCH_RING_MODULES", weakref.WeakSet())
+    mp.reset_prefetch_ring_stats()
+
+    class _CreditedDeltaKV(qwen4.Qwen4LinearKV):
+        prefetch_credit = "delta"
+
+        def prefetch_region_state(self, seq_len, device=None):
+            if seq_len != 1:
+                return ()
+            state = self.value
+            return (state.data_ptr(), 0, 1, state.numel() * state.element_size(), state.stride(), (state.shape, state.dtype))
+
+        def prefetch_regions(self, seq_len, device=None):
+            if seq_len != 1:
+                return []
+            state = self.value
+            return [(state.data_ptr(), state.numel() * state.element_size())]
+
+    pos = torch.zeros((8,), dtype=torch.int64)
+    seqlen = torch.ones((1,), dtype=torch.int32)
+    tracker = {"step": -1, "tree": None}
+    gdn_kv = _CreditedDeltaKV(
+        torch.zeros((1, 128, 3), dtype=torch.bfloat16),
+        torch.zeros((1, 2, 16, 16), dtype=torch.float32),
+        4, pos, seqlen,
+    )
+    qsa_kv = qwen4.QSAKVCache.create(1, 1, 64, 32, 16, 4, dev, torch.bfloat16, (pos, seqlen, tracker))
+    qsa_kv.index = 4
+    grouped_kv = qwen4.QSAKVCache.create(1, 1, 64, 32, 16, 4, dev, torch.bfloat16, (pos, seqlen, tracker))
+    grouped_kv.index = 4
+
+    class _DeltaLayer(torch.nn.Module):
+        def prefetch_reads(self, cache):
+            return [cache]
+
+    class _UngroupedQSALayer(torch.nn.Module):
+        def prefetch_reads(self, cache):
+            return []
+
+    try:
+        # Case 1: ungrouped QSAKVCache + credited Qwen4LinearKV (credits == CREDIT_DELTA only).
+        layers = torch.nn.ModuleList([_DeltaLayer(), _UngroupedQSALayer()])
+        caches = [gdn_kv, qsa_kv]
+
+        mp.prefetch_ring_begin(layers, dev, 1, caches)
+        mp.prefetch_ring_begin(layers, dev, 1, caches)
+        ring = mp.ACTIVE_PREFETCH_RING
+        assert ring is not None
+        assert mp.PREFETCH_RING_STATS["builds"] == 1
+        assert mp.PREFETCH_RING_STATS["invalidations"] == 0
+        sig_indices = [idx for idx, _ in ring._static_cache_sigs]
+        assert sig_indices == [0]
+
+        prev_st = qsa_kv.prefetch_region_state(1, dev)
+        for next_idx in (5, 6, 7, 8):
+            qsa_kv.index = next_idx
+            cur_st = qsa_kv.prefetch_region_state(1, dev)
+            assert cur_st[3] > prev_st[3]  # row_bytes genuinely grows each step
+            prev_st = cur_st
+            mp.prefetch_ring_begin(layers, dev, 1, caches)
+            assert mp.ACTIVE_PREFETCH_RING is ring
+            assert mp.PREFETCH_RING_STATS["builds"] == 1
+            assert mp.PREFETCH_RING_STATS["invalidations"] == 0
+
+        # Case 2: genuine non-KV static cache (CREDIT_DELTA) state change MUST invalidate ring.
+        gdn_kv.value = torch.zeros((1, 2, 16, 16), dtype=torch.float32)
+        mp.prefetch_ring_begin(layers, dev, 1, caches)
+        assert mp.PREFETCH_RING_STATS["invalidations"] == 1
+        assert mp.ACTIVE_PREFETCH_RING is None
+
+        # Case 3: even when another layer puts CREDIT_KV into `credits`, ungrouped QSAKVCache stays out.
+        mp.reset_prefetch_ring_stats()
+        qsa_kv.index = 4
+        layers_mixed = torch.nn.ModuleList([_DeltaLayer(), _UngroupedQSALayer(), _DeltaLayer()])
+        caches_mixed = [gdn_kv, qsa_kv, grouped_kv]
+        mp.prefetch_ring_begin(layers_mixed, dev, 1, caches_mixed)
+        mp.prefetch_ring_begin(layers_mixed, dev, 1, caches_mixed)
+        ring_mixed = mp.ACTIVE_PREFETCH_RING
+        assert ring_mixed is not None
+        assert ring_mixed.credits == (mp.ck.prefetch_ring.CREDIT_DELTA | mp.ck.prefetch_ring.CREDIT_KV)
+        assert [idx for idx, _ in ring_mixed._static_cache_sigs] == [0]
+        assert [idx for idx, _ in ring_mixed.kv_groups] == [2]
+        for next_idx in (5, 6, 7):
+            qsa_kv.index = next_idx
+            mp.prefetch_ring_begin(layers_mixed, dev, 1, caches_mixed)
+            assert mp.ACTIVE_PREFETCH_RING is ring_mixed
+            assert mp.PREFETCH_RING_STATS["builds"] == 1
+            assert mp.PREFETCH_RING_STATS["invalidations"] == 0
+    finally:
+        mp._stop_prefetch_ring(retire=True)
