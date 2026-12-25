@@ -116,8 +116,8 @@
       },
       "widgets_values": [
         null,
-        null,
-        null,
+        1098688918602660,
+        "randomize",
         0.33,
         "z_image_turbo_bf16.safetensors",
         "qwen_3_4b.safetensors",

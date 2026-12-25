@@ -971,7 +971,7 @@
           },
           {
             "id": 28,
-            "type": "TextGenerate",
+            "type": "TextGenerateV2",
             "pos": [
               1200,
               1580
@@ -991,151 +991,56 @@
                 "link": 40
               },
               {
-                "localized_name": "image",
-                "name": "image",
-                "shape": 7,
+                "localized_name": "prompt",
+                "name": "prompt",
+                "type": "STRING",
+                "link": 60,
+                "widget": {
+                  "name": "prompt"
+                }
+              },
+              {
+                "localized_name": "images.image1",
+                "name": "images.image1",
                 "type": "IMAGE",
                 "link": null
               },
               {
-                "localized_name": "video",
-                "name": "video",
-                "shape": 7,
+                "localized_name": "videos.video1",
+                "name": "videos.video1",
                 "type": "IMAGE",
                 "link": null
               },
               {
-                "localized_name": "audio",
-                "name": "audio",
-                "shape": 7,
+                "localized_name": "audios.audio1",
+                "name": "audios.audio1",
                 "type": "AUDIO",
                 "link": null
               },
               {
-                "localized_name": "prompt",
-                "name": "prompt",
+                "localized_name": "system_prompt",
+                "name": "system_prompt",
                 "type": "STRING",
-                "widget": {
-                  "name": "prompt"
-                },
-                "link": 60
-              },
-              {
-                "localized_name": "max_length",
-                "name": "max_length",
-                "type": "INT",
-                "widget": {
-                  "name": "max_length"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "sampling_mode",
-                "name": "sampling_mode",
-                "type": "COMFY_DYNAMICCOMBO_V3",
-                "widget": {
-                  "name": "sampling_mode"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "temperature",
-                "name": "sampling_mode.temperature",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.temperature"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "top_k",
-                "name": "sampling_mode.top_k",
-                "type": "INT",
-                "widget": {
-                  "name": "sampling_mode.top_k"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "top_p",
-                "name": "sampling_mode.top_p",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.top_p"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "min_p",
-                "name": "sampling_mode.min_p",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.min_p"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "repetition_penalty",
-                "name": "sampling_mode.repetition_penalty",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.repetition_penalty"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "seed",
-                "name": "sampling_mode.seed",
-                "type": "INT",
-                "widget": {
-                  "name": "sampling_mode.seed"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "presence_penalty",
-                "name": "sampling_mode.presence_penalty",
-                "shape": 7,
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.presence_penalty"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "thinking",
-                "name": "thinking",
-                "shape": 7,
-                "type": "BOOLEAN",
-                "widget": {
-                  "name": "thinking"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "use_default_template",
-                "name": "use_default_template",
-                "shape": 7,
-                "type": "BOOLEAN",
-                "widget": {
-                  "name": "use_default_template"
-                },
                 "link": null
               }
             ],
             "outputs": [
               {
-                "localized_name": "generated_text",
                 "name": "generated_text",
                 "type": "STRING",
                 "links": [
                   46,
                   84
                 ]
+              },
+              {
+                "name": "thinking",
+                "type": "STRING",
+                "links": null
               }
             ],
             "properties": {
-              "Node name for S&R": "TextGenerate",
+              "Node name for S&R": "TextGenerateV2",
               "cnr_id": "comfy-core",
               "ver": "0.18.1",
               "enableTabs": false,
@@ -1158,8 +1063,24 @@
               0,
               0,
               false,
-              true
-            ]
+              true,
+              "auto"
+            ],
+            "widgets_values_named": {
+              "prompt": "",
+              "max_length": 256,
+              "sampling_mode": "on",
+              "sampling_mode.temperature": 0.7,
+              "sampling_mode.top_k": 64,
+              "sampling_mode.top_p": 0.95,
+              "sampling_mode.min_p": 0.05,
+              "sampling_mode.repetition_penalty": 1.05,
+              "sampling_mode.presence_penalty": 0,
+              "sampling_mode.seed": 0,
+              "thinking": false,
+              "use_default_template": true,
+              "mtp": "auto"
+            }
           },
           {
             "id": 31,
@@ -1965,7 +1886,7 @@
             "origin_id": 40,
             "origin_slot": 0,
             "target_id": 28,
-            "target_slot": 4,
+            "target_slot": 1,
             "type": "STRING"
           },
           {
@@ -2082,7 +2003,7 @@
           }
         ],
         "extra": {},
-        "category": "Audio/Music generation",
+        "category": "Audio",
         "description": "Generates music, instrument loops, sound effects, and one-shots from text using the Stable Audio 3 Medium base checkpoint, with optional Qwen 3.5 category-based prompt expansion (Music, Instrument, SFX, One-shot)."
       }
     ]

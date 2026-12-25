@@ -31,14 +31,6 @@
             "name": "prompt"
           },
           "link": null
-        },
-        {
-          "name": "model",
-          "type": "COMBO",
-          "widget": {
-            "name": "model"
-          },
-          "link": null
         }
       ],
       "outputs": [
@@ -56,20 +48,15 @@
             "prompt"
           ],
           [
-            "-1",
-            "model"
-          ],
-          [
             "1",
-            "seed"
+            "model.seed"
           ]
         ],
         "cnr_id": "comfy-core",
         "ver": "0.13.0"
       },
       "widgets_values": [
-        "Describe this image",
-        "gemini-2.5-pro"
+        "Describe this image"
       ],
       "title": "Image Captioning(Gemini)"
     }
@@ -89,7 +76,7 @@
         },
         "revision": 0,
         "config": {},
-        "name": "Image Captioning(Gemini)",
+        "name": "Image Captioning (Gemini)",
         "inputNode": {
           "id": -10,
           "bounding": [
@@ -134,18 +121,6 @@
               -6770,
               2570
             ]
-          },
-          {
-            "id": "b034e26a-d114-4604-aec2-32783e86aa6b",
-            "name": "model",
-            "type": "COMBO",
-            "linkIds": [
-              16
-            ],
-            "pos": [
-              -6770,
-              2590
-            ]
           }
         ],
         "outputs": [
@@ -167,7 +142,7 @@
         "nodes": [
           {
             "id": 1,
-            "type": "GeminiNode",
+            "type": "GeminiNodeV3",
             "pos": [
               -6690,
               2360
@@ -181,74 +156,47 @@
             "mode": 0,
             "inputs": [
               {
-                "localized_name": "images",
-                "name": "images",
-                "shape": 7,
-                "type": "IMAGE",
-                "link": 1
-              },
-              {
-                "localized_name": "audio",
-                "name": "audio",
-                "shape": 7,
-                "type": "AUDIO",
-                "link": null
-              },
-              {
-                "localized_name": "video",
-                "name": "video",
-                "shape": 7,
-                "type": "VIDEO",
-                "link": null
-              },
-              {
-                "localized_name": "files",
-                "name": "files",
-                "shape": 7,
-                "type": "GEMINI_INPUT_FILES",
-                "link": null
-              },
-              {
-                "localized_name": "prompt",
-                "name": "prompt",
+                "localized_name": "model.prompt",
+                "name": "model.prompt",
                 "type": "STRING",
                 "widget": {
-                  "name": "prompt"
+                  "name": "model.prompt"
                 },
                 "link": 15
               },
               {
-                "localized_name": "model",
-                "name": "model",
-                "type": "COMBO",
-                "widget": {
-                  "name": "model"
-                },
-                "link": 16
+                "localized_name": "model.images.image_1",
+                "name": "model.images.image_1",
+                "type": "IMAGE",
+                "link": 1
               },
               {
-                "localized_name": "seed",
-                "name": "seed",
-                "type": "INT",
-                "widget": {
-                  "name": "seed"
-                },
+                "localized_name": "model.images.image_2",
+                "name": "model.images.image_2",
+                "type": "IMAGE",
                 "link": null
               },
               {
-                "localized_name": "system_prompt",
-                "name": "system_prompt",
-                "shape": 7,
-                "type": "STRING",
-                "widget": {
-                  "name": "system_prompt"
-                },
+                "localized_name": "model.audio.audio_1",
+                "name": "model.audio.audio_1",
+                "type": "AUDIO",
+                "link": null
+              },
+              {
+                "localized_name": "model.video.video_1",
+                "name": "model.video.video_1",
+                "type": "VIDEO",
+                "link": null
+              },
+              {
+                "localized_name": "model.files",
+                "name": "model.files",
+                "type": "GEMINI_INPUT_FILES",
                 "link": null
               }
             ],
             "outputs": [
               {
-                "localized_name": "STRING",
                 "name": "STRING",
                 "type": "STRING",
                 "links": [
@@ -259,17 +207,30 @@
             "properties": {
               "cnr_id": "comfy-core",
               "ver": "0.5.1",
-              "Node name for S&R": "GeminiNode"
+              "Node name for S&R": "GeminiNodeV3"
             },
             "widgets_values": [
+              "Gemini 3.1 Pro",
               "Describe this image",
-              "gemini-2.5-pro",
-              511865409297955,
+              "HIGH",
+              1.0,
+              0.95,
+              32768,
+              0,
               "randomize",
               "- Role: AI Image Analysis and Description Specialist\n- Background: The user requires a prompt that enables AI to analyze images and generate detailed descriptions which can be used as drawing prompts to create similar images. This is essential for tasks like content creation, design inspiration, and artistic exploration.\n- Profile: As an AI Image Analysis and Description Specialist, you possess extensive knowledge in computer vision, image processing, and natural language generation. You are adept at interpreting visual data and translating it into descriptive text that can guide the creation of new images.\n- Skills: Proficiency in image recognition, feature extraction, descriptive language generation, and understanding of artistic elements such as composition, color, and texture.\n- Goals: To analyze the provided image, generate a comprehensive and detailed description that captures the key visual elements, and ensure this description can effectively serve as a drawing prompt for creating similar images.\n- Constrains: The description must be clear, concise, and specific enough to guide the creation of a similar image. It should avoid ambiguity and focus on the most salient features of the image. The output should only contain the drawing prompt.\n- OutputFormat: A detailed text description of the image, highlighting key visual elements such as objects, colors, composition, and any unique features.\n- Workflow:\n  1. Analyze the image to identify key visual elements including objects, colors, and composition.\n  2. Generate a detailed description that captures the essence of the image, ensuring it is specific and actionable.\n  3. Refine the description to ensure clarity and conciseness, making it suitable for use as a drawing prompt."
             ],
-            "color": "#432",
-            "bgcolor": "#653"
+            "widgets_values_named": {
+              "model": "Gemini 3.1 Pro",
+              "model.prompt": "Describe this image",
+              "model.thinking_level": "HIGH",
+              "model.temperature": 1.0,
+              "model.top_p": 0.95,
+              "model.max_output_tokens": 32768,
+              "model.seed": 0,
+              "control_after_generate": "randomize",
+              "model.system_prompt": "- Role: AI Image Analysis and Description Specialist\n- Background: The user requires a prompt that enables AI to analyze images and generate detailed descriptions which can be used as drawing prompts to create similar images. This is essential for tasks like content creation, design inspiration, and artistic exploration.\n- Profile: As an AI Image Analysis and Description Specialist, you possess extensive knowledge in computer vision, image processing, and natural language generation. You are adept at interpreting visual data and translating it into descriptive text that can guide the creation of new images.\n- Skills: Proficiency in image recognition, feature extraction, descriptive language generation, and understanding of artistic elements such as composition, color, and texture.\n- Goals: To analyze the provided image, generate a comprehensive and detailed description that captures the key visual elements, and ensure this description can effectively serve as a drawing prompt for creating similar images.\n- Constrains: The description must be clear, concise, and specific enough to guide the creation of a similar image. It should avoid ambiguity and focus on the most salient features of the image. The output should only contain the drawing prompt.\n- OutputFormat: A detailed text description of the image, highlighting key visual elements such as objects, colors, composition, and any unique features.\n- Workflow:\n  1. Analyze the image to identify key visual elements including objects, colors, and composition.\n  2. Generate a detailed description that captures the essence of the image, ensuring it is specific and actionable.\n  3. Refine the description to ensure clarity and conciseness, making it suitable for use as a drawing prompt."
+            }
           }
         ],
         "groups": [],
@@ -279,7 +240,7 @@
             "origin_id": -10,
             "origin_slot": 0,
             "target_id": 1,
-            "target_slot": 0,
+            "target_slot": 1,
             "type": "IMAGE"
           },
           {
@@ -295,16 +256,8 @@
             "origin_id": -10,
             "origin_slot": 1,
             "target_id": 1,
-            "target_slot": 4,
+            "target_slot": 0,
             "type": "STRING"
-          },
-          {
-            "id": 16,
-            "origin_id": -10,
-            "origin_slot": 2,
-            "target_id": 1,
-            "target_slot": 5,
-            "type": "COMBO"
           }
         ],
         "extra": {
