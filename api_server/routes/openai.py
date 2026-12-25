@@ -1938,19 +1938,31 @@ class HybridPrefixCache:
                 return
             if khash in self._pending_by_hash:
                 return
+        # Offload GPU-resident tensors to CPU RAM before queueing so pending/in-flight spills
+        # never pin VRAM across memory-reclamation callbacks or slow disk writes.
+        cpu_snap, _ = self._offload_snapshot_to_cpu(snap)
+        with self._spill_lock:
+            if fp != self.model_fingerprint:
+                return
+            existing = self._disk_all_entries.get(khash)
+            if existing is not None:
+                existing["last_used"] = time.time()
+                return
+            if khash in self._pending_by_hash:
+                return
             if is_root:
                 if self._spill_root_slot is not None:
                     old_khash, _, _ = self._spill_root_slot
                     if old_khash != khash:
                         self._pending_by_hash.pop(old_khash, None)
-                self._spill_root_slot = (khash, snap, fp)
-                self._pending_by_hash[khash] = (snap, True, fp)
+                self._spill_root_slot = (khash, cpu_snap, fp)
+                self._pending_by_hash[khash] = (cpu_snap, True, fp)
             else:
                 if len(self._spill_non_root_queue) >= 2:
                     old_khash, _, _ = self._spill_non_root_queue.popleft()
                     self._pending_by_hash.pop(old_khash, None)
-                self._spill_non_root_queue.append((khash, snap, fp))
-                self._pending_by_hash[khash] = (snap, False, fp)
+                self._spill_non_root_queue.append((khash, cpu_snap, fp))
+                self._pending_by_hash[khash] = (cpu_snap, False, fp)
             if self._spill_thread is None or not self._spill_thread.is_alive():
                 self._spill_thread = threading.Thread(
                     target=self._spill_worker_loop,
@@ -2029,7 +2041,40 @@ class HybridPrefixCache:
         count = len(self._entries) + len(self._root_entries)
         self._entries.clear()
         self._root_entries.clear()
+        with self._spill_lock:
+            if self._spill_root_slot is not None:
+                old_khash, old_snap, _ = self._spill_root_slot
+                cur = self._pending_by_hash.get(old_khash)
+                if cur is not None and cur[0] is old_snap:
+                    self._pending_by_hash.pop(old_khash, None)
+                self._spill_root_slot = None
+                count += 1
+            while self._spill_non_root_queue:
+                old_khash, old_snap, _ = self._spill_non_root_queue.popleft()
+                cur = self._pending_by_hash.get(old_khash)
+                if cur is not None and cur[0] is old_snap:
+                    self._pending_by_hash.pop(old_khash, None)
+                count += 1
         return count
+
+    @classmethod
+    def _offload_snapshot_to_cpu(cls, snap: HybridPrefixSnapshot) -> tuple[HybridPrefixSnapshot, bool]:
+        ls, ch1 = cls._offload_obj_to_cpu(snap.layer_states)
+        ps, ch2 = cls._offload_obj_to_cpu(snap.ple_state)
+        ms, ch3 = cls._offload_obj_to_cpu(snap.mtp_state)
+        if ch1 or ch2 or ch3:
+            return (
+                HybridPrefixSnapshot(
+                    keys=snap.keys,
+                    seq_len=snap.seq_len,
+                    layer_states=ls,
+                    ple_state=ps,
+                    mtp_state=ms,
+                    created_at=snap.created_at,
+                ),
+                True,
+            )
+        return snap, False
 
     @staticmethod
     def _offload_obj_to_cpu(obj: Any) -> tuple[Any, bool]:
@@ -2062,18 +2107,40 @@ class HybridPrefixCache:
         offloaded = 0
         for pool in (self._entries, self._root_entries):
             for key, snap in list(pool.items()):
-                ls, ch1 = self._offload_obj_to_cpu(snap.layer_states)
-                ps, ch2 = self._offload_obj_to_cpu(snap.ple_state)
-                ms, ch3 = self._offload_obj_to_cpu(snap.mtp_state)
-                if ch1 or ch2 or ch3:
-                    pool[key] = HybridPrefixSnapshot(
-                        keys=snap.keys,
-                        seq_len=snap.seq_len,
-                        layer_states=ls,
-                        ple_state=ps,
-                        mtp_state=ms,
-                        created_at=snap.created_at,
-                    )
+                cpu_snap, changed = self._offload_snapshot_to_cpu(snap)
+                if changed:
+                    pool[key] = cpu_snap
+                    offloaded += 1
+        with self._spill_lock:
+            replaced_hashes: set[str] = set()
+            if self._spill_root_slot is not None:
+                khash, snap, fp = self._spill_root_slot
+                cpu_snap, changed = self._offload_snapshot_to_cpu(snap)
+                if changed:
+                    self._spill_root_slot = (khash, cpu_snap, fp)
+                    cur = self._pending_by_hash.get(khash)
+                    if cur is not None and cur[0] is snap:
+                        self._pending_by_hash[khash] = (cpu_snap, cur[1], cur[2])
+                    replaced_hashes.add(khash)
+                    offloaded += 1
+            if self._spill_non_root_queue:
+                updated_queue: deque[tuple[str, HybridPrefixSnapshot, str]] = deque()
+                for khash, snap, fp in self._spill_non_root_queue:
+                    cpu_snap, changed = self._offload_snapshot_to_cpu(snap)
+                    if changed:
+                        cur = self._pending_by_hash.get(khash)
+                        if cur is not None and cur[0] is snap:
+                            self._pending_by_hash[khash] = (cpu_snap, cur[1], cur[2])
+                        replaced_hashes.add(khash)
+                        offloaded += 1
+                    updated_queue.append((khash, cpu_snap, fp))
+                self._spill_non_root_queue = updated_queue
+            for khash, (snap, is_root, fp) in list(self._pending_by_hash.items()):
+                if khash in replaced_hashes:
+                    continue
+                cpu_snap, changed = self._offload_snapshot_to_cpu(snap)
+                if changed:
+                    self._pending_by_hash[khash] = (cpu_snap, is_root, fp)
                     offloaded += 1
         return offloaded
 

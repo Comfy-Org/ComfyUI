@@ -328,8 +328,9 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
                 self.assertTrue(entered.wait(timeout=1.0))
                 cache.save(k_latest, _FakeKVModel(12, fill=3))  # evicts k_queued -> queued for fp_a
 
-                cache.clear()
+                # Test set_model_fingerprint() isolation independently before calling clear()
                 cache.set_model_fingerprint("fp_b")
+                cache.clear()
                 # Under fp_b, neither pending nor in-flight fp_a snapshots may be returned
                 self.assertIsNone(cache.lookup(k_inflight + (999,)))
                 self.assertIsNone(cache.lookup(k_queued + (999,)))
@@ -393,6 +394,96 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
             self.assertNotIn(k_non_root, cache._disk_index)
             self.assertEqual(len(list(Path(td).glob("*.safetensors"))), 1)
             self.assertEqual(cache._disk_total_bytes, root_size)
+
+    def test_spill_enqueue_offloads_to_cpu_and_reclamation_clears_queued_spills(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=64, model_fingerprint="fp_vram")
+            entered = threading.Event()
+            release = threading.Event()
+            orig_persist = cache._persist_snapshot_to_disk
+            orig_offload = HybridPrefixCache._offload_snapshot_to_cpu
+            offload_calls = 0
+
+            def _sim_gpu_offload(snap):
+                nonlocal offload_calls
+                offload_calls += 1
+                cloned, _ = orig_offload(snap)
+                # Return a distinct snapshot object to simulate moving a GPU snapshot into CPU RAM
+                if cloned is snap:
+                    from api_server.routes.openai import HybridPrefixSnapshot
+
+                    return (
+                        HybridPrefixSnapshot(
+                            keys=snap.keys,
+                            seq_len=snap.seq_len,
+                            layer_states=snap.layer_states,
+                            ple_state=snap.ple_state,
+                            mtp_state=snap.mtp_state,
+                            created_at=snap.created_at,
+                        ),
+                        True,
+                    )
+                return cloned, True
+
+            first = True
+
+            def _blocked_persist(snap, *, is_root, model_fingerprint=None):
+                nonlocal first
+                if first:
+                    first = False
+                    entered.set()
+                    release.wait(timeout=2.0)
+                return orig_persist(snap, is_root=is_root, model_fingerprint=model_fingerprint)
+
+            with (
+                mock.patch.object(
+                    HybridPrefixCache,
+                    "_offload_snapshot_to_cpu",
+                    new=staticmethod(_sim_gpu_offload),
+                ),
+                mock.patch.object(cache, "_persist_snapshot_to_disk", new=_blocked_persist),
+            ):
+                k1 = tuple(range(10, 22))
+                k2 = tuple(range(100, 112))
+                k3 = tuple(range(200, 212))
+                cache.save(k1, _FakeKVModel(12, fill=1))
+                orig_snap_ref = weakref.ref(cache._entries[k1])
+                cache.save(k2, _FakeKVModel(12, fill=2))  # evicts k1 -> offloads before worker runs
+                self.assertTrue(entered.wait(timeout=1.0))
+                self.assertGreaterEqual(offload_calls, 1)
+                gc.collect()
+                # Original snapshot must already be collectible even while worker is blocked mid-persist
+                self.assertIsNone(orig_snap_ref())
+
+                # Enqueue k2 behind blocked k1, then clear() -> drops queued k2 from queue and pending map
+                cache.save(k3, _FakeKVModel(12, fill=3))
+                self.assertEqual(len(cache._spill_non_root_queue), 1)
+                cleared = cache.clear()
+                self.assertGreaterEqual(cleared, 2)
+                self.assertIsNone(cache._spill_root_slot)
+                self.assertEqual(len(cache._spill_non_root_queue), 0)
+                self.assertIsNone(cache.lookup(k2 + (999,)))
+
+                release.set()
+                cache.flush_to_disk(timeout_s=2.0)
+                self.assertIn(k1, cache._disk_index)
+                self.assertNotIn(k2, cache._disk_index)
+
+                # Defensive offload_to_cpu() also replaces any non-CPU snapshot in queue/pending map
+                fake_k = tuple(range(300, 312))
+                cache.save(fake_k, _FakeKVModel(12, fill=4))
+                raw_snap = cache._entries.pop(fake_k)
+                with cache._spill_lock:
+                    fake_h = cache._disk_key_hash(cache._encode_keys(fake_k), cache.model_fingerprint)
+                    cache._spill_non_root_queue.append((fake_h, raw_snap, cache.model_fingerprint))
+                    cache._pending_by_hash[fake_h] = (raw_snap, False, cache.model_fingerprint)
+                self.assertGreaterEqual(cache.offload_to_cpu(), 1)
+                with cache._spill_lock:
+                    q_snap = cache._spill_non_root_queue[0][1]
+                    p_snap = cache._pending_by_hash[fake_h][0]
+                self.assertIsNot(q_snap, raw_snap)
+                self.assertIs(q_snap, p_snap)
+                cache.clear()
 
 
 if __name__ == "__main__":
