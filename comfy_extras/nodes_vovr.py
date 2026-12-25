@@ -56,24 +56,23 @@ def _extract_vovr_dino(clip_vision, images: torch.Tensor, grid: VOVRGrid, batch_
     )
     pbar = comfy.utils.ProgressBar(num_tiles * count)
 
-    with torch.inference_mode():
-        for b in range(0, num_tiles, batch_size):
-            batch_coords = grid.coords[b:b + batch_size]
-            history: dict[int, torch.Tensor] = {}
-            for k, (start, end, lo) in enumerate(grid.chunks):
-                history = {i: v for i, v in history.items() if i >= lo}
-                for i in range(start, end):
-                    comfy.model_management.throw_exception_if_processing_interrupted()
-                    canvas = _padded_frame(images, max(0, 4 * i - 3), device)
-                    crops = torch.cat([canvas[:, :, ys, xs] for ys, xs in (grid.region(ij) for ij in batch_coords)], dim=0)
-                    crops = (crops - mean) / std
-                    crops = F.interpolate(crops, (_VOVR_DINO_RES, _VOVR_DINO_RES), mode="bicubic", align_corners=False)
-                    feats = clip_vision.model.get_intermediate_layers(
-                        crops.to(dtype=dtype), [_VOVR_DINO_LAYER], apply_norm=False
-                    )[0][0]
-                    history[i] = feats.float()
-                    pbar.update(len(batch_coords))
-                tokens[b:b + len(batch_coords), k] = torch.stack(list(history.values()), dim=1).mean(dim=1).to(tokens.device)
+    for b in range(0, num_tiles, batch_size):
+        batch_coords = grid.coords[b:b + batch_size]
+        history: dict[int, torch.Tensor] = {}
+        for k, (start, end, lo) in enumerate(grid.chunks):
+            history = {i: v for i, v in history.items() if i >= lo}
+            for i in range(start, end):
+                comfy.model_management.throw_exception_if_processing_interrupted()
+                canvas = _padded_frame(images, max(0, 4 * i - 3), device)
+                crops = torch.cat([canvas[:, :, ys, xs] for ys, xs in (grid.region(ij) for ij in batch_coords)], dim=0)
+                crops = (crops - mean) / std
+                crops = F.interpolate(crops, (_VOVR_DINO_RES, _VOVR_DINO_RES), mode="bicubic", align_corners=False)
+                feats = clip_vision.model.get_intermediate_layers(
+                    crops.to(dtype=dtype), [_VOVR_DINO_LAYER], apply_norm=False
+                )[0][0]
+                history[i] = feats.float()
+                pbar.update(len(batch_coords))
+            tokens[b:b + len(batch_coords), k] = torch.stack(list(history.values()), dim=1).mean(dim=1).to(tokens.device)
     return tokens
 
 
@@ -155,7 +154,10 @@ class VOVRDecode(io.ComfyNode):
                 "tile_overlap": tile_overlap,
             },
         )
-        return io.NodeOutput(decoded.reshape(-1, *decoded.shape[-3:]))
+        out = decoded.reshape(-1, *decoded.shape[-3:])
+        if reference is not None and tuple(out.shape[:3]) != tuple(reference.shape[:3]):
+            raise ValueError(f"VOVR Decode produced shape {tuple(out.shape[:3])}, expected {tuple(reference.shape[:3])} matching reference.")
+        return io.NodeOutput(out)
 
 
 class VOVRExtension(ComfyExtension):

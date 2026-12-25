@@ -5,10 +5,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
 import comfy.model_management
 import comfy.ops
 import comfy.utils
-from comfy.ldm.wan.model_vovr import VOVRGrid
+from comfy.ldm.wan.model_vovr import VOVRGrid, vovr_nlatent
 
 ops = comfy.ops.disable_weight_init
 
@@ -259,8 +260,8 @@ class TAEBi(nn.Module):
                 ]
             layers += [nn.ReLU(inplace=True), _conv2d(n_f[3], 3)]
         self.decoder = nn.Sequential(*layers)
-        self.register_buffer("latent_mean", torch.zeros(latent_channels))
-        self.register_buffer("latent_std", torch.ones(latent_channels))
+        self.register_buffer("latent_mean", torch.empty(latent_channels))
+        self.register_buffer("latent_std", torch.empty(latent_channels))
         self.t_downscale = 2 ** sum(b.stride == 2 for b in self.encoder if isinstance(b, _TPool))
         self.t_upscale = 2 ** sum(b.stride == 2 for b in self.decoder if isinstance(b, _TGrow))
         self.frames_to_trim = self.t_upscale - 1
@@ -275,16 +276,17 @@ class TAEBi(nn.Module):
         std = comfy.model_management.cast_to(self.latent_std, dtype=z.dtype, device=z.device)[:, None, None]
         return z * std + mean
 
-    def decode_output_shape(self, input_shape, **kwargs):
+    def decode_output_shape(self, input_shape, reference=None, **kwargs):
         b, _, t, h, w = input_shape
+        if reference is not None:
+            return (b, 3, reference.shape[0], reference.shape[1], reference.shape[2])
         return (b, 3, max(1, 4 * t - 3), h * 8, w * 8)
 
-    @torch.no_grad()
     def encode(self, video: torch.Tensor, device=None) -> torch.Tensor:
         """Stream-encode [B, 3, T, H, W] in [-1, 1] -> raw FC latent [B, 16, n_lat, H/8, W/8]."""
         dev = device if device is not None else video.device
         t_in = video.shape[2]
-        n_lat = 1 + (t_in + 2) // 4
+        n_lat = vovr_nlatent(t_in)
         count = n_lat * 4 - 3
         pad_h = (-video.shape[3]) % 16
         pad_w = (-video.shape[4]) % 16
@@ -308,28 +310,107 @@ class TAEBi(nn.Module):
             zs.append(self.denorm(z).to(device=comfy.model_management.intermediate_device()))
         return torch.stack(zs, dim=2)
 
-    @torch.no_grad()
-    def decode(self, latent: torch.Tensor, output_buffer=None, **kwargs) -> torch.Tensor:
-        """Stream-decode raw FC latent [B, 16, T, h, w] -> [B, 3, 4T-3, 8h, 8w] in [-1, 1]."""
+    def encode_tiled(self, video: torch.Tensor, tile_x: int = 512, tile_y: int = 512,
+                     overlap: int = 64, device=None, **kwargs) -> torch.Tensor:
+        """Spatially tiled encode preserving VOVR's exact temporal latent count and 16-aligned geometry."""
+        tile = max(128, (min(tile_x, tile_y) // 16) * 16)
+        ov = min((overlap // 16) * 16, tile - 16)
+        b, _, t_in, h_in, w_in = video.shape
+        grid = VOVRGrid((t_in, h_in, w_in), tile, ov)
+        n_lat = vovr_nlatent(t_in)
+        out_dev = comfy.model_management.intermediate_device()
+        accum = torch.zeros((b, self.latent_channels, n_lat, grid.h // 8, grid.w // 8), device=out_dev, dtype=torch.float32)
+        weights = torch.zeros((grid.h // 8, grid.w // 8), device=out_dev, dtype=torch.float32)
+        for ij in grid.coords:
+            y, x = grid.region(ij, 1)
+            ly, lx = grid.region(ij, 8)
+            weight = grid.weight(ij, 8).to(device=out_dev)
+            weights[ly, lx] += weight
+            tile_h, tile_w = y.stop - y.start, x.stop - x.start
+            crop = video[:, :, :, y.start:min(y.stop, h_in), x.start:min(x.stop, w_in)]
+            pad_h = tile_h - crop.shape[3]
+            pad_w = tile_w - crop.shape[4]
+            if pad_h or pad_w:
+                c_in = crop.shape[1]
+                pad_mode = "reflect" if pad_h < crop.shape[3] and pad_w < crop.shape[4] else "replicate"
+                crop = F.pad(
+                    crop.transpose(1, 2).reshape(b * t_in, c_in, crop.shape[3], crop.shape[4]),
+                    (0, pad_w, 0, pad_h),
+                    mode=pad_mode,
+                ).reshape(b, t_in, c_in, tile_h, tile_w).transpose(1, 2)
+            z_tile = self.encode(crop, device=device)
+            accum[:, :, :, ly, lx] += z_tile.to(device=out_dev, dtype=torch.float32) * weight
+        return accum.div_(weights)
+
+    def decode(self, latent: torch.Tensor, reference=None, output_buffer=None, **kwargs) -> torch.Tensor:
+        """Stream-decode raw FC latent [B, 16, T, h, w] -> [B, 3, t_out, h_out, w_out] in [-1, 1]."""
+        b, _, t_lat, lh, lw = latent.shape
+        t_out = reference.shape[0] if reference is not None else max(1, 4 * t_lat - 3)
+        h_out = reference.shape[1] if reference is not None else lh * 8
+        w_out = reference.shape[2] if reference is not None else lw * 8
+
         stream = _SeqStream(self.decoder)
-        t_lat = latent.shape[2]
-        out_frames = []
+        out_dev = comfy.model_management.intermediate_device()
+        out_frames = None if output_buffer is not None else []
         n_out = 0
+        seen = 0
+
+        def _emit(f: torch.Tensor):
+            nonlocal n_out, seen
+            n_out += 1
+            if n_out > self.frames_to_trim and seen < t_out:
+                frame = (f[:, :, :h_out, :w_out] * 2.0 - 1.0).clamp(-1.0, 1.0)
+                if output_buffer is not None:
+                    output_buffer[:, :, seen].copy_(frame.to(device=output_buffer.device, dtype=output_buffer.dtype))
+                else:
+                    out_frames.append(frame.to(device=out_dev))
+                seen += 1
+
         for idx in range(t_lat):
             comfy.model_management.throw_exception_if_processing_interrupted()
             for f in stream.push(self.norm(latent[:, :, idx])):
-                n_out += 1
-                if n_out > self.frames_to_trim:
-                    out_frames.append((f * 2.0 - 1.0).clamp(-1.0, 1.0))
+                _emit(f)
         for f in stream.flush():
-            n_out += 1
-            if n_out > self.frames_to_trim:
-                out_frames.append((f * 2.0 - 1.0).clamp(-1.0, 1.0))
-        y = torch.stack(out_frames, dim=2)
+            _emit(f)
+
+        if seen != t_out:
+            raise ValueError(f"TAE-bi decode emitted {seen} frames; expected {t_out}.")
         if output_buffer is not None:
-            output_buffer.copy_(y.to(device=output_buffer.device, dtype=output_buffer.dtype))
             return output_buffer
-        return y
+        return torch.stack(out_frames, dim=2)
+
+    def decode_tiled(self, latent: torch.Tensor, tile_x: int = 32, tile_y: int = 32, overlap: int = 8,
+                     reference=None, tile_size: int | None = None, tile_overlap: int | None = None, **kwargs) -> torch.Tensor:
+        b, _, t_lat, lh, lw = latent.shape
+        t_out = reference.shape[0] if reference is not None else max(1, 4 * t_lat - 3)
+        h_out = reference.shape[1] if reference is not None else lh * 8
+        w_out = reference.shape[2] if reference is not None else lw * 8
+        if lh * 8 < h_out or lw * 8 < w_out:
+            raise ValueError(f"TAE-bi latent spatial size {(lh, lw)} is too small for target {(h_out, w_out)}.")
+        px_tile = max(128, (min(tile_x, tile_y) * 8 // 16) * 16)
+        if tile_size is not None:
+            px_tile = max(128, min(px_tile, tile_size))
+        px_ov = min(((overlap * 8) // 16) * 16, px_tile - 16)
+        if tile_overlap is not None:
+            px_ov = min(px_ov, tile_overlap)
+        grid = VOVRGrid((t_out, h_out, w_out), px_tile, px_ov)
+        pad_lh = max(0, grid.h // 8 - lh)
+        pad_lw = max(0, grid.w // 8 - lw)
+        if pad_lh or pad_lw:
+            latent = F.pad(latent, (0, pad_lw, 0, pad_lh, 0, 0), mode="replicate")
+        out_dev = comfy.model_management.intermediate_device()
+        accum = torch.zeros((b, 3, t_out, grid.h, grid.w), device=out_dev, dtype=torch.float32)
+        weights = torch.zeros((grid.h, grid.w), device=out_dev, dtype=torch.float32)
+        for ij in grid.coords:
+            ly, lx = grid.region(ij, 8)
+            y, x = grid.region(ij, 1)
+            weight = grid.weight(ij, 1).to(device=out_dev)
+            weights[y, x] += weight
+            tile_out = self.decode(latent[..., ly, lx].contiguous())
+            if tile_out.shape[2] < t_out:
+                raise ValueError(f"TAE-bi tiled decode emitted {tile_out.shape[2]} frames; expected {t_out}.")
+            accum[:, :, :, y, x] += tile_out[:, :, :t_out].to(device=out_dev, dtype=torch.float32) * weight
+        return accum.div_(weights).clamp_(-1.0, 1.0)[:, :, :, :h_out, :w_out]
 
 
 def _fold_lq(frames: torch.Tensor, fs: int) -> torch.Tensor:
@@ -415,16 +496,21 @@ class LRCondDecoder(nn.Module):
         t, h, w = reference.shape[:3]
         return (input_shape[0], 3, t, h, w)
 
-    @torch.no_grad()
     def decode(self, latent: torch.Tensor, reference=None, output_buffer=None,
                tile_size: int = 512, tile_overlap: int = 128, **kwargs) -> torch.Tensor:
         """Tile-cached streaming decode returning [B, 3, T, H, W] in [0, 1]."""
         if reference is None:
             raise ValueError("LRCondDecoder (lrdec_4k_ema) requires the resized reference images; decode with VOVR Decode.")
         t, h, w = reference.shape[:3]
-        b = latent.shape[0]
+        b, _, _, lh, lw = latent.shape
+        if lh * 8 < h or lw * 8 < w:
+            raise ValueError(f"LRDec latent spatial size {(lh, lw)} is too small for reference {(h, w)}.")
         device, dtype = latent.device, latent.dtype
         grid = VOVRGrid((t, h, w), tile_size, tile_overlap)
+        pad_lh = max(0, grid.h // 8 - lh)
+        pad_lw = max(0, grid.w // 8 - lw)
+        if pad_lh or pad_lw:
+            latent = F.pad(latent, (0, pad_lw, 0, pad_lh, 0, 0), mode="replicate")
 
         out_buf = output_buffer
         if out_buf is None:
@@ -468,10 +554,22 @@ class LRCondDecoder(nn.Module):
                     accum[:, :, seen, y, x] += f.float().clamp(0.0, 1.0).to(accum.device) * weight
                     seen += 1
                     pbar.update(1)
+            if seen != t:
+                raise ValueError(f"LRDec decode emitted {seen} frames; reference has {t}.")
 
         accum.div_(weights).clamp_(0.0, 1.0)
         out_buf.copy_(accum[:, :, :, :h, :w].to(device=out_buf.device, dtype=out_buf.dtype))
         return out_buf
+
+    def decode_tiled(self, latent: torch.Tensor, tile_x: int = 32, tile_y: int = 32, overlap: int = 8,
+                     reference=None, tile_size: int | None = None, tile_overlap: int | None = None, **kwargs) -> torch.Tensor:
+        px_tile = max(128, (min(tile_x, tile_y) * 8 // 16) * 16)
+        if tile_size is not None:
+            px_tile = max(128, min(px_tile, tile_size))
+        px_ov = min(((overlap * 8) // 16) * 16, px_tile - 16)
+        if tile_overlap is not None:
+            px_ov = min(px_ov, tile_overlap)
+        return self.decode(latent, reference=reference, tile_size=px_tile, tile_overlap=px_ov)
 
 
 # ---------------------------------------------------------------------------
@@ -487,7 +585,7 @@ class _VOVRVaeRMSNorm(nn.Module):
     def __init__(self, dim: int, images: bool = False):
         super().__init__()
         self.scale = dim ** 0.5
-        self.gamma = nn.Parameter(torch.ones(dim, *([1] * (2 if images else 3))))
+        self.gamma = nn.Parameter(torch.empty(dim, *([1] * (2 if images else 3))))
 
     def forward(self, x):
         gamma = comfy.model_management.cast_to(self.gamma, dtype=x.dtype, device=x.device)
@@ -589,16 +687,23 @@ class _FCResStream:
 class _FCAttentionBlock(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
+        self.comfy_attention = ComfyAttention()
         self.norm = _VOVRVaeRMSNorm(dim, images=True)
         self.to_qkv = ops.Conv2d(dim, dim * 3, 1)
         self.proj = ops.Conv2d(dim, dim, 1)
 
     def _attend(self, x):
         n, c, h, w = x.shape
-        qkv = self.to_qkv(self.norm(x)).reshape(n, 1, c * 3, h * w)
-        q, k, v = qkv.permute(0, 1, 3, 2).contiguous().chunk(3, dim=-1)
-        y = F.scaled_dot_product_attention(q, k, v)
-        return self.proj(y.squeeze(1).permute(0, 2, 1).reshape(n, c, h, w))
+        qkv = self.to_qkv(self.norm(x)).reshape(n, c * 3, h * w).transpose(1, 2).contiguous()
+        q, k, v = qkv.chunk(3, dim=-1)
+        y = optimized_attention(
+            AttentionTensorContainer(q),
+            AttentionTensorContainer(k),
+            AttentionTensorContainer(v),
+            heads=1,
+            preferred_attention=self.comfy_attention,
+        )
+        return self.proj(y.transpose(1, 2).reshape(n, c, h, w))
 
     def forward(self, x):
         return _per_frame(self._attend, x) + x
@@ -821,11 +926,10 @@ class FutureCacheWanVAE(nn.Module):
             return (b, 3, reference.shape[0], reference.shape[1], reference.shape[2])
         return (b, 3, max(1, 4 * t - 3), h * 8, w * 8)
 
-    @torch.no_grad()
     def encode(self, video: torch.Tensor, device=None) -> torch.Tensor:
         dev = device if device is not None else video.device
         t_in = video.shape[2]
-        n_lat = 1 + (t_in + 2) // 4
+        n_lat = vovr_nlatent(t_in)
         count = n_lat * 4 - 3
         pad_h = (-video.shape[3]) % 16
         pad_w = (-video.shape[4]) % 16
@@ -843,13 +947,46 @@ class FutureCacheWanVAE(nn.Module):
             zs.append(z.to(device=comfy.model_management.intermediate_device()))
         return torch.cat(zs, dim=2)
 
-    @torch.no_grad()
+    def encode_tiled(self, video: torch.Tensor, tile_x: int = 512, tile_y: int = 512,
+                     overlap: int = 64, device=None, **kwargs) -> torch.Tensor:
+        tile = max(128, (min(tile_x, tile_y) // 16) * 16)
+        ov = min((overlap // 16) * 16, tile - 16)
+        b, _, t_in, h_in, w_in = video.shape
+        grid = VOVRGrid((t_in, h_in, w_in), tile, ov)
+        n_lat = vovr_nlatent(t_in)
+        z_dim = int(self.encoder.conv_out.out_channels)
+        out_dev = comfy.model_management.intermediate_device()
+        accum = torch.zeros((b, z_dim, n_lat, grid.h // 8, grid.w // 8), device=out_dev, dtype=torch.float32)
+        weights = torch.zeros((grid.h // 8, grid.w // 8), device=out_dev, dtype=torch.float32)
+        for ij in grid.coords:
+            y, x = grid.region(ij, 1)
+            ly, lx = grid.region(ij, 8)
+            weight = grid.weight(ij, 8).to(device=out_dev)
+            weights[ly, lx] += weight
+            tile_h, tile_w = y.stop - y.start, x.stop - x.start
+            crop = video[:, :, :, y.start:min(y.stop, h_in), x.start:min(x.stop, w_in)]
+            pad_h = tile_h - crop.shape[3]
+            pad_w = tile_w - crop.shape[4]
+            if pad_h or pad_w:
+                c_in = crop.shape[1]
+                pad_mode = "reflect" if pad_h < crop.shape[3] and pad_w < crop.shape[4] else "replicate"
+                crop = F.pad(
+                    crop.transpose(1, 2).reshape(b * t_in, c_in, crop.shape[3], crop.shape[4]),
+                    (0, pad_w, 0, pad_h),
+                    mode=pad_mode,
+                ).reshape(b, t_in, c_in, tile_h, tile_w).transpose(1, 2)
+            z_tile = self.encode(crop, device=device)
+            accum[:, :, :, ly, lx] += z_tile.to(device=out_dev, dtype=torch.float32) * weight
+        return accum.div_(weights)
+
     def decode(self, latent: torch.Tensor, reference=None, output_buffer=None,
                tile_size: int = 0, tile_overlap: int = 128, **kwargs) -> torch.Tensor:
         b, _, t_lat, lh, lw = latent.shape
         t_out = reference.shape[0] if reference is not None else max(1, 4 * t_lat - 3)
         h_out = reference.shape[1] if reference is not None else lh * 8
         w_out = reference.shape[2] if reference is not None else lw * 8
+        if lh * 8 < h_out or lw * 8 < w_out:
+            raise ValueError(f"FC-VAE latent spatial size {(lh, lw)} is too small for target {(h_out, w_out)}.")
 
         out_buf = output_buffer
         if out_buf is None:
@@ -857,6 +994,10 @@ class FutureCacheWanVAE(nn.Module):
 
         if tile_size and (lh * 8 > tile_size or lw * 8 > tile_size):
             grid = VOVRGrid((t_out, h_out, w_out), tile_size, tile_overlap)
+            pad_lh = max(0, grid.h // 8 - lh)
+            pad_lw = max(0, grid.w // 8 - lw)
+            if pad_lh or pad_lw:
+                latent = F.pad(latent, (0, pad_lw, 0, pad_lh, 0, 0), mode="replicate")
             accum = torch.zeros((b, 3, t_out, grid.h, grid.w), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
             weights = torch.zeros((grid.h, grid.w), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
             pbar = comfy.utils.ProgressBar(t_out * len(grid.coords))
@@ -880,20 +1021,34 @@ class FutureCacheWanVAE(nn.Module):
                         accum[:, :, seen, y, x] += f[:, :, 0].float().clamp(-1.0, 1.0).to(accum.device) * weight
                         seen += 1
                         pbar.update(1)
+                if seen != t_out:
+                    raise ValueError(f"FC-VAE decode emitted {seen} frames; expected {t_out}.")
             accum.div_(weights).clamp_(-1.0, 1.0)
             out_buf.copy_(accum[:, :, :, :h_out, :w_out].to(device=out_buf.device, dtype=out_buf.dtype))
             return out_buf
 
         stream = _FCCoderStream(self.decoder.layers())
-        frames = []
+        seen = 0
         for idx in range(t_lat):
             comfy.model_management.throw_exception_if_processing_interrupted()
             for f in stream.push(latent[:, :, idx:idx + 1]):
-                if len(frames) < t_out:
-                    frames.append(f.clamp(-1.0, 1.0).to(device=out_buf.device, dtype=out_buf.dtype))
+                if seen < t_out:
+                    out_buf[:, :, seen].copy_(f[:, :, 0, :h_out, :w_out].clamp(-1.0, 1.0).to(device=out_buf.device, dtype=out_buf.dtype))
+                    seen += 1
         for f in stream.flush():
-            if len(frames) < t_out:
-                frames.append(f.clamp(-1.0, 1.0).to(device=out_buf.device, dtype=out_buf.dtype))
-        y = torch.cat(frames, dim=2)
-        out_buf.copy_(y[:, :, :t_out, :h_out, :w_out])
+            if seen < t_out:
+                out_buf[:, :, seen].copy_(f[:, :, 0, :h_out, :w_out].clamp(-1.0, 1.0).to(device=out_buf.device, dtype=out_buf.dtype))
+                seen += 1
+        if seen != t_out:
+            raise ValueError(f"FC-VAE decode emitted {seen} frames; expected {t_out}.")
         return out_buf
+
+    def decode_tiled(self, latent: torch.Tensor, tile_x: int = 32, tile_y: int = 32, overlap: int = 8,
+                     reference=None, tile_size: int | None = None, tile_overlap: int | None = None, **kwargs) -> torch.Tensor:
+        px_tile = max(128, (min(tile_x, tile_y) * 8 // 16) * 16)
+        if tile_size is not None:
+            px_tile = max(128, min(px_tile, tile_size))
+        px_ov = min(((overlap * 8) // 16) * 16, px_tile - 16)
+        if tile_overlap is not None:
+            px_ov = min(px_ov, tile_overlap)
+        return self.decode(latent, reference=reference, tile_size=px_tile, tile_overlap=px_ov)

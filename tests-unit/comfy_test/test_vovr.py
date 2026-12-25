@@ -1,16 +1,20 @@
 """Unit tests for VOVR-Fast model detection, DiT chunking/tiling, codecs, and DINOv2 base loading."""
+import json
+import pytest
 import torch
 
 import comfy.clip_vision
 import comfy.latent_formats
 import comfy.model_detection
+import comfy.model_management
 import comfy.ops
+import comfy.sd
 import comfy.supported_models
 from comfy.ldm.wan.model_vovr import VOVRGrid, VOVRWanModel, vovr_chunk_ranges, vovr_nlatent
 from comfy.ldm.wan.vae_vovr import FutureCacheWanVAE, LRCondDecoder, TAEBi
 
 
-def _dummy_vovr_state_dict(with_lora: bool = False):
+def _dummy_vovr_state_dict(with_lora: bool = False, packed_img_emb: bool = False):
     dim, ffn, out_dim, in_dim, dino_dim = 1536, 8960, 16, 32, 768
     sd = {
         "head.modulation": torch.zeros(1, 2, dim),
@@ -20,7 +24,7 @@ def _dummy_vovr_state_dict(with_lora: bool = False):
         "blocks.1.ffn.0.weight": torch.zeros(ffn, dim),
         "img_emb.proj.0.weight": torch.ones(dino_dim),
         "img_emb.proj.0.bias": torch.zeros(dino_dim),
-        "img_emb.proj.1.weight": torch.zeros(dino_dim, dino_dim),
+        "img_emb.proj.1.weight": torch.zeros(dino_dim, dino_dim // 2 if packed_img_emb else dino_dim),
         "img_emb.proj.3.weight": torch.zeros(dim, dino_dim),
     }
     if with_lora:
@@ -30,7 +34,7 @@ def _dummy_vovr_state_dict(with_lora: bool = False):
 
 
 def test_vovr_model_detection_and_lora_folding():
-    sd = _dummy_vovr_state_dict(with_lora=True)
+    sd = _dummy_vovr_state_dict(with_lora=True, packed_img_emb=True)
     cfg = comfy.model_detection.detect_unet_config(sd, "")
     assert cfg is not None
     assert cfg["image_model"] == "wan2.1"
@@ -48,8 +52,31 @@ def test_vovr_model_detection_and_lora_folding():
     folded = mc.process_unet_state_dict(dict(sd))
     assert "blocks.0.ffn.0.lora_down.weight" not in folded
     assert "blocks.0.ffn.0.lora_up.weight" not in folded
-    # 4 * 0.5 * 0.25 = 0.5 per element
     assert torch.allclose(folded["blocks.0.ffn.0.weight"], torch.full((8960, 1536), 0.5))
+
+
+def test_vovr_lora_folding_rejects_incomplete_and_dequantizes_scaled():
+    mc = comfy.supported_models.WAN21_VOVR({"image_model": "wan2.1", "model_type": "vovr"})
+
+    incomplete = _dummy_vovr_state_dict(with_lora=True)
+    incomplete.pop("blocks.0.ffn.0.lora_up.weight")
+    with pytest.raises(ValueError, match="Incomplete VOVR embedded LoRA"):
+        mc.process_unet_state_dict(incomplete)
+
+    scaled_sd = {
+        "blocks.0.self_attn.q.weight": torch.full((16, 16), 2.0, dtype=torch.float8_e4m3fn),
+        "blocks.0.self_attn.q.weight_scale": torch.tensor(0.5, dtype=torch.float32),
+        "blocks.0.self_attn.q.comfy_quant": torch.tensor(
+            list(json.dumps({"format": "float8_e4m3fn"}).encode("utf-8")), dtype=torch.uint8
+        ),
+        "blocks.0.self_attn.q.lora_down.weight": torch.full((2, 16), 0.5),
+        "blocks.0.self_attn.q.lora_up.weight": torch.full((16, 2), 0.25),
+    }
+    merged = mc.process_unet_state_dict(scaled_sd)
+    assert "blocks.0.self_attn.q.comfy_quant" not in merged
+    assert "blocks.0.self_attn.q.weight_scale" not in merged
+    # dequant base = 2.0 * 0.5 = 1.0; lora delta = 2 * 0.5 * 0.25 = 0.25 -> 1.25
+    assert torch.allclose(merged["blocks.0.self_attn.q.weight"].float(), torch.full((16, 16), 1.25), atol=1e-2)
 
 
 def test_vovr_latent_format_roundtrip():
@@ -62,6 +89,7 @@ def test_vovr_latent_format_roundtrip():
 def test_vovr_chunk_ranges_and_grid():
     assert vovr_nlatent(1) == 1
     assert vovr_nlatent(5) == 2
+    assert vovr_nlatent(6) == 3
     assert vovr_nlatent(17) == 5
     assert vovr_chunk_ranges(5, (2, 2, 2)) == [(0, 2, 0), (2, 4, 0), (4, 5, 2)]
 
@@ -91,13 +119,12 @@ def test_vovr_wan_model_forward_single_and_tiled():
     for p in model.parameters():
         torch.nn.init.normal_(p, std=0.02)
 
-    # 5 frames -> 2 latents -> 1 chunk, 2x2 spatial grid (32x32 latent = 256x256 px with tile=128)
     x = torch.randn(1, 4, 2, 32, 32)
     lq = torch.randn(1, 4, 2, 32, 32)
     t = torch.ones(1)
     grid = VOVRGrid((5, 256, 256), tile=128, overlap=32)
     dino = torch.randn(1, len(grid.coords), len(grid.chunks), 16, 32)
-    with torch.no_grad():
+    with torch.inference_mode():
         out = model._forward(
             x, t, context=None,
             vovr_lq_latent=lq,
@@ -108,39 +135,97 @@ def test_vovr_wan_model_forward_single_and_tiled():
     assert torch.isfinite(out).all()
 
 
-def test_vovr_tae_bi_and_lrdec_streaming():
+def test_vovr_tae_bi_and_lrdec_streaming_and_tiling():
     torch.manual_seed(0)
     tae = TAEBi(latent_channels=16, enc_lookahead="stage2", dec_lookahead="stage2", super_decoder=True).eval()
     for p in tae.parameters():
         torch.nn.init.normal_(p, std=0.01)
-    video = torch.randn(1, 3, 5, 32, 32).clamp(-1, 1)
-    with torch.no_grad():
+    tae.latent_mean.zero_()
+    tae.latent_std.fill_(1.0)
+
+    # 6-frame clip: vovr_nlatent(6) == 3 for both untiled and tiled encode
+    video = torch.randn(1, 3, 6, 36, 36).clamp(-1, 1)
+    with torch.inference_mode():
         lat = tae.encode(video)
-        assert lat.shape == (1, 16, 2, 4, 4)
-        rec = tae.decode(lat)
-        assert rec.shape == (1, 3, 5, 32, 32)
+        assert lat.shape == (1, 16, 3, 6, 6)
+        lat_tiled = tae.encode_tiled(video, tile_x=128, tile_y=128, overlap=16)
+        assert lat_tiled.shape == lat.shape
+        assert torch.allclose(lat, lat_tiled, atol=1e-4)
+
+        ref = torch.rand(6, 36, 36, 3)
+        out_buf = torch.empty(tae.decode_output_shape(lat.shape, reference=ref))
+        rec = tae.decode(lat, reference=ref, output_buffer=out_buf)
+        assert rec is out_buf
+        assert rec.shape == (1, 3, 6, 36, 36)
+
+        odd_lat = torch.randn(1, 16, 2, 5, 5)
+        odd_rec = tae.decode_tiled(odd_lat, tile_x=16, tile_y=16, overlap=4)
+        assert odd_rec.shape == (1, 3, 5, 40, 40)
 
     lrdec = LRCondDecoder(dec_lookahead="stage2").eval()
     for p in lrdec.parameters():
         torch.nn.init.normal_(p, std=0.01)
-    ref = torch.rand(5, 32, 32, 3)
-    with torch.no_grad():
-        out = lrdec.decode(lat, reference=ref, tile_size=128, tile_overlap=0)
-        assert out.shape == (1, 3, 5, 32, 32)
+    lrdec.latent_mean.zero_()
+    lrdec.latent_std.fill_(1.0)
+    with torch.inference_mode():
+        out = lrdec.decode_tiled(lat, tile_x=16, tile_y=16, overlap=4, reference=ref)
+        assert out.shape == (1, 3, 6, 36, 36)
         assert out.min() >= 0.0 and out.max() <= 1.0
 
 
-def test_vovr_fcvae_streaming():
+def test_vovr_fcvae_streaming_and_tiling():
     torch.manual_seed(0)
     vae = FutureCacheWanVAE(base_dim=8, z_dim=4, dim_mult=(1, 1, 2, 2), num_res_blocks=1).eval()
     for p in vae.parameters():
         torch.nn.init.normal_(p, std=0.01)
-    video = torch.randn(1, 3, 5, 32, 32).clamp(-1, 1)
-    with torch.no_grad():
+    video = torch.randn(1, 3, 6, 36, 36).clamp(-1, 1)
+    with torch.inference_mode():
         lat = vae.encode(video)
-        assert lat.shape == (1, 4, 2, 4, 4)
-        rec = vae.decode(lat)
-        assert rec.shape == (1, 3, 5, 32, 32)
+        assert lat.shape == (1, 4, 3, 6, 6)
+        lat_tiled = vae.encode_tiled(video, tile_x=128, tile_y=128, overlap=16)
+        assert lat_tiled.shape == lat.shape
+        assert torch.allclose(lat, lat_tiled, atol=1e-4)
+
+        ref = torch.rand(6, 36, 36, 3)
+        rec = vae.decode_tiled(lat, tile_x=16, tile_y=16, overlap=4, reference=ref)
+        assert rec.shape == (1, 3, 6, 36, 36)
+
+        too_long_ref = torch.rand(12, 36, 36, 3)
+        with pytest.raises(ValueError, match="FC-VAE decode emitted"):
+            vae.decode(lat, reference=too_long_ref, tile_size=128, tile_overlap=16)
+
+
+def test_vovr_vae_oom_fallback_forwards_reference():
+    torch.manual_seed(0)
+    tae = TAEBi(latent_channels=16, enc_lookahead="stage2", dec_lookahead="stage2", super_decoder=True).eval()
+    for p in tae.parameters():
+        torch.nn.init.normal_(p, std=0.01)
+    tae.latent_mean.zero_()
+    tae.latent_std.fill_(1.0)
+    vae = comfy.sd.VAE(sd=tae.state_dict(), device=torch.device("cpu"), dtype=torch.float32)
+
+    orig_decode = vae.first_stage_model.decode
+    seen_tiled = {}
+
+    def oom_once(*args, **kwargs):
+        raise comfy.model_management.OOM_EXCEPTION("simulated OOM")
+
+    orig_decode_tiled = vae.first_stage_model.decode_tiled
+
+    def spy_decode_tiled(latent, **kwargs):
+        seen_tiled.update(kwargs)
+        vae.first_stage_model.decode = orig_decode
+        return orig_decode_tiled(latent, **kwargs)
+
+    vae.first_stage_model.decode = oom_once
+    vae.first_stage_model.decode_tiled = spy_decode_tiled
+
+    lat = torch.randn(1, 16, 3, 6, 6)
+    ref = torch.rand(6, 36, 36, 3)
+    with torch.inference_mode():
+        out = vae.decode(lat, vae_options={"reference": ref, "tile_size": 128, "tile_overlap": 16})
+    assert seen_tiled.get("reference") is ref
+    assert out.shape == (1, 6, 36, 36, 3)
 
 
 def test_meta_dinov2_key_conversion():
