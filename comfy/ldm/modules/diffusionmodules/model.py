@@ -461,7 +461,11 @@ def pytorch_attention(q, k, v):
     )
 
     try:
-        out = comfy.ops.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False)
+        if q.device.type == "mps":
+            from comfy.ldm.modules.attention import mps_scaled_dot_product_attention
+            out = mps_scaled_dot_product_attention(q, k, v)
+        else:
+            out = comfy.ops.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False)
         out = out.transpose(2, 3).reshape(orig_shape)
     except Exception as e:
         model_management.raise_non_oom(e)
