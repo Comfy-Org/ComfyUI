@@ -638,7 +638,9 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
 
         cache_entry = CacheEntry(ui=cache_ui_value, outputs=output_data)
         execution_list.cache_update(unique_id, cache_entry)
-        await caches.outputs.set(unique_id, cache_entry)
+        # A loop start expands its body when it runs, so it must run again whenever its End Loop does.
+        if "_loop_end" not in dynprompt.get_node(unique_id):
+            await caches.outputs.set(unique_id, cache_entry)
 
     except comfy.model_management.InterruptProcessingException as iex:
         logging.info("Processing interrupted")

@@ -29,8 +29,9 @@ def test_loop_schema_exposes_cache_policy_and_integrated_carry():
 def test_iteration_cache_policy_is_stable_or_unique():
     assert math.isnan(StartLoop.fingerprint_inputs(False))
     assert math.isnan(StartLoop.fingerprint_inputs([False]))
-    assert math.isnan(StartLoop.fingerprint_inputs(True))
-    assert math.isnan(StartLoop.fingerprint_inputs([True]))
+    assert StartLoop.fingerprint_inputs(True) is None
+    assert StartLoop.fingerprint_inputs([True]) is None
+    assert math.isnan(StartLoop.fingerprint_inputs((None,)))
     assert math.isnan(LoopIteration.fingerprint_inputs(False))
     assert math.isnan(LoopIteration.fingerprint_inputs([False]))
     assert LoopIteration.fingerprint_inputs(True) is None
