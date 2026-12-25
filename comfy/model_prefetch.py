@@ -776,11 +776,23 @@ def _prefetch_ring_plan(layers, caches, seq_len, device=None):
         return True
 
     def add_module(s):
+        adp = getattr(s, "_dp4a_adapter", None)
+        if adp is not None and getattr(adp, "is_group32", False) and not getattr(adp, "convrot", False):
+            if hasattr(s, "_v"):
+                if not _vbar_slot_is_resident(s):
+                    return False
+                qw = getattr(s, "_v_weight", None)
+            else:
+                qw = getattr(adp, "qweight", None)
+            if qw is None or not _tensor_matches_device(qw):
+                return False
+            add(qw.data_ptr(), qw.numel() * qw.element_size(), 0)
+            return True
         if isinstance(s, comfy.ops.CombinedLinear):
             if s._v_weight is not None:
                 if s not in seen_groups:
                     seen_groups.add(s)
-                    if not add_weight(s._v_weight):
+                    if not _vbar_slot_is_resident(s) or not add_weight(s._v_weight):
                         return False
                 return True
             return all(add_module(m) for m in s.linears)
@@ -788,10 +800,10 @@ def _prefetch_ring_plan(layers, caches, seq_len, device=None):
         if group is not None and group._v_weight is not None:
             if group not in seen_groups:
                 seen_groups.add(group)
-                if not add_weight(group._v_weight):
+                if not _vbar_slot_is_resident(group) or not add_weight(group._v_weight):
                     return False
             return True
-        if hasattr(s, "_v") and getattr(s, "_v_signature", None) is None:
+        if hasattr(s, "_v") and not _vbar_slot_is_resident(s):
             return False
         weight = getattr(s, "_v_weight", None)
         if weight is None:
@@ -840,7 +852,12 @@ def _prefetch_ring_plan(layers, caches, seq_len, device=None):
         for read in reads:
             if read is None:
                 continue
-            if isinstance(read, torch.Tensor):
+            if isinstance(read, tuple) and len(read) == 2 and isinstance(read[0], torch.Tensor):
+                tensor, flags = read
+                if not _tensor_matches_device(tensor):
+                    return None, None, None, 0
+                add(tensor.data_ptr(), tensor.numel() * tensor.element_size(), int(flags))
+            elif isinstance(read, torch.Tensor):
                 add_tensor(read)
             elif hasattr(read, "prefetch_credit"):
                 if not add_cache(read, cache_idx):
@@ -1326,14 +1343,15 @@ def prefetch_ring_end(device):
         return True
 
 
-def prefetch_ring_begin(layers, device, seq_len, caches):
+def prefetch_ring_begin(layers, device, seq_len, caches, *, require_malloc_graph=True):
     """Start the L2 prefetch ring over one graphed decode step of `layers`."""
     global ACTIVE_PREFETCH_RING, ACTIVE_PREFETCH_RING_OWNER, ACTIVE_PREFETCH_RING_STREAM, _ACTIVE_PREFETCH_RING_ENDED
     dev = _normalize_cuda_device(device)
     thread_id = threading.get_ident()
     malloc_graph = MALLOC_GRAPHS.get(thread_id)
+    in_malloc_graph = malloc_graph is not None and getattr(malloc_graph, "_comfy_active", False)
     # eager layers do not bump the generation: their weights may move under a built ring
-    if malloc_graph is None or not malloc_graph._comfy_active or args.disable_cuda_graphs or not _prefetch_ring_is_available(dev):
+    if (require_malloc_graph and not in_malloc_graph) or args.disable_cuda_graphs or not _prefetch_ring_is_available(dev):
         _stop_prefetch_ring()
         return
     with PREFETCH_RING_LOCK:
@@ -1367,6 +1385,8 @@ def prefetch_ring_begin(layers, device, seq_len, caches):
                 return
             if dev.type == "cuda":
                 pool = _PREFETCH_RING_POOLS.get(dev)
+                if pool is None and not require_malloc_graph and not in_malloc_graph:
+                    pool = _ensure_prefetch_ring_pool(dev)
                 if pool is None or len(regions) > pool["capacity"]:
                     logging.warning(
                         "Comfy prefetch ring: skipping %d regions (pool=%s, cap=%d) to avoid CUDA allocation inside malloc_graph",

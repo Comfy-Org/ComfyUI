@@ -296,7 +296,7 @@ def test_bounded_phase_moe_prefetch_modes_barrier_and_invalidation(monkeypatch):
     }
     monkeypatch.setattr(model, "_storage_current", lambda e: True)
 
-    # 1. spine_tail mode: Phase A -> spine_graph -> REAL barrier disable(sync=False) -> Phase B (slab + post_graph) -> Phase C!
+    # 1. spine_tail mode: Phase A -> spine_graph -> REAL barrier disable(sync=False) -> Phase B (slab_read_routes, slab_remap) -> Phase C (BEFORE post_graph!) -> post_graph!
     monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "spine_tail")
     trace.clear()
     counters.reset()
@@ -306,9 +306,9 @@ def test_bounded_phase_moe_prefetch_modes_barrier_and_invalidation(monkeypatch):
     assert trace[2] == ("disable", "cpu", False)  # REAL prefetch_ring_end barrier BEFORE routed experts!
     assert trace[3] == "slab_read_routes"
     assert trace[4] == "slab_remap"
-    assert trace[5] == "post_graph_replay"
-    # Phase C launches directly from pre-staged immutable disjoint slice (ZERO per-layer retire/copy/sync).
-    assert trace[6][0] == "prefetch_once"  # Phase C (next block spine)
+    # Phase C launches directly from pre-staged immutable disjoint slice BEFORE post_graph.replay()!
+    assert trace[5][0] == "prefetch_once"  # Phase C (next block spine, overlaps post_graph)
+    assert trace[6] == "post_graph_replay"
     assert torch.device("cpu") in mp.ACTIVE_ONESHOT_DEVICES
     assert counters.moe_prefetch_spine_launches == 1
     assert counters.moe_prefetch_tail_launches == 1
@@ -324,14 +324,19 @@ def test_bounded_phase_moe_prefetch_modes_barrier_and_invalidation(monkeypatch):
     assert ("disable", "cpu", True) in trace
     assert torch.device("cpu") not in mp.ACTIVE_ONESHOT_DEVICES
 
-    # 2. tail mode: skips Phase A, keeps Phase C!
+    # 2. tail mode: launches Phase A on layer 0 ONLY (skips Phase A on layer > 0) and runs Phase C before post_graph!
     monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "tail")
     trace.clear()
     counters.reset()
     model._replay_slab(entry)
-    assert trace[0] == "spine_graph_replay"
-    assert trace[-1][0] == "prefetch_once"
-    assert counters.moe_prefetch_spine_launches == 0
+    assert trace[0][0] == "prefetch_once"  # Phase A on layer 0 only
+    assert trace[1] == "spine_graph_replay"
+    assert trace[2] == ("disable", "cpu", False)
+    assert trace[3] == "slab_read_routes"
+    assert trace[4] == "slab_remap"
+    assert trace[5][0] == "prefetch_once"  # Phase C before post_graph
+    assert trace[6] == "post_graph_replay"
+    assert counters.moe_prefetch_spine_launches == 1
     assert counters.moe_prefetch_tail_launches == 1
     mp.invalidate_prefetch_ring(device=None, retire=True)
 
@@ -959,6 +964,615 @@ def test_staged_prefetch_once_table_live_cuda_cross_stream(monkeypatch):
                 mp._STAGED_ONESHOT_POOL_OWNER[dev] = prev_owner
             if not had_pool:
                 mp._PREFETCH_RING_POOLS.pop(dev, None)
+
+
+def _init_small_qwen4_model(
+    num_layers: int = 6,
+    *,
+    ple_layer_idx: int = -1,
+    layer_types: list[str] | None = None,
+    w8a8_dense: bool = False,
+) -> qwen4.Qwen4Transformer:
+    """Build a small CPU Qwen4Transformer with optional PLE and Group-32 INT8 dense projections."""
+    if layer_types is None:
+        layer_types = ["linear_attention" if i % 2 == 0 else "full_attention" for i in range(num_layers)]
+    cfg = qwen4.Qwen4Config(
+        hidden_size=64,
+        moe_intermediate_size=32,
+        shared_expert_intermediate_size=32,
+        num_hidden_layers=num_layers,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=16,
+        linear_value_head_dim=16,
+        indexer_n_heads=2,
+        indexer_head_dim=16,
+        indexer_compress_ratio=4,
+        indexer_budget=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        hc_count=4,
+        hc_lowrank=16,
+        ple_layer_idx=ple_layer_idx,
+        ple_n_heads=2,
+        ple_head_dim=16,
+        ple_shard_sizes=[32],
+        vocab_size=128,
+        layer_types=layer_types,
+    )
+    ops = comfy.ops.mixed_precision_ops()
+    model = qwen4.Qwen4Transformer(cfg, device="cpu", dtype=torch.bfloat16, ops=ops)
+    with torch.no_grad():
+        for mod in model.modules():
+            if hasattr(mod, "in_features") and hasattr(mod, "out_features") and getattr(mod, "weight", None) is None:
+                if hasattr(mod, "num_experts"):
+                    mod.weight = torch.nn.Parameter(
+                        torch.zeros(mod.num_experts, mod.out_features, mod.in_features, dtype=torch.bfloat16),
+                        requires_grad=False,
+                    )
+                else:
+                    mod.weight = torch.nn.Parameter(
+                        torch.zeros(mod.out_features, mod.in_features, dtype=torch.bfloat16),
+                        requires_grad=False,
+                    )
+            if hasattr(mod, "comfy_cast_weights"):
+                mod.comfy_cast_weights = False
+        if w8a8_dense:
+            for layer in model.layers:
+                dense_mods = []
+                if layer.layer_type == "linear_attention":
+                    dense_mods.extend((layer.linear_attn.in_proj_qkv, layer.linear_attn.in_proj_z, layer.linear_attn.out_proj))
+                else:
+                    dense_mods.extend((layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj, layer.self_attn.o_proj))
+                dense_mods.extend((
+                    layer.mlp.shared_expert.gate_proj,
+                    layer.mlp.shared_expert.up_proj,
+                    layer.mlp.shared_expert.down_proj,
+                ))
+                for mod in dense_mods:
+                    adp = comfy.ops.Dp4aInt8LinearAdapter.from_float_weight(mod.weight.data, group_size=32)
+                    mod.set_g32_adapter(adp)
+            if hasattr(model, "lm_head"):
+                adp = comfy.ops.Dp4aInt8LinearAdapter.from_float_weight(model.lm_head.weight.data, group_size=32)
+                model.lm_head.set_g32_adapter(adp)
+    return model
+
+
+def test_slab_and_grouped_layer_phase_c_ordering_multipass_and_g4_block_groups(monkeypatch):
+    """Slab/group regressions:
+    1) `_replay_slab` runs Phase C (`prefetch_once(i+1)`) strictly AFTER `slab.remap` and BEFORE `post_graph.replay()`.
+    2) Multi-pass fallback (`len(routes) > slab.capacity`) keeps Phase C AFTER `_slab_graph_output(resolved=False)`.
+    3) `tail` mode launches Phase A on layer 0 ONLY (skips Phase A on layers 1..N-1) and drops unconditional
+       per-layer `prefetch_ring_end` on non-slab fast entries.
+    4) `g=4` block groups store `layer_indices` and prefetch `layer_indices[-1] + 1` (4, not 1)."""
+    import contextlib
+
+    model = _init_small_qwen4_model(num_layers=6)
+    trace = []
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "tail")
+    monkeypatch.setattr(model, "_storage_current", lambda e: True)
+    monkeypatch.setattr(
+        model,
+        "_moe_prefetch_spine_once",
+        lambda idx, dev, seq_len, *, phase: (
+            (False if (phase == "spine" and idx != 0) else (trace.append(("prefetch_once", idx, phase)) or True))
+            if 0 <= idx < len(model.layers)
+            else False
+        ),
+    )
+    monkeypatch.setattr(mp, "prefetch_ring_end", lambda dev: trace.append(("ring_end", str(dev))) or True)
+
+    def _make_slab_entry(layer_idx, routes):
+        slab = SimpleNamespace(
+            capacity=4,
+            device=torch.device("cpu"),
+            read_routes=lambda ids, offsets, hot: (trace.append(("read_routes", layer_idx)) or routes, None),
+            remap=lambda ids, r, hot, c: trace.append(("remap", layer_idx)),
+        )
+        model.layers[layer_idx].mlp.experts.slab = slab
+        return {
+            "layer_idx": layer_idx,
+            "layer_indices": (layer_idx,),
+            "group_key": layer_idx,
+            "buf_out": torch.zeros(1, 1, 4, 64, dtype=torch.bfloat16),
+            "graph": SimpleNamespace(replay=lambda: trace.append(("pre_graph", layer_idx))),
+            "post_graph": SimpleNamespace(replay=lambda: trace.append(("post_graph", layer_idx))),
+            "slab_inputs": ((None, None, None, None, None, None, 0), None),
+            "deferred_moe": (torch.zeros(1, 1, 64, dtype=torch.bfloat16), torch.zeros(1, 1, 4, dtype=torch.bfloat16)),
+            "storage_generation": (),
+            "routing_refs": (),
+            "updates": (),
+        }
+
+    # Layer 0: Phase A -> pre_graph -> ring_end -> read_routes -> remap -> Phase C(1) -> post_graph.
+    trace.clear()
+    model._replay_slab(_make_slab_entry(0, [0, 1]))
+    assert trace == [
+        ("prefetch_once", 0, "spine"),
+        ("pre_graph", 0),
+        ("ring_end", "cpu"),
+        ("read_routes", 0),
+        ("remap", 0),
+        ("prefetch_once", 1, "tail"),
+        ("post_graph", 0),
+    ]
+
+    # Layer 1 (real _moe_prefetch_spine_once in `tail` mode): skips Phase A, runs pre_graph -> ring_end -> read_routes -> remap -> Phase C(2) -> post_graph!
+    monkeypatch.undo()
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "tail")
+    monkeypatch.setattr(model, "_storage_current", lambda e: True)
+    monkeypatch.setattr(mp, "ACTIVE_PREFETCH_RING", None)
+    monkeypatch.setattr(mp, "ACTIVE_ONESHOT_DEVICES", set())
+    monkeypatch.setattr(mp, "_ENDED_ONESHOT_DEVICES", set())
+    monkeypatch.setattr(mp.ck, "prefetch_ring_is_available", lambda d=None: True, raising=False)
+    monkeypatch.setattr(mp, "prefetch_ring_lookahead", lambda d: (80 << 20, 8 << 20))
+    launched_blocks = []
+    orig_launch = mp.launch_prefetch_once_block
+
+    def _track_launch(tbl, blk_idx):
+        res = orig_launch(tbl, blk_idx)
+        if res is True:
+            launched_blocks.append(blk_idx)
+            trace.append(("prefetch_once", blk_idx))
+        return res
+
+    monkeypatch.setattr(mp, "launch_prefetch_once_block", _track_launch)
+    monkeypatch.setattr(mp.ck, "prefetch_ring_once", lambda *a: None, raising=False)
+    monkeypatch.setattr(mp.ck, "disable_prefetch_ring", lambda d, sync=False: trace.append(("disable", sync)), raising=False)
+    trace.clear()
+    model._replay_slab(_make_slab_entry(1, [0, 1]))
+    assert trace == [
+        ("pre_graph", 1),
+        ("read_routes", 1),
+        ("remap", 1),
+        ("prefetch_once", 2),
+        ("post_graph", 1),
+    ]
+    assert launched_blocks == [2]  # No Phase A on layer 1!
+    mp.invalidate_prefetch_ring(device=None, retire=True)
+
+    # Multi-pass fallback (`len(routes) > slab.capacity`): Phase C stays AFTER `_slab_graph_output(resolved=False)`.
+    trace.clear()
+    launched_blocks.clear()
+    monkeypatch.setattr(
+        model.layers[2].mlp,
+        "_slab_graph_output",
+        lambda x, route, shared, hc, *, resolved: trace.append(("multipass_out", resolved)),
+    )
+    model._replay_slab(_make_slab_entry(2, [0, 1, 2, 3, 4]))  # 5 > capacity 4
+    assert trace == [
+        ("pre_graph", 2),
+        ("read_routes", 2),
+        ("multipass_out", False),
+        ("prefetch_once", 3),
+    ]
+    mp.invalidate_prefetch_ring(device=None, retire=True)
+
+    # g=4 block group: `_replay_fast_entry` & `_replay_block` use `layer_indices[-1] + 1 == 4` (NOT 1)
+    # and issue ZERO per-layer `prefetch_ring_end` calls on non-slab fast entries!
+    ring_end_calls = []
+    monkeypatch.setattr(mp, "prefetch_ring_end", lambda d: ring_end_calls.append(str(d)) or True)
+    trace.clear()
+    launched_blocks.clear()
+    g4_entry = {
+        "layer_idx": 0,
+        "layer_indices": (0, 1, 2, 3),
+        "group_key": (0, 1, 2, 3),
+        "buf_out": torch.zeros(1, 1, 4, 64, dtype=torch.bfloat16),
+        "graph": SimpleNamespace(replay=lambda: trace.append("g4_graph_replay")),
+        "updates": (),
+    }
+    model._replay_fast_entry(g4_entry)
+    assert trace == [("prefetch_once", 0), "g4_graph_replay", ("prefetch_once", 4)]
+    assert launched_blocks == [0, 4]
+    assert ring_end_calls == []  # Zero per-layer prefetch_ring_end on non-slab fast entry!
+
+    trace.clear()
+    launched_blocks.clear()
+    assert model._replay_block(g4_entry, [], [], allow_prefetch=True) is True
+    assert trace == [("prefetch_once", 0), "g4_graph_replay", ("prefetch_once", 4)]
+    assert launched_blocks == [0, 4]
+    assert ring_end_calls == []
+    mp.invalidate_prefetch_ring(device=None, retire=True)
+
+    # Verify `_run_block_group_with_cuda_graph` stores `"layer_indices": (0, 1, 2, 3)` on the captured entry.
+    class _StubBlock(torch.nn.Module):
+        layer_type = "linear_attention"
+        has_ple = False
+
+        def __init__(self):
+            super().__init__()
+            self.mlp = torch.nn.Module()
+
+        def forward(self, hc, **kw):
+            return hc, None
+
+    m_cap = _init_small_qwen4_model(num_layers=4)
+    for i in range(4):
+        m_cap.layers[i] = _StubBlock()
+    shared = {
+        "static_hc": [torch.zeros(1, 1, 4, 64, dtype=torch.bfloat16), torch.zeros(1, 1, 4, 64, dtype=torch.bfloat16)],
+        "static_freqs": None,
+        "taps": {},
+        "commit_buffers": {},
+        "decode": {},
+        "positions": None,
+        "arange": {},
+        "ple": None,
+        "padded": None,
+    }
+    grp = (0, 1, 2, 3)
+    m_cap._block_graph_warmed[grp] = ("sig", 0, "sk", ())
+    monkeypatch.setattr(m_cap, "_get_graph_capture_stream", lambda d: SimpleNamespace(wait_stream=lambda s: None))
+    monkeypatch.setattr(m_cap, "_get_graph_pool", lambda d: None)
+    monkeypatch.setattr(m_cap, "_group_kv_fast_key", lambda *a: None)
+    monkeypatch.setattr(qwen4, "_ensure_aimdo_capture_headroom", lambda d, b: (True, False))
+    monkeypatch.setattr(qwen4.torch.cuda, "current_stream", lambda d=None: SimpleNamespace(wait_stream=lambda s: None))
+    monkeypatch.setattr(qwen4.torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: None, reset=lambda: None))
+    monkeypatch.setattr(qwen4.torch.cuda, "graph", lambda *a, **kw: contextlib.nullcontext())
+    out = m_cap._run_block_group_with_cuda_graph(
+        grp, grp, shared["static_hc"][0], [None] * 4, "sig", {}, None,
+        g_idx=0, shared_key="sk", shared=shared, ple_state=None, gdn_commits=None,
+    )
+    assert out is not None
+    assert m_cap._block_graphs[grp]["layer_indices"] == (0, 1, 2, 3)
+
+
+def test_qwen4_block_prefetch_reads_order_and_hooked_byte_parity():
+    """`Qwen4TransformerBlock.prefetch_reads` emits exact decode read order, strictly excludes
+    `mlp.experts`, scales (`w_amax_f16`), and tiny norms, and matches hooked NVRTC kernel weight bytes 1:1."""
+    model = _init_small_qwen4_model(
+        num_layers=3,
+        ple_layer_idx=2,
+        layer_types=["linear_attention", "full_attention", "linear_attention"],
+        w8a8_dense=True,
+    )
+    dev = torch.device("cpu")
+    pos = torch.zeros((8,), dtype=torch.int64)
+    seqlen = torch.ones((1,), dtype=torch.int32)
+    tracker = {"step": -1, "tree": None}
+
+    def _make_gdn_kv():
+        conv = torch.zeros((1, 128, 3), dtype=torch.bfloat16)
+        rec = torch.zeros((1, 2, 16, 16), dtype=torch.float32)
+        return qwen4.Qwen4LinearKV(conv, rec, 4, pos, seqlen)
+
+    kv0 = _make_gdn_kv()
+    kv1 = qwen4.QSAKVCache.create(1, 1, 64, 32, 16, 4, dev, torch.bfloat16, (pos, seqlen, tracker))
+    kv1.index = 4
+    kv2 = _make_gdn_kv()
+
+    # Layer 2 (PLE + GDN): exact decode order & 1:1 hooked bytes (flags == 0).
+    l2 = model.layers[2]
+    regs2, kv_rows2, _, credits2 = mp._prefetch_ring_plan([l2], [kv2], seq_len=1, device=dev)
+    expected_l2 = [
+        (l2.ple.key_proj.weight.data_ptr(), l2.ple.key_proj.weight.nbytes, 0),
+        (l2.ple.value_proj.weight.data_ptr(), l2.ple.value_proj.weight.nbytes, 0),
+        (l2.attn_hyper_connection.input_mix_weight_down.weight.data_ptr(), l2.attn_hyper_connection.input_mix_weight_down.weight.nbytes, 0),
+        (l2.attn_hyper_connection.block_inject_weight.weight.data_ptr(), l2.attn_hyper_connection.block_inject_weight.weight.nbytes, 0),
+        (l2.attn_hyper_connection.input_mix_weight_up.weight.data_ptr(), l2.attn_hyper_connection.input_mix_weight_up.weight.nbytes, 0),
+        (l2.linear_attn.in_proj_qkv._dp4a_adapter.qweight.data_ptr(), l2.linear_attn.in_proj_qkv._dp4a_adapter.qweight.nbytes, 0),
+        (l2.linear_attn.in_proj_z._dp4a_adapter.qweight.data_ptr(), l2.linear_attn.in_proj_z._dp4a_adapter.qweight.nbytes, 0),
+        (l2.linear_attn.in_proj_b.weight.data_ptr(), l2.linear_attn.in_proj_b.weight.nbytes, 0),
+        (l2.linear_attn.in_proj_a.weight.data_ptr(), l2.linear_attn.in_proj_a.weight.nbytes, 0),
+        (kv2.recurrent_state.data_ptr(), kv2.recurrent_state.nbytes, 0),
+        (l2.linear_attn.out_proj._dp4a_adapter.qweight.data_ptr(), l2.linear_attn.out_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l2.mlp_hyper_connection.input_mix_weight_down.weight.data_ptr(), l2.mlp_hyper_connection.input_mix_weight_down.weight.nbytes, 0),
+        (l2.mlp_hyper_connection.block_inject_weight.weight.data_ptr(), l2.mlp_hyper_connection.block_inject_weight.weight.nbytes, 0),
+        (l2.mlp_hyper_connection.input_mix_weight_up.weight.data_ptr(), l2.mlp_hyper_connection.input_mix_weight_up.weight.nbytes, 0),
+        (l2.mlp.shared_expert.gate_proj._dp4a_adapter.qweight.data_ptr(), l2.mlp.shared_expert.gate_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l2.mlp.shared_expert.up_proj._dp4a_adapter.qweight.data_ptr(), l2.mlp.shared_expert.up_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l2.mlp.shared_expert.down_proj._dp4a_adapter.qweight.data_ptr(), l2.mlp.shared_expert.down_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l2.mlp.shared_expert_gate.weight.data_ptr(), l2.mlp.shared_expert_gate.weight.nbytes, 0),
+        (l2.mlp.gate.weight.data_ptr(), l2.mlp.gate.weight.nbytes, 0),
+    ]
+    assert regs2 == expected_l2
+    assert kv_rows2 == []
+    assert credits2 == mp.ck.prefetch_ring.CREDIT_DELTA
+
+    # Strictly excludes mlp.experts, uncredited w_amax_f16 scales, and tiny norms!
+    addrs2 = {a for a, _, _ in regs2}
+    assert l2.mlp.experts.gate_up_proj.weight.data_ptr() not in addrs2
+    assert l2.mlp.experts.down_proj.weight.data_ptr() not in addrs2
+    assert l2.linear_attn.in_proj_qkv._dp4a_adapter.w_amax_f16.data_ptr() not in addrs2
+    assert l2.attn_hyper_connection.hc_norm.weight.data_ptr() not in addrs2
+    assert l2.linear_attn.conv1d.weight.data_ptr() not in addrs2
+    assert l2.ple.norm_key.weight.data_ptr() not in addrs2
+
+    # Layer 1 (Full/QSA): exact decode order & 1:1 hooked bytes, excludes mlp.experts & norms.
+    l1 = model.layers[1]
+    regs1, _, _, credits1 = mp._prefetch_ring_plan([l1], [kv1], seq_len=1, device=dev)
+    expected_l1 = [
+        (l1.attn_hyper_connection.input_mix_weight_down.weight.data_ptr(), l1.attn_hyper_connection.input_mix_weight_down.weight.nbytes, 0),
+        (l1.attn_hyper_connection.block_inject_weight.weight.data_ptr(), l1.attn_hyper_connection.block_inject_weight.weight.nbytes, 0),
+        (l1.attn_hyper_connection.input_mix_weight_up.weight.data_ptr(), l1.attn_hyper_connection.input_mix_weight_up.weight.nbytes, 0),
+        (l1.self_attn.q_proj._dp4a_adapter.qweight.data_ptr(), l1.self_attn.q_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l1.self_attn.k_proj._dp4a_adapter.qweight.data_ptr(), l1.self_attn.k_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l1.self_attn.v_proj._dp4a_adapter.qweight.data_ptr(), l1.self_attn.v_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l1.self_attn.indexer.index_qk_proj.weight.data_ptr(), l1.self_attn.indexer.index_qk_proj.weight.nbytes, 0),
+        (l1.self_attn.o_proj._dp4a_adapter.qweight.data_ptr(), l1.self_attn.o_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l1.mlp_hyper_connection.input_mix_weight_down.weight.data_ptr(), l1.mlp_hyper_connection.input_mix_weight_down.weight.nbytes, 0),
+        (l1.mlp_hyper_connection.block_inject_weight.weight.data_ptr(), l1.mlp_hyper_connection.block_inject_weight.weight.nbytes, 0),
+        (l1.mlp_hyper_connection.input_mix_weight_up.weight.data_ptr(), l1.mlp_hyper_connection.input_mix_weight_up.weight.nbytes, 0),
+        (l1.mlp.shared_expert.gate_proj._dp4a_adapter.qweight.data_ptr(), l1.mlp.shared_expert.gate_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l1.mlp.shared_expert.up_proj._dp4a_adapter.qweight.data_ptr(), l1.mlp.shared_expert.up_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l1.mlp.shared_expert.down_proj._dp4a_adapter.qweight.data_ptr(), l1.mlp.shared_expert.down_proj._dp4a_adapter.qweight.nbytes, 0),
+        (l1.mlp.shared_expert_gate.weight.data_ptr(), l1.mlp.shared_expert_gate.weight.nbytes, 0),
+        (l1.mlp.gate.weight.data_ptr(), l1.mlp.gate.weight.nbytes, 0),
+    ]
+    assert regs1 == expected_l1
+    assert credits1 == 0
+    addrs1 = {a for a, _, _ in regs1}
+    assert l1.mlp.experts.gate_up_proj.weight.data_ptr() not in addrs1
+    assert l1.self_attn.q_norm.weight.data_ptr() not in addrs1
+
+    # Speculative verify (`seq_len == 4`): omits GDN recurrent_state (`credits == 0`) so ring never stalls.
+    regs2_verify, _, _, credits2_verify = mp._prefetch_ring_plan([l2], [kv2], seq_len=4, device=dev)
+    assert credits2_verify == 0
+    assert kv2.recurrent_state.data_ptr() not in {a for a, _, _ in regs2_verify}
+
+    # Ring target with tail appends `hyper_connection_mixer` + dense `lm_head` (`qweight` bytes only).
+    ring_layers, ring_caches = model._get_ring_targets([kv0, kv1, kv2], include_tail=True)
+    regs_all, _, _, credits_all = mp._prefetch_ring_plan(ring_layers, ring_caches, seq_len=1, device=dev)
+    assert credits_all == mp.ck.prefetch_ring.CREDIT_DELTA
+    assert regs_all[-1] == (model.lm_head._dp4a_adapter.qweight.data_ptr(), model.lm_head._dp4a_adapter.qweight.nbytes, 0)
+
+
+def test_continuous_ring_mode_whole_graph_and_fast_token_plan(monkeypatch):
+    """`COMFY_MOE_PREFETCH_MODE="ring"` is accepted (`off` stays default), initializes ring
+    availability before capture, wraps `_whole_graph` & non-slab `_fast_token_plan` strictly inside
+    VBAR pin scope, cleans up on exception, and stays zero-overhead when `mode != "ring"`."""
+    import contextlib
+
+    # 1. Mode parsing: "off" is default, "ring" is accepted.
+    monkeypatch.delenv("COMFY_MOE_PREFETCH_MODE", raising=False)
+    assert qwen4.resolve_moe_prefetch_mode() == "off"
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "ring")
+    assert qwen4.resolve_moe_prefetch_mode() == "ring"
+
+    model = _init_small_qwen4_model(num_layers=2, w8a8_dense=True)
+    events = []
+    monkeypatch.setattr(
+        mp,
+        "_prefetch_ring_is_available",
+        lambda d=None: events.append(("is_available", str(d))) or True,
+    )
+    monkeypatch.setattr(
+        mp,
+        "prefetch_ring_begin",
+        lambda layers, dev, seq_len, caches, *, require_malloc_graph=True: events.append(
+            ("ring_begin", len(layers), str(dev), int(seq_len), bool(require_malloc_graph))
+        ),
+    )
+    monkeypatch.setattr(
+        mp,
+        "prefetch_ring_end",
+        lambda dev: events.append(("ring_end", str(dev))) or True,
+    )
+
+    # 2. `_run_whole_model_graph_step`: pre-capture `prefetch_ring_is_available`, replay wrapping, exception cleanup, & off no-op.
+    rope_table = torch.zeros((8, 2, 16), dtype=torch.bfloat16)
+    monkeypatch.setattr(model, "_get_rope_cos_sin_table", lambda dev, n: rope_table)
+    sig = ("test_sig",)
+    full_sig = (sig, int(rope_table.data_ptr()), int(rope_table.shape[0]))
+
+    # 2a. Pre-capture init ordering: `prefetch_ring_is_available(dev)` runs BEFORE `graph_capture_scope(dev)`.
+    model._whole_graph_warmed = {
+        "sig": full_sig,
+        "host_meta_i32": torch.zeros((8,), dtype=torch.int32),
+        "static_meta_gpu": torch.zeros((8,), dtype=torch.int32),
+        "static_ple_emb": None,
+        "static_logits": torch.zeros((1, 128), dtype=torch.bfloat16),
+        "static_next_tok": torch.zeros((1, 1), dtype=torch.long),
+        "static_kv_arange": None,
+    }
+    monkeypatch.setattr(model, "_get_graph_capture_stream", lambda d: SimpleNamespace(wait_stream=lambda s: None))
+    monkeypatch.setattr(qwen4.torch.cuda, "current_stream", lambda d=None: SimpleNamespace(wait_stream=lambda s: None))
+    monkeypatch.setattr(qwen4.torch.cuda, "synchronize", lambda d=None: None)
+    monkeypatch.setattr(qwen4.torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: events.append("capture_replay"), reset=lambda: None))
+    monkeypatch.setattr(qwen4.torch.cuda, "graph", lambda *a, **kw: contextlib.nullcontext())
+
+    @contextlib.contextmanager
+    def _track_cap_scope(d):
+        events.append(("capture_scope_enter", str(d)))
+        yield
+        events.append(("capture_scope_exit", str(d)))
+
+    monkeypatch.setattr(mp, "graph_capture_scope", _track_cap_scope)
+    monkeypatch.setattr(model, "_whole_graph_forward_body", lambda *a, **kw: torch.zeros((1, 1, 4, 64), dtype=torch.bfloat16))
+    events.clear()
+    model._run_whole_model_graph_step(sig, 1, 1, 2, 1, [None, None], None, torch.bfloat16, 8, None)
+    assert events.index(("is_available", "cpu")) < events.index(("capture_scope_enter", "cpu"))
+
+    # 2b. Steady-state replay in `ring` mode: `ring_begin(require_malloc_graph=False) -> replay -> ring_end`.
+    model._whole_graph["graph"] = SimpleNamespace(replay=lambda: events.append("whole_replay"))
+    events.clear()
+    model._run_whole_model_graph_step(sig, 1, 2, 3, 2, [None, None], None, torch.bfloat16, 8, None)
+    assert events == [
+        ("ring_begin", 3, "cpu", 1, False),
+        "whole_replay",
+        ("ring_end", "cpu"),
+    ]
+
+    # 2c. Exception during `_whole_graph` replay STILL calls `prefetch_ring_end`!
+    def _boom_replay():
+        events.append("whole_replay_boom")
+        raise RuntimeError("whole_graph_error")
+
+    model._whole_graph["graph"] = SimpleNamespace(replay=_boom_replay)
+    events.clear()
+    with pytest.raises(RuntimeError, match="whole_graph_error"):
+        model._run_whole_model_graph_step(sig, 1, 3, 4, 3, [None, None], None, torch.bfloat16, 8, None)
+    assert events == [
+        ("ring_begin", 3, "cpu", 1, False),
+        "whole_replay_boom",
+        ("ring_end", "cpu"),
+    ]
+
+    # 2d. `off` mode: ZERO ring calls on `_whole_graph`!
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "off")
+    model._whole_graph["graph"] = SimpleNamespace(replay=lambda: events.append("whole_replay_off"))
+    events.clear()
+    model._run_whole_model_graph_step(sig, 1, 4, 5, 4, [None, None], None, torch.bfloat16, 8, None)
+    assert events == ["whole_replay_off"]
+
+    # 2e. `_run_whole_verify_graph_step`: wraps eligible verify (`draft_tail=None`) in `ring` mode, skips when `draft_tail` is set!
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "ring")
+    verify_m = 4
+    v_cache_key = (verify_m, ())
+    v_full_sig = (sig, verify_m, (), id(None), int(rope_table.data_ptr()), int(rope_table.shape[0]))
+    v_meta_len = ((7 * verify_m + 7) // 8) * 8
+    model._whole_verify_graphs[v_cache_key] = {
+        "sig": v_full_sig,
+        "host_meta_i32": torch.zeros((v_meta_len,), dtype=torch.int32),
+        "static_meta_gpu": torch.zeros((v_meta_len,), dtype=torch.int32),
+        "static_ple_emb": None,
+        "static_ple_padded": None,
+        "static_logits": torch.zeros((verify_m, 128), dtype=torch.bfloat16),
+        "static_next_tok": torch.zeros((verify_m,), dtype=torch.long),
+        "static_last_hc": torch.zeros((1, verify_m, 4, 64), dtype=torch.bfloat16),
+        "static_last_out": torch.zeros((1, verify_m, 64), dtype=torch.bfloat16),
+        "static_tap_outs": {},
+        "static_kv_arange": None,
+        "commit_graphs": None,
+        "graph": SimpleNamespace(replay=lambda: events.append("verify_replay")),
+    }
+    events.clear()
+    model._run_whole_verify_graph_step(sig, [1, 2, 3, 4], 4, 4, [None, None], None, torch.bfloat16, 8, None)
+    assert events == [
+        ("ring_begin", 3, "cpu", verify_m, False),
+        "verify_replay",
+        ("ring_end", "cpu"),
+    ]
+    # With draft_tail set, skips continuous ring to avoid uncredited drafter over-crediting.
+    draft_tail = lambda *a: None  # noqa: E731
+    v_full_sig_dt = (sig, verify_m, (), id(draft_tail), int(rope_table.data_ptr()), int(rope_table.shape[0]))
+    model._whole_verify_graphs[v_cache_key]["sig"] = v_full_sig_dt
+    events.clear()
+    model._run_whole_verify_graph_step(
+        sig, [1, 2, 3, 4], 4, 4, [None, None], None, torch.bfloat16, 8, None, draft_tail=draft_tail,
+    )
+    assert events == ["verify_replay"]
+
+    # 3. `_fast_token_plan` (`_execute_fast_token_plan`): wraps strictly INSIDE VBAR pin scope!
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "ring")
+    fake_vbar = SimpleNamespace(
+        base_addr=0x1000000,
+        fault=lambda alloc, size: (events.append(("vbar_fault", alloc, size)) or [7]),
+        unpin=lambda alloc, size: events.append(("vbar_unpin", alloc, size)),
+    )
+    pos = torch.zeros((8,), dtype=torch.int64)
+    seqlen = torch.ones((1,), dtype=torch.int32)
+    tracker = {"step": -1, "tree": None}
+    kv0 = qwen4.Qwen4LinearKV(
+        torch.zeros((1, 128, 3), dtype=torch.bfloat16),
+        torch.zeros((1, 2, 16, 16), dtype=torch.float32),
+        4, pos, seqlen,
+    )
+    kv1 = qwen4.QSAKVCache.create(1, 1, 64, 32, 16, 4, torch.device("cpu"), torch.bfloat16, (pos, seqlen, tracker))
+    kv1.index = 4
+    past_kvs = [kv0, kv1]
+    res_hc = torch.zeros((1, 1, 4, 64), dtype=torch.bfloat16)
+    shared_buf = {
+        "static_hc": [torch.zeros((1, 1, 4, 64), dtype=torch.bfloat16), torch.zeros((1, 1, 4, 64), dtype=torch.bfloat16)],
+    }
+    fast_entries = [
+        {
+            "layer_idx": 0,
+            "layer_indices": (0,),
+            "buf_out": res_hc,
+            "graph": SimpleNamespace(replay=lambda: events.append("fast_replay_0")),
+            "updates": (),
+            "vbar_pages": {id(fake_vbar): (fake_vbar, {0})},
+            "vbar_page_serials": {id(fake_vbar): {0: 7}},
+        },
+        {
+            "layer_idx": 1,
+            "layer_indices": (1,),
+            "buf_out": res_hc,
+            "graph": SimpleNamespace(replay=lambda: events.append("fast_replay_1")),
+            "updates": (),
+            "vbar_pages": {id(fake_vbar): (fake_vbar, {0})},
+            "vbar_page_serials": {id(fake_vbar): {0: 7}},
+        },
+    ]
+
+    # 3a. Non-slab `mode == "ring"`: vbar_fault -> ring_begin -> replays -> ring_end -> vbar_unpin!
+    events.clear()
+    fast_done, stale = model._execute_fast_token_plan(
+        fast_entries, None, res_hc, shared_buf, past_kvs, past_kvs, [], None,
+        seq_len=1, verifying=False, counters=None,
+    )
+    assert fast_done is True and stale is None
+    assert events == [
+        ("vbar_fault", 0x1000000, 32 << 20),
+        ("ring_begin", 2, "cpu", 1, False),
+        "fast_replay_0",
+        "fast_replay_1",
+        ("ring_end", "cpu"),
+        ("vbar_unpin", 0x1000000, 32 << 20),
+    ]
+
+    # 3b. Exception during `_fast_token_plan` replay STILL calls `prefetch_ring_end` STRICTLY BEFORE `vbar_unpin`!
+    def _boom_fast():
+        events.append("fast_replay_1_boom")
+        raise RuntimeError("fast_plan_boom")
+
+    fast_entries[1]["graph"] = SimpleNamespace(replay=_boom_fast)
+    model._clear_fast_token_plan()
+    events.clear()
+    with pytest.raises(RuntimeError, match="fast_plan_boom"):
+        model._execute_fast_token_plan(
+            fast_entries, None, res_hc, shared_buf, past_kvs, past_kvs, [], None,
+            seq_len=1, verifying=False, counters=None,
+        )
+    assert events == [
+        ("vbar_fault", 0x1000000, 32 << 20),
+        ("ring_begin", 2, "cpu", 1, False),
+        "fast_replay_0",
+        "fast_replay_1_boom",
+        ("ring_end", "cpu"),
+        ("vbar_unpin", 0x1000000, 32 << 20),
+    ]
+
+    # 3c. `mode == "off"`: ZERO ring calls on `_fast_token_plan`!
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "off")
+    fast_entries[1]["graph"] = SimpleNamespace(replay=lambda: events.append("fast_replay_1_off"))
+    model._clear_fast_token_plan()
+    events.clear()
+    fast_done, stale = model._execute_fast_token_plan(
+        fast_entries, None, res_hc, shared_buf, past_kvs, past_kvs, [], None,
+        seq_len=1, verifying=False, counters=None,
+    )
+    assert fast_done is True and stale is None
+    assert events == [
+        ("vbar_fault", 0x1000000, 32 << 20),
+        "fast_replay_0",
+        "fast_replay_1_off",
+        ("vbar_unpin", 0x1000000, 32 << 20),
+    ]
+
+    # 3d. Slabbed `_fast_token_plan` (`post_graph is not None`): skips continuous ring even in `mode == "ring"`!
+    monkeypatch.setenv("COMFY_MOE_PREFETCH_MODE", "ring")
+    slab_fast_entries = [
+        {**fast_entries[0], "post_graph": SimpleNamespace(replay=lambda: events.append("slab_post_0"))},
+    ]
+    monkeypatch.setattr(model, "_replay_slab", lambda e: events.append("replay_slab_0"))
+    model._clear_fast_token_plan()
+    events.clear()
+    fast_done, stale = model._execute_fast_token_plan(
+        slab_fast_entries, None, res_hc, shared_buf, past_kvs, past_kvs, [], None,
+        seq_len=1, verifying=False, counters=None,
+    )
+    assert fast_done is True and stale is None
+    assert events == [
+        ("vbar_fault", 0x1000000, 32 << 20),
+        "replay_slab_0",
+        ("vbar_unpin", 0x1000000, 32 << 20),
+    ]
 
 
 def test_static_cache_sigs_skip_ungrouped_kv_cache_and_keep_delta_cache(monkeypatch):

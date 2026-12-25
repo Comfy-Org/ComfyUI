@@ -61,11 +61,11 @@ from .llama import (
 from .qwen35 import Qwen35VisionModel, QWEN35_VISION_DEFAULTS, apply_partial_rope
 from .qwen4_dflash2 import Qwen4DFlash2Drafter, load_dflash2_weights
 
-_VALID_MOE_PREFETCH_MODES = ("off", "tail", "spine_tail")
+_VALID_MOE_PREFETCH_MODES = ("off", "tail", "spine_tail", "ring")
 
 
 def resolve_moe_prefetch_mode() -> str:
-    """Resolve `COMFY_MOE_PREFETCH_MODE` (`off` | `tail` | `spine_tail`, default `off`)."""
+    """Resolve `COMFY_MOE_PREFETCH_MODE` (`off` | `tail` | `spine_tail` | `ring`, default `off`)."""
     raw = os.environ.get("COMFY_MOE_PREFETCH_MODE", "off").strip().lower()
     if raw not in _VALID_MOE_PREFETCH_MODES:
         raise ValueError(
@@ -981,6 +981,9 @@ def _chunk_gated_delta_rule(
 class Qwen4LinearKV(FixedKV):
     """DeltaNet recurrent/conv state on the FixedKV interface for KVCacheModel & ModelState."""
 
+    # `qwen4_gdn_decode_f32` credits CREDIT_DELTA for the FP32 recurrent state when seq_len == 1.
+    prefetch_credit = "delta"
+
     def prepare(self, num_tokens):
         pass
 
@@ -991,6 +994,23 @@ class Qwen4LinearKV(FixedKV):
     @property
     def recurrent_state(self):
         return self.value
+
+    def prefetch_region_state(self, seq_len, device=None):
+        """O(1) DeltaNet recurrent state descriptor metadata for `qwen4_gdn_decode_f32`."""
+        if seq_len != 1:
+            return ()
+        state = self._live_tensor("value", device=device)
+        if state is None or not state.is_contiguous() or state.dtype != torch.float32:
+            return None
+        return (state.data_ptr(), 0, 1, state.numel() * state.element_size(), state.stride(), (state.shape, state.dtype))
+
+    def prefetch_regions(self, seq_len, device=None):
+        if seq_len != 1:
+            return []
+        state = self._live_tensor("value", device=device)
+        if state is None or not state.is_contiguous() or state.dtype != torch.float32:
+            return None
+        return [(state.data_ptr(), state.numel() * state.element_size())]
 
 
 def _commit_gdn(conv_state, state, inputs, n_accept):
@@ -1674,6 +1694,26 @@ class Qwen4Attention(nn.Module):
                 if proj_out is not None:
                     return proj_out
         return self.o_proj(output * torch.sigmoid(gate.float()).to(output.dtype))
+
+    def kernel_attend(self, cache, seq_len: int = 1) -> bool:
+        """Return True iff graphed decode dispatches `flash_attention_decode_gqa` (which emits CREDIT_KV)."""
+        if cache is None or seq_len != 1 or self.head_dim != 256:
+            return False
+        key = cache._live_tensor("key") if hasattr(cache, "_live_tensor") else getattr(cache, "key", None)
+        val = cache._live_tensor("value") if hasattr(cache, "_live_tensor") else getattr(cache, "value", None)
+        if key is None or val is None or key.dtype != torch.bfloat16:
+            return False
+        if getattr(cache, "k_sink", None) is not None or getattr(cache, "tail", None) is not None:
+            return False
+        use_qsa = self.indexer is not None and self.compress_ratio > 1 and self.indexer_budget >= self.compress_ratio
+        if use_qsa and getattr(cache, "capacity", 0) > self.indexer_budget:
+            return False
+        dev = key.device
+        if dev.type != "cuda":
+            return False
+        if comfy.ops.resolve_comfy_kitchen_nvrtc_op("mt8_butterfly_gqa_verify_m", dev) is not None:
+            return False
+        return comfy_kitchen is not None and bool(comfy_kitchen.flash_attention_decode_gqa_is_available(dev, key.dtype))
 
     def _run_attention(self, xq, xk, xv, mask, optimized_attention):
         gqa_kwargs = {"enable_gqa": True} if self.num_heads != self.num_kv_heads else {}
@@ -3615,6 +3655,88 @@ class Qwen4PLE(nn.Module):
 # Transformer Block, Backbone, and MTP Head
 # ==============================================================================
 
+def _qwen4_linear_prefetch_read(mod: Optional[nn.Module], seq_len: int) -> Any:
+    """Map one Qwen4 linear module to its 1:1 hooked NVRTC consumer-credited prefetch item."""
+    if mod is None or getattr(mod, "_comfy_host_only", False):
+        return None
+    adp = getattr(mod, "_dp4a_adapter", None)
+    if adp is not None and getattr(adp, "is_group32", False) and not getattr(adp, "convrot", False):
+        return mod
+    if hasattr(mod, "_v"):
+        if not comfy.model_prefetch._vbar_slot_is_resident(mod):
+            return mod
+        w = getattr(mod, "_v_weight", None)
+        if w is None:
+            return (getattr(mod, "weight", None), 0) if getattr(mod, "weight", None) is not None else mod
+        if isinstance(w, comfy.ops.QuantizedTensor):
+            return mod
+        if (
+            isinstance(w, torch.Tensor)
+            and w.ndim == 2
+            and w.dtype == torch.bfloat16
+            and 1 <= seq_len <= 16
+            and (w.shape[1] % 8) == 0
+            and getattr(mod, "bias", None) is None
+        ):
+            return (w, 0)
+        return None
+    w = getattr(mod, "weight", None)
+    if isinstance(w, comfy.ops.QuantizedTensor):
+        return mod
+    if (
+        isinstance(w, torch.Tensor)
+        and w.ndim == 2
+        and w.dtype == torch.bfloat16
+        and 1 <= seq_len <= 16
+        and (w.shape[1] % 8) == 0
+        and getattr(mod, "bias", None) is None
+    ):
+        return (w, 0)
+    return None
+
+
+def _hc_prefetch_reads(hc: HyperConnection, seq_len: int) -> list[Any]:
+    """Return hooked Hyper-Connection weight reads (`W_down`, `W_inject`, `W_up`; excludes tiny `hc_norm`)."""
+    reads: list[Any] = []
+    for mod in (hc.input_mix_weight_down, hc.block_inject_weight, hc.input_mix_weight_up):
+        item = _qwen4_linear_prefetch_read(mod, seq_len)
+        if item is not None:
+            reads.append(item)
+    return reads
+
+
+class _Qwen4RingTail:
+    """Tail descriptor for `hyper_connection_mixer` + dense `lm_head` inside monolithic graphed steps."""
+
+    def __init__(self, mixer: HyperConnection, lm_head: Optional[nn.Module]):
+        self._mixer = mixer
+        self._lm_head = lm_head
+
+    def prefetch_reads(self, cache, seq_len: int = 1) -> list[Any]:
+        reads = _hc_prefetch_reads(self._mixer, seq_len)
+        if self._lm_head is not None:
+            item = _qwen4_linear_prefetch_read(self._lm_head, seq_len)
+            if item is not None:
+                reads.append(item)
+        return reads
+
+
+class _Qwen4RingSequence:
+    """Weakref-able sequence of ring layers for `prefetch_ring_begin` without mutating `nn.Module` children."""
+
+    def __init__(self, items):
+        self._items = tuple(items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __getitem__(self, idx):
+        return self._items[idx]
+
+
 class Qwen4TransformerBlock(nn.Module):
     def __init__(self, config: Qwen4Config, index: int, layer_type: Optional[str] = None, device=None, dtype=None, ops=None):
         super().__init__()
@@ -3649,10 +3771,95 @@ class Qwen4TransformerBlock(nn.Module):
             mods.append(self.self_attn)
         mods.append(self.mlp_hyper_connection)
         if isinstance(self.mlp, Qwen4SparseMoe):
-            mods.extend((self.mlp.gate, self.mlp.shared_expert, self.mlp.shared_expert_gate))
+            mods.extend((self.mlp.shared_expert, self.mlp.shared_expert_gate, self.mlp.gate))
         else:
             mods.append(self.mlp)
         return mods
+
+    def prefetch_reads(self, cache, seq_len: int = 1) -> list[Any]:
+        """Return exact decode weight/cache reads for the continuous credit-paced L2 prefetch ring.
+
+        Emits hooked NVRTC kernel weight tensors only (e.g. `adp.qweight` bytes for `w8a8_g32`,
+        BF16 weights for `qwen4_hc_pre_mix_bf16` / `qwen4_bf16_linear_smallm`, FP32 GDN recurrent
+        state when `seq_len == 1`), strictly excluding `mlp.experts`, scales, and tiny norms so
+        ring descriptor bytes match consumer kernel credits 1:1.
+        """
+        reads: list[Any] = []
+        if self.ple is not None:
+            for mod in (self.ple.key_proj, self.ple.value_proj):
+                item = _qwen4_linear_prefetch_read(mod, seq_len)
+                if item is not None:
+                    reads.append(item)
+
+        reads.extend(_hc_prefetch_reads(self.attn_hyper_connection, seq_len))
+
+        if self.layer_type == "linear_attention":
+            a = self.linear_attn
+            for mod in (a.in_proj_qkv, a.in_proj_z):
+                item = _qwen4_linear_prefetch_read(mod, seq_len)
+                if item is not None:
+                    reads.append(item)
+            ba_cached = getattr(a, "_ba_fused_cache", None)
+            if (
+                ba_cached is not None
+                and isinstance(ba_cached[1], torch.Tensor)
+                and ba_cached[1].dtype == torch.bfloat16
+                and 1 <= seq_len <= 16
+                and (ba_cached[1].shape[1] % 8) == 0
+            ):
+                reads.append((ba_cached[1], 0))
+            else:
+                for mod in (a.in_proj_b, a.in_proj_a):
+                    item = _qwen4_linear_prefetch_read(mod, seq_len)
+                    if item is not None:
+                        reads.append(item)
+            if cache is not None and seq_len == 1 and getattr(cache, "prefetch_credit", None) == "delta":
+                state = cache._live_tensor("value") if hasattr(cache, "_live_tensor") else getattr(cache, "recurrent_state", None)
+                if state is not None and state.dtype == torch.float32 and (
+                    state.device.type != "cuda"
+                    or comfy.ops.resolve_comfy_kitchen_nvrtc_op("qwen4_gdn_decode_f32", state.device) is not None
+                ):
+                    reads.append(cache)
+            out_item = _qwen4_linear_prefetch_read(a.out_proj, seq_len)
+            if out_item is not None:
+                reads.append(out_item)
+        else:
+            a = self.self_attn
+            for mod in (a.q_proj, a.k_proj, a.v_proj):
+                item = _qwen4_linear_prefetch_read(mod, seq_len)
+                if item is not None:
+                    reads.append(item)
+            if a.indexer is not None and a.compress_ratio > 1 and a.indexer_budget >= a.compress_ratio:
+                idx_item = _qwen4_linear_prefetch_read(a.indexer.index_qk_proj, seq_len)
+                if idx_item is not None:
+                    reads.append(idx_item)
+            if a.kernel_attend(cache, seq_len):
+                reads.append(cache)
+            out_item = _qwen4_linear_prefetch_read(a.o_proj, seq_len)
+            if out_item is not None:
+                reads.append(out_item)
+
+        reads.extend(_hc_prefetch_reads(self.mlp_hyper_connection, seq_len))
+
+        if isinstance(self.mlp, Qwen4SparseMoe):
+            sh = self.mlp.shared_expert
+            sh_mods = (sh.gate_up_proj, sh.down_proj) if sh.merged_mlp else (sh.gate_proj, sh.up_proj, sh.down_proj)
+            for mod in sh_mods:
+                item = _qwen4_linear_prefetch_read(mod, seq_len)
+                if item is not None:
+                    reads.append(item)
+            for mod in (self.mlp.shared_expert_gate, self.mlp.gate):
+                item = _qwen4_linear_prefetch_read(mod, seq_len)
+                if item is not None:
+                    reads.append(item)
+        else:
+            m = self.mlp
+            m_mods = (m.gate_up_proj, m.down_proj) if m.merged_mlp else (m.gate_proj, m.up_proj, m.down_proj)
+            for mod in m_mods:
+                item = _qwen4_linear_prefetch_read(mod, seq_len)
+                if item is not None:
+                    reads.append(item)
+        return reads
 
     def forward(
         self,
@@ -4106,6 +4313,7 @@ class Qwen4Transformer(nn.Module):
         self._graph_pools: dict[str, Any] = {}
         self._decode_graph_buffers: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._fast_token_plan: Optional[dict[str, Any]] = None
+        self._ring_layers_with_tail: Optional[tuple[tuple[int, int], _Qwen4RingSequence]] = None
         self._last_decode_tail_ctx: Optional[tuple[int, tuple[Any, ...], dict[str, Any]]] = None
 
         if config.num_experts:
@@ -4133,6 +4341,21 @@ class Qwen4Transformer(nn.Module):
             specs = [bank.slab_spec() for bank in banks]
             for bank, count in zip(banks, _slab_capacities(specs, budget)):
                 bank.capacity = min(count, bank.max_slots) if bank.max_slots else count
+
+    def _get_ring_targets(self, past_key_values, *, include_tail: bool) -> tuple[Any, Any]:
+        """Return `(ring_layers, ring_caches)` for continuous credit-paced `prefetch_ring_begin`."""
+        if not include_tail:
+            return self.layers, past_key_values
+        lm_head = self.lm_head if (self._screened_head is None and hasattr(self, "lm_head")) else None
+        key = (id(self.hyper_connection_mixer), id(lm_head))
+        cached = getattr(self, "_ring_layers_with_tail", None)
+        if cached is not None and cached[0] == key:
+            seq = cached[1]
+        else:
+            seq = _Qwen4RingSequence((*self.layers, _Qwen4RingTail(self.hyper_connection_mixer, lm_head)))
+            self._ring_layers_with_tail = (key, seq)
+        caches = None if past_key_values is None else (*past_key_values, None)
+        return seq, caches
 
     def _clear_fast_token_plan(self):
         if self._fast_token_plan is not None:
@@ -4174,6 +4397,7 @@ class Qwen4Transformer(nn.Module):
         """Reset and clear all captured CUDA Graphs, pooled decode KV caches, RoPE tables, and capture streams."""
         comfy.model_prefetch.invalidate_prefetch_ring(retire=True)
         self._moe_prefetch_table = None
+        self._ring_layers_with_tail = None
         n = (
             len(self._block_graphs) + self._clear_tail_graphs() + self._clear_slot_buffers()
             + (1 if self._whole_graph is not None else 0)
@@ -4270,6 +4494,7 @@ class Qwen4Transformer(nn.Module):
         """Selectively drop CUDA Graphs whose VBAR pages are being or have been evicted."""
         comfy.model_prefetch.invalidate_prefetch_ring(retire=True)
         self._moe_prefetch_table = None
+        self._ring_layers_with_tail = None
         if self.config.ple_layer_idx >= 0:
             self.layers[self.config.ple_layer_idx].ple.gpu_cache = None
         dropped = self._clear_slot_buffers()
@@ -4676,7 +4901,17 @@ class Qwen4Transformer(nn.Module):
         entry = self._whole_graph
         if entry is not None and entry["sig"] == full_sig:
             _update_static_inputs(entry)
-            entry["graph"].replay()
+            if resolve_moe_prefetch_mode() == "ring":
+                ring_layers, ring_caches = self._get_ring_targets(past_key_values, include_tail=True)
+                comfy.model_prefetch.prefetch_ring_begin(
+                    ring_layers, dev, 1, ring_caches, require_malloc_graph=False,
+                )
+                try:
+                    entry["graph"].replay()
+                finally:
+                    comfy.model_prefetch.prefetch_ring_end(dev)
+            else:
+                entry["graph"].replay()
             if counters is not None:
                 counters.forward_calls += 1
                 counters.tokens_processed += 1
@@ -4766,6 +5001,9 @@ class Qwen4Transformer(nn.Module):
         # Step 2: Capture the entire 40-layer + lm_head + argmax graph ONCE, then replay once for this step!
         _update_static_inputs(warm)
         sm = warm["static_meta_gpu"]
+        # Ensure ring state is initialized BEFORE capture so consumer_state_ptr(dev) != 0 is baked into NVRTC launches.
+        if resolve_moe_prefetch_mode() == "ring":
+            comfy.model_prefetch._prefetch_ring_is_available(dev)
         # Atomically retire live issuers and block concurrent launches across CUDA graph capture.
         cap_stream = self._get_graph_capture_stream(dev)
         cur_stream = torch.cuda.current_stream(dev)
@@ -4945,7 +5183,17 @@ class Qwen4Transformer(nn.Module):
         entry = self._whole_verify_graphs.get(cache_key)
         if entry is not None and entry["sig"] == full_sig:
             _update_static_inputs(entry)
-            entry["graph"].replay()
+            if resolve_moe_prefetch_mode() == "ring" and draft_tail is None:
+                ring_layers, ring_caches = self._get_ring_targets(past_key_values, include_tail=True)
+                comfy.model_prefetch.prefetch_ring_begin(
+                    ring_layers, dev, verify_m, ring_caches, require_malloc_graph=False,
+                )
+                try:
+                    entry["graph"].replay()
+                finally:
+                    comfy.model_prefetch.prefetch_ring_end(dev)
+            else:
+                entry["graph"].replay()
             if counters is not None:
                 counters.forward_calls += 1
                 counters.tokens_processed += verify_m
@@ -5086,6 +5334,9 @@ class Qwen4Transformer(nn.Module):
 
         _update_static_inputs(warm)
         sm = warm["static_meta_gpu"]
+        # Ensure ring state is initialized BEFORE capture so consumer_state_ptr(dev) != 0 is baked into NVRTC launches.
+        if resolve_moe_prefetch_mode() == "ring" and draft_tail is None:
+            comfy.model_prefetch._prefetch_ring_is_available(dev)
         # Atomically retire live issuers and block concurrent launches across CUDA graph capture.
         cap_stream = self._get_graph_capture_stream(dev)
         cur_stream = torch.cuda.current_stream(dev)
@@ -5469,6 +5720,97 @@ class Qwen4Transformer(nn.Module):
                 return True
         return False
 
+    def _execute_fast_token_plan(
+        self,
+        fast_entries: list[dict[str, Any]],
+        tail_entry: Optional[dict[str, Any]],
+        res_hc: torch.Tensor,
+        shared: dict[str, Any],
+        past_key_values: list[Any],
+        next_key_values: list[Any],
+        gdn_commits: list[Any],
+        ple_state: Optional[PLEState],
+        *,
+        seq_len: int,
+        verifying: bool,
+        counters: Optional[Any],
+    ) -> tuple[bool, Any]:
+        """Pin contiguous VBAR spans, run fast-token replays (wrapped in continuous ring when `mode == "ring"`), and unpin."""
+        tail_ok = tail_entry is not None
+        spans = self._get_fast_token_plan(fast_entries, tail_entry)
+        pinned: list[tuple[Any, int, int]] = []
+        stale = None
+        fast_done = False
+        try:
+            for vb, p0, p1, alloc, size, expected in spans:
+                sig = vb.fault(alloc, size)
+                if sig is None:
+                    stale = (id(vb), range(p0, p1))
+                    break
+                pinned.append((vb, alloc, size))
+                for offset, serial in expected:
+                    if int(sig[offset]) != serial:
+                        stale = (id(vb), {p0 + i for i, s in expected if int(sig[i]) != s})
+                        break
+                if stale is not None:
+                    break
+            if stale is None:
+                shared["static_hc"][0].copy_(res_hc)
+                mode = resolve_moe_prefetch_mode()
+                is_slabbed = any(e.get("post_graph") is not None for e in fast_entries)
+                use_ring = (
+                    mode == "ring"
+                    and not is_slabbed
+                    and (not tail_ok or tail_entry.get("draft_tail") is None)
+                )
+                if use_ring:
+                    ring_layers, ring_caches = self._get_ring_targets(
+                        past_key_values, include_tail=tail_ok,
+                    )
+                    comfy.model_prefetch.prefetch_ring_begin(
+                        ring_layers, res_hc.device, seq_len, ring_caches, require_malloc_graph=False,
+                    )
+                    try:
+                        for replay in self._fast_token_plan["replays"]:
+                            replay()
+                    finally:
+                        comfy.model_prefetch.prefetch_ring_end(res_hc.device)
+                elif mode in ("tail", "spine_tail"):
+                    try:
+                        for replay in self._fast_token_plan["replays"]:
+                            replay()
+                    finally:
+                        comfy.model_prefetch.prefetch_ring_end(res_hc.device)
+                else:
+                    for replay in self._fast_token_plan["replays"]:
+                        replay()
+                for idx, commit, inputs in self._fast_token_plan["updates"]:
+                    gdn_commits.append((past_key_values[idx], commit, inputs))
+                if not verifying:
+                    for kv in next_key_values:
+                        kv.advance(seq_len)
+                    if ple_state is not None and self.config.ple_layer_idx >= 0:
+                        ple_state.advance(seq_len)
+                if counters is not None:
+                    counters.layers_executed += len(self.layers)
+                    for lt in self.config.layer_types:
+                        if lt == "linear_attention":
+                            counters.gdn_layers_executed += 1
+                        else:
+                            counters.qsa_layers_executed += 1
+                    if hasattr(counters, "graph_block_replays"):
+                        counters.graph_block_replays += len(fast_entries)
+                    if tail_ok:
+                        if hasattr(counters, "tail_graph_replays"):
+                            counters.tail_graph_replays += 1
+                        if self._screened_head is None and hasattr(self, "lm_head"):
+                            counters.dense_lm_head_calls += 1
+                fast_done = True
+        finally:
+            for vb, alloc, size in pinned:
+                vb.unpin(alloc, size)
+        return fast_done, stale
+
     def _get_fast_token_plan(
         self,
         fast_entries: list[dict[str, Any]],
@@ -5531,7 +5873,9 @@ class Qwen4Transformer(nn.Module):
         if layer_idx < 0 or layer_idx >= len(self.layers):
             return False
         mode = resolve_moe_prefetch_mode()
-        if mode == "off" or (phase == "spine" and mode != "spine_tail"):
+        if mode in ("off", "ring"):
+            return False
+        if phase == "spine" and (mode != "spine_tail" and not (mode == "tail" and layer_idx == 0)):
             return False
         dev = comfy.model_prefetch._normalize_cuda_device(device)
         raw_env = os.environ.get("COMFY_PREFETCH_RING_LOOKAHEAD_MIB", "")
@@ -5593,13 +5937,17 @@ class Qwen4Transformer(nn.Module):
         buf_out = entry.get("buf_out")
         if "layer_idx" not in entry or buf_out is None:
             return entry["graph"].replay()
-        idx = entry["layer_idx"]
+        mode = resolve_moe_prefetch_mode()
+        if mode in ("off", "ring"):
+            return entry["graph"].replay()
+        layer_indices = entry.get("layer_indices")
+        idx = layer_indices[0] if layer_indices else entry["layer_idx"]
+        next_idx = (layer_indices[-1] + 1) if layer_indices else (idx + 1)
         dev = buf_out.device
         seq_len = int(buf_out.shape[1]) if buf_out.ndim >= 2 else 1
         self._moe_prefetch_spine_once(idx, dev, seq_len, phase="spine")
         entry["graph"].replay()
-        comfy.model_prefetch.prefetch_ring_end(dev)
-        self._moe_prefetch_spine_once(idx + 1, dev, seq_len, phase="tail")
+        self._moe_prefetch_spine_once(next_idx, dev, seq_len, phase="tail")
 
     def _decode_layer_groups(
         self,
@@ -5877,11 +6225,13 @@ class Qwen4Transformer(nn.Module):
         if not self._storage_current(entry):
             self._invalidate_block_graph(entry["group_key"])
             return False
-        idx = entry["layer_idx"]
+        layer_indices = entry.get("layer_indices")
+        idx = layer_indices[0] if layer_indices else entry["layer_idx"]
+        next_idx = (layer_indices[-1] + 1) if layer_indices else (idx + 1)
         buf_out = entry.get("buf_out")
         dev = buf_out.device if buf_out is not None else None
         seq_len = int(buf_out.shape[1]) if (buf_out is not None and buf_out.ndim >= 2) else 1
-        # Phase A: Bounded pre-expert dense spine prefetch, stopped at the routed-expert barrier.
+        # Phase A: Bounded pre-expert dense spine prefetch (layer 0 only in `tail`, all layers in `spine_tail`).
         if allow_prefetch and dev is not None:
             self._moe_prefetch_spine_once(idx, dev, seq_len, phase="spine")
         entry["graph"].replay()
@@ -5901,19 +6251,21 @@ class Qwen4Transformer(nn.Module):
                 x, inject = entry["deferred_moe"]
                 hc = (layer.mlp_hyper_connection, entry["buf_out"], inject)
                 mlp._slab_graph_output(x, route, shared, hc, resolved=False)
-                # Phase C: Expert-tail finite prefetch of next block's VBAR-resident spine/QKVZ.
+                # Phase C: Expert-tail finite prefetch AFTER multi-pass H2D fallback.
                 if allow_prefetch and dev is not None:
-                    self._moe_prefetch_spine_once(idx + 1, dev, seq_len, phase="tail")
+                    self._moe_prefetch_spine_once(next_idx, dev, seq_len, phase="tail")
                 return
             slab.remap(ids, routes, hot, mlp._exec_counters)
         except Exception:
             self._drop_page_graphs(lambda graph: graph.get("layer_idx") == idx)
             mlp.experts.release_slab_storage()
             raise
-        entry["post_graph"].replay()
         # Phase C: Expert-tail finite prefetch of next block's VBAR-resident spine/QKVZ.
+        # Launched AFTER slab.remap() H2D and BEFORE post_graph.replay() so side-stream
+        # prefetch overlaps 100% with routed NVFP4 expert compute + combine.
         if allow_prefetch and dev is not None:
-            self._moe_prefetch_spine_once(idx + 1, dev, seq_len, phase="tail")
+            self._moe_prefetch_spine_once(next_idx, dev, seq_len, phase="tail")
+        entry["post_graph"].replay()
 
     def _replay_block(self, entry, past_key_values, gdn_commits, *, allow_prefetch: bool = True):
         if entry.get("post_graph") is not None:
@@ -5923,7 +6275,9 @@ class Qwen4Transformer(nn.Module):
             self._invalidate_block_graph(entry["group_key"])
             return False
         elif entry.get("deferred_moe"):
-            idx = entry["layer_idx"]
+            layer_indices = entry.get("layer_indices")
+            idx = layer_indices[0] if layer_indices else entry["layer_idx"]
+            next_idx = (layer_indices[-1] + 1) if layer_indices else (idx + 1)
             buf_out = entry.get("buf_out")
             dev = buf_out.device if buf_out is not None else None
             seq_len = int(buf_out.shape[1]) if (buf_out is not None and buf_out.ndim >= 2) else 1
@@ -5939,19 +6293,19 @@ class Qwen4Transformer(nn.Module):
             if output is not residual:
                 residual.copy_(output)
             if allow_prefetch and dev is not None:
-                self._moe_prefetch_spine_once(idx + 1, dev, seq_len, phase="tail")
+                self._moe_prefetch_spine_once(next_idx, dev, seq_len, phase="tail")
         else:
-            idx = entry.get("layer_idx")
+            layer_indices = entry.get("layer_indices")
+            idx = layer_indices[0] if layer_indices else entry.get("layer_idx")
+            next_idx = (layer_indices[-1] + 1) if layer_indices else ((idx + 1) if idx is not None else None)
             buf_out = entry.get("buf_out")
             dev = buf_out.device if (idx is not None and buf_out is not None) else None
             seq_len = int(buf_out.shape[1]) if (buf_out is not None and buf_out.ndim >= 2) else 1
             if allow_prefetch and dev is not None:
                 self._moe_prefetch_spine_once(idx, dev, seq_len, phase="spine")
             entry["graph"].replay()
-            if dev is not None:
-                comfy.model_prefetch.prefetch_ring_end(dev)
-                if allow_prefetch:
-                    self._moe_prefetch_spine_once(idx + 1, dev, seq_len, phase="tail")
+            if allow_prefetch and dev is not None and next_idx is not None:
+                self._moe_prefetch_spine_once(next_idx, dev, seq_len, phase="tail")
         for idx, commit, inputs in entry["updates"]:
             gdn_commits.append((past_key_values[idx], commit, inputs))
         return True
@@ -6029,6 +6383,9 @@ class Qwen4Transformer(nn.Module):
                 counters.graph_block_eager_fallbacks += 1
             return None
 
+        # Ensure ring state is initialized BEFORE capture so consumer_state_ptr(dev) != 0 is baked into NVRTC launches.
+        if resolve_moe_prefetch_mode() == "ring":
+            comfy.model_prefetch._prefetch_ring_is_available(dev)
         # Atomically retire live issuers and block concurrent launches across CUDA graph capture.
         cap_stream = self._get_graph_capture_stream(dev)
         cur_stream = torch.cuda.current_stream(dev)
@@ -6083,7 +6440,7 @@ class Qwen4Transformer(nn.Module):
             **vbar_meta, "sig": full_sig, "graph": graph, "updates": updates,
             "post_graph": post_graph, "slab_inputs": slab_inputs,
             "group_key": group_key, "routing_refs": routing_refs, "storage_generation": storage_generation,
-            "deferred_moe": deferred_moe, "layer_idx": layer_indices[0],
+            "deferred_moe": deferred_moe, "layer_idx": layer_indices[0], "layer_indices": tuple(layer_indices),
             "graph_gen": self._graph_generation, "shared_key": shared_key,
             "in_slot": in_slot, "buf_in": buf_in, "buf_out": buf_out,
             "kv_ptrs": kv_fast[0] if kv_fast is not None else None,
@@ -6323,29 +6680,32 @@ class Qwen4Transformer(nn.Module):
                 else:
                     static_in = res_hc.detach().clone()
 
+            if resolve_moe_prefetch_mode() == "ring":
+                comfy.model_prefetch._prefetch_ring_is_available(dev)
             cur_stream = torch.cuda.current_stream(dev)
-            torch.cuda.synchronize(dev)
-            cap_stream.wait_stream(cur_stream)
             # Keep DFlash2 tail captures in their own graph pool so resetting a
             # request-scoped draft_tail releases its private pool immediately
             # without growing the shared block-graph pool across cycles.
             graph_pool = None if draft_tail is not None else self._get_graph_pool(dev)
             graph = torch.cuda.CUDAGraph()
             try:
-                graph_ctx = (
-                    torch.cuda.graph(graph, stream=cap_stream, capture_error_mode="thread_local")
-                    if graph_pool is None
-                    else torch.cuda.graph(
-                        graph,
-                        pool=graph_pool,
-                        stream=cap_stream,
-                        capture_error_mode="thread_local",
+                with comfy.model_prefetch.graph_capture_scope(dev):
+                    torch.cuda.synchronize(dev)
+                    cap_stream.wait_stream(cur_stream)
+                    graph_ctx = (
+                        torch.cuda.graph(graph, stream=cap_stream, capture_error_mode="thread_local")
+                        if graph_pool is None
+                        else torch.cuda.graph(
+                            graph,
+                            pool=graph_pool,
+                            stream=cap_stream,
+                            capture_error_mode="thread_local",
+                        )
                     )
-                )
-                with graph_ctx:
-                    static_logits, static_next_tok = self._project_tail(static_in, greedy_only)
-                    if draft_tail is not None:
-                        draft_tail(shared["ids"], static_next_tok.flatten(), shared["taps"], shared["positions"][:1])
+                    with graph_ctx:
+                        static_logits, static_next_tok = self._project_tail(static_in, greedy_only)
+                        if draft_tail is not None:
+                            draft_tail(shared["ids"], static_next_tok.flatten(), shared["taps"], shared["positions"][:1])
             except RuntimeError:
                 _reset_cuda_graph_entry(graph)
                 self._finish_graph_eviction()
@@ -6624,51 +6984,19 @@ class Qwen4Transformer(nn.Module):
                     and self._entry_pages_resident(tail_entry, vbar_snap, 1)
                     and not self._entry_has_patches(tail_entry)
                 )
-                spans = self._get_fast_token_plan(fast_entries, tail_entry if tail_ok else None)
-                pinned: list[tuple[Any, int, int]] = []
-                stale = None
-                try:
-                    for vb, p0, p1, alloc, size, expected in spans:
-                        sig = vb.fault(alloc, size)
-                        if sig is None:
-                            stale = (id(vb), range(p0, p1))
-                            break
-                        pinned.append((vb, alloc, size))
-                        for offset, serial in expected:
-                            if int(sig[offset]) != serial:
-                                stale = (id(vb), {p0 + i for i, s in expected if int(sig[i]) != s})
-                                break
-                        if stale is not None:
-                            break
-                    if stale is None:
-                        shared["static_hc"][0].copy_(res_hc)
-                        for replay in self._fast_token_plan["replays"]:
-                            replay()
-                        for idx, commit, inputs in self._fast_token_plan["updates"]:
-                            gdn_commits.append((past_key_values[idx], commit, inputs))
-                        if not verifying:
-                            for kv in next_key_values:
-                                kv.advance(seq_len)
-                            if ple_state is not None and self.config.ple_layer_idx >= 0:
-                                ple_state.advance(seq_len)
-                        if counters is not None:
-                            counters.layers_executed += len(self.layers)
-                            for lt in self.config.layer_types:
-                                if lt == "linear_attention":
-                                    counters.gdn_layers_executed += 1
-                                else:
-                                    counters.qsa_layers_executed += 1
-                            if hasattr(counters, "graph_block_replays"):
-                                counters.graph_block_replays += len(fast_entries)
-                            if tail_ok:
-                                if hasattr(counters, "tail_graph_replays"):
-                                    counters.tail_graph_replays += 1
-                                if self._screened_head is None and hasattr(self, "lm_head"):
-                                    counters.dense_lm_head_calls += 1
-                        fast_done = True
-                finally:
-                    for vb, alloc, size in pinned:
-                        vb.unpin(alloc, size)
+                fast_done, stale = self._execute_fast_token_plan(
+                    fast_entries,
+                    tail_entry if tail_ok else None,
+                    res_hc,
+                    shared,
+                    past_key_values,
+                    next_key_values,
+                    gdn_commits,
+                    ple_state,
+                    seq_len=seq_len,
+                    verifying=verifying,
+                    counters=counters,
+                )
 
                 if fast_done:
                     if tail_ok and tail_entry is not None:
