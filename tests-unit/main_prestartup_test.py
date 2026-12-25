@@ -4,6 +4,8 @@ import ast
 import importlib
 import logging
 import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import time
@@ -68,3 +70,22 @@ def test_execute_prestartup_script_keeps_all_timing_entries(monkeypatch, tmp_pat
     joined = "\n".join(messages)
     assert str(pack_one) in joined
     assert str(pack_two) in joined
+
+
+def test_debug_hang_interval_reports_a_waiting_custom_node(tmp_path):
+    (tmp_path / "custom_nodes" / "slow_café").mkdir(parents=True)
+    # Take the name as the filesystem lists it: HFS+ stores it decomposed, and
+    # the traceback shows that form.
+    (pack,) = (tmp_path / "custom_nodes").iterdir()
+    script = pack / "prestartup_script.py"
+    script.write_text("import time\ntime.sleep(3)\nraise SystemExit(0)\n")
+    main = Path(__file__).resolve().parents[1] / "main.py"
+    result = subprocess.run(
+        [sys.executable, str(main), "--cpu", "--offline", "--base-directory", str(tmp_path),
+         "--debug-hang-interval", "1", "--disable-all-custom-nodes",
+         "--whitelist-custom-nodes", pack.name],
+        capture_output=True, text=True, timeout=90, check=True,
+    )
+
+    traceback_path = str(script).encode("ascii", "backslashreplace").decode("ascii")
+    assert result.stderr.count(f'File "{traceback_path}", line 2') >= 2
