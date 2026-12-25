@@ -1,6 +1,7 @@
 import logging
 import os
 import json
+from collections import Counter
 
 import av
 import numpy as np
@@ -263,12 +264,45 @@ class LoadImageTextDataSetFromFolderNode(io.ComfyNode):
                     * repeat
                 )
 
-        caption_file_path = [
-            f.replace(os.path.splitext(f)[1], ".txt") for f in image_files
-        ]
+        def caption_paths(path):
+            folder, name = os.path.split(path)
+            current = os.path.splitext(path)[0] + ".txt"
+            # The old PNG saver replaced every lowercase ".png" in the filename.
+            if name.endswith(".png") and name.count(".png") > 1:
+                return current, os.path.join(folder, name.replace(".png", ".txt"))
+            return current, None
+
+        hardlink_names = {}
+
+        def caption_key(path):
+            try:
+                stat = os.stat(path)
+                if stat.st_nlink == 1:
+                    return stat.st_dev, stat.st_ino
+                # Hardlinks share an inode. Prefer exact names over case aliases.
+                folder, name = os.path.split(path)
+                if folder not in hardlink_names:
+                    names = os.listdir(folder)
+                    entries = {f.casefold(): f for f in names}
+                    entries.update((f, f) for f in names)
+                    hardlink_names[folder] = entries
+                entries = hardlink_names[folder]
+                return folder, entries.get(name) or entries.get(name.casefold(), name)
+            except OSError:
+                return None
+
+        claims = None
         captions = []
-        for caption_file in caption_file_path:
-            caption_path = os.path.join(sub_input_dir, caption_file)
+        for image_file in image_files:
+            caption_path, legacy_path = caption_paths(image_file)
+            if legacy_path and (legacy_key := caption_key(legacy_path)) is not None:
+                if claims is None:
+                    claims = Counter(
+                        caption_key(path) for image in set(image_files) for path in caption_paths(image) if path
+                    )
+                current_key = caption_key(caption_path)
+                if claims[legacy_key] == 1 and (current_key is None or claims[current_key] > 1):
+                    caption_path = legacy_path
             if os.path.exists(caption_path):
                 with open(caption_path, "r", encoding="utf-8") as f:
                     caption = f.read().strip()
@@ -547,7 +581,7 @@ class SaveImageTextDataSetToFolderNode(io.ComfyNode):
         # Save captions
         if texts:
             for idx, (filename, caption) in enumerate(zip(saved_files, texts)):
-                caption_filename = filename.replace(".png", ".txt")
+                caption_filename = os.path.splitext(filename)[0] + ".txt"
                 caption_path = os.path.join(output_dir, caption_filename)
                 with open(caption_path, "w", encoding="utf-8") as f:
                     f.write(caption)
