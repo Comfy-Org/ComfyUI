@@ -2220,6 +2220,7 @@ class QwenImage(supported_models_base.BASE):
     latent_format = latent_formats.Wan21
 
     supported_inference_dtypes = [torch.bfloat16, torch.float32]
+    fp16_on_ascend_310 = True
 
     vae_key_prefix = ["vae."]
     text_encoder_key_prefix = ["text_encoders."]
@@ -2250,6 +2251,7 @@ class QwenImage21(supported_models_base.BASE):
     latent_format = latent_formats.QwenImage21
 
     supported_inference_dtypes = [torch.bfloat16, torch.float32]
+    fp16_on_ascend_310 = True
 
     vae_key_prefix = ["vae."]
     text_encoder_key_prefix = ["text_encoders."]

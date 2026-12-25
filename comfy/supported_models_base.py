@@ -21,6 +21,7 @@ import logging
 from . import model_base
 from . import utils
 from . import latent_formats
+import comfy.model_management
 
 class ClipTarget:
     def __init__(self, tokenizer, clip):
@@ -45,6 +46,8 @@ class BASE:
     vae_key_prefix = ["first_stage_model."]
     text_encoder_key_prefix = ["cond_stage_model."]
     supported_inference_dtypes = [torch.float16, torch.bfloat16, torch.float32]
+    # 310P has no bf16 kernels; prepend fp16 so quantized weights stay on the NPU instead of falling back to fp32.
+    fp16_on_ascend_310 = False
 
     memory_usage_factor = 2.0
 
@@ -77,6 +80,12 @@ class BASE:
         self.optimizations = self.optimizations.copy()
         for x in self.unet_extra_config:
             self.unet_config[x] = self.unet_extra_config[x]
+
+    def supported_inference_dtypes_for(self, device=None):
+        dtypes = list(self.supported_inference_dtypes)
+        if self.fp16_on_ascend_310 and torch.float16 not in dtypes and comfy.model_management.is_ascend_310(device):
+            dtypes.insert(0, torch.float16)
+        return dtypes
 
     def get_model(self, state_dict, prefix="", device=None):
         if self.noise_aug_config is not None:
