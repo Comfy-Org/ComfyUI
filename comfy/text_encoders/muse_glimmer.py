@@ -24,6 +24,8 @@ from comfy.text_encoders.llama import (
     FixedKV,
     FixedKVCache,
     KVCacheModel,
+    _kv_head_regions,
+    _kv_pair_layout_supported,
     apply_rope,
     generate_dtype,
     get_graph_owner,
@@ -68,6 +70,32 @@ class MuseRingKV(FixedKVCache):
     rejected tail preserves 100% exact KV state.
     """
     window: int = 0
+
+    def prefetch_region_state(self, seq_len, device=None):
+        """O(1) ring-KV descriptor metadata `(key_ptr, val_ptr, num_regions, row_bytes, strides, meta)`."""
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None or key.ndim != 4 or value.ndim != 4:
+            return None
+        rows = min(self.index + seq_len, key.shape[2])
+        if not _kv_pair_layout_supported(key, value, rows):
+            return None
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        nreg = key.shape[0] * key.shape[1] + value.shape[0] * value.shape[1]
+        return (
+            key.data_ptr(), value.data_ptr(), nreg, row_bytes,
+            (key.stride(), value.stride()),
+            (key.shape, value.shape, key.dtype, value.dtype),
+        )
+
+    def prefetch_regions(self, seq_len, device=None):
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None or key.ndim != 4 or value.ndim != 4:
+            return None
+        rows = min(self.index + seq_len, key.shape[2])
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        return _kv_head_regions(key, value, row_bytes, rows=rows)
 
     def can_write_in_place(self, seq_len):
         cap = self.key.shape[2]
@@ -165,6 +193,16 @@ class MuseGlimmerAttention(nn.Module):
     def output(self, x, gate):
         return self.o_proj(x * gate.sigmoid())
 
+    def kernel_attend(self, cache, seq_len=1):
+        """Whether the dispatched graphed decode kernel credits CREDIT_KV for `cache`."""
+        if cache is None or self.comfy_attention.method is not None or cache.key.dtype != torch.bfloat16:
+            return False
+        if self.config.head_dim not in (128, 256):
+            return False
+        if isinstance(cache, MuseRingKV) and not cache.can_write_in_place(seq_len):
+            return False
+        return comfy_kitchen.flash_attention_decode_gqa_is_available(cache.position.device, cache.key.dtype)
+
     def forward(self, x, freqs_cis, attention_mask=None, cache=None, spec_decode=False):
         batch_size, length, _ = x.shape
         qkvg = self.combined_qkvg.forward(x)
@@ -216,6 +254,16 @@ class MuseGlimmerLayer(nn.Module):
         x = torch.add(x, h, out=x)
         x = torch.add(x, self.post_feedforward_layernorm(self.mlp(self.pre_feedforward_layernorm(x))), out=x)
         return x, present_kv
+
+    def prefetch_reads(self, kv, seq_len=1):
+        # Attention cache (only when the dispatched decode kernel credits CREDIT_KV) followed by
+        # dense weights in decode read order.
+        a = self.self_attn
+        m = self.mlp
+        reads = [kv if a.kernel_attend(kv, seq_len) else None, a.combined_qkvg, a.o_proj]
+        reads += [m.gate_up_proj] if m.merged_mlp else [m.combined_gate_up]
+        reads.append(m.down_proj)
+        return reads
 
 
 class MuseGlimmerModel(nn.Module):
@@ -291,6 +339,7 @@ class MuseGlimmerModel(nn.Module):
 
         enable_graph = self.graph_dynamic_vbar_blocks and (fixed_kv_decode or spec_decode)
         if enable_graph:
+            comfy.model_prefetch.prefetch_ring_begin(self.layers, x.device, seq_len, past_key_values)
             if decode_buffers is None:
                 x = x.clone()
                 freqs_cis = rope_matrix(freqs_cis)
@@ -351,6 +400,8 @@ class MuseGlimmerModel(nn.Module):
                 intermediate = x.clone()
 
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, x.device, None, malloc_scope="block")
+        if enable_graph:
+            comfy.model_prefetch.prefetch_ring_end(x.device)
 
         if all_intermediate is not None and only_layers is not None and len(self.layers) in only_layers:
             with comfy.model_prefetch.pause_malloc_graph():

@@ -17,6 +17,7 @@
 """
 from __future__ import annotations
 
+import math
 import psutil
 import logging
 from enum import Enum
@@ -643,13 +644,162 @@ REGISTERABLE_PIN_HYSTERESIS = 2048 * 1024 * 1024
 WINDOWS_PIN_EVICTION_SWAP_PERCENT = 5.0
 WINDOWS_PIN_EVICTION_EMERGENCY_AVAILABLE = 512 * 1024 ** 2
 
-def module_size(module):
-    module_mem = 0
-    sd = module.state_dict()
-    for k in sd:
-        t = sd[k]
-        module_mem += t.nbytes
-    return module_mem
+def _tensor_physical_entries(tensor):
+    """Yield physical underlying tensors for byte accounting (unwrapping QuantizedTensor once)."""
+    if isinstance(tensor, comfy.quant_ops.QuantizedTensor):
+        qdata = getattr(tensor, "_qdata", None)
+        if torch.is_tensor(qdata):
+            yield qdata
+        params = getattr(tensor, "_params", None)
+        if params is not None:
+            for val in vars(params).values():
+                if torch.is_tensor(val):
+                    yield val
+    elif torch.is_tensor(tensor):
+        yield tensor
+
+
+def _iter_module_physical_tensors(module, *, exclude_host_only: bool = False):
+    """Yield deduplicated physical tensors owned by ``module`` (parameters + buffers)."""
+    seen = set()
+
+    def _walk(mod):
+        if exclude_host_only and getattr(mod, "_comfy_host_only", False):
+            return
+        for param in mod._parameters.values():
+            if param is None:
+                continue
+            for t in _tensor_physical_entries(param):
+                key = ("id", id(t)) if (t.is_meta or t.nbytes == 0) else ("ptr", t.device.type, t.device.index, int(t.data_ptr()), int(t.nbytes))
+                if key not in seen:
+                    seen.add(key)
+                    yield t
+        for buf in mod._buffers.values():
+            if buf is None:
+                continue
+            for t in _tensor_physical_entries(buf):
+                key = ("id", id(t)) if (t.is_meta or t.nbytes == 0) else ("ptr", t.device.type, t.device.index, int(t.data_ptr()), int(t.nbytes))
+                if key not in seen:
+                    seen.add(key)
+                    yield t
+        for child in mod._modules.values():
+            if child is not None:
+                yield from _walk(child)
+
+    yield from _walk(module)
+
+
+def module_physical_bytes(module, *, exclude_host_only: bool = False) -> int:
+    """Compute exact deduplicated physical storage bytes for a module tree."""
+    if not hasattr(module, "_parameters") or not hasattr(module, "_buffers"):
+        module_mem = 0
+        sd = module.state_dict()
+        for k in sd:
+            t = sd[k]
+            module_mem += t.nbytes
+        return module_mem
+    return sum(int(t.nbytes) for t in _iter_module_physical_tensors(module, exclude_host_only=exclude_host_only))
+
+
+def estimate_dynamic_vram_resident_bytes(module) -> dict[str, int]:
+    """Preflight helper reporting exact physical bytes staged vs eagerly moved under dynamic VRAM.
+
+    Separates VBAR-staged primary weights/biases from eagerly transferred auxiliary buffers
+    (e.g. ST16 tiles, W4 block/global scales, G32 scales) and host-only PLE tables so
+    callers get an honest minimum resident-VRAM floor before loading.
+    """
+    staged_vbar_bytes = 0
+    forced_param_bytes = 0
+    st16_tile_bytes = 0
+    w4_scale_bytes = 0
+    g32_scale_bytes = 0
+    other_buffer_bytes = 0
+    host_only_bytes = 0
+    seen_device = set()
+    seen_host = set()
+
+    def _key(t):
+        if t.is_meta or t.nbytes == 0:
+            return ("id", id(t))
+        return ("ptr", t.device.type, t.device.index, int(t.data_ptr()), int(t.nbytes))
+
+    def _walk(mod, in_host_only: bool):
+        nonlocal staged_vbar_bytes, forced_param_bytes
+        nonlocal st16_tile_bytes, w4_scale_bytes, g32_scale_bytes, other_buffer_bytes, host_only_bytes
+        host_only = in_host_only or bool(getattr(mod, "_comfy_host_only", False))
+        has_cast = hasattr(mod, "comfy_cast_weights")
+        # Determine if this module is small enough to be force-loaded (matches ModelPatcherDynamic 16 KiB rule).
+        mod_bytes = 0
+        if has_cast and not host_only:
+            for p in mod._parameters.values():
+                if p is not None:
+                    for t in _tensor_physical_entries(p):
+                        mod_bytes += int(t.nbytes)
+        is_staged_leaf = has_cast and not host_only and mod_bytes > 16 * 1024
+
+        for pname, param in mod._parameters.items():
+            if param is None:
+                continue
+            for t in _tensor_physical_entries(param):
+                k = _key(t)
+                if host_only:
+                    if k not in seen_host:
+                        seen_host.add(k)
+                        host_only_bytes += int(t.nbytes)
+                else:
+                    if k not in seen_device:
+                        seen_device.add(k)
+                        if is_staged_leaf and pname in ("weight", "bias"):
+                            staged_vbar_bytes += int(t.nbytes)
+                        else:
+                            forced_param_bytes += int(t.nbytes)
+
+        for bname, buf in mod._buffers.items():
+            if buf is None:
+                continue
+            for t in _tensor_physical_entries(buf):
+                k = _key(t)
+                if host_only:
+                    if k not in seen_host:
+                        seen_host.add(k)
+                        host_only_bytes += int(t.nbytes)
+                else:
+                    if k not in seen_device:
+                        seen_device.add(k)
+                        nb = int(t.nbytes)
+                        if bname == "_dyn_st16_tiles":
+                            st16_tile_bytes += nb
+                        elif bname in ("_nvfp4_block_scale", "_nvfp4_global_scale"):
+                            w4_scale_bytes += nb
+                        elif bname == "_dp4a_w_amax":
+                            g32_scale_bytes += nb
+                        else:
+                            other_buffer_bytes += nb
+
+        for child in mod._modules.values():
+            if child is not None:
+                _walk(child, host_only)
+
+    _walk(module, False)
+    eager_aux_buffer_bytes = st16_tile_bytes + w4_scale_bytes + g32_scale_bytes + other_buffer_bytes
+    minimum_resident_vram_bytes = eager_aux_buffer_bytes + forced_param_bytes
+    return {
+        "staged_vbar_bytes": staged_vbar_bytes,
+        "forced_param_bytes": forced_param_bytes,
+        "eager_aux_buffer_bytes": eager_aux_buffer_bytes,
+        "st16_tile_bytes": st16_tile_bytes,
+        "w4_scale_bytes": w4_scale_bytes,
+        "g32_scale_bytes": g32_scale_bytes,
+        "other_buffer_bytes": other_buffer_bytes,
+        "host_only_bytes": host_only_bytes,
+        "minimum_resident_vram_bytes": minimum_resident_vram_bytes,
+        "total_device_eligible_bytes": staged_vbar_bytes + minimum_resident_vram_bytes,
+        "total_physical_model_bytes": staged_vbar_bytes + minimum_resident_vram_bytes + host_only_bytes,
+    }
+
+
+def module_size(module, exclude_host_only: bool = False):
+    return module_physical_bytes(module, exclude_host_only=exclude_host_only)
 
 def mark_mmap_dirty(storage):
     mmap_refs = getattr(storage, "_comfy_tensor_mmap_refs", None)
@@ -917,8 +1067,15 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
             if current_loaded_models[i].model.is_dynamic() and for_dynamic:
                 #don't actually unload dynamic models for the sake of other dynamic models
                 #as that works on-demand.
+                if memory_to_free > 0 and invalidate_model_cuda_graphs(current_loaded_models[i].model) > 0:
+                    soft_empty_cache()
                 memory_required -= current_loaded_models[i].model.loaded_size()
                 memory_to_free = 0
+        if memory_to_free > 0:
+            if invalidate_model_cuda_graphs(current_loaded_models[i].model) > 0:
+                soft_empty_cache()
+                if not DISABLE_SMART_MEMORY and device is not None:
+                    memory_to_free = memory_required - get_free_memory(device)
         if memory_to_free > 0 and current_loaded_models[i].model_unload(memory_to_free):
             logging.debug(f"Unloading {current_loaded_models[i].model.model.__class__.__name__}")
             unloaded_model.append(i)
@@ -999,6 +1156,20 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         if not loaded_model.model.is_dynamic():
             total_pins_required[device] = total_pins_required.get(device, 0) + loaded_model.model_memory()
 
+    models_to_load_ids = {id(loaded_model.model) for loaded_model in models_to_load}
+    graphs_invalidated = False
+    for device, req_mem in total_memory_required.items():
+        if device == torch.device("cpu"):
+            continue
+        if req_mem * 1.1 + extra_mem <= get_free_memory(device):
+            continue
+        for loaded in current_loaded_models:
+            if id(loaded.model) not in models_to_load_ids and loaded.device == device:
+                if invalidate_model_cuda_graphs(loaded.model) > 0:
+                    graphs_invalidated = True
+    if graphs_invalidated:
+        soft_empty_cache()
+
     for device in total_memory_required:
         if device != torch.device("cpu"):
             free_memory(total_memory_required[device] * 1.1 + extra_mem,
@@ -1055,22 +1226,42 @@ def loaded_models(only_currently_used=False):
     return output
 
 
+def invalidate_model_cuda_graphs(model) -> int:
+    """Invoke ``invalidate_cuda_graphs()`` on any module inside ``model`` that supports it."""
+    if model is None:
+        return 0
+    target = getattr(model, "model", model) if not hasattr(model, "modules") else model
+    if target is None or not hasattr(target, "modules"):
+        fn = getattr(model, "invalidate_cuda_graphs", None)
+        if callable(fn):
+            res = fn()
+            return int(res) if isinstance(res, int) else 0
+        return 0
+    invalidated = 0
+    for mod in target.modules():
+        fn = getattr(mod, "invalidate_cuda_graphs", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, int):
+                invalidated += res
+    return invalidated
+
+
 def cleanup_models_gc():
     do_gc = False
 
-    for i in range(len(current_loaded_models)):
-        cur = current_loaded_models[i]
+    for cur in list(current_loaded_models):
         if cur.is_dead():
-            logging.info("Potential memory leak detected with model {}, doing a full garbage collect, for maximum performance avoid circular references in the model code.".format(cur.real_model().__class__.__name__))
+            invalidate_model_cuda_graphs(cur.real_model())
+            if not do_gc:
+                logging.info("Potential memory leak detected with model {}, doing a full garbage collect, for maximum performance avoid circular references in the model code.".format(cur.real_model().__class__.__name__))
             do_gc = True
-            break
 
     if do_gc:
         gc.collect()
         soft_empty_cache()
 
-        for i in range(len(current_loaded_models)):
-            cur = current_loaded_models[i]
+        for cur in list(current_loaded_models):
             if cur.is_dead():
                 logging.warning("WARNING, memory leak with model {}. Please make sure it is not being referenced from somewhere.".format(cur.real_model().__class__.__name__))
 
@@ -1849,6 +2040,249 @@ class HostWriter:
         for buffer in self.staging:
             unpin_memory(buffer)
 
+
+DEFAULT_WDDM_PIN_BUDGET_MIB = 3072
+_WDDM_PIN_LOCK = threading.Lock()
+_WDDM_PINNED_BYTES = 0
+_WDDM_PIN_WARNED_BUDGET = False
+_WDDM_PIN_WARNED_ERROR = False
+_WDDM_PIN_WARNED_INVALID_ENV: set[str] = set()
+_WDDM_PIN_ERROR_MARKERS = (
+    "already mapped",
+    "cuda_error_already_mapped",
+    "already registered",
+    "out of memory",
+    "not enough memory",
+    "can't allocate memory",
+    "defaultcpuallocator",
+    "cudaerror",
+    "cuda error",
+    "no cuda",
+    "pinned memory",
+    "pin_memory",
+)
+
+
+def _warn_invalid_wddm_env(raw: str) -> None:
+    with _WDDM_PIN_LOCK:
+        if raw in _WDDM_PIN_WARNED_INVALID_ENV:
+            return
+        _WDDM_PIN_WARNED_INVALID_ENV.add(raw)
+    logging.warning(
+        "Invalid COMFY_WDDM_PIN_BUDGET_MIB=%r; falling back to %d MiB.",
+        raw,
+        DEFAULT_WDDM_PIN_BUDGET_MIB,
+    )
+
+
+def get_wddm_pin_budget_bytes(pin_budget_mib=None) -> int:
+    """Return the Windows WDDM pinned-host soft budget in bytes.
+
+    Controlled by `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB = 3.0 GiB).
+    This is a live logical-byte soft budget paired with `CUDA_ERROR_ALREADY_MAPPED`
+    / allocation-error fallback, not a process-wide allocator-level WDDM cap
+    (PyTorch's caching pinned host allocator retains backing allocations across
+    frees and rounds allocation sizes, and separate `cudaHostRegister` accounting
+    exists). Set to 0 / off / false / none to disable pinning on Windows.
+    Non-finite or overflowing values warn once per unique string and fall back
+    to the default.
+    """
+    if pin_budget_mib is not None:
+        mib = float(pin_budget_mib)
+        if not math.isfinite(mib):
+            raise ValueError(f"pin_budget_mib must be finite, got {pin_budget_mib!r}")
+        return max(0, int(mib * 1024 * 1024))
+    raw = os.environ.get("COMFY_WDDM_PIN_BUDGET_MIB")
+    if raw is None or not raw.strip():
+        return DEFAULT_WDDM_PIN_BUDGET_MIB * 1024 * 1024
+    val = raw.strip().lower()
+    if val in ("0", "off", "false", "none"):
+        return 0
+    try:
+        mib = float(val)
+        if not math.isfinite(mib):
+            raise ValueError("non-finite")
+        budget_bytes = int(mib * 1024 * 1024)
+    except (ValueError, OverflowError):
+        _warn_invalid_wddm_env(raw)
+        return DEFAULT_WDDM_PIN_BUDGET_MIB * 1024 * 1024
+    return max(0, budget_bytes)
+
+
+def get_wddm_pinned_bytes() -> int:
+    """Return currently tracked live logical pinned host bytes under the Windows WDDM soft budget."""
+    with _WDDM_PIN_LOCK:
+        return _WDDM_PINNED_BYTES
+
+
+def _is_wddm_pin_error(exc: BaseException) -> bool:
+    if isinstance(exc, MemoryError):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _WDDM_PIN_ERROR_MARKERS)
+
+
+def _reserve_wddm_pin_bytes(nbytes: int, pin_budget_mib=None) -> bool:
+    global _WDDM_PINNED_BYTES, _WDDM_PIN_WARNED_BUDGET
+    budget = get_wddm_pin_budget_bytes(pin_budget_mib)
+    denied = False
+    first_warn = False
+    live_bytes = 0
+    with _WDDM_PIN_LOCK:
+        if budget <= 0 or _WDDM_PINNED_BYTES + nbytes > budget:
+            denied = True
+            live_bytes = _WDDM_PINNED_BYTES
+            if not _WDDM_PIN_WARNED_BUDGET:
+                _WDDM_PIN_WARNED_BUDGET = True
+                first_warn = True
+        else:
+            _WDDM_PINNED_BYTES += nbytes
+    if denied:
+        if first_warn:
+            logging.warning(
+                "Windows WDDM pin_memory budget reached (live=%.1f MiB, requested=%.1f MiB, budget=%.1f MiB); "
+                "keeping tensor on pageable CPU memory (override with COMFY_WDDM_PIN_BUDGET_MIB).",
+                live_bytes / (1024 * 1024),
+                nbytes / (1024 * 1024),
+                budget / (1024 * 1024),
+            )
+        else:
+            logging.debug(
+                "Skipping Windows WDDM pin_memory (live=%d, requested=%d, budget=%d).",
+                live_bytes,
+                nbytes,
+                budget,
+            )
+        return False
+    return True
+
+
+def _release_wddm_pin_bytes(nbytes: int) -> None:
+    global _WDDM_PINNED_BYTES
+    with _WDDM_PIN_LOCK:
+        _WDDM_PINNED_BYTES = max(0, _WDDM_PINNED_BYTES - nbytes)
+
+
+def _log_wddm_pin_error(exc: BaseException) -> None:
+    global _WDDM_PIN_WARNED_ERROR
+    with _WDDM_PIN_LOCK:
+        first = not _WDDM_PIN_WARNED_ERROR
+        _WDDM_PIN_WARNED_ERROR = True
+    if first:
+        logging.warning(
+            "Windows WDDM pin_memory failed (%s); falling back to pageable CPU memory.",
+            exc,
+        )
+    else:
+        logging.debug("Windows WDDM pin_memory fallback: %s", exc)
+
+
+def _track_wddm_pinned_tensor(tensor: torch.Tensor, nbytes: int) -> None:
+    target = tensor
+    if hasattr(tensor, "untyped_storage"):
+        try:
+            target = tensor.untyped_storage()
+        except Exception:
+            target = tensor
+    try:
+        fin = weakref.finalize(target, _release_wddm_pin_bytes, nbytes)
+    except TypeError:
+        fin = weakref.finalize(tensor, _release_wddm_pin_bytes, nbytes)
+    fin.atexit = False
+
+
+def safe_pin_tensor(tensor: torch.Tensor, *, pin_budget_mib=None) -> torch.Tensor:
+    """Pin a CPU tensor with Windows WDDM soft-budget/error guard; pass-through on non-Windows.
+
+    On Linux (`os.name != "nt"`), behaves identically to `tensor.pin_memory()` with
+    zero budget cap and zero locking overhead. On Windows (`os.name == "nt"`), tracks
+    a live logical-byte soft budget via `COMFY_WDDM_PIN_BUDGET_MIB` (default 3072 MiB)
+    with weakref finalizers attached to storage lifetimes, and falls back to pageable
+    CPU memory on `CUDA_ERROR_ALREADY_MAPPED` / CUDA OOM / pin errors. This is NOT a
+    process-wide allocator-level WDDM cap: PyTorch's caching pinned host allocator
+    retains backing allocations across frees and rounds allocation sizes, and separate
+    `cudaHostRegister` accounting exists.
+
+    Unpinned non-contiguous tensors are compacted with `.contiguous()` on Windows
+    before measuring `nbytes` and reserving budget so logical bytes match the pinned
+    allocation span (avoiding undercounting gapped slices such as `base[::4096]`).
+    """
+    if tensor is None or tensor.device.type != "cpu" or tensor.is_pinned():
+        return tensor
+    if os.name != "nt":
+        return tensor.pin_memory()
+    if int(tensor.nbytes) <= 0:
+        return tensor
+    candidate = tensor
+    if not candidate.is_contiguous():
+        try:
+            candidate = candidate.contiguous()
+        except (RuntimeError, MemoryError) as exc:
+            if _is_wddm_pin_error(exc):
+                _log_wddm_pin_error(exc)
+                return tensor
+            raise
+    nbytes = int(candidate.nbytes)
+    if nbytes <= 0:
+        return tensor
+    if not _reserve_wddm_pin_bytes(nbytes, pin_budget_mib=pin_budget_mib):
+        return tensor
+    try:
+        pinned = candidate.pin_memory()
+    except (RuntimeError, MemoryError) as exc:
+        _release_wddm_pin_bytes(nbytes)
+        if _is_wddm_pin_error(exc):
+            _log_wddm_pin_error(exc)
+            return tensor
+        raise
+    _track_wddm_pinned_tensor(pinned, nbytes)
+    return pinned
+
+
+def allocate_pinned_host(
+    shape,
+    dtype: torch.dtype,
+    *,
+    pin: bool = True,
+    zero: bool = False,
+    pin_budget_mib=None,
+) -> torch.Tensor:
+    """Allocate a CPU host tensor, optionally pinned with Windows WDDM soft-budget guard.
+
+    On Linux (`os.name != "nt"`), directly calls `torch.zeros`/`torch.empty` with
+    `pin_memory=pin` (zero extra allocation or behavioral change). On Windows
+    (`os.name == "nt"`), enforces the `COMFY_WDDM_PIN_BUDGET_MIB` live logical-byte
+    soft budget (not a process-wide allocator-level WDDM cap; see `safe_pin_tensor`)
+    and falls back to a pageable CPU tensor if the budget is exceeded or pinning raises
+    a CUDA/WDDM error. Callers should pair transfers with `non_blocking=bool(tensor.is_pinned())`.
+    """
+    alloc = torch.zeros if zero else torch.empty
+    if not pin:
+        return alloc(shape, dtype=dtype, device="cpu")
+    if os.name != "nt":
+        return alloc(shape, dtype=dtype, device="cpu", pin_memory=True)
+    dims = (shape,) if isinstance(shape, int) else tuple(shape)
+    itemsize = getattr(dtype, "itemsize", None)
+    if itemsize is None:
+        itemsize = torch.empty((), dtype=dtype).element_size()
+    nbytes = int(math.prod(dims)) * int(itemsize)
+    if nbytes <= 0:
+        return alloc(dims, dtype=dtype, device="cpu")
+    if not _reserve_wddm_pin_bytes(nbytes, pin_budget_mib=pin_budget_mib):
+        return alloc(dims, dtype=dtype, device="cpu")
+    try:
+        tensor = alloc(dims, dtype=dtype, device="cpu", pin_memory=True)
+    except (RuntimeError, MemoryError) as exc:
+        _release_wddm_pin_bytes(nbytes)
+        if _is_wddm_pin_error(exc):
+            _log_wddm_pin_error(exc)
+            return alloc(dims, dtype=dtype, device="cpu")
+        raise
+    _track_wddm_pinned_tensor(tensor, nbytes)
+    return tensor
+
 def sage_attention_enabled():
     return args.use_sage_attention
 
@@ -2265,6 +2699,8 @@ def soft_empty_cache(force=False):
 def unload_all_models():
     for device in get_all_torch_devices():
         free_memory(1e30, device)
+    if torch.cuda.is_available() and hasattr(torch, "accelerator") and hasattr(torch.accelerator, "empty_host_cache"):
+        torch.accelerator.empty_host_cache()
 
 def unload_model_and_clones(model: ModelPatcher, unload_additional_models=True, all_devices=False):
     'Unload only model and its clones - primarily for multigpu cloning purposes.'
