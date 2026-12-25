@@ -1604,6 +1604,42 @@ class WAN22_RelayVSR(WAN21_T2V):
         return out
 
 
+class WAN21_VOVR(WAN21_T2V):
+    unet_config = {
+        "image_model": "wan2.1",
+        "model_type": "vovr",
+    }
+
+    sampling_settings = {
+        "shift": 1.0,
+        "multiplier": 1.0,
+    }
+
+    latent_format = latent_formats.VOVR
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.WAN21_VOVR(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
+    def process_unet_state_dict(self, state_dict):
+        lora_down_keys = [k for k in state_dict if k.endswith(".lora_down.weight")]
+        if not lora_down_keys:
+            return state_dict
+        for dk in lora_down_keys:
+            prefix = dk[:-len(".lora_down.weight")]
+            uk = prefix + ".lora_up.weight"
+            wk = prefix + ".weight"
+            if uk in state_dict and wk in state_dict:
+                down = state_dict.pop(dk)
+                up = state_dict.pop(uk)
+                base = state_dict[wk]
+                target_dtype = torch.bfloat16 if base.element_size() < 2 else base.dtype
+                state_dict[wk] = (base.float() + up.float() @ down.float()).to(target_dtype)
+        return state_dict
+
+
 class WAN22_WanDancer(WAN21_T2V):
     unet_config = {
         "image_model": "wan2.1",
@@ -2853,6 +2889,7 @@ models = [
     WAN21_SCAIL,
     WAN21_SCAIL2,
     WAN22_RelayVSR,
+    WAN21_VOVR,
     WAN22_WanDancer,
     Hunyuan3Dv2mini,
     Hunyuan3Dv2,

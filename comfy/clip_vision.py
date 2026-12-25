@@ -111,9 +111,46 @@ def convert_to_transformers(sd, prefix):
         sd = state_dict_prefix_replace(sd, replace_prefix)
     return sd
 
+def _convert_meta_dinov2(sd):
+    """Map Meta Hub dinov2_vitb14 keys (blocks.* / patch_embed.*) to Dinov2Model keys."""
+    out = {}
+    if "cls_token" in sd:
+        out["embeddings.cls_token"] = sd["cls_token"]
+    if "pos_embed" in sd:
+        out["embeddings.position_embeddings"] = sd["pos_embed"]
+    if "mask_token" in sd:
+        mt = sd["mask_token"]
+        out["embeddings.mask_token"] = mt.reshape(1, -1)
+    for sfx in ("weight", "bias"):
+        if f"patch_embed.proj.{sfx}" in sd:
+            out[f"embeddings.patch_embeddings.projection.{sfx}"] = sd[f"patch_embed.proj.{sfx}"]
+        if f"norm.{sfx}" in sd:
+            out[f"layernorm.{sfx}"] = sd[f"norm.{sfx}"]
+    i = 0
+    while f"blocks.{i}.norm1.weight" in sd:
+        bp = f"blocks.{i}"
+        ep = f"encoder.layer.{i}"
+        for sfx in ("weight", "bias"):
+            out[f"{ep}.norm1.{sfx}"] = sd[f"{bp}.norm1.{sfx}"]
+            out[f"{ep}.norm2.{sfx}"] = sd[f"{bp}.norm2.{sfx}"]
+            out[f"{ep}.attention.output.dense.{sfx}"] = sd[f"{bp}.attn.proj.{sfx}"]
+            out[f"{ep}.mlp.fc1.{sfx}"] = sd[f"{bp}.mlp.fc1.{sfx}"]
+            out[f"{ep}.mlp.fc2.{sfx}"] = sd[f"{bp}.mlp.fc2.{sfx}"]
+            q, k, v = sd[f"{bp}.attn.qkv.{sfx}"].chunk(3, dim=0)
+            out[f"{ep}.attention.attention.query.{sfx}"] = q
+            out[f"{ep}.attention.attention.key.{sfx}"] = k
+            out[f"{ep}.attention.attention.value.{sfx}"] = v
+        out[f"{ep}.layer_scale1.lambda1"] = sd[f"{bp}.ls1.gamma"]
+        out[f"{ep}.layer_scale2.lambda1"] = sd[f"{bp}.ls2.gamma"]
+        i += 1
+    return out
+
+
 def load_clipvision_from_sd(sd, prefix="", convert_keys=False):
     if convert_keys:
         sd = convert_to_transformers(sd, prefix)
+    if "blocks.11.ls2.gamma" in sd and "patch_embed.proj.weight" in sd and "blocks.12.ls2.gamma" not in sd:
+        sd = _convert_meta_dinov2(sd)
     if "vision_model.encoder.layers.47.layer_norm1.weight" in sd:
         json_config = os.path.join(os.path.dirname(os.path.realpath(__file__)), "clip_vision_config_g.json")
     elif "vision_model.encoder.layers.30.layer_norm1.weight" in sd:
@@ -142,6 +179,8 @@ def load_clipvision_from_sd(sd, prefix="", convert_keys=False):
         json_config = os.path.join(os.path.join(os.path.dirname(os.path.realpath(__file__)), "image_encoders"), "dino2_giant.json")
     elif 'encoder.layer.23.layer_scale2.lambda1' in sd:
         json_config = os.path.join(os.path.join(os.path.dirname(os.path.realpath(__file__)), "image_encoders"), "dino2_large.json")
+    elif 'encoder.layer.11.layer_scale2.lambda1' in sd:
+        json_config = os.path.join(os.path.join(os.path.dirname(os.path.realpath(__file__)), "image_encoders"), "dino2_base.json")
     elif 'layer.0.mlp.gate_proj.weight' in sd and 'layer.31.norm1.weight' in sd: # Dinov3 ViT-H/16+ (SwiGLU gated MLP, 32 layers)
         json_config = comfy.image_encoders.dino3.DINOV3_VITH_CONFIG
     elif 'layer.23.attention.o_proj.bias' in sd: # dinov3 large (24 layers)

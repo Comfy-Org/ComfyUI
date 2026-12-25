@@ -55,6 +55,7 @@ import comfy.ldm.wan.model_animate2
 import comfy.ldm.wan.ar_model
 import comfy.ldm.wan.model_wandancer
 import comfy.ldm.wan.model_vsr
+import comfy.ldm.wan.model_vovr
 import comfy.ldm.hunyuan3d.model
 import comfy.ldm.triposplat.model
 import comfy.ldm.hidream.model
@@ -2110,6 +2111,28 @@ class WAN22_RelayVSR(WAN21):
         lq_images = kwargs.get("lq_images", None)
         if lq_images is not None:
             out['lq_pixels'] = comfy.conds.CONDRegular(lq_images[..., :3].movedim(-1, 0).unsqueeze(0) * 2.0 - 1.0)
+        return out
+
+
+class WAN21_VOVR(WAN21):
+    def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
+        super(WAN21, self).__init__(model_config, model_type, device=device, unet_model=comfy.ldm.wan.model_vovr.VOVRWanModel)
+        self.image_to_video = False
+
+    def concat_cond(self, **kwargs):
+        return None
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        lq_latent = kwargs.get("vovr_lq_latent", None)
+        if lq_latent is not None:
+            out["vovr_lq_latent"] = comfy.conds.CONDRegular(self.process_latent_in(lq_latent))
+        vovr_dino = kwargs.get("vovr_dino", None)
+        if vovr_dino is not None:
+            out["vovr_dino"] = comfy.conds.CONDRegular(vovr_dino)
+        vovr_grid = kwargs.get("vovr_grid", None)
+        if vovr_grid is not None:
+            out["vovr_grid"] = comfy.conds.CONDConstant(vovr_grid)
         return out
 
 

@@ -18,6 +18,7 @@ import comfy.ldm.wan.vae
 import comfy.ldm.trellis2.vae
 import comfy.ldm.wan.vae2_2
 import comfy.ldm.wan.model_vsr
+import comfy.ldm.wan.vae_vovr
 import comfy.ldm.hunyuan3d.vae
 import comfy.ldm.seedvr.vae
 import comfy.ldm.mage_flow.vae
@@ -654,6 +655,21 @@ class VAE:
                 self.upscale_index_formula = (4, 8, 8)
                 self.process_input = lambda image: image * 2.0 - 1.0
                 self.crop_input = False
+            elif "decoder.mid_block.attentions.0.norm.gamma" in sd and "decoder.conv_in.weight" in sd and "encoder.conv_out.weight" in sd: # VOVR Future-Cache Wan VAE (fcvae)
+                self.latent_channels = int(sd["decoder.conv_in.weight"].shape[1])
+                self.latent_dim = 3
+                self.upscale_ratio = (lambda a: max(0, a * 4 - 3), 8, 8)
+                self.upscale_index_formula = (4, 8, 8)
+                self.downscale_ratio = (lambda a: max(0, math.floor((a + 3) / 4)), 8, 8)
+                self.downscale_index_formula = (4, 8, 8)
+                self.first_stage_model = comfy.ldm.wan.vae_vovr.FutureCacheWanVAE(
+                    base_dim=int(sd["encoder.conv_in.weight"].shape[0]),
+                    z_dim=self.latent_channels,
+                )
+                self.working_dtypes = [torch.bfloat16, torch.float16, torch.float32]
+                self.crop_input = False
+                self.memory_used_encode = lambda shape, dtype: (2500 * shape[-2] * shape[-1] * model_management.dtype_size(dtype))
+                self.memory_used_decode = lambda shape, dtype: (4000 * shape[-2] * shape[-1] * (8 * 8) * model_management.dtype_size(dtype))
             elif "student.dconv_encoder.proj_out.weight" in sd:  # Mage-VAE (one-step diffusion codec, Flux2-anchored 128ch/16x latents)
                 sd = comfy.utils.state_dict_prefix_replace(sd, {"student.dconv_encoder.": "dconv_encoder.", "pipeline.": "decoder_model."})
                 # Drop the unused Flux2-VAE anchor encoder carried in the checkpoint.
@@ -986,6 +1002,35 @@ class VAE:
                 self.process_input = lambda audio: audio
                 self.working_dtypes = [torch.float32]
                 self.crop_input = False
+            elif "cond.0.weight" in sd and "decoder.0.weight" in sd and "latent_mean" in sd: # VOVR LRCondDecoder (lrdec)
+                arch = json.loads((metadata or {}).get("arch", "{}"))
+                self.latent_channels = int(sd["latent_mean"].shape[0])
+                self.latent_dim = 3
+                self.upscale_ratio = (lambda a: max(0, a * 4 - 3), 8, 8)
+                self.upscale_index_formula = (4, 8, 8)
+                self.first_stage_model = comfy.ldm.wan.vae_vovr.LRCondDecoder(dec_lookahead=arch.get("dec_lookahead", "stage2"))
+                self.working_dtypes = [torch.bfloat16, torch.float16, torch.float32]
+                self.process_input = self.process_output = lambda image: image
+                self.crop_input = False
+                self.memory_used_decode = lambda shape, dtype: (4000 * shape[-2] * shape[-1] * model_management.dtype_size(dtype))
+            elif "encoder.0.weight" in sd and "decoder.0.weight" in sd and "latent_mean" in sd: # VOVR TAE-bi
+                arch = json.loads((metadata or {}).get("arch", "{}"))
+                self.latent_channels = int(sd["latent_mean"].shape[0])
+                self.latent_dim = 3
+                self.upscale_ratio = (lambda a: max(0, a * 4 - 3), 8, 8)
+                self.upscale_index_formula = (4, 8, 8)
+                self.downscale_ratio = (lambda a: max(0, math.floor((a + 3) / 4)), 8, 8)
+                self.downscale_index_formula = (4, 8, 8)
+                self.first_stage_model = comfy.ldm.wan.vae_vovr.TAEBi(
+                    latent_channels=self.latent_channels,
+                    enc_lookahead=arch.get("enc_lookahead", "stage2"),
+                    dec_lookahead=arch.get("dec_lookahead", "stage2"),
+                    super_decoder=arch.get("super_decoder", "decoder.1.conv.0.weight" in sd and sd["decoder.1.conv.0.weight"].shape[1] == 1),
+                )
+                self.working_dtypes = [torch.bfloat16, torch.float16, torch.float32]
+                self.crop_input = False
+                self.memory_used_encode = lambda shape, dtype: (600 * shape[-2] * shape[-1] * model_management.dtype_size(dtype))
+                self.memory_used_decode = lambda shape, dtype: (2500 * shape[-2] * shape[-1] * model_management.dtype_size(dtype))
             elif "decoder.22.bias" in sd: # taehv, taew and lighttae
                 self.latent_channels = sd["decoder.1.weight"].shape[1]
                 self.latent_dim = 3
