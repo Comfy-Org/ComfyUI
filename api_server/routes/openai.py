@@ -1838,6 +1838,15 @@ class HybridPrefixCache:
             actual_bytes = st_sz + len(meta_bytes)
             meta_tmp.write_bytes(meta_bytes)
             with self._spill_lock:
+                existing = self._disk_all_entries.get(khash)
+                if existing is not None and isinstance(existing.get("st_path"), Path) and existing["st_path"].is_file():
+                    existing["last_used"] = time.time()
+                    for p in (st_tmp, meta_tmp):
+                        try:
+                            p.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                    return False
                 self._evict_disk_if_needed(actual_bytes)
                 budget = self._effective_disk_budget_bytes()
                 if not is_root and (budget <= 0 or self._disk_total_bytes + actual_bytes > budget):

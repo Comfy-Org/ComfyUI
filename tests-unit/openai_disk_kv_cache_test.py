@@ -122,6 +122,7 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
             self.assertTrue(torch.equal(dst.mtp_kv.key[:, :, :11], m1.mtp_kv.key[:, :, :11]))
             assert rest_hc is not None
             self.assertTrue(torch.equal(rest_hc, m1.last_res_hc))
+            cache.flush_to_disk(timeout_s=2.0)
 
     def test_one_time_root_persist_restart_and_fingerprint_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -521,6 +522,52 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
 
                 release.set()
                 cache.flush_to_disk(timeout_s=2.0)
+
+    def test_concurrent_persist_deduplicates_size_accounting(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=64, model_fingerprint="fp_dup")
+            k_root = tuple(range(1, 13))
+            cache.save(k_root, _FakeKVModel(12, fill=5), is_root=True)
+            snap = cache._root_entries[k_root]
+            cache.flush_to_disk(timeout_s=2.0)
+            # Reset in-memory index so both threads pass initial existence checks concurrently
+            expected_size = cache._disk_total_bytes
+            cache._disk_all_entries.clear()
+            cache._disk_index.clear()
+            cache._disk_total_bytes = 0
+            cache.disk_writes = 0
+            for p in Path(td).glob("*"):
+                p.unlink(missing_ok=True)
+
+            barrier = threading.Barrier(2)
+            orig_save = __import__("safetensors.torch", fromlist=["save_file"]).save_file
+
+            def _synced_save(tensors, path):
+                out = orig_save(tensors, path)
+                barrier.wait(timeout=2.0)
+                return out
+
+            results: list[bool] = []
+            errors: list[Exception] = []
+
+            def _worker():
+                try:
+                    results.append(cache._persist_snapshot_to_disk(snap, is_root=True, model_fingerprint="fp_dup"))
+                except Exception as exc:
+                    errors.append(exc)
+
+            with mock.patch("safetensors.torch.save_file", side_effect=_synced_save):
+                t1 = threading.Thread(target=_worker)
+                t2 = threading.Thread(target=_worker)
+                t1.start()
+                t2.start()
+                t1.join(timeout=3.0)
+                t2.join(timeout=3.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(sorted(results), [False, True])
+            self.assertEqual(cache.disk_writes, 1)
+            self.assertEqual(cache._disk_total_bytes, expected_size)
 
 
 if __name__ == "__main__":
