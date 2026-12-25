@@ -962,6 +962,18 @@ class RelayVSR(Wan22):
     def process_out(self, latent):
         return latent
 
+class VOVR(Wan21):
+    def __init__(self):
+        super().__init__()
+        self.latents_mean = torch.tensor([
+            1.3068, -0.0326, -0.2221, 0.1064, -0.0892, 0.02, 0.0685, -0.0698,
+            0.0314, -0.1548, 0.0853, -0.0282, 0.0981, -1.0086, -0.0086, -0.0877,
+        ]).view(1, self.latent_channels, 1, 1, 1)
+        self.latents_std = torch.tensor([
+            4.9462, 1.2425, 2.0584, 1.3359, 1.5224, 1.0824, 1.294, 1.178,
+            1.5164, 1.8825, 1.4508, 1.0559, 1.2388, 3.7429, 1.2615, 3.0022,
+        ]).view(1, self.latent_channels, 1, 1, 1)
+
 class HunyuanImage21(LatentFormat):
     latent_channels = 64
     latent_dimensions = 2
