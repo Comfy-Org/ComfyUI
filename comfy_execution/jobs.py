@@ -202,21 +202,8 @@ def normalize_queue_item(item: tuple, status: str) -> dict:
     })
 
 
-def normalize_history_item(prompt_id: str, history_item: dict, include_outputs: bool = False) -> dict:
-    """Convert history item dict to unified job dict.
-
-    History items have sensitive data already removed (prompt tuple has 5 elements).
-    """
-    prompt_tuple = history_item['prompt']
-    priority, _, prompt, extra_data, _ = prompt_tuple
-    create_time, workflow_id = _extract_job_metadata(extra_data)
-
-    status_info = history_item.get('status', {})
+def _history_execution_info(status_info):
     status_str = status_info.get('status_str') if status_info else None
-
-    outputs = history_item.get('outputs', {})
-    outputs_count, preview_output = get_outputs_summary(outputs)
-    previewable_outputs_count = count_previewable_outputs(outputs)
 
     execution_error = None
     execution_start_time = None
@@ -243,6 +230,24 @@ def normalize_history_item(prompt_id: str, history_item: dict, include_outputs: 
         status = JobStatus.CANCELLED if was_interrupted else JobStatus.FAILED
     else:
         status = JobStatus.COMPLETED
+
+    return status, execution_start_time, execution_end_time, execution_error
+
+
+def normalize_history_item(prompt_id: str, history_item: dict, include_outputs: bool = False) -> dict:
+    """Convert history item dict to unified job dict.
+
+    History items have sensitive data already removed (prompt tuple has 5 elements).
+    """
+    prompt_tuple = history_item['prompt']
+    priority, _, prompt, extra_data, _ = prompt_tuple
+    create_time, workflow_id = _extract_job_metadata(extra_data)
+
+    status_info = history_item.get('status', {})
+    status, execution_start_time, execution_end_time, execution_error = _history_execution_info(status_info)
+    outputs = history_item.get('outputs', {})
+    outputs_count, preview_output = get_outputs_summary(outputs)
+    previewable_outputs_count = count_previewable_outputs(outputs)
 
     job = prune_dict({
         'id': prompt_id,
@@ -451,6 +456,36 @@ def get_job_create_times(
     return create_times
 
 
+def _created_page(active, history, statuses, workflow_id, sort_order, offset, limit):
+    # Keep active and historical entries distinct even when a client reuses an ID.
+    rows = [(j.get('create_time', 0), None, j) for j in active
+            if not workflow_id or j.get('workflow_id') == workflow_id]
+    all_terminal = statuses == {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
+    completed = JobStatus.COMPLETED in statuses
+    failed = JobStatus.FAILED in statuses
+    distinguish_errors = failed != (JobStatus.CANCELLED in statuses)
+
+    for prompt_id, item in history.items():
+        extra = item['prompt'][3]
+        if workflow_id and _extract_job_metadata(extra)[1] != workflow_id:
+            continue
+        if not all_terminal:
+            is_error = (item.get('status') or {}).get('status_str') == 'error'
+            if is_error and distinguish_errors:
+                # Only an interruption can distinguish cancelled from failed.
+                if _history_execution_info(item['status'])[0] not in statuses:
+                    continue
+            elif not (failed if is_error else completed):
+                continue
+        rows.append((extra.get('create_time') or 0, prompt_id, item))
+
+    rows.sort(key=lambda row: row[0], reverse=sort_order == 'desc')
+    start = max(offset, 0)
+    page = [item if prompt_id is None else normalize_history_item(prompt_id, item)
+            for _, prompt_id, item in rows[start:start + limit]]
+    return page, len(rows)
+
+
 def get_all_jobs(
     running: list,
     queued: list,
@@ -494,6 +529,9 @@ def get_all_jobs(
 
     history_statuses = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
     requested_history_statuses = history_statuses & set(status_filter)
+    if requested_history_statuses and sort_by == "created_at" and limit is not None and 0 < limit < len(history):
+        return _created_page(jobs, history, requested_history_statuses, workflow_id, sort_order, offset, limit)
+
     if requested_history_statuses:
         for prompt_id, history_item in history.items():
             job = normalize_history_item(prompt_id, history_item)
