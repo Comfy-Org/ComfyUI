@@ -261,3 +261,46 @@ def test_int8_combined_on_hit_reloaded_on_partial_miss_including_lora():
     finally:
         torch.cuda.synchronize()
         base.unpatch_model(unpatch_weights=True)
+
+
+def test_combined_linear_reloads_members_for_new_hook(monkeypatch):
+    ops = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32)
+    members = (ops.Linear(512, 128, bias=False), ops.Linear(512, 256, bias=False))
+    combined = comfy.ops.CombinedLinear(members)
+    weights, views, gathered = _gathered("TensorWiseINT8Layout", (128, 256), 512, per_channel=True)
+    for s, weight, view in zip(members, weights, views):
+        s.weight = torch.nn.Parameter(weight, requires_grad=False)
+        s.quant_format = "int8_tensorwise"
+        s._v = (None, view._qdata.data_ptr(), comfy.memory_management.vram_aligned_size(view))
+        s._v_weight = view
+        s._v_signature = "same"
+        s._pin_state = {"fast_disk": False}
+
+    device = torch.device("cpu")
+    monkeypatch.setattr(comfy.ops.comfy_aimdo.torch, "aimdo_to_tensor", lambda v, device: gathered)
+    hook = members[1].register_forward_hook(lambda m, args, out: out + 1)
+    combined.prepare(device)
+    assert combined._v_weight is None
+    assert all(s._v_weight is view for s, view in zip(members, views))
+    hook.remove()
+    combined.prepare(device)
+    assert combined._v_weight is not None
+    assert all(s._v_weight is None for s in members)
+
+    # Reuse would hit both signatures. The new hook requires a split before either fault.
+    members[1].register_forward_hook(lambda m, args, out: out + 1)
+    faults = []
+    vbar = comfy.ops.comfy_aimdo.model_vbar
+    monkeypatch.setattr(vbar, "vbar_fault", lambda v: faults.append(v) or "same")
+    monkeypatch.setattr(vbar, "vbar_signature_compare", lambda a, b: a == b)
+    monkeypatch.setattr(comfy.ops.comfy_aimdo.torch, "aimdo_to_tensor", lambda v, device: torch.empty(v[2], dtype=torch.uint8))
+    monkeypatch.setattr(comfy.pinned_memory, "get_pin", lambda *args, **kwargs: None)
+    monkeypatch.setattr(comfy.pinned_memory, "pin_memory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(comfy.model_management, "get_offload_stream", lambda device: None)
+    comfy.ops.cast_modules_with_vbar(members, None, device, None, False)
+    assert faults == [s._v for s in members]
+    assert combined.forward(torch.ones(1, 512)) is NotImplemented
+    for s, weight in zip(members, weights):
+        assert not s._prefetch["resident"]
+        actual, _ = comfy.ops.resolve_cast_module_with_vbar(s, torch.float32, device, None, None, False)
+        assert torch.equal(actual.dequantize(), weight.dequantize())
