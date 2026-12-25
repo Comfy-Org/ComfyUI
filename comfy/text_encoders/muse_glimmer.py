@@ -1,20 +1,25 @@
 """Muse Glimmer text LM with bundled DFlash2 speculative decoding."""
 import contextlib
+import itertools
 import json
-from dataclasses import dataclass, field
+import math
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from comfy import sd1_clip
 import comfy.model_prefetch
 import comfy.ops
+import comfy.utils
 import comfy_kitchen
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention_for_device
 from comfy.rmsnorm import rms_norm
+import comfy.text_encoders.qwen_vl as qwen_vl
 from comfy.text_encoders.dflash import DFLASH_MODES, DFlash, generate_dflash, resolve_generation_mode
 from comfy.text_encoders.llama import (
     MLP,
@@ -369,18 +374,337 @@ class MuseGlimmerModel(nn.Module):
         return x, intermediate
 
 
+# Vision
+
+
+@dataclass
+class MuseGlimmerVisionConfig:
+    hidden_size: int = 1536
+    intermediate_size: int = 8960
+    num_hidden_layers: int = 50
+    num_attention_heads: int = 16
+    patch_size: int = 14
+    patch_temporal: int = 2
+    merge_size: int = 2
+    pos_emb_height: int = 32
+    pos_emb_width: int = 32
+    layer_norm_eps: float = 1e-5
+    rope_theta: float = 10000.0
+    out_hidden_size: int = 6144
+    projector_hidden_size: int = 4096
+    text_hidden_size: int = 6656
+    rms_norm_eps: float = 1e-5
+    image_token_id: int = 200092
+    max_image_tokens: int = 4096
+    layer_types: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if not self.layer_types:
+            self.layer_types = [
+                "full_attention" if ((i + 1) % 4 == 0 or i == self.num_hidden_layers - 1) else "window_attention"
+                for i in range(self.num_hidden_layers)
+            ]
+
+
+def smart_resize_muse_glimmer(height: int, width: int, patch_size: int = 28, max_tokens: int = 4096) -> tuple[int, int]:
+    """Pick the integer patch grid closest to the input aspect ratio under the token cap."""
+    ideal_patches_height = height / patch_size
+    ideal_patches_width = width / patch_size
+    ratio = ideal_patches_width / ideal_patches_height if ideal_patches_height > 0 else 1.0
+    if ideal_patches_height * ideal_patches_width > max_tokens:
+        ideal_patches_height = (max_tokens / ratio) ** 0.5
+        ideal_patches_width = ideal_patches_height * ratio
+    candidates = list(
+        set(
+            itertools.product(
+                [math.floor(ideal_patches_height), math.ceil(ideal_patches_height)],
+                [math.floor(ideal_patches_width), math.ceil(ideal_patches_width)],
+            )
+        )
+    )
+    candidates = [
+        (patches_height, patches_width)
+        for patches_height, patches_width in candidates
+        if patches_height >= 1 and patches_width >= 1 and patches_height * patches_width <= max_tokens
+    ]
+    if not candidates:
+        candidates = [(max(1, round(ideal_patches_height)), max(1, round(ideal_patches_width)))]
+    patches_height, patches_width = min(candidates, key=lambda grid: abs(grid[0] / grid[1] - height / width))
+    return patches_height * patch_size, patches_width * patch_size
+
+
+def _resize_lanczos_uint8(chw_u8: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
+    if chw_u8.shape[1] == target_h and chw_u8.shape[2] == target_w:
+        return chw_u8
+    try:
+        from torchvision.transforms.v2 import functional as tvf
+        return tvf.resize(chw_u8, [target_h, target_w], interpolation=tvf.InterpolationMode.LANCZOS, antialias=True)
+    except Exception:
+        f = chw_u8.unsqueeze(0).float().div_(255.0)
+        return (comfy.utils.lanczos(f, target_w, target_h)[0] * 255.0).round().clamp_(0, 255).to(torch.uint8)
+
+
+def process_muse_glimmer_image(image: torch.Tensor, patch_size: int = 14, merge_size: int = 2,
+                               patch_temporal: int = 2, max_tokens: int = 4096):
+    """Preprocess a ComfyUI [B, H, W, C] or [H, W, C] image into Muse-Glimmer vision patches and grid_thw."""
+    if image.ndim == 4:
+        image = image[0]
+    img = image[..., :3].detach().cpu()
+    if img.dtype == torch.uint8:
+        chw_u8 = img.permute(2, 0, 1).contiguous()
+    else:
+        chw_u8 = (img.float() * 255.0).round().clamp_(0, 255).to(torch.uint8).permute(2, 0, 1).contiguous()
+    h, w = chw_u8.shape[1], chw_u8.shape[2]
+    factor = patch_size * merge_size
+    target_h, target_w = smart_resize_muse_glimmer(h, w, factor, max_tokens)
+    resized = _resize_lanczos_uint8(chw_u8, target_h, target_w)
+    normed = (resized.float() / 255.0 - 0.5) / 0.5
+    grid_h, grid_w = target_h // patch_size, target_w // patch_size
+    patches = (
+        normed.view(3, grid_h, patch_size, grid_w, patch_size)
+        .permute(1, 3, 0, 2, 4)
+        .reshape(grid_h * grid_w, 3 * patch_size * patch_size)
+    )
+    if patch_temporal > 1:
+        patches = patches.unsqueeze(1).expand(-1, patch_temporal, -1).reshape(grid_h * grid_w, -1).contiguous()
+    else:
+        patches = patches.contiguous()
+    grid_thw = torch.tensor([[1, grid_h, grid_w]], dtype=torch.long)
+    return patches, grid_thw
+
+
+def _vision_rotate_half(x: torch.Tensor) -> torch.Tensor:
+    a, b = x.chunk(2, dim=-1)
+    return torch.cat((-b, a), dim=-1)
+
+
+def _bilinear_axis_taps_weights(index: torch.Tensor, size: torch.Tensor, side: int) -> tuple[torch.Tensor, torch.Tensor]:
+    src = (index.to(torch.float32) + 0.5) * side / size - 0.5
+    floor = torch.floor(src)
+    offsets = torch.arange(0, 2, device=index.device)
+    raw_taps = floor.long()[:, None] + offsets
+    taps = raw_taps.clamp(0, side - 1)
+    distance = (src[:, None] - floor[:, None] - offsets).abs()
+    weights = (1.0 - distance).clamp(min=0.0) * ((raw_taps >= 0) & (raw_taps <= side - 1))
+    return taps, weights
+
+
+class MuseGlimmerVisionPatchEmbedder(nn.Module):
+    def __init__(self, config: MuseGlimmerVisionConfig, device=None, dtype=None, operations=None):
+        super().__init__()
+        self.config = config
+        in_features = config.patch_temporal * 3 * config.patch_size * config.patch_size
+        self.patch_embedding = operations.Linear(in_features, config.hidden_size, bias=False, device=device, dtype=dtype)
+        self.position_embedding_table = operations.Embedding(
+            config.pos_emb_height * config.pos_emb_width, config.hidden_size, device=device, dtype=dtype
+        )
+
+    def _interpolated_pos_embed(self, grid_thw: torch.Tensor, device, dtype) -> torch.Tensor:
+        # Match HF transformers' vectorized bilinear tap interpolation on swapped (t, w, h) grid order
+        # (mode="bilinear", align_corners=False, padding="zeros", spatial_merge_size=1).
+        h_t, w_t = self.config.pos_emb_height, self.config.pos_emb_width
+        swapped = grid_thw[:, [0, 2, 1]].to(device=device)
+        counts = swapped[:, 0] * swapped[:, 1] * swapped[:, 2]
+        heights = torch.repeat_interleave(swapped[:, 1], counts)
+        widths = torch.repeat_interleave(swapped[:, 2], counts)
+        starts = torch.repeat_interleave(F.pad(counts.cumsum(0)[:-1], (1, 0)), counts)
+        within = (torch.arange(counts.sum(), device=device) - starts) % (heights * widths)
+        row = within // widths
+        col = within % widths
+        h_taps, h_weights = _bilinear_axis_taps_weights(row, heights, h_t)
+        w_taps, w_weights = _bilinear_axis_taps_weights(col, widths, w_t)
+        indices = (h_taps[:, :, None] * w_t + w_taps[:, None, :]).reshape(-1, 4)
+        weights = (h_weights[:, :, None] * w_weights[:, None, :]).reshape(-1, 4)
+        pos = (self.position_embedding_table(indices) * weights[:, :, None]).sum(dim=1)
+        return pos.to(dtype=dtype)
+
+    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        x = self.patch_embedding(pixel_values)
+        return x + self._interpolated_pos_embed(grid_thw, x.device, x.dtype)
+
+
+class MuseGlimmerVisionAttention(nn.Module):
+    def __init__(self, config: MuseGlimmerVisionConfig, device=None, dtype=None, operations=None):
+        super().__init__()
+        self.num_heads = config.num_attention_heads
+        self.head_dim = config.hidden_size // config.num_attention_heads
+        self.q_proj = operations.Linear(config.hidden_size, config.hidden_size, bias=True, device=device, dtype=dtype)
+        self.k_proj = operations.Linear(config.hidden_size, config.hidden_size, bias=True, device=device, dtype=dtype)
+        self.v_proj = operations.Linear(config.hidden_size, config.hidden_size, bias=True, device=device, dtype=dtype)
+        self.proj = operations.Linear(config.hidden_size, config.hidden_size, bias=True, device=device, dtype=dtype)
+        self.comfy_attention = ComfyAttention()
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cu_seqlens: torch.Tensor,
+                attention) -> torch.Tensor:
+        seq_len, dim = x.shape
+        q = self.q_proj(x).view(seq_len, self.num_heads, self.head_dim)
+        k = self.k_proj(x).view(seq_len, self.num_heads, self.head_dim)
+        v = self.v_proj(x).view(seq_len, self.num_heads, self.head_dim)
+
+        cos_f, sin_f = cos.float(), sin.float()
+        qf, kf = q.float(), k.float()
+        q = (qf * cos_f + _vision_rotate_half(qf) * sin_f).to(x.dtype)
+        k = (kf * cos_f + _vision_rotate_half(kf) * sin_f).to(x.dtype)
+
+        q, k, v = (t.transpose(0, 1).unsqueeze(0) for t in (q, k, v))
+        if isinstance(cu_seqlens, torch.Tensor):
+            starts = cu_seqlens[:-1].tolist()
+            ends = cu_seqlens[1:].tolist()
+            spans = zip(starts, ends)
+        else:
+            spans = cu_seqlens
+        outs = [
+            attention(
+                AttentionTensorContainer(q[:, :, s:e]),
+                AttentionTensorContainer(k[:, :, s:e]),
+                AttentionTensorContainer(v[:, :, s:e]),
+                self.num_heads, skip_reshape=True, preferred_attention=self.comfy_attention,
+            )
+            for s, e in spans
+        ]
+        out = torch.cat(outs, dim=1).reshape(seq_len, dim)
+        return self.proj(out)
+
+
+class MuseGlimmerVisionMLP(nn.Module):
+    def __init__(self, config: MuseGlimmerVisionConfig, device=None, dtype=None, operations=None):
+        super().__init__()
+        self.fc1 = operations.Linear(config.hidden_size, config.intermediate_size, bias=True, device=device, dtype=dtype)
+        self.fc2 = operations.Linear(config.intermediate_size, config.hidden_size, bias=True, device=device, dtype=dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(F.gelu(self.fc1(x)))
+
+
+class MuseGlimmerVisionLayer(nn.Module):
+    def __init__(self, config: MuseGlimmerVisionConfig, device=None, dtype=None, operations=None):
+        super().__init__()
+        self.norm1 = operations.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, device=device, dtype=dtype)
+        self.attn = MuseGlimmerVisionAttention(config, device=device, dtype=dtype, operations=operations)
+        self.norm2 = operations.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, device=device, dtype=dtype)
+        self.mlp = MuseGlimmerVisionMLP(config, device=device, dtype=dtype, operations=operations)
+
+    def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, cu_seqlens: torch.Tensor,
+                attention) -> torch.Tensor:
+        x = x + self.attn(self.norm1(x), cos, sin, cu_seqlens, attention)
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class MuseGlimmerVisionAdapter(nn.Module):
+    def __init__(self, config: MuseGlimmerVisionConfig, device=None, dtype=None, operations=None):
+        super().__init__()
+        self.fc1 = operations.Linear(config.out_hidden_size, config.projector_hidden_size, bias=False, device=device, dtype=dtype)
+        self.fc2 = operations.Linear(config.projector_hidden_size, config.projector_hidden_size, bias=False, device=device, dtype=dtype)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.gelu(self.fc2(F.gelu(self.fc1(x))))
+
+
+class MuseGlimmerVision(nn.Module):
+    def __init__(self, config: MuseGlimmerVisionConfig, device=None, dtype=None, operations=None):
+        super().__init__()
+        self.config = config
+        self.patch_embedder = MuseGlimmerVisionPatchEmbedder(config, device=device, dtype=dtype, operations=operations)
+        self.ln_pre = operations.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, device=device, dtype=dtype)
+        self.layers = nn.ModuleList([
+            MuseGlimmerVisionLayer(config, device=device, dtype=dtype, operations=operations)
+            for _ in range(config.num_hidden_layers)
+        ])
+        self.ln_post = operations.LayerNorm(config.hidden_size, eps=config.layer_norm_eps, device=device, dtype=dtype)
+        self.adapter = MuseGlimmerVisionAdapter(config, device=device, dtype=dtype, operations=operations)
+        self.projection = operations.Linear(config.projector_hidden_size, config.text_hidden_size, bias=False, device=device, dtype=dtype)
+
+    def _rotary_pos_emb(self, grid_thw: torch.Tensor, window_index: torch.Tensor, device, dtype):
+        head_dim = self.config.hidden_size // self.config.num_attention_heads
+        inv_freq = 1.0 / (self.config.rope_theta ** (torch.arange(0, head_dim // 2, 2, device=device, dtype=torch.float32) / (head_dim // 2)))
+        pos_list = []
+        for grid_t, grid_h, grid_w in grid_thw.tolist():
+            hh, ww = torch.meshgrid(
+                torch.arange(grid_h, device=device), torch.arange(grid_w, device=device), indexing="ij"
+            )
+            # Axial RoPE uses 1-indexed (w+1, h+1) coordinates.
+            pos_wh = torch.stack((ww.flatten() + 1, hh.flatten() + 1), dim=-1)
+            if grid_t > 1:
+                pos_wh = pos_wh.repeat(grid_t, 1)
+            pos_list.append(pos_wh)
+        pos_wh = torch.cat(pos_list, dim=0)[window_index].float()
+        freqs = (pos_wh.unsqueeze(-1) * inv_freq).flatten(1)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        return emb.cos().to(dtype=dtype).unsqueeze(1), emb.sin().to(dtype=dtype).unsqueeze(1)
+
+    def _merge_patches(self, x: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        m = self.config.merge_size
+        dim = self.config.hidden_size
+        parts = []
+        offset = 0
+        for grid_t, grid_h, grid_w in grid_thw.tolist():
+            n = grid_t * grid_h * grid_w
+            chunk = x[offset:offset + n].view(grid_t, grid_h // m, m, grid_w // m, m, dim)
+            # Dim-major 2x2 merge: out[..., c * (m*m) + k].
+            merged = chunk.permute(0, 1, 3, 5, 2, 4).reshape(-1, dim * m * m)
+            parts.append(merged)
+            offset += n
+        return torch.cat(parts, dim=0)
+
+    def forward(self, pixel_values: torch.Tensor, grid_thw: torch.Tensor) -> torch.Tensor:
+        device = pixel_values.device
+        x = self.patch_embedder(pixel_values, grid_thw)
+        x = self.ln_pre(x)
+
+        window_size = self.config.pos_emb_height * self.config.patch_size
+        window_index, cu_window_list = qwen_vl.vision_window_index(
+            grid_thw, window_size=window_size, spatial_merge_size=1, patch_size=self.config.patch_size
+        )
+        window_index = window_index.to(device=device)
+        dedup_window = [cu_window_list[0]]
+        for val in cu_window_list[1:]:
+            if val != dedup_window[-1]:
+                dedup_window.append(val)
+        cu_window_spans = tuple(zip(dedup_window[:-1], dedup_window[1:]))
+        full_offsets = [0]
+        for t, h, w in grid_thw.tolist():
+            hw = int(h) * int(w)
+            for _ in range(int(t)):
+                full_offsets.append(full_offsets[-1] + hw)
+        cu_full_spans = tuple(zip(full_offsets[:-1], full_offsets[1:]))
+
+        x = x[window_index]
+        cos, sin = self._rotary_pos_emb(grid_thw, window_index, device, x.dtype)
+        attention = optimized_attention_for_device(device, mask=False, small_input=False)
+
+        for layer, layer_type in zip(self.layers, self.config.layer_types):
+            spans = cu_full_spans if layer_type == "full_attention" else cu_window_spans
+            x = layer(x, cos, sin, spans, attention)
+
+        x = x[torch.argsort(window_index)]
+        x = self.ln_post(x)
+        x = self._merge_patches(x, grid_thw)
+        x = self.projection(self.adapter(x))
+        return rms_norm(x, eps=self.config.rms_norm_eps)
+
+
 class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
     def __init__(self, config_dict, dtype, device, operations):
         super().__init__()
         config_dict = config_dict.copy()
         dflash_config = config_dict.pop("dflash", None)
+        vision_config = config_dict.pop("vision", None)
         config = MuseGlimmerConfig(**config_dict)
         self.model = MuseGlimmerModel(config, device, dtype, operations)
         self.num_layers = config.num_hidden_layers
         self.dtype = dtype
         self.dflash = None
+        self.visual = None
         self.generation_mode = False
         self._ring_extra = 0
+        if vision_config is not None:
+            vc = dict(vision_config)
+            vc.setdefault("text_hidden_size", config.hidden_size)
+            vc.setdefault("rms_norm_eps", config.rms_norm_eps)
+            valid_fields = set(MuseGlimmerVisionConfig.__dataclass_fields__)
+            vc = {k: v for k, v in vc.items() if k in valid_fields}
+            self.visual = MuseGlimmerVision(MuseGlimmerVisionConfig(**vc), device=device, dtype=dtype, operations=operations)
         if dflash_config is not None:
             dflash_config = dict(dflash_config)
             dflash_config.setdefault("mlp_activation", dflash_config.get("hidden_act", "silu"))
@@ -406,14 +730,36 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
         if dflash and self.dflash is not None:
             hot.extend((self.dflash.norm, self.dflash.candidate_selector))
             units = [[self.dflash.fc, self.dflash.hidden_norm], *self.dflash.layers, *units]
-        return [hot, *units], [*last_units, self.model.embed_tokens]
+        last = [*last_units, self.model.embed_tokens]
+        if self.visual is not None:
+            v = self.visual
+            last.extend(([v.patch_embedder, v.ln_pre], *v.layers, [v.ln_post, v.adapter, v.projection]))
+        return [hot, *units], last
 
     def get_dynamic_vram__modules(self):
         modules = [self.model]
+        if self.visual is not None:
+            modules.append(self.visual)
         mode = resolve_generation_mode(self.generation_mode, False, self.dflash is not None)
         if mode in DFLASH_MODES and self.dflash is not None:
             modules.append(self.dflash)
         return modules
+
+    def preprocess_embed(self, embed, device):
+        if embed.get("type") == "image":
+            if self.visual is None:
+                raise ValueError("This Muse Glimmer checkpoint does not include a vision encoder")
+            vc = self.visual.config
+            max_tokens = embed.get("max_image_tokens", vc.max_image_tokens)
+            patches, grid = process_muse_glimmer_image(
+                embed["data"], patch_size=vc.patch_size, merge_size=vc.merge_size,
+                patch_temporal=vc.patch_temporal, max_tokens=max_tokens,
+            )
+            if device is None:
+                device = self.model.embed_tokens.weight.device
+            dt = generate_dtype(device) if device.type == "cuda" else (self.dtype or torch.float32)
+            return self.visual(patches.to(device=device, dtype=dt), grid.to(device=device)), grid
+        return None, None
 
     def _logits(self, input):
         c = self.model.config
@@ -579,8 +925,18 @@ class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
         pad = self.tokenizer.convert_tokens_to_ids("<|finetune_right_pad|>")
         if pad is not None:
             self.pad_token = pad
+        patch_id = self.tokenizer.convert_tokens_to_ids("<|patch|>")
+        self.image_token_id = patch_id if patch_id is not None else 200092
 
-    def tokenize_with_weights(self, text, return_word_ids=False, skip_template=True, system_prompt="", is_continuation=False, **kwargs):
+    def tokenize_with_weights(self, text, return_word_ids=False, skip_template=True, system_prompt="",
+                              is_continuation=False, images=None, image=None, **kwargs):
+        img_list = list(images) if images else []
+        if image is not None and not img_list:
+            if torch.is_tensor(image) and image.ndim == 4:
+                img_list = [image[i:i + 1] for i in range(image.shape[0])]
+            else:
+                img_list = [image]
+
         if not skip_template and not text.startswith(("<|begin_of_text|>", "<|start|>")):
             text = text.replace("<|", "< |").replace("<image>", "< image>").replace("<video>", "< video>")
             prompt = ""
@@ -599,8 +955,18 @@ class MuseGlimmerSDTokenizer(sd1_clip.SDTokenizer):
                     '\n# Valid recipients: "self", "commentary", "user".'
                 )
                 prompt = "<|begin_of_text|><|start|>system<|message|>" + system + "<|eot|>"
-            text = prompt + "<|start|>user<|message|>" + text + "<|eot|><|start|>assistant to=user<|message|>"
-        return super().tokenize_with_weights(text, return_word_ids=return_word_ids, **kwargs)
+            image_prefix = "<|image_start|><|patch|><|image_end|>" * len(img_list)
+            text = prompt + "<|start|>user<|message|>" + image_prefix + text + "<|eot|><|start|>assistant to=user<|message|>"
+
+        tokens = super().tokenize_with_weights(text, return_word_ids=return_word_ids, **kwargs)
+        if img_list:
+            embed_count = 0
+            for row in tokens:
+                for i in range(len(row)):
+                    if isinstance(row[i][0], (int, float)) and row[i][0] == self.image_token_id and embed_count < len(img_list):
+                        row[i] = ({"type": "image", "data": img_list[embed_count], "original_type": "image"},) + row[i][1:]
+                        embed_count += 1
+        return tokens
 
     def state_dict(self):
         if isinstance(self.tokenizer_json_data, torch.Tensor):
@@ -644,9 +1010,10 @@ class MuseGlimmerClipModel(sd1_clip.SDClipModel):
         position_ids = None
         if resume:
             position_ids = torch.arange(state["position"], state["position"] + embeds.shape[1], device=embeds.device).unsqueeze(0)
+        initial_tokens = [t for t in ids[0] if isinstance(t, int)]
         return self.transformer.generate(
             embeds, do_sample, max_length, temperature, top_k, top_p, min_p,
-            repetition_penalty, seed, initial_tokens=ids[0], presence_penalty=presence_penalty,
+            repetition_penalty, seed, initial_tokens=initial_tokens, presence_penalty=presence_penalty,
             position_ids=position_ids, mtp=mtp, model_state=self.model_state,
         )
 
@@ -668,11 +1035,23 @@ def muse_glimmer_te(dtype_llama=None, llama_quantization_metadata=None, config=N
         def get_dynamic_vram__modules(self):
             return self.muse_glimmer.transformer.get_dynamic_vram__modules()
 
+        def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+            state_dict.pop(prefix + "muse_glimmer_config", None)
+            super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+        def _save_to_state_dict(self, destination, prefix, keep_vars):
+            super()._save_to_state_dict(destination, prefix, keep_vars)
+            transformer = self.muse_glimmer.transformer
+            cfg = asdict(transformer.model.config)
+            if transformer.visual is not None:
+                cfg["vision"] = asdict(transformer.visual.config)
+            destination[prefix + "muse_glimmer_config"] = torch.tensor(list(json.dumps(cfg).encode("utf-8")), dtype=torch.uint8)
+
     return MuseTE
 
 
 def is_muse_state_dict(sd):
-    for prefix in ("model.", "model.language_model."):
+    for prefix in ("model.", "model.language_model.", "muse_glimmer.transformer.model."):
         if all(prefix + key in sd for key in ("layers.0.self_attn.gate_proj.weight", "layers.0.post_feedforward_layernorm.weight", "norm.weight")):
             return True
     return False
@@ -681,20 +1060,68 @@ def is_muse_state_dict(sd):
 def normalize_state_dict(sd):
     out = {}
     for key, value in sd.items():
+        if key.startswith("muse_glimmer.transformer."):
+            key = key[len("muse_glimmer.transformer."):]
         if key.startswith("model.language_model."):
             key = "model." + key[len("model.language_model."):]
+        elif key.startswith("model.vision_tower."):
+            key = "visual." + key[len("model.vision_tower."):]
+        elif key.startswith("model.vision_adapter."):
+            key = "visual.adapter." + key[len("model.vision_adapter."):]
+        elif key.startswith("model.vision_projection."):
+            key = "visual.projection." + key[len("model.vision_projection."):]
+        elif key.startswith("vision_tower."):
+            key = "visual." + key[len("vision_tower."):]
+        elif key.startswith("vision_adapter."):
+            key = "visual.adapter." + key[len("vision_adapter."):]
+        elif key.startswith("vision_projection."):
+            key = "visual.projection." + key[len("vision_projection."):]
         out[key] = value
     return out
 
 
+def _infer_vision_config(sd):
+    if "visual.layers.0.attn.q_proj.weight" not in sd:
+        return None
+    layer_indices = []
+    for k in sd:
+        if k.startswith("visual.layers.") and k.endswith(".attn.q_proj.weight"):
+            parts = k.split(".")
+            if len(parts) > 2 and parts[2].isdigit():
+                layer_indices.append(int(parts[2]))
+    vc = {}
+    if layer_indices:
+        vc["num_hidden_layers"] = max(layer_indices) + 1
+    if "visual.ln_pre.weight" in sd:
+        vc["hidden_size"] = int(sd["visual.ln_pre.weight"].shape[0])
+    if "visual.layers.0.mlp.fc1.weight" in sd:
+        vc["intermediate_size"] = int(sd["visual.layers.0.mlp.fc1.weight"].shape[0])
+    if "visual.adapter.fc1.weight" in sd:
+        if "hidden_size" in vc:
+            merge_size = MuseGlimmerVisionConfig.merge_size
+            vc["out_hidden_size"] = vc["hidden_size"] * merge_size * merge_size
+        vc["projector_hidden_size"] = int(sd["visual.adapter.fc1.weight"].shape[0])
+    if "visual.projection.weight" in sd:
+        vc["text_hidden_size"] = int(sd["visual.projection.weight"].shape[0])
+    if "visual.patch_embedder.position_embedding_table.weight" in sd:
+        side = int(round(sd["visual.patch_embedder.position_embedding_table.weight"].shape[0] ** 0.5))
+        if side * side == sd["visual.patch_embedder.position_embedding_table.weight"].shape[0]:
+            vc["pos_emb_height"] = side
+            vc["pos_emb_width"] = side
+    return vc
+
+
 def checkpoint_config(sd):
     data = sd.pop("muse_glimmer_config", None)
-    if data is None:
-        return None
-    cfg = json.loads(bytes(data.tolist()))
-    if cfg.get("vocab_size", MuseGlimmerConfig.vocab_size) == MuseGlimmerConfig.vocab_size:
+    cfg = json.loads(bytes(data.tolist())) if data is not None else None
+    if cfg is not None and cfg.get("vocab_size", MuseGlimmerConfig.vocab_size) == MuseGlimmerConfig.vocab_size:
         stops = list(cfg.get("stop_tokens") or [200001])
         if 200008 not in stops:
             stops.append(200008)
         cfg["stop_tokens"] = stops
+    if cfg is None or "vision" not in cfg:
+        inferred_vision = _infer_vision_config(sd)
+        if inferred_vision is not None:
+            cfg = {} if cfg is None else dict(cfg)
+            cfg["vision"] = inferred_vision
     return cfg
