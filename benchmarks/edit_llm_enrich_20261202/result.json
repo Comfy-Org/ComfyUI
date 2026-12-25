@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "model": "Qwen3-VL-8B-Instruct-Unredacted-MAX-FP8",
+  "korean": "빨간 우비로 바꿔 줘. 얼굴과 포즈는 그대로 유지해.",
+  "english": "Replace the umbrella with a red raincoat. Keep the face and pose exactly the same.",
+  "enrich_sec": 18.41,
+  "edit_sec": 16.13,
+  "image": {
+    "filename": "EditQwen_00004_.png",
+    "subfolder": "FrameStudio",
+    "type": "output",
+    "metadata": {
+      "kind": "image",
+      "width": 736,
+      "height": 1312
+    }
+  }
+}

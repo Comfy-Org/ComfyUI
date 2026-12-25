@@ -1,0 +1,30 @@
+{
+  "ok": true,
+  "checks": {
+    "no_menu_unload_image": true,
+    "prepare_when_starts": true,
+    "edit_ref_max": true,
+    "filled_edit_extra": true,
+    "tone_toggle": true,
+    "tone_systems": true
+  },
+  "multiref_image": {
+    "filename": "EditQwen_00006_.png",
+    "subfolder": "FrameStudio",
+    "type": "output",
+    "metadata": {
+      "kind": "image",
+      "width": 736,
+      "height": 1312
+    }
+  },
+  "korean": "옷을 더 따뜻하게 바꿔 줘. 얼굴은 그대로.",
+  "faithful": {
+    "english": "Make the clothes warmer. Keep the face unchanged.",
+    "sec": 20.1
+  },
+  "enriched": {
+    "english": "Make the clothes warmer, but keep the face unchanged.",
+    "sec": 12.2
+  }
+}

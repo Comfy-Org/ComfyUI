@@ -1,0 +1,233 @@
+{
+  "name": "Krea 2 - 편집 · Identity Edit",
+  "sha256": "56fc108f44cf5e63e9dbee000c1ebf2857281c59f6c7562a959b9780118d0b5a",
+  "graph": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "fp8_ultra.safetensors",
+        "weight_dtype": "default"
+      },
+      "_meta": {
+        "title": "Krea 2 모델"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_4b_int8_convrot.safetensors",
+        "type": "krea2",
+        "device": "default"
+      },
+      "_meta": {
+        "title": "Krea 2 CLIP"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_vae.safetensors"
+      },
+      "_meta": {
+        "title": "VAE"
+      }
+    },
+    "4": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "krea2_identity_edit_v1_2_r128.safetensors",
+        "strength_model": 1.0,
+        "model": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "Krea2 Edit LoRA"
+      }
+    },
+    "5": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "example.png"
+      },
+      "_meta": {
+        "title": "편집할 이미지"
+      }
+    },
+    "6": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "5",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "소스 Latent"
+      }
+    },
+    "7": {
+      "class_type": "Krea2EditModelPatch",
+      "inputs": {
+        "model": [
+          "4",
+          0
+        ],
+        "source_latent": [
+          "6",
+          0
+        ],
+        "ref_boost": 4.0,
+        "ref_boost_a": 1.0,
+        "fit_mode": "fit",
+        "vae": [
+          "3",
+          0
+        ],
+        "source_image": [
+          "5",
+          0
+        ],
+        "target_latent": [
+          "8",
+          0
+        ],
+        "ref_position": "aligned (trained)",
+        "ref_position_a": "aligned (trained)"
+      },
+      "_meta": {
+        "title": "Krea2EditModelPatch"
+      }
+    },
+    "8": {
+      "class_type": "EmptySD3LatentImage",
+      "inputs": {
+        "width": [
+          "9",
+          0
+        ],
+        "height": [
+          "9",
+          1
+        ],
+        "batch_size": 1
+      },
+      "_meta": {
+        "title": "타깃 Latent"
+      }
+    },
+    "9": {
+      "class_type": "ResolutionSelector",
+      "inputs": {
+        "aspect_ratio": "1:1 (Square)",
+        "megapixels": 1.0,
+        "multiple": 8
+      },
+      "_meta": {
+        "title": "해상도"
+      }
+    },
+    "10": {
+      "class_type": "Krea2EditGroundedEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "prompt": "Change her outfit to a red raincoat.",
+        "image": [
+          "5",
+          0
+        ],
+        "grounding_px": 768,
+        "system_prompt": ""
+      },
+      "_meta": {
+        "title": "편집 지시 (긍정)"
+      }
+    },
+    "11": {
+      "class_type": "Krea2EditGroundedEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "prompt": "",
+        "image": [
+          "5",
+          0
+        ],
+        "grounding_px": 768,
+        "system_prompt": ""
+      },
+      "_meta": {
+        "title": "부정 (CFG>1용, 비움)"
+      }
+    },
+    "12": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 0,
+        "steps": 10,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1.0,
+        "model": [
+          "7",
+          0
+        ],
+        "positive": [
+          "10",
+          0
+        ],
+        "negative": [
+          "11",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "샘플러"
+      }
+    },
+    "13": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "12",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "디코드"
+      }
+    },
+    "14": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "FrameStudio/Edit",
+        "images": [
+          "13",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "저장"
+      }
+    }
+  }
+}

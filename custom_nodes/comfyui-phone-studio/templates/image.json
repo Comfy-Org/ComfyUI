@@ -1,0 +1,603 @@
+{
+  "name": "Krea 2 - 장면 설명과 고정 조건 - 텍스트 또는 참조 사진",
+  "sha256": "7748a4c92831914c80eca4706f12dab3f9532d286b6070b0c04f1a26c7600f63",
+  "graph": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "fp8_ultra.safetensors",
+        "weight_dtype": "fp8_e4m3fn"
+      }
+    },
+    "2": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_4b_int8_convrot.safetensors",
+        "type": "krea2",
+        "device": "default"
+      }
+    },
+    "3": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_vae.safetensors"
+      }
+    },
+    "4": {
+      "class_type": "KreaSheetTextEncode",
+      "inputs": {
+        "text": [
+          "19",
+          0
+        ],
+        "clip": [
+          "2",
+          0
+        ],
+        "layout": [
+          "64",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "blurry, low quality, watermark, text overlay, logo, ugly, deformed, noise, grain, oversaturated, flat lighting, duplicate",
+        "clip": [
+          "2",
+          0
+        ]
+      }
+    },
+    "6": {
+      "class_type": "EmptySD3LatentImage",
+      "inputs": {
+        "width": [
+          "21",
+          0
+        ],
+        "height": [
+          "21",
+          1
+        ],
+        "batch_size": 1
+      }
+    },
+    "7": {
+      "class_type": "KreaSheetKSampler",
+      "inputs": {
+        "seed": 731001,
+        "steps": 10,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1,
+        "sheet_quality": "20스텝",
+        "model": [
+          "24",
+          0
+        ],
+        "positive": [
+          "28",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "6",
+          0
+        ],
+        "layout": [
+          "64",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "clip": [
+          "2",
+          0
+        ]
+      }
+    },
+    "8": {
+      "class_type": "KreaSheetDecode",
+      "inputs": {
+        "samples": [
+          "40",
+          0
+        ],
+        "vae": [
+          "3",
+          0
+        ],
+        "layout": [
+          "64",
+          0
+        ]
+      }
+    },
+    "9": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "CivitaiSheets3147924/01",
+        "images": [
+          "25",
+          0
+        ]
+      }
+    },
+    "10": {
+      "class_type": "AILab_QwenVL_PromptEnhancer",
+      "inputs": {
+        "model_name": "Qwen3-VL-8B-Instruct-Unredacted-MAX-FP8",
+        "quantization": "None (FP16)",
+        "attention_mode": "auto",
+        "use_torch_compile": false,
+        "device": "auto",
+        "prompt_text": [
+          "66",
+          0
+        ],
+        "enhancement_style": "📝 Detailed Visual",
+        "custom_system_prompt": [
+          "64",
+          1
+        ],
+        "max_tokens": 384,
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "repetition_penalty": 1.1,
+        "keep_model_loaded": false,
+        "seed": 731001
+      }
+    },
+    "12": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "subway-idol-sheet.png"
+      }
+    },
+    "13": {
+      "class_type": "AILab_QwenVL",
+      "inputs": {
+        "model_name": "Qwen3-VL-8B-Instruct-Unredacted-MAX-FP8",
+        "quantization": "None (FP16)",
+        "attention_mode": "auto",
+        "preset_prompt": "🖼️ Detailed Description",
+        "custom_prompt": [
+          "69",
+          0
+        ],
+        "max_tokens": 384,
+        "keep_model_loaded": false,
+        "seed": 1371567654,
+        "image": [
+          "12",
+          0
+        ]
+      }
+    },
+    "19": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": 0,
+        "value0": [
+          "10",
+          0
+        ],
+        "value1": [
+          "13",
+          0
+        ]
+      }
+    },
+    "21": {
+      "class_type": "Resolution",
+      "inputs": {
+        "megapixels": 2.1,
+        "model": "Krea 2",
+        "aspect_ratio": "16:9 (Landscape)",
+        "divisible_by": 32
+      }
+    },
+    "22": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 1,
+        "per_layer_weights": "1,1,1,1,1,1,1,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "4",
+          0
+        ]
+      }
+    },
+    "24": {
+      "class_type": "KreaVRAMPeakStampStart",
+      "inputs": {
+        "trigger": [
+          "63",
+          0
+        ]
+      }
+    },
+    "25": {
+      "class_type": "KreaVRAMPeakStampEnd",
+      "inputs": {
+        "trigger": [
+          "27",
+          0
+        ]
+      }
+    },
+    "26": {
+      "class_type": "KreaVRAMAutoSwitch",
+      "inputs": {
+        "mode": "Force Index 0",
+        "threshold_gb": 10,
+        "high_vram_index": "1",
+        "fallback_index": "0"
+      }
+    },
+    "27": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "26",
+          0
+        ],
+        "value0": [
+          "8",
+          0
+        ],
+        "value1": [
+          "39",
+          0
+        ]
+      }
+    },
+    "28": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": 1,
+        "value0": [
+          "4",
+          0
+        ],
+        "value1": [
+          "22",
+          0
+        ]
+      }
+    },
+    "29": {
+      "class_type": "easy int",
+      "inputs": {
+        "value": 0
+      }
+    },
+    "30": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "29",
+          0
+        ],
+        "value0": [
+          "32",
+          0
+        ],
+        "value1": [
+          "33",
+          0
+        ]
+      }
+    },
+    "31": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "29",
+          0
+        ],
+        "value0": [
+          "34",
+          0
+        ],
+        "value1": [
+          "35",
+          0
+        ]
+      }
+    },
+    "32": {
+      "class_type": "easy string",
+      "inputs": {
+        "value": "Write a realistic photographic prompt in English. Use the scene description and give priority to the fixed requirements."
+      }
+    },
+    "33": {
+      "class_type": "easy string",
+      "inputs": {
+        "value": "Write a realistic adult glamour photographic prompt in English. Use the scene description and give priority to the fixed requirements."
+      }
+    },
+    "34": {
+      "class_type": "easy string",
+      "inputs": {
+        "value": "Write a realistic photographic prompt in English. Use the reference for requested visible features. When several reference photos are provided they are numbered 1, 2, 3… in order; honor mentions of photo N / 사진 N / N번. When a requested change conflicts with the source pose or setting, follow the requested target scene. Use the scene description and give priority to the fixed requirements."
+      }
+    },
+    "35": {
+      "class_type": "easy string",
+      "inputs": {
+        "value": "Write a realistic adult glamour photographic prompt in English. Use the reference for requested visible features. When several reference photos are provided they are numbered 1, 2, 3… in order; honor mentions of photo N / 사진 N / N번. When a requested change conflicts with the source pose or setting, follow the requested target scene. Use the scene description and give priority to the fixed requirements."
+      }
+    },
+    "37": {
+      "class_type": "SeedVR2LoadDiTModel",
+      "inputs": {
+        "model": "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+        "device": "cuda:0",
+        "blocks_to_swap": 16,
+        "swap_io_components": [
+          "51",
+          0
+        ],
+        "offload_device": "cpu",
+        "cache_model": false,
+        "attention_mode": "sdpa"
+      }
+    },
+    "38": {
+      "class_type": "SeedVR2LoadVAEModel",
+      "inputs": {
+        "model": "ema_vae_fp16.safetensors",
+        "device": "cuda:0",
+        "encode_tiled": true,
+        "encode_tile_size": 1024,
+        "encode_tile_overlap": 128,
+        "decode_tiled": true,
+        "decode_tile_size": 1024,
+        "decode_tile_overlap": 128,
+        "tile_debug": "false",
+        "offload_device": "cpu",
+        "cache_model": false
+      }
+    },
+    "39": {
+      "class_type": "SeedVR2VideoUpscaler",
+      "inputs": {
+        "seed": 42,
+        "resolution": [
+          "48",
+          0
+        ],
+        "max_resolution": 0,
+        "batch_size": 1,
+        "uniform_batch_size": false,
+        "color_correction": "lab",
+        "temporal_overlap": 0,
+        "prepend_frames": 0,
+        "input_noise_scale": 0.05,
+        "latent_noise_scale": 0,
+        "offload_device": "cpu",
+        "enable_debug": false,
+        "image": [
+          "8",
+          0
+        ],
+        "dit": [
+          "37",
+          0
+        ],
+        "vae": [
+          "38",
+          0
+        ]
+      }
+    },
+    "40": {
+      "class_type": "easy cleanGpuUsed",
+      "inputs": {
+        "anything": [
+          "7",
+          0
+        ]
+      }
+    },
+    "45": {
+      "class_type": "KreaVRAMAutoSwitch",
+      "inputs": {
+        "mode": "Auto",
+        "threshold_gb": 10,
+        "high_vram_index": "1",
+        "fallback_index": "0"
+      }
+    },
+    "46": {
+      "class_type": "easy int",
+      "inputs": {
+        "value": 1536
+      }
+    },
+    "47": {
+      "class_type": "easy int",
+      "inputs": {
+        "value": 2176
+      }
+    },
+    "48": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "45",
+          0
+        ],
+        "value0": [
+          "46",
+          0
+        ],
+        "value1": [
+          "47",
+          0
+        ]
+      }
+    },
+    "49": {
+      "class_type": "easy boolean",
+      "inputs": {
+        "value": true
+      }
+    },
+    "50": {
+      "class_type": "easy boolean",
+      "inputs": {
+        "value": false
+      }
+    },
+    "51": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "45",
+          0
+        ],
+        "value0": [
+          "49",
+          0
+        ],
+        "value1": [
+          "50",
+          0
+        ]
+      }
+    },
+    "60": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "krea2filterbypass3.safetensors",
+        "strength_model": 3.5,
+        "model": [
+          "1",
+          0
+        ]
+      }
+    },
+    "61": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "refusal_reduction_v2_full_rank.safetensors",
+        "strength_model": 0.7,
+        "model": [
+          "60",
+          0
+        ]
+      }
+    },
+    "62": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "ultra_real_krea2_v2.safetensors",
+        "strength_model": 0.7,
+        "model": [
+          "61",
+          0
+        ]
+      }
+    },
+    "63": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "purelens_krea2.safetensors",
+        "strength_model": 0,
+        "model": [
+          "62",
+          0
+        ]
+      }
+    },
+    "64": {
+      "class_type": "KreaCompositionPreset",
+      "inputs": {
+        "preset": "캐릭터 시트 · 얼굴 / 전신 앞 / 전신 뒤",
+        "scene_request": "",
+        "sheet_method": "한 장으로 생성",
+        "text_instruction": [
+          "30",
+          0
+        ],
+        "photo_instruction": [
+          "31",
+          0
+        ]
+      }
+    },
+    "65": {
+      "class_type": "PreviewAny",
+      "inputs": {
+        "source": [
+          "70",
+          0
+        ]
+      }
+    },
+    "66": {
+      "class_type": "StringConcatenate",
+      "inputs": {
+        "string_a": [
+          "67",
+          0
+        ],
+        "string_b": [
+          "68",
+          0
+        ],
+        "delimiter": "\n\nUse the preceding scene description as context. Concretize only details the user leaves to you. Write one natural English image prompt without section headings. The following fixed requirements take precedence over the scene description, photo, preset and style instructions. Translate them faithfully and integrate every clause. Preserve identity, counts, colors, clothing, body ownership, anatomical left/right, contact, action order, quoted text and negation. Change grammar as needed without omitting, contradicting or embellishing a requirement. If either field is empty, use the available input; do not describe the instructions themselves.\nFixed requirements:\n"
+      }
+    },
+    "67": {
+      "class_type": "easy string",
+      "inputs": {
+        "value": ""
+      }
+    },
+    "68": {
+      "class_type": "easy string",
+      "inputs": {
+        "value": ""
+      }
+    },
+    "69": {
+      "class_type": "StringConcatenate",
+      "inputs": {
+        "string_a": [
+          "64",
+          2
+        ],
+        "string_b": [
+          "66",
+          0
+        ],
+        "delimiter": "\n\nScene description (develop only delegated details):\n"
+      }
+    },
+    "70": {
+      "class_type": "KreaSheetPrompt",
+      "inputs": {
+        "text": [
+          "19",
+          0
+        ],
+        "layout": [
+          "64",
+          0
+        ]
+      }
+    }
+  }
+}
