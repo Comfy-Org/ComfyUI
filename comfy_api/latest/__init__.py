@@ -66,7 +66,7 @@ class ComfyAPI_latest(ComfyAPIBase):
                         tensor = tensor[0]
 
                     # Convert to numpy array and scale to 0-255
-                    image_np = (tensor.cpu().numpy() * 255).astype(np.uint8)
+                    image_np = np.clip(tensor.cpu().numpy() * 255, 0, 255).astype(np.uint8)
                     to_display = Image.fromarray(image_np)
 
                 if isinstance(to_display, Image.Image):
