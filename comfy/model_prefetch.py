@@ -30,7 +30,7 @@ def _malloc_graph_break():
     logging.debug("Comfy model compiler graph break")
 
 def malloc_graph_enabled(device):
-    return not args.disable_comfy_compiler and comfy.memory_management.aimdo_enabled and comfy.model_management.is_device_cuda(device)
+    return (not torch.compiler.is_compiling()) and not args.disable_comfy_compiler and comfy.memory_management.aimdo_enabled and comfy.model_management.is_device_cuda(device)
 
 def diffusion_graphs_enabled():
     global DIFFUSION_GRAPHS_WARNED
@@ -91,6 +91,7 @@ def _warmup_blas(device):
         one = torch.empty((2, 2), device=device)
         torch.addmm(one[0], one, one)
 
+@torch.compiler.disable
 def malloc_graph_begin(device):
     global MALLOC_GRAPH_USED
     if not malloc_graph_enabled(device):
@@ -117,6 +118,7 @@ def malloc_graph_begin(device):
     graph._comfy_active = True
     MALLOC_GRAPH_USED = True
 
+@torch.compiler.disable
 def malloc_graph_end():
     thread_id = threading.get_ident()
     graph = MALLOC_GRAPHS.get(thread_id)
@@ -125,6 +127,7 @@ def malloc_graph_end():
             _malloc_graph_break()
         graph._comfy_active = False
 
+@torch.compiler.disable
 def cleanup_malloc_graph():
     global MALLOC_GRAPH_ROGUES
 
@@ -274,20 +277,44 @@ def cleanup_prefetch_queues():
     if first_error is not None:
         raise first_error
 
+@torch.compiler.disable
+def _prefetch_queue_none_iterate(module, malloc_scope, malloc_close_scope):
+    malloc_graph = MALLOC_GRAPHS.get(threading.get_ident())
+    if malloc_graph is not None and not malloc_graph._comfy_active:
+        malloc_graph = None
+    if malloc_graph is not None and malloc_scope is not None:
+        if malloc_close_scope and module is not None and malloc_graph.iterate(None):
+            _malloc_graph_break()
+        if malloc_graph.iterate(malloc_scope if module is not None else None):
+            _malloc_graph_break()
+
+
 def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None, malloc_close_scope=False):
+    if queue is None:
+        if not torch.compiler.is_compiling():
+            _prefetch_queue_none_iterate(module, malloc_scope, malloc_close_scope)
+        if core is not None:
+            core()
+        return
+    _prefetch_queue_pop_impl(
+        queue,
+        device,
+        module,
+        dtype=dtype,
+        core=core,
+        enable_graph=enable_graph,
+        generator=generator,
+        malloc_scope=malloc_scope,
+        malloc_close_scope=malloc_close_scope,
+    )
+
+
+@torch.compiler.disable(recursive=False)
+def _prefetch_queue_pop_impl(queue, device, module, dtype=None, core=None, enable_graph=False, generator=None, malloc_scope=None, malloc_close_scope=False):
     malloc_graph = MALLOC_GRAPHS.get(threading.get_ident())
     if malloc_graph is not None and not malloc_graph._comfy_active:
         malloc_graph = None
     enable_graph = enable_graph and malloc_graph is not None and not args.disable_cuda_graphs and comfy.model_management.is_device_cuda(device) and getattr(module, "_v_block", None) is not None
-    if queue is None:
-        if malloc_graph is not None and malloc_scope is not None:
-            if malloc_close_scope and module is not None and malloc_graph.iterate(None):
-                _malloc_graph_break()
-            if malloc_graph.iterate(malloc_scope if module is not None else None):
-                _malloc_graph_break()
-        if core is not None:
-            core()
-        return
 
     capture_stream = None
     if enable_graph:
@@ -383,6 +410,7 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
             comfy.model_management.current_stream(device).wait_stream(capture_stream)
             GRAPH_WARMED_MODULES.add(module)
 
+@torch.compiler.disable
 def make_prefetch_queue(queue, device, transformer_options):
     if (not transformer_options.get("prefetch_dynamic_vbars", False)
         or comfy.model_management.NUM_STREAMS == 0
