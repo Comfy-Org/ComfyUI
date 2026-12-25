@@ -1222,6 +1222,12 @@ def srgb_to_linear(t: torch.Tensor) -> torch.Tensor:
     return torch.where(t <= 0.04045, low, high)
 
 
+def linear_to_srgb(t: torch.Tensor) -> torch.Tensor:
+    """sRGB OETF (IEC 61966-2-1) of linear values clamped to [0, 1]."""
+    t = t.clamp(0.0, 1.0)
+    return torch.where(t <= 0.0031308, t * 12.92, 1.055 * t.clamp_min(1e-8) ** (1.0 / 2.4) - 0.055)
+
+
 # HLG OETF constants from BT.2100 Table 5.
 _HLG_A = 0.17883277
 _HLG_B = 0.28466892
