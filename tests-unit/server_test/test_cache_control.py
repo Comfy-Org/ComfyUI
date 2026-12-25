@@ -35,6 +35,13 @@ CACHE_SCENARIOS = [
         "should_have_header": True,
     },
     {
+        "name": "extension_js_revalidates",
+        "path": "/extensions/example/web/extension.js",
+        "status": 200,
+        "expected_cache": "no-cache",
+        "should_have_header": True,
+    },
+    {
         "name": "css_no_store",
         "path": "/styles.css",
         "status": 200,
@@ -202,6 +209,28 @@ class TestCacheControl:
         await self.assert_cache_header(
             response, scenario["expected_cache"], scenario["should_have_header"]
         )
+
+    async def test_extension_js_revalidates_with_etag(self, aiohttp_client, tmp_path):
+        """A repeated extension request can validate the browser's stored copy."""
+        extension_dir = tmp_path / "extensions" / "example" / "web"
+        extension_dir.mkdir(parents=True)
+        (extension_dir / "extension.js").write_text("export const value = 1;")
+
+        app = web.Application(middlewares=[cache_control])
+        app.router.add_static("/extensions/", tmp_path / "extensions")
+        client = await aiohttp_client(app)
+
+        first = await client.get("/extensions/example/web/extension.js")
+        assert first.status == 200
+        assert first.headers["Cache-Control"] == "no-cache"
+        etag = first.headers["ETag"]
+
+        second = await client.get(
+            "/extensions/example/web/extension.js", headers={"If-None-Match": etag}
+        )
+        assert second.status == 304
+        assert second.headers["Cache-Control"] == "no-cache"
+        assert await second.read() == b""
 
     @pytest.mark.parametrize("ext", IMG_EXTENSIONS)
     async def test_all_image_extensions(self, ext: str, mock_handler):

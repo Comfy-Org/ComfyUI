@@ -31,8 +31,18 @@ async def cache_control(
         ".json"
     )
 
+    if request.path.startswith("/extensions/") and request.path.endswith(".js"):
+        # Extension files are served with ETag and Last-Modified validators by
+        # aiohttp. Allow browsers to retain them and revalidate unchanged files.
+        response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
     if request.path.endswith(".js") or request.path.endswith(".css") or is_entry_point:
-        if request.path not in ("/user.css", "/api/userdata/user.css", "/userdata/user.css"):
+        if request.path not in (
+            "/user.css",
+            "/api/userdata/user.css",
+            "/userdata/user.css",
+        ):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
