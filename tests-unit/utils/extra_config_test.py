@@ -8,6 +8,16 @@ from utils.extra_config import load_extra_path_config
 import folder_paths
 
 
+@pytest.mark.parametrize("content", ["", "# No extra model paths\n"])
+def test_empty_extra_path_config(tmp_path, clear_folder_paths, content):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text(content, encoding="utf-8")
+
+    load_extra_path_config(config_path)
+
+    assert folder_paths.folder_names_and_paths == {}
+
+
 @pytest.fixture()
 def clear_folder_paths():
     # Clear the global dictionary before each test to ensure isolation
