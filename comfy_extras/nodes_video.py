@@ -379,6 +379,8 @@ class LoadVideo(io.ComfyNode):
 
     @classmethod
     def fingerprint_inputs(s, file):
+        if file is None:
+            return float("NaN")
         video_path = folder_paths.get_annotated_filepath(file)
         mod_time = os.path.getmtime(video_path)
         # Instead of hashing the file, we can just use the modification time to avoid
@@ -387,6 +389,8 @@ class LoadVideo(io.ComfyNode):
 
     @classmethod
     def validate_inputs(s, file):
+        if file is None:
+            return True
         if not folder_paths.exists_annotated_filepath(file):
             return "Invalid video file: {}".format(file)
 
