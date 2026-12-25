@@ -1671,7 +1671,9 @@ class WAN21_VOVR(WAN21_T2V):
                 scales = {}
                 if qfmt in ("float8_e4m3fn", "float8_e5m2"):
                     s = state_dict.pop(ws_key, None)
-                    scales["scale"] = s if s is not None else torch.ones((), dtype=torch.float32)
+                    if s is None:
+                        raise ValueError(f"Missing {qfmt} weight_scale for '{prefix}'.")
+                    scales["scale"] = s
                 elif qfmt == "mxfp8":
                     bs = state_dict.pop(ws_key, None)
                     if bs is None:

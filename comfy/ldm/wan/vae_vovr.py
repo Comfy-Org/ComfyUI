@@ -205,6 +205,7 @@ class TAEBi(nn.Module):
     """Bidirectional-lookahead Tiny AutoEncoder for VOVR-Fast (tae_bi_ema)."""
 
     comfy_has_chunked_io = True
+    comfy_has_chunked_encode_tiled = True
 
     def __init__(
         self,
@@ -512,19 +513,20 @@ class LRCondDecoder(nn.Module):
         if pad_lh or pad_lw:
             latent = F.pad(latent, (0, pad_lw, 0, pad_lh, 0, 0), mode="replicate")
 
+        out_dev = comfy.model_management.intermediate_device()
         out_buf = output_buffer
         if out_buf is None:
-            out_buf = torch.empty((b, 3, t, h, w), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
+            out_buf = torch.empty((b, 3, t, h, w), device=out_dev, dtype=torch.float32)
 
-        accum = torch.zeros((b, 3, t, grid.h, grid.w), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
-        weights = torch.zeros((grid.h, grid.w), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
+        accum = torch.zeros((b, 3, t, grid.h, grid.w), device=out_dev, dtype=torch.float32)
+        weights = torch.zeros((grid.h, grid.w), device=out_dev, dtype=torch.float32)
         pbar = comfy.utils.ProgressBar(t * len(grid.coords))
 
         for ij in grid.coords:
             comfy.model_management.throw_exception_if_processing_interrupted()
             ly, lx = grid.region(ij, 8)
             y, x = grid.region(ij, 1)
-            weight = grid.weight(ij, 1)
+            weight = grid.weight(ij, 1).to(device=out_dev)
             weights[y, x] += weight
 
             ref_cache = _TileReferenceCache(reference, y, x, device, dtype)
@@ -905,6 +907,7 @@ class FutureCacheWanVAE(nn.Module):
     """Future-Cache BiVAE (fcvae_ema) for high-detail VOVR-Fast encode/decode."""
 
     comfy_has_chunked_io = True
+    comfy_has_chunked_encode_tiled = True
 
     def __init__(
         self,
@@ -988,9 +991,10 @@ class FutureCacheWanVAE(nn.Module):
         if lh * 8 < h_out or lw * 8 < w_out:
             raise ValueError(f"FC-VAE latent spatial size {(lh, lw)} is too small for target {(h_out, w_out)}.")
 
+        out_dev = comfy.model_management.intermediate_device()
         out_buf = output_buffer
         if out_buf is None:
-            out_buf = torch.empty((b, 3, t_out, h_out, w_out), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
+            out_buf = torch.empty((b, 3, t_out, h_out, w_out), device=out_dev, dtype=torch.float32)
 
         if tile_size and (lh * 8 > tile_size or lw * 8 > tile_size):
             grid = VOVRGrid((t_out, h_out, w_out), tile_size, tile_overlap)
@@ -998,13 +1002,13 @@ class FutureCacheWanVAE(nn.Module):
             pad_lw = max(0, grid.w // 8 - lw)
             if pad_lh or pad_lw:
                 latent = F.pad(latent, (0, pad_lw, 0, pad_lh, 0, 0), mode="replicate")
-            accum = torch.zeros((b, 3, t_out, grid.h, grid.w), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
-            weights = torch.zeros((grid.h, grid.w), device=comfy.model_management.intermediate_device(), dtype=torch.float32)
+            accum = torch.zeros((b, 3, t_out, grid.h, grid.w), device=out_dev, dtype=torch.float32)
+            weights = torch.zeros((grid.h, grid.w), device=out_dev, dtype=torch.float32)
             pbar = comfy.utils.ProgressBar(t_out * len(grid.coords))
             for ij in grid.coords:
                 ly, lx = grid.region(ij, 8)
                 y, x = grid.region(ij, 1)
-                weight = grid.weight(ij, 1)
+                weight = grid.weight(ij, 1).to(device=out_dev)
                 weights[y, x] += weight
                 stream = _FCCoderStream(self.decoder.layers())
                 z_tile = latent[..., ly, lx].contiguous()

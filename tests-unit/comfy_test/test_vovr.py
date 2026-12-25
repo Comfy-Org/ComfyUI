@@ -78,6 +78,17 @@ def test_vovr_lora_folding_rejects_incomplete_and_dequantizes_scaled():
     # dequant base = 2.0 * 0.5 = 1.0; lora delta = 2 * 0.5 * 0.25 = 0.25 -> 1.25
     assert torch.allclose(merged["blocks.0.self_attn.q.weight"].float(), torch.full((16, 16), 1.25), atol=1e-2)
 
+    missing_fp8_scale = {
+        "blocks.0.self_attn.q.weight": torch.full((16, 16), 2.0, dtype=torch.float8_e4m3fn),
+        "blocks.0.self_attn.q.comfy_quant": torch.tensor(
+            list(json.dumps({"format": "float8_e4m3fn"}).encode("utf-8")), dtype=torch.uint8
+        ),
+        "blocks.0.self_attn.q.lora_down.weight": torch.full((2, 16), 0.5),
+        "blocks.0.self_attn.q.lora_up.weight": torch.full((16, 2), 0.25),
+    }
+    with pytest.raises(ValueError, match="Missing float8_e4m3fn weight_scale"):
+        mc.process_unet_state_dict(missing_fp8_scale)
+
 
 def test_vovr_latent_format_roundtrip():
     fmt = comfy.latent_formats.VOVR()
@@ -226,6 +237,25 @@ def test_vovr_vae_oom_fallback_forwards_reference():
         out = vae.decode(lat, vae_options={"reference": ref, "tile_size": 128, "tile_overlap": 16})
     assert seen_tiled.get("reference") is ref
     assert out.shape == (1, 6, 36, 36, 3)
+
+
+def test_encode_tiled_owned_preserves_legacy_chunked_vae_signature():
+    class _LegacyChunkedVAE(torch.nn.Module):
+        comfy_has_chunked_io = True
+
+        def encode_tiled(self, x, tile_x=None, tile_y=None, overlap=None, tile_t=None, overlap_t=None):
+            return x
+
+    vae = comfy.sd.VAE.__new__(comfy.sd.VAE)
+    vae.first_stage_model = _LegacyChunkedVAE()
+    vae.process_input = lambda x: x
+    vae.vae_dtype = torch.float32
+    vae.device = torch.device("cpu")
+    vae.output_device = torch.device("cpu")
+    vae.vae_output_dtype = lambda: torch.float32
+    samples = torch.zeros(1, 3, 2, 16, 16)
+    out = vae._encode_tiled_owned(samples, tile_x=64, tile_y=64, overlap=8)
+    assert out.shape == samples.shape
 
 
 def test_meta_dinov2_key_conversion():

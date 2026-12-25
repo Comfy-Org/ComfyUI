@@ -1437,7 +1437,7 @@ class VAE:
 
     def _encode_tiled_owned(self, pixel_samples, **kwargs):
         x = self.process_input(pixel_samples).to(self.vae_dtype)
-        if getattr(self.first_stage_model, 'comfy_has_chunked_io', False):
+        if getattr(self.first_stage_model, 'comfy_has_chunked_encode_tiled', False):
             out = self.first_stage_model.encode_tiled(x, device=self.device, **kwargs)
         else:
             out = self.first_stage_model.encode_tiled(x.to(self.device), **kwargs)
