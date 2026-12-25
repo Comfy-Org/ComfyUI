@@ -154,7 +154,7 @@ def vbar_above_watermark(s):
 
 
 # FIXME: add n=1 cache hit fast path
-def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False):
+def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False, get_stream=None):
     offload_stream = None
     cast_buffer = None
     cast_buffer_offset = 0
@@ -166,8 +166,10 @@ def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blockin
         nonlocal cast_buffer
 
         if offload_stream is None:
-            offload_stream = comfy.model_management.get_offload_stream(device)
-        if offload_stream is None or not check_largest or len(comfy_modules) != 1:
+            offload_stream = get_stream() if get_stream is not None else comfy.model_management.get_offload_stream(device)
+        if offload_stream is None or not check_largest or len(comfy_modules) != 1 or get_stream is not None:
+            # When the caller supplies get_stream (e.g. bounded prefetch), it owns stream lifetime;
+            # never rotate onto a second stream that could collide with another live block.
             return
 
         current_size = 0 if cast_buffer is None else cast_buffer.size()

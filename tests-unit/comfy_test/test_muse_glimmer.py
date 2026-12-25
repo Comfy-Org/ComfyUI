@@ -212,7 +212,7 @@ def test_prefill_cached_decode_and_ring_kv_wrap(dtype):
             for idx in (0, 1, 2):
                 assert isinstance(cache[idx], muse.MuseRingKV)
                 assert cache[idx].key.shape[2] == cfg.sliding_window
-            assert type(cache[3]) is llama.FixedKVCache
+            assert type(cache[3]) is muse.MuseGlobalKV
             assert cache[3].key.shape[2] == prefill + decode + 2
 
             h, _, cache = model(ids[:, :prefill], past_key_values=cache)
@@ -426,7 +426,7 @@ def test_kv_cache_uses_managed_storage(ring_extra):
     assert isinstance(cache, llama.KVCacheModel)
     assert all(kv.key.device.type == kv.value.device.type == "meta" for kv in cache.caches)
     assert all(kv.storage is not None for kv in cache.caches)
-    assert type(cache.caches[3]) is llama.FixedKVCache
+    assert type(cache.caches[3]) is muse.MuseGlobalKV
     assert isinstance(cache.caches[0], llama.FixedKVCache)
     assert cache.caches[0].key.shape[2] == cfg.sliding_window + ring_extra
     assert cache.caches[3].key.shape[2] == 32
@@ -524,11 +524,11 @@ def test_real_dflash_drafter_exact_parity_and_streaming(monkeypatch, sliding_win
 
 
 @pytest.mark.parametrize("mode,slots,length,switches", [
-    ("dflash auto", 16, 1152, [8]),
-    ("dflash auto", 16, 1153, [8, 16, 8, 16]),
-    ("dflash8", 16, 1153, [8]),
-    ("dflash16", 16, 1153, [16]),
-    ("dflash auto", 8, 1153, [8]),
+    ("dflash auto", 16, 288, [8]),
+    ("dflash auto", 16, 289, [8, 16, 8, 16]),
+    ("dflash8", 16, 289, [8]),
+    ("dflash16", 16, 289, [16]),
+    ("dflash auto", 8, 289, [8]),
 ])
 def test_dflash_auto_depth_switches_preserve_wrapped_ring_kv_and_graph_owners(monkeypatch, mode, slots, length, switches):
     prev_attn = comfy.model_management.ENABLE_PYTORCH_ATTENTION
@@ -566,7 +566,7 @@ def test_dflash_auto_depth_switches_preserve_wrapped_ring_kv_and_graph_owners(mo
                         cache[0][:, :, :, p % capacity].fill_(p)
                     index = pos - embeds.shape[1] + 1
                     tokens = (expected[index:index + rows - 1] + [0] * rows)[:rows - 1]
-                    if 16 <= calls < 32:
+                    if 4 <= calls < 20:
                         tokens[0] = (tokens[0] + 1) % cfg.vocab_size
                     calls += 1
                     return torch.tensor([tokens], device=x.device)
@@ -652,11 +652,98 @@ def test_dynamic_vram_units_and_inactive_drafter_exclusion(mode):
         assert target.dflash.norm in units[0] and target.dflash.candidate_selector in units[0]
         assert units[1] == [target.dflash.fc, target.dflash.hidden_norm]
         assert units[2:2 + len(target.dflash.layers)] == list(target.dflash.layers)
-        assert units[2 + len(target.dflash.layers):] == list(target.model.layers)
+        layer_units = units[2 + len(target.dflash.layers):]
     else:
         assert units[0] == [target.model.lm_head]
-        assert units[1:] == list(target.model.layers)
+        layer_units = units[1:]
+    assert layer_units == comfy.model_prefetch.interleave_units(target.model.layers, muse.PREFETCH_DEPTH)
+    assert sorted(layer_units, key=list(target.model.layers).index) == list(target.model.layers)
     assert all(m in modules for unit in units + last for root in (unit if isinstance(unit, (list, tuple)) else [unit]) for m in root.modules())
+
+
+def test_muse_prefetch_depth_gates_to_streaming(monkeypatch):
+    target, _ = _mini_model(torch.float32, sliding_window=8, seed=55)
+    body = target.model
+    assert body._muse_prefetch_depth() == 1
+
+    # Earlier layer offloaded while last interleaved layer stays resident (e.g. graph_dynamic_vbar_blocks=False).
+    interleaved = comfy.model_prefetch.interleave_units(body.layers, muse.PREFETCH_DEPTH)
+    early_layer = interleaved[0]
+    last_layer = interleaved[-1]
+    assert early_layer is not last_layer
+    target_sub = early_layer.self_attn.q_proj
+    last_sub = last_layer.self_attn.q_proj
+    monkeypatch.setattr(target_sub, "_v", ("fake", 0, 1), raising=False)
+    monkeypatch.setattr(last_sub, "_v", ("fake", 1, 1), raising=False)
+    monkeypatch.setattr(comfy.ops, "vbar_above_watermark", lambda s: s is target_sub)
+    body.graph_dynamic_vbar_blocks = False
+    assert body._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+
+    body.prefetch_depth = 2
+    assert body._muse_prefetch_depth() == 2
+
+    body.prefetch_depth = None
+    body.layers = torch.nn.ModuleList()
+    assert body._muse_prefetch_depth() == 1
+
+
+def test_muse_prefetch_depth_caches_highest_offset_per_vbar(monkeypatch):
+    class FakeVBAR:
+        def __init__(self, base_addr, watermark):
+            self.base_addr = base_addr
+            self.watermark = watermark
+            self.calls = 0
+
+        def get_watermark(self):
+            self.calls += 1
+            return self.watermark
+
+    target, _ = _mini_model(torch.float32, sliding_window=8, seed=56)
+    body = target.model
+    page = 32 << 20
+    vbar1 = FakeVBAR(base_addr=100, watermark=2)
+    vbar2 = FakeVBAR(base_addr=500, watermark=1)
+
+    low_sub = body.layers[0].self_attn.q_proj
+    high_sub = body.layers[1].self_attn.q_proj
+    other_vbar_sub = body.layers[2].self_attn.q_proj
+    monkeypatch.setattr(low_sub, "_v", (vbar1, 100 + page, 16), raising=False)
+    monkeypatch.setattr(high_sub, "_v", (vbar1, 100 + 2 * page, 16), raising=False)
+    monkeypatch.setattr(other_vbar_sub, "_v", (vbar2, 500 + page // 2, 16), raising=False)
+
+    assert body._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+    assert vbar1.calls == 1
+    assert vbar2.calls == 0  # short-circuited by vbar1
+
+    # Lower watermark check passes through cached reps without re-walking layers.
+    vbar1.watermark = 3
+    vbar1.calls = vbar2.calls = 0
+    assert body._muse_prefetch_depth() == 1
+    assert vbar1.calls == 1
+    assert vbar2.calls == 1
+
+    # Second VBAR crossing watermark still triggers streaming depth.
+    vbar2.watermark = 0
+    vbar1.calls = vbar2.calls = 0
+    assert body._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+    assert vbar1.calls == 1
+    assert vbar2.calls == 1
+
+    # Updating _v on a cached representative invalidates the cache.
+    monkeypatch.setattr(high_sub, "_v", (vbar1, 100 + page, 16), raising=False)
+    vbar2.watermark = 5
+    vbar1.calls = vbar2.calls = 0
+    assert body._muse_prefetch_depth() == 1
+    assert vbar1.calls == 1
+    assert vbar2.calls == 1
+
+    # forward() without past_key_values must skip _muse_prefetch_depth().
+    calls = []
+    orig = body._muse_prefetch_depth
+    monkeypatch.setattr(body, "_muse_prefetch_depth", lambda: (calls.append(1), orig())[1])
+    with torch.no_grad():
+        body.forward(torch.zeros((1, 2), dtype=torch.long))
+    assert calls == []
 
 
 def test_dflash_errors_without_drafter_or_m16_support(monkeypatch):
@@ -1082,3 +1169,188 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
                 assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected_base
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("rows", [2, 8, 16])
+def test_global_chain_verify_matches_tree_merge(rows):
+    """Muse global layers verify a DFlash chain with the causal staircase instead of prefix + tree merge."""
+    torch.manual_seed(0)
+    batch, heads, kv_heads, head_dim, capacity, past = 1, 8, 2, 128, 64, 37
+    dtype = torch.float32
+    prefix_k = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    prefix_v = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    xq = torch.randn(batch, heads, rows, head_dim, dtype=dtype)
+    xk = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    xv = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    spec = []
+    for _ in range(rows - 1):
+        spec = [spec]
+    outs = []
+    for cls in (llama.FixedKVCache, muse.MuseGlobalKV):
+        cache = cls.zeros(batch, kv_heads, capacity, head_dim, "cpu", dtype, cls.shared(batch, "cpu"))
+        cache.append(prefix_k, prefix_v)
+        cache.index = past
+        cache.set_verification_tree(llama.VerifyTree(spec, rows, "cpu"))
+        cache.prepare(rows)
+        cache.write(xk, xv)
+        outs.append(cache.attend(xq, xk, xv))
+    torch.testing.assert_close(outs[1], outs[0], rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("rows", [2, 8, 16])
+def test_global_kv_mask_visible_is_causal_staircase_with_tree(rows):
+    """MuseGlobalKV.prepare_mask/get_mask must expose only slots 0..past+r even with VerifyTree set."""
+    batch, kv_heads, head_dim, capacity, past = 1, 2, 128, 64, 37
+    dtype = torch.float32
+    spec = []
+    for _ in range(rows - 1):
+        spec = [spec]
+    cache = muse.MuseGlobalKV.zeros(batch, kv_heads, capacity, head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+    cache.index = past
+    cache.set_verification_tree(llama.VerifyTree(spec, rows, "cpu"))
+    cache.prepare(rows)
+    cache.prepare_mask(rows, dtype)
+    mask = cache.get_mask(rows, dtype)
+
+    assert mask.shape == (batch, 1, rows, capacity)
+    slots = torch.arange(capacity)
+    queries = torch.arange(past, past + rows)[:, None]
+    expected_visible = (slots[None, :] <= queries).view(batch, 1, rows, capacity)
+    expected_mask = torch.zeros_like(mask).masked_fill_(~expected_visible, float("-inf"))
+    assert torch.equal(mask, expected_mask)
+    for r in range(rows):
+        row_mask = mask[0, 0, r]
+        assert torch.all(row_mask[:past + r + 1] == 0.0)
+        assert torch.all(row_mask[past + r + 1:] == float("-inf"))
+
+
+@pytest.mark.parametrize("accepted", [1, 3, 7])
+def test_global_kv_explicit_attention_no_leakage_after_rollback(accepted):
+    """Explicit attention over full cache (with poisoned stale tail) + rollback + re-verify must never leak."""
+    torch.manual_seed(123)
+    batch, heads, kv_heads, head_dim, capacity, past, rows = 1, 8, 2, 128, 64, 37, 8
+    dtype = torch.float32
+    spec = []
+    for _ in range(rows - 1):
+        spec = [spec]
+    tree = llama.VerifyTree(spec, rows, "cpu")
+    cache = muse.MuseGlobalKV.zeros(batch, kv_heads, capacity, head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+
+    # Prefill prefix and poison stale tail slots [past + rows .. capacity - 1].
+    prefix_k = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    prefix_v = torch.randn(batch, kv_heads, past, head_dim, dtype=dtype)
+    cache.append(prefix_k, prefix_v)
+    cache.index = past
+    cache.key[:, :, past + rows:].fill_(1e4)
+    cache.value[:, :, past + rows:].fill_(1e4)
+
+    # First verify step (M=8) with explicit attention using prepare_mask/get_mask.
+    xq1 = torch.randn(batch, heads, rows, head_dim, dtype=dtype)
+    xk1 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    xv1 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    cache.set_verification_tree(tree)
+    cache.prepare(rows)
+    cache.prepare_mask(rows, dtype)
+    cache.write(xk1, xv1)
+    mask1 = cache.get_mask(rows, dtype)
+    actual1 = F.scaled_dot_product_attention(xq1, cache.key, cache.value, attn_mask=mask1, enable_gqa=True)
+    # Reference strictly over prefix + verify rows with causal mask (never sees tail 45..63).
+    ref_k1 = torch.cat((prefix_k, xk1), dim=2)
+    ref_v1 = torch.cat((prefix_v, xv1), dim=2)
+    causal1 = torch.triu(torch.full((rows, past + rows), float("-inf"), dtype=dtype), diagonal=past + 1)
+    expected1 = F.scaled_dot_product_attention(xq1, ref_k1, ref_v1, attn_mask=causal1, enable_gqa=True)
+    torch.testing.assert_close(actual1, expected1, rtol=1e-5, atol=1e-5)
+
+    # Commit `accepted` tokens by advancing rows and rolling back rejected tail, then poison rejected slots with 1e4/nan.
+    cache.advance(rows)
+    cache.rollback(rows - accepted)
+    assert cache.index == past + accepted
+    # Overwrite rejected slots [past + accepted + rows .. capacity - 1] with NaN and rejected verify slots
+    # [past + accepted .. past + accepted + rows - 1] will be overwritten by step 2; poison stale beyond step 2
+    # with both NaN (checked via mask==-inf) and 1e4 (checked via explicit attention).
+    committed_k = torch.cat((prefix_k, xk1[:, :, :accepted]), dim=2)
+    committed_v = torch.cat((prefix_v, xv1[:, :, :accepted]), dim=2)
+    next_past = past + accepted
+    cache.key[:, :, next_past + rows:].fill_(float("nan"))
+    cache.value[:, :, next_past + rows:].fill_(float("nan"))
+
+    # Second verify step (M=8) over the updated committed prefix.
+    xq2 = torch.randn(batch, heads, rows, head_dim, dtype=dtype)
+    xk2 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    xv2 = torch.randn(batch, kv_heads, rows, head_dim, dtype=dtype)
+    cache.prepare(rows)
+    cache.prepare_mask(rows, dtype)
+    cache.write(xk2, xv2)
+    mask2 = cache.get_mask(rows, dtype)
+    # Every stale slot past next_past + r must be strictly masked out (-inf).
+    for r in range(rows):
+        assert torch.all(mask2[0, 0, r, next_past + r + 1:] == float("-inf"))
+    # Replace NaNs in stale region with huge finite 1e4 so IEEE 0*NaN in reference matmul doesn't mask real checks,
+    # and also verify finite output with strict equivalence against the unpoisoned causal prefix+verify reference.
+    cache.key[:, :, next_past + rows:].fill_(1e4)
+    cache.value[:, :, next_past + rows:].fill_(1e4)
+    actual2 = F.scaled_dot_product_attention(xq2, cache.key, cache.value, attn_mask=mask2, enable_gqa=True)
+    ref_k2 = torch.cat((committed_k, xk2), dim=2)
+    ref_v2 = torch.cat((committed_v, xv2), dim=2)
+    causal2 = torch.triu(torch.full((rows, next_past + rows), float("-inf"), dtype=dtype), diagonal=next_past + 1)
+    expected2 = F.scaled_dot_product_attention(xq2, ref_k2, ref_v2, attn_mask=causal2, enable_gqa=True)
+    assert torch.isfinite(actual2).all()
+    torch.testing.assert_close(actual2, expected2, rtol=1e-5, atol=1e-5)
+
+    # Also verify preferred_attention forward path through MuseGlimmerAttention uses cache.get_mask() with zero leakage.
+    model, cfg = _mini_model(dtype, seed=7)
+    attn_layer = model.model.layers[3].self_attn
+    attn_layer.comfy_attention.method = "test"
+    attn_layer.comfy_attention.params = {}
+    h = torch.randn(batch, rows, cfg.hidden_size, dtype=dtype)
+    freqs = model.model.compute_freqs_cis(torch.arange(next_past, next_past + rows)[None], "cpu")
+    gl_cache = muse.MuseGlobalKV.zeros(batch, cfg.num_key_value_heads, capacity, cfg.head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+    pk = torch.randn(batch, cfg.num_key_value_heads, next_past, cfg.head_dim, dtype=dtype)
+    pv = torch.randn(batch, cfg.num_key_value_heads, next_past, cfg.head_dim, dtype=dtype)
+    gl_cache.append(pk, pv)
+    gl_cache.index = next_past
+    gl_cache.key[:, :, next_past + rows:].fill_(1e4)
+    gl_cache.value[:, :, next_past + rows:].fill_(1e4)
+    gl_cache.set_verification_tree(tree)
+    gl_cache.prepare(rows)
+    gl_cache.prepare_mask(rows, dtype)
+    with torch.inference_mode():
+        out_pref, _ = attn_layer(h, freqs, cache=gl_cache, spec_decode=True)
+        # Compare against a clean cache with only committed prefix (no poisoned tail).
+        clean_cache = muse.MuseGlobalKV.zeros(batch, cfg.num_key_value_heads, next_past + rows, cfg.head_dim, "cpu", dtype, muse.MuseGlobalKV.shared(batch, "cpu"))
+        clean_cache.append(pk, pv)
+        clean_cache.index = next_past
+        clean_cache.set_verification_tree(tree)
+        clean_cache.prepare(rows)
+        clean_cache.prepare_mask(rows, dtype)
+        out_clean, _ = attn_layer(h, freqs, cache=clean_cache, spec_decode=True)
+    torch.testing.assert_close(out_pref, out_clean, rtol=1e-5, atol=1e-5)
+
+
+def test_muse_prefetch_depth_weakref_does_not_duplicate_state_dict():
+    from types import SimpleNamespace
+
+    cfg = muse.MuseGlimmerConfig(
+        vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+        num_attention_heads=2, num_key_value_heads=1, head_dim=8, sliding_window=8,
+    )
+    model = muse.MuseGlimmerModel(cfg, device="cpu", dtype=torch.float32, operations=comfy.ops.disable_weight_init)
+    before_keys = set(model.state_dict().keys())
+
+    # Without _v allocations.
+    assert model._muse_prefetch_depth() == 1
+    assert "_vbar_layers_ref" not in model._modules
+    assert set(model.state_dict().keys()) == before_keys
+    assert not any("_vbar_layers_ref" in k for k in model.state_dict().keys())
+
+    # With fake _v allocations on a layer submodule (cached weakref path).
+    watermark = [0]
+    vbar = SimpleNamespace(base_addr=0, get_watermark=lambda: watermark[0])
+    mod = model.layers[0].self_attn.q_proj
+    mod._v = (vbar, 64, 16)
+    assert model._muse_prefetch_depth() == muse.PREFETCH_DEPTH
+    watermark[0] = 1
+    assert model._muse_prefetch_depth() == 1
+    assert "_vbar_layers_ref" not in model._modules
+    assert set(model.state_dict().keys()) == before_keys
+    assert not any("_vbar_layers_ref" in k for k in model.state_dict().keys())
