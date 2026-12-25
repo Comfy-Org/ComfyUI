@@ -1,0 +1,33 @@
+{
+  "ok": true,
+  "checks": {
+    "studio_has_project_controls": true,
+    "studio_has_project_picker": true,
+    "module_exists": true,
+    "create_http": true,
+    "create_active": true,
+    "folder_created": true,
+    "list_active": true,
+    "folders_has_project": true,
+    "save_completed": true,
+    "saved_under_project": true,
+    "browse_sees_save": true,
+    "clear_active": true,
+    "reselect": true
+  },
+  "errors": [],
+  "project_id": "smoke-project-e08ea1dc",
+  "project_path": "FrameStudio/Projects/smoke-project-e08ea1dc",
+  "saved": [
+    {
+      "filename": "smoke_00001_.png",
+      "subfolder": "FrameStudio\\Projects\\smoke-project-e08ea1dc",
+      "type": "output",
+      "metadata": {
+        "kind": "image",
+        "width": 888,
+        "height": 1184
+      }
+    }
+  ]
+}

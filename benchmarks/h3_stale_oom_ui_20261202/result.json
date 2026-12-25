@@ -1,0 +1,25 @@
+{
+  "ok": true,
+  "checked_at_kst": "2026-12-02 Asia/Seoul",
+  "cause": {
+    "oom_sticky": "localStorage frame-phone-v1 jobs[] kept status=실패 + CUDA OOM error; showResult() always picked newest job for mode including old failures",
+    "connection_notice": "health probe disconnect message stayed in #notice after recovery; /mobile/ previously 404"
+  },
+  "fixes": [
+    "reconcileStoredJobs() clears orphan/local OOM when PC job is 404/completed/cancelled or old failed memory text",
+    "showResult prefers completed/active over stale failures (>2 min)",
+    "health recovery clears DISCONNECT_NOTICE",
+    "/mobile/ -> 302 /mobile"
+  ],
+  "live_tailscale": {
+    "base": "http://100.85.179.0:8188",
+    "health": {"ok": true, "service": "phone-studio"},
+    "config_image_h3": 200,
+    "prepare_vram": {"ok": true},
+    "h3studio_available": true,
+    "gpu_free_mb": 15005,
+    "served_studio_has_reconcileStoredJobs": true,
+    "served_studio_has_isMemoryFailure": true,
+    "mobile_slash_redirect": 302
+  }
+}

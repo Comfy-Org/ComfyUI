@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#101112"><meta name="apple-mobile-web-app-capable" content="yes">
+<title>프레임 스튜디오</title><link rel="stylesheet" href="/mobile/studio.css"></head>
+<body><header><div class="mast"><b class="mark" aria-hidden="true">F</b><strong>프레임 스튜디오</strong></div><button id="jobs" type="button">작업 현황</button></header>
+<main><section class="editor"><p class="engine" id="engine"></p><h1 id="heading">이미지 생성</h1>
+<a id="writer-result-link" href="#result" hidden>저장된 작성 결과 보기</a>
+<form id="form"><div id="fields"></div><div class="send"><button id="run" type="submit" disabled>불러오는 중…</button></div></form>
+<p id="notice" role="status" aria-live="polite"></p><div id="result" tabindex="-1"></div></section>
+<aside id="desktop-jobs" aria-labelledby="desktop-jobs-title" hidden><h2 id="desktop-jobs-title" tabindex="-1">작업 현황</h2><div id="desktop-queue"></div></aside></main>
+<nav aria-label="작업 전환"><div></div></nav>
+<dialog id="panel" aria-labelledby="panel-title"><div class="dialog-head"><h2 id="panel-title"></h2><button id="close" type="button">닫기</button></div><div id="panel-body"></div></dialog>
+<script type="module" src="/mobile/studio.mjs"></script></body></html>
