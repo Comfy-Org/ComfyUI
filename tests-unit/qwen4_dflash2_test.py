@@ -269,13 +269,13 @@ def test_adaptation_penalties_and_fallback(monkeypatch):
         widths.append(width)
         offset = start - len(PROMPT) + 1
         proposed = ref[offset:offset + width - 1]
-        if len(widths) <= 2:
+        if len(widths) <= 8:
             proposed[0] = (proposed[0] + 1) % TINY.vocab_size
         return torch.tensor([proposed])
 
     monkeypatch.setattr(model.dflash2, "draft", forced)
-    assert _generate(model, 24, spec_mode="dflash2", **penalties) == ref
-    assert widths[:5] == [8, 6, 4, 6, 8]
+    assert _generate(model, 24, spec_mode="dflash2", dflash2_block_size=8, dflash2_adaptive_width=True, **penalties) == ref
+    assert widths[:9] == [8] * 8 + [4]
     for width in WIDTHS:
         widths.clear()
         assert _generate(model, 24, spec_mode="dflash2", dflash2_block_size=width, **penalties) == ref
