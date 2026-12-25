@@ -175,7 +175,9 @@ class Kling3TurboImage2VideoRequest(BaseModel):
 
 class Kling4Settings(BaseModel):
     resolution: str = Field(..., description="'720p', '1080p' or '4k'; Flash is 720p only; 4.5 is '480p' or '1080p'")
-    aspect_ratio: str | None = Field(None, description="'16:9', '9:16', '1:1', '21:9', '4:3', '3:4'; omni also 'adaptive'")
+    aspect_ratio: str | None = Field(
+        None, description="'16:9', '9:16', '1:1', '21:9', '4:3', '3:4'; omni and 4.5 also 'adaptive'"
+    )
     duration: int | None = Field(
         None, description="3-30 seconds, 3-20 on Flash, 3-45 on 4.5; omitted for edits to keep the input length"
     )
