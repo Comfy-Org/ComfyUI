@@ -1114,30 +1114,46 @@ class ImageMergeTileList(IO.ComfyNode):
                 IO.Int.Input("final_width", default=1024, min=64, max=32768),
                 IO.Int.Input("final_height", default=1024, min=64, max=32768),
                 IO.Int.Input("overlap", default=128, min=0, max=4096),
+                IO.Combo.Input("blend_mode", options=["sine", "hann"], default="sine", optional=True,
+                               tooltip="Hann fades overlapping tiles more strongly near their edges and keeps the outer image borders at full weight."),
             ],
             outputs=[
                 IO.Image.Output(is_output_list=False),
             ],
         )
 
+    @staticmethod
+    def _edge_window(window, start, end, size):
+        if start == 0 or end == size:
+            window = window.clone()
+            if start == 0:
+                window[:len(window) // 2] = 1
+            if end == size:
+                window[len(window) // 2:] = 1
+        return window
+
     @classmethod
-    def execute(cls, image_list, final_width, final_height, overlap):
+    def execute(cls, image_list, final_width, final_height, overlap, blend_mode=None):
         w = final_width[0]
         h = final_height[0]
         ovlp = overlap[0]
+        hann = ovlp > 0 and blend_mode is not None and blend_mode[0] == "hann"
         feather_str = 1.0
 
         first_tile = image_list[0]
         b, t_h, t_w, c = first_tile.shape
         device = first_tile.device
-        dtype = first_tile.dtype
+        dtype = torch.float32 if hann and first_tile.dtype in (torch.float16, torch.bfloat16) else first_tile.dtype
 
         coords = SplitImageToTileList.get_grid_coords(w, h, t_w, t_h, ovlp)
 
         canvas = torch.zeros((b, h, w, c), device=device, dtype=dtype)
         weights = torch.zeros((b, h, w, 1), device=device, dtype=dtype)
 
-        if ovlp > 0:
+        if hann:
+            y_w = torch.hann_window(t_h, device=device, dtype=dtype)
+            x_w = torch.hann_window(t_w, device=device, dtype=dtype)
+        elif ovlp > 0:
             y_w = torch.sin(math.pi * torch.linspace(0, 1, t_h, device=device, dtype=dtype))
             x_w = torch.sin(math.pi * torch.linspace(0, 1, t_w, device=device, dtype=dtype))
             y_w = torch.clamp(y_w, min=1e-5)
@@ -1166,13 +1182,17 @@ class ImageMergeTileList(IO.ComfyNode):
             x_end_actual = x_start + real_w
 
             tile_crop = tile[:, :real_h, :real_w, :]
+            if hann:
+                wy = cls._edge_window(y_w, y_start, y_end, h)
+                wx = cls._edge_window(x_w, x_start, x_end, w)
+                weight_mask = torch.outer(wy, wx)[None, :, :, None]
             mask_crop = weight_mask[:, :real_h, :real_w, :]
 
             canvas[:, y_start:y_end_actual, x_start:x_end_actual, :] += tile_crop * mask_crop
             weights[:, y_start:y_end_actual, x_start:x_end_actual, :] += mask_crop
 
         weights[weights == 0] = 1.0
-        merged_image = canvas / weights
+        merged_image = canvas.div_(weights).to(first_tile.dtype)
 
         return IO.NodeOutput(merged_image)
 

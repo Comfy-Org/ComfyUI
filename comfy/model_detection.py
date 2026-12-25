@@ -6,6 +6,7 @@ import comfy.utils
 import math
 import logging
 import torch
+from comfy.ldm.kandinsky5.model import FLASH_BRIDGE_BLOCK
 
 def count_blocks(state_dict_keys, prefix_string):
     count = 0
@@ -1128,6 +1129,24 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
         dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
         dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        flash_keys = ('visual_transformer_blocks.0.self_attention.qkv.weight', 'bridge.weight', 'bridge_bias')
+        if any(key_prefix + key in state_dict for key in flash_keys):
+            if dit_config["num_visual_blocks"] <= FLASH_BRIDGE_BLOCK or not all(key_prefix + key in state_dict for key in flash_keys):
+                return None
+            head_dim = sum(comfy.supported_models.KandinskyImageSR.unet_extra_config["axes_dims"])
+            # ImageSR Flash prunes attention heads and FFN channels independently per block.
+            layout = []
+            for i in range(dit_config["num_visual_blocks"]):
+                block = '{}visual_transformer_blocks.{}.'.format(key_prefix, i)
+                qkv = block + 'self_attention.qkv.weight'
+                ff = block + 'feed_forward.in_layer.weight'
+                if qkv not in state_dict or ff not in state_dict:
+                    return None
+                packed = state_dict[qkv]
+                if packed.ndim != 2 or packed.shape[0] == 0 or packed.shape[0] % (3 * head_dim):
+                    return None
+                layout.append((packed.shape[0] // 3, state_dict[ff].shape[0]))
+            dit_config["flash_layout"] = layout
         return dit_config
 
     if '{}encoder.lyric_encoder.layers.0.input_layernorm.weight'.format(key_prefix) in state_dict_keys:
