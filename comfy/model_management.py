@@ -743,12 +743,29 @@ def should_free_pins_for_ram_pressure(shortfall):
         logging.warning("Could not read Windows swap usage; falling back to RAM-pressure pin eviction: %s", err)
         return True
 
+def pin_host_reserve():
+    # Pins keep a second, unpageable copy of the weights in RAM. The first copy is a
+    # reclaimable file mapping, but the model cannot run without it, so it does not
+    # count as free RAM when deciding how much may be pinned.
+    total = 0
+    for loaded_model in current_loaded_models:
+        model = loaded_model.model
+        if model is not None and model.is_dynamic():
+            total += model.model_size()
+    return total
+
 def ensure_pin_budget(size, evict_active=False, loaded=False):
     if args.high_ram:
         return True
-    shortfall = size + max(comfy.memory_management.RAM_CACHE_HEADROOM / 2, 2048 * 1024 ** 2) - comfy.system_memory.virtual_memory_available()
+    reserve = max(comfy.memory_management.RAM_CACHE_HEADROOM / 2, 2048 * 1024 ** 2)
+    available = comfy.system_memory.virtual_memory_available()
+    host_reserve = pin_host_reserve()
+    shortfall = size + reserve + host_reserve - available
     if shortfall <= 0:
         return True
+    if reserve + host_reserve >= available:
+        # Evicting pins cannot help when the RAM the models themselves need leaves no room.
+        return False
 
     to_free = shortfall + PIN_PRESSURE_HYSTERESIS
     return free_pins(to_free, evict_active=evict_active, loaded=loaded) >= shortfall
