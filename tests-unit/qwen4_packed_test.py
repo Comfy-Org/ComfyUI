@@ -220,7 +220,7 @@ def test_convert_hc_to_g32(monkeypatch, dynamic):
     if dynamic:
         assert hc.input_mix_weight_down is down and down._v_signature is down._v_weight is None
         assert torch.equal(memory.interpret_gathered_like([down.weight], pin)[0], down.weight)
-    assert hc._hc_fused_cache is None
+    assert not hasattr(hc, "_hc_fused_cache")
     assert hc.combined_down_inject.linears == (hc.input_mix_weight_down, hc.block_inject_weight)
     for linear in (hc.input_mix_weight_down, hc.input_mix_weight_up, hc.block_inject_weight):
         assert linear.quant_format == "w8a8_g32" and linear.weight.dtype == torch.int8

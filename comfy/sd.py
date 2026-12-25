@@ -2161,7 +2161,7 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
             clip_target.clip = comfy.text_encoders.qwen4.te(
                 **comfy.text_encoders.qwen4.qwen4_detect(clip_data[0]),
                 config_dict=qwen4_cfg,
-                tokenizer_json=tokenizer_data.get("qwen4_tokenizer_json"),
+                tokenizer_json=tokenizer_data.get("qwen4_tokenizer_json") or tokenizer_data.get("tokenizer_json"),
             )
             clip_target.tokenizer = comfy.text_encoders.qwen4.tokenizer(config_dict=qwen4_cfg)
         elif te_model in (TEModel.QWEN35_08B, TEModel.QWEN35_2B, TEModel.QWEN35_4B, TEModel.QWEN35_9B, TEModel.QWEN35_27B):

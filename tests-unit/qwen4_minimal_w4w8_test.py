@@ -72,14 +72,12 @@ def _pack_comfy_nvfp4_weights(
     w_float: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Pack float [E, N, K] weights into ComfyUI high-first blocked NVFP4 layout."""
-    from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout
-
     e_cnt, n, k = w_float.shape
     qdatas = []
     bscales = []
     gscales = []
     for ei in range(e_cnt):
-        qt = comfy_ops.QuantizedTensor.from_float(w_float[ei], TensorCoreNVFP4Layout)
+        qt = comfy_ops.QuantizedTensor.from_float(w_float[ei], "TensorCoreNVFP4Layout")
         qdatas.append(qt._qdata)
         bscales.append(qt._params.block_scale)
         gscales.append(qt._params.scale.reshape(()))
@@ -314,19 +312,23 @@ def test_single_tier_nvfp4_moe_experts_roundtrip_and_dispatch(monkeypatch) -> No
 
     # 1. Direct Nvfp4ExpertBank state_dict load + roundtrip + PyTorch dequant reference.
     try:
-        qdata, bscale, gscale = _pack_comfy_nvfp4_weights(w_float)
-        has_ck_nvfp4 = True
-    except Exception:
+        import importlib.util
+
+        has_ck_nvfp4 = importlib.util.find_spec("comfy_kitchen.tensor.nvfp4") is not None
+        if has_ck_nvfp4:
+            from comfy_kitchen.tensor.nvfp4 import TensorCoreNVFP4Layout  # noqa: F401
+    except ImportError:
         has_ck_nvfp4 = False
 
     if has_ck_nvfp4:
+        qdata, bscale, gscale = _pack_comfy_nvfp4_weights(w_float)
         qconf = torch.tensor(list(json.dumps({"format": "nvfp4"}).encode("utf-8")), dtype=torch.uint8)
         moe_comfy = ops.MoEExperts(num_experts, k_in, n_out, bias=False, device="cpu", dtype=torch.float32)
         moe_comfy.load_state_dict(
             {
                 "weight": qdata,
-                "weight_block_scale": bscale,
-                "weight_scale": gscale,
+                "weight_scale": bscale,
+                "weight_scale_2": gscale,
                 "comfy_quant": qconf,
             },
             strict=True,
@@ -1253,3 +1255,100 @@ def test_nvfp4_occupancy_graph_replay():
     graph.replay()
     torch.testing.assert_close(result, project())
     torch.testing.assert_close(result, reference * 0.5)
+
+
+def test_g32_review_fixes_precision_hooks_set_weight_and_metadata() -> None:
+    torch.manual_seed(7)
+    ops_fp = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    ops_q = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=False)
+
+    # Fix 10: malformed comfy_quant JSON must raise ValueError instead of falling back to G32 defaults.
+    lin_bad = ops_q.Linear(64, 32, bias=False, device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="Invalid comfy_quant metadata"):
+        lin_bad.load_state_dict({
+            "weight": torch.randint(-100, 100, (32, 64), dtype=torch.int8),
+            "weight_scale": torch.ones((32, 2), dtype=torch.float16),
+            "comfy_quant": torch.tensor(list(b"{not-json"), dtype=torch.uint8),
+        })
+
+    # Fix 3: full_precision_mm=True and full_precision_matrix_mult=True bypass G32 fast/grouped/prequant paths.
+    adp = comfy_ops.Dp4aInt8LinearAdapter.from_float_weight(torch.randn(32, 64) * 0.1, group_size=32)
+    lin_fp = ops_fp.Linear(64, 32, bias=True, device="cpu", dtype=torch.float32)
+    lin_fp.set_g32_adapter(adp)
+    lin_fp.bias = torch.nn.Parameter(torch.zeros(32), requires_grad=False)
+    assert not comfy_ops.is_g32_prequant_eligible(lin_fp, torch.device("cpu"))
+    assert comfy_ops.g32_linear_group_forward(torch.randn(1, 64), (lin_fp, lin_fp)) is None
+    def _fail_fast(*_a, **_kw):
+        raise AssertionError("fast adapter must not run under full_precision_mm=True")
+    orig_fwd = adp.forward
+    adp.forward = _fail_fast
+    try:
+        out_fp = lin_fp(torch.randn(1, 64))
+        assert out_fp.dtype == torch.float32
+    finally:
+        adp.forward = orig_fwd
+
+    # Fix 5: weight_function and bias_function apply exactly once when comfy_cast_weights=True.
+    lin_hook = ops_fp.Linear(64, 32, bias=True, device="cpu", dtype=torch.float32)
+    lin_hook.set_g32_adapter(adp)
+    lin_hook.bias = torch.nn.Parameter(torch.ones(32), requires_grad=False)
+    lin_hook.comfy_cast_weights = True
+    wf_calls = []
+    bf_calls = []
+    lin_hook.weight_function = [lambda w: (wf_calls.append(w.dtype), w * 2.0)[1]]
+    lin_hook.bias_function = [lambda b: (bf_calls.append(b.dtype), b + 3.0)[1]]
+    x = torch.randn(2, 64)
+    out_hook = lin_hook(x)
+    ref_hook = torch.nn.functional.linear(x, adp.dequantize_weight(dtype=torch.float32, device="cpu") * 2.0, torch.full((32,), 4.0))
+    assert wf_calls == [torch.float32]
+    assert bf_calls == [torch.float32]
+    torch.testing.assert_close(out_hook, ref_hook, atol=1e-5, rtol=1e-5)
+
+    # Fix 6: set_weight() keeps patched float weights lossless and allows restoring original INT8 weight.
+    lin_patch = ops_q.Linear(64, 32, bias=False, device="cpu", dtype=torch.float32)
+    lin_patch.set_g32_adapter(adp)
+    orig_param = lin_patch.weight
+    orig_out = lin_patch(x)
+    deq = lin_patch.convert_weight(orig_param)
+    assert deq.dtype == torch.float32
+    patched_w = deq + 0.5
+    assert lin_patch.set_weight(patched_w, return_weight=True).dtype == torch.float32
+    lin_patch.set_weight(patched_w)
+    assert lin_patch.weight.dtype == torch.float32
+    torch.testing.assert_close(lin_patch(x), torch.nn.functional.linear(x, patched_w), atol=1e-5, rtol=1e-5)
+    lin_patch.weight = orig_param
+    torch.testing.assert_close(lin_patch(x), orig_out, atol=1e-5, rtol=1e-5)
+
+
+def test_convrot_hadamard_cache_is_bounded_and_clearable() -> None:
+    comfy_ops.clear_convrot_hadamard_cache()
+    h4 = comfy_ops.build_convrot_hadamard(4, device="cpu", dtype=torch.float32)
+    assert h4.shape == (4, 4)
+    assert len(comfy_ops._CONVROT_HADAMARD_CACHE) == 1
+    # group_size > max (256) must not be retained globally
+    h1024 = comfy_ops.build_convrot_hadamard(1024, device="cpu", dtype=torch.float32)
+    assert h1024.shape == (1024, 1024)
+    assert len(comfy_ops._CONVROT_HADAMARD_CACHE) == 1
+    comfy_ops.clear_convrot_hadamard_cache()
+    assert len(comfy_ops._CONVROT_HADAMARD_CACHE) == 0
+
+
+def test_nvfp4_linear_bank_metadata_validation_and_bias() -> None:
+    ops = comfy_ops.mixed_precision_ops({}, torch.float32, full_precision_mm=True)
+    moe = ops.MoEExperts(2, 64, 32, bias=True, device="cpu", dtype=torch.float32)
+    with pytest.raises(ValueError, match="Unsupported comfy_quant format"):
+        moe.load_state_dict({
+            "w4_qdata": torch.zeros((2, 32, 32), dtype=torch.uint8),
+            "w4_block_scale": torch.zeros((2, 32, 4), dtype=torch.uint8),
+            "w4_global_scale": torch.ones((2,), dtype=torch.float32),
+            "comfy_quant": torch.tensor(list(b'{"format":"bogus"}'), dtype=torch.uint8),
+        }, strict=False)
+    bias = torch.full((2, 32), 1.25, dtype=torch.float32)
+    moe.load_state_dict({
+        "w4_qdata": torch.zeros((2, 32, 32), dtype=torch.uint8),
+        "w4_block_scale": torch.zeros((2, 32, 4), dtype=torch.uint8),
+        "w4_global_scale": torch.ones((2,), dtype=torch.float32),
+        "bias": bias,
+        "comfy_quant": torch.tensor(list(json.dumps({"format": comfy_ops.NVFP4_LINEAR_FORMAT_V1}).encode("utf-8")), dtype=torch.uint8),
+    }, strict=True)
+    torch.testing.assert_close(moe.bias, bias)

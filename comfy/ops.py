@@ -17,6 +17,7 @@
 """
 
 import torch
+import collections
 import logging
 import contextlib
 import dataclasses
@@ -1679,10 +1680,15 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 ):
                     layer_conf = None
                     if cq_key in state_dict:
+                        raw_cq = state_dict[cq_key]
                         try:
-                            layer_conf = json.loads(state_dict[cq_key].numpy().tobytes())
-                        except Exception:
-                            layer_conf = None
+                            layer_conf = json.loads(raw_cq.detach().cpu().numpy().tobytes())
+                        except Exception as exc:
+                            raise ValueError(f"Invalid comfy_quant metadata for {cq_key}: {exc}") from exc
+                        if not isinstance(layer_conf, dict):
+                            raise ValueError(
+                                f"Invalid comfy_quant metadata for {cq_key}: expected JSON object, got {type(layer_conf).__name__}"
+                            )
                     fmt = layer_conf.get("format") if isinstance(layer_conf, dict) else None
                     is_explicit_g32 = fmt in ("w8a8_g32", "int8_g32") or (
                         isinstance(layer_conf, dict) and int(layer_conf.get("group_size", 0)) == 32
@@ -1793,10 +1799,16 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     input = input * comfy.model_management.cast_to_device(pre_quant_scale, input.device, input.dtype)
 
                 adapter = getattr(self, "_dp4a_adapter", None)
-                if adapter is not None and not isinstance(input, QuantizedTensor):
+                adapter_active = (
+                    adapter is not None
+                    and self.weight is not None
+                    and (isinstance(self.weight, QuantizedTensor) or self.weight.dtype == torch.int8)
+                )
+                if adapter_active and not isinstance(input, QuantizedTensor):
                     w_amax = getattr(self, "_dp4a_w_amax", None) if adapter.is_group32 else None
                     can_fast_adapter = (
                         not input.requires_grad
+                        and not self._full_precision_mm
                         and not self._full_precision_mm_config
                         and len(self.weight_function) == 0
                         and len(self.bias_function) == 0
@@ -1820,14 +1832,23 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     # before applying weight_function/bias_function or autograd linear.
                     if adapter.is_group32 or not isinstance(self.weight, QuantizedTensor):
                         if self.comfy_cast_weights and self.weight is not None:
-                            with CastBiasWeightContext(
-                                self,
-                                input=None,
-                                dtype=self.weight.dtype,
-                                device=input.device,
-                                bias_dtype=input.dtype,
-                                offloadable=True,
-                            ) as (qw, bias):
+                            orig_wf = self.weight_function
+                            orig_bf = self.bias_function
+                            self.weight_function = []
+                            self.bias_function = []
+                            try:
+                                cast_ctx = CastBiasWeightContext(
+                                    self,
+                                    input=None,
+                                    dtype=self.weight.dtype,
+                                    device=input.device,
+                                    bias_dtype=input.dtype,
+                                    offloadable=True,
+                                )
+                            finally:
+                                self.weight_function = orig_wf
+                                self.bias_function = orig_bf
+                            with cast_ctx as (qw, bias):
                                 if isinstance(qw, QuantizedTensor):
                                     qw = qw._qdata
                                 w_deq = adapter.dequantize_weight(
@@ -1836,10 +1857,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                                     qweight=qw,
                                     w_amax_f16=w_amax,
                                 )
-                                for wf in self.weight_function:
+                                for wf in orig_wf:
                                     w_deq = wf(w_deq)
                                 if bias is not None:
-                                    for bf in self.bias_function:
+                                    for bf in orig_bf:
                                         bias = bf(bias)
                                 return self._forward(input, w_deq, bias)
                         qw = self.weight._qdata if isinstance(self.weight, QuantizedTensor) else self.weight
@@ -1927,7 +1948,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 if isinstance(weight, QuantizedTensor):
                     return weight.dequantize()
                 adapter = getattr(self, "_dp4a_adapter", None)
-                if adapter is not None:
+                if adapter is not None and weight.dtype == torch.int8:
                     w_amax = getattr(self, "_dp4a_w_amax", None) if adapter.is_group32 else None
                     return adapter.dequantize_weight(
                         dtype=self.factory_kwargs["dtype"],
@@ -1940,6 +1961,8 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
             def set_weight(self, weight, inplace_update=False, seed=None, return_weight=False, **kwargs):
                 if getattr(self, 'layout_type', None) is not None:
                     weight = self.weight.requantize_from_float(weight, scale="recalculate", stochastic_rounding=seed, inplace_ops=True).to(self.weight.dtype)
+                elif getattr(self, "_dp4a_adapter", None) is not None:
+                    weight = weight.to(dtype=self.factory_kwargs["dtype"])
                 else:
                     weight = weight.to(self.weight.dtype)
                 if return_weight:
@@ -2050,7 +2073,18 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 w4_qdata = state_dict.pop(f"{prefix}w4_qdata", None)
                 w4_bscale = state_dict.pop(f"{prefix}w4_block_scale", None)
                 w4_gscale = state_dict.pop(f"{prefix}w4_global_scale", None)
-                state_dict.pop(f"{prefix}comfy_quant", None)
+                raw_cq = state_dict.pop(f"{prefix}comfy_quant", None)
+                _parse_bank_comfy_quant(
+                    raw_cq,
+                    key=f"{prefix}comfy_quant",
+                    allowed_formats=(NVFP4_LINEAR_FORMAT_V1, "nvfp4"),
+                )
+                bias_key = f"{prefix}bias"
+                if bias_key in state_dict and self.bias is not None:
+                    self.bias = torch.nn.Parameter(
+                        state_dict.pop(bias_key).to(device=device, dtype=self.factory_kwargs["dtype"]),
+                        requires_grad=False,
+                    )
 
                 bank = Nvfp4ExpertBank.from_tensors(
                     num_experts=self.num_experts,
@@ -2396,7 +2430,31 @@ NVFP4_LAYOUT_COMFY_HIFIRST_BLOCKED = "nvfp4_comfy_hifirst_blocked"
 NVFP4_LAYOUT_LOWFIRST_LINEAR = "nvfp4_e2m1_g16_lowfirst_linear"
 
 _NVFP4_E2M1_LUT = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
-_CONVROT_HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+_CONVROT_HADAMARD_CACHE_MAX_ENTRIES = 8
+_CONVROT_HADAMARD_CACHE_MAX_GROUPSIZE = 256
+_CONVROT_HADAMARD_CACHE: collections.OrderedDict[tuple[int, str, torch.dtype], torch.Tensor] = collections.OrderedDict()
+
+
+def clear_convrot_hadamard_cache() -> None:
+    """Release cached ConvRot Regular Hadamard matrices."""
+    _CONVROT_HADAMARD_CACHE.clear()
+
+
+def _parse_bank_comfy_quant(raw_cq: torch.Tensor | None, *, key: str, allowed_formats: tuple[str, ...]) -> dict | None:
+    if raw_cq is None:
+        return None
+    try:
+        conf = json.loads(raw_cq.detach().cpu().numpy().tobytes())
+    except Exception as exc:
+        raise ValueError(f"Invalid comfy_quant metadata for {key}: {exc}") from exc
+    if not isinstance(conf, dict):
+        raise ValueError(f"Invalid comfy_quant metadata for {key}: expected JSON object, got {type(conf).__name__}")
+    fmt = conf.get("format")
+    if fmt is not None and fmt not in allowed_formats:
+        raise ValueError(
+            f"Unsupported comfy_quant format {fmt!r} for {key}; expected one of {allowed_formats}"
+        )
+    return conf
 
 
 def _unswizzle_nvfp4_block_scales_batched(
@@ -2627,11 +2685,12 @@ def build_convrot_hadamard(
 ) -> torch.Tensor:
     """Build normalized Regular Hadamard matrix matching comfy_kitchen ConvRot basis."""
     dev = torch.device(device)
-    key = (int(group_size), str(dev), dtype)
+    gs = int(group_size)
+    key = (gs, str(dev), dtype)
     cached = _CONVROT_HADAMARD_CACHE.get(key)
     if cached is not None:
+        _CONVROT_HADAMARD_CACHE.move_to_end(key)
         return cached
-    gs = int(group_size)
     if gs < 4 or (gs & (gs - 1)) != 0 or (gs.bit_length() - 1) % 2 != 0:
         raise ValueError(f"ConvRot Regular Hadamard group_size must be a power of 4, got {gs}")
     h4 = torch.tensor(
@@ -2645,7 +2704,11 @@ def build_convrot_hadamard(
         h = torch.kron(h, h4)
         cur *= 4
     h_norm = (h / (gs ** 0.5)).contiguous()
-    _CONVROT_HADAMARD_CACHE[key] = h_norm
+    if gs <= _CONVROT_HADAMARD_CACHE_MAX_GROUPSIZE:
+        _CONVROT_HADAMARD_CACHE[key] = h_norm
+        _CONVROT_HADAMARD_CACHE.move_to_end(key)
+        while len(_CONVROT_HADAMARD_CACHE) > _CONVROT_HADAMARD_CACHE_MAX_ENTRIES:
+            _CONVROT_HADAMARD_CACHE.popitem(last=False)
     return h_norm
 
 
@@ -3169,9 +3232,14 @@ def g32_linear_group_forward(
     convrot_sig = None
     for mod in modules:
         adp = getattr(mod, "_dp4a_adapter", None)
+        w = getattr(mod, "weight", None)
         if (
             adp is None
             or not adp.is_group32
+            or w is None
+            or not (isinstance(w, QuantizedTensor) or w.dtype == torch.int8)
+            or getattr(mod, "_full_precision_mm", False)
+            or getattr(mod, "_full_precision_mm_config", False)
             or getattr(mod, "pre_quant_scale", None) is not None
             or len(getattr(mod, "weight_function", ())) > 0
             or len(getattr(mod, "bias_function", ())) > 0
@@ -3302,10 +3370,15 @@ def g32_linear_group_forward(
 def is_g32_prequant_eligible(mod: torch.nn.Module, device: torch.device) -> bool:
     """Return True if ``mod`` can consume pre-quantized G32 INT8 activations via ``w8a8_g32_dp4a_dense_prequant``."""
     adp = getattr(mod, "_dp4a_adapter", None)
+    w = getattr(mod, "weight", None)
     if (
         adp is None
         or not adp.is_group32
         or adp.convrot
+        or w is None
+        or not (isinstance(w, QuantizedTensor) or w.dtype == torch.int8)
+        or getattr(mod, "_full_precision_mm", False)
+        or getattr(mod, "_full_precision_mm_config", False)
         or getattr(mod, "pre_quant_scale", None) is not None
         or len(getattr(mod, "weight_function", ())) > 0
         or len(getattr(mod, "bias_function", ())) > 0
@@ -3327,10 +3400,15 @@ def g32_linear_prequant_forward(
     if not x_i8x4.is_cuda or out_dtype not in (torch.float16, torch.bfloat16, torch.float32):
         return None
     adp = getattr(mod, "_dp4a_adapter", None)
+    w = getattr(mod, "weight", None)
     if (
         adp is None
         or not adp.is_group32
         or adp.convrot
+        or w is None
+        or not (isinstance(w, QuantizedTensor) or w.dtype == torch.int8)
+        or getattr(mod, "_full_precision_mm", False)
+        or getattr(mod, "_full_precision_mm_config", False)
         or getattr(mod, "pre_quant_scale", None) is not None
         or len(getattr(mod, "weight_function", ())) > 0
         or len(getattr(mod, "bias_function", ())) > 0
