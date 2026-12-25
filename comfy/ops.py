@@ -1187,16 +1187,6 @@ class CombinedLinear:
                                                residual, residual_scale)
 
 
-def _has_linear_cast_hooks(linear):
-    if linear.weight_function or linear.bias_function:
-        return True
-    # Low-VRAM patches have already been applied to resident weights.
-    if hasattr(linear, "_prefetch") and linear._prefetch["resident"]:
-        return False
-    return (getattr(linear, "weight_lowvram_function", None) is not None
-            or getattr(linear, "bias_lowvram_function", None) is not None)
-
-
 def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                      residual=None, residual_scale=None):
     if isinstance(linear, CombinedLinear):
@@ -1204,10 +1194,7 @@ def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
     run_every_op()
     weight = linear.weight
     quantized = isinstance(weight, QuantizedTensor)
-    # A plain dtype change would dequantize the weight, fail the fused op's
-    # layout check and repeat the cast in the module's forward.
     if (comfy.model_management.in_training or getattr(linear, "comfy_force_forward", False) or getattr(linear, "_full_precision_mm", False)
-            or (quantized and weight.dtype != x.dtype and not _has_linear_cast_hooks(linear))
             or not (quantized or _fp16_linear_wanted(x))):
         out = linear(_eager_input_act(x, input_act, act_weight, act_eps))
         return _linear_residual(out, residual, residual_scale)
