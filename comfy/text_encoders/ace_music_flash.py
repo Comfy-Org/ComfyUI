@@ -6,7 +6,6 @@ from typing import NamedTuple
 import torch
 from torch import nn
 from torch.nn import functional as F
-from tokenizers import Tokenizer
 from tqdm.auto import tqdm
 import yaml
 
@@ -19,6 +18,7 @@ from comfy.model_state import ModelState
 from comfy.ldm.modules.attention import optimized_attention_for_device
 from comfy.text_encoders.llama import KVCacheModel, rope_matrix
 from comfy.text_encoders.qwen35 import Qwen35, Qwen35Config, Qwen35Transformer
+from comfy.text_encoders.tokenizer import tokenizer_from_json
 
 
 INSTRUCTION = "Generate audio semantic tokens based on the given conditions:"
@@ -53,7 +53,7 @@ class AceMusicFlashTokenizer:
             if isinstance(data, str):
                 data = torch.frombuffer(bytearray(data, "utf-8"), dtype=torch.uint8)
             self.tokenizer_data[key] = data
-            setattr(self, name, Tokenizer.from_buffer(data.cpu().numpy().tobytes()))
+            setattr(self, name, tokenizer_from_json(data.cpu().numpy().tobytes()))
 
     def state_dict(self):
         return self.tokenizer_data.copy()
