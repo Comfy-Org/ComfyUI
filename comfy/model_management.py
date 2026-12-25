@@ -1151,6 +1151,20 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         if not loaded_model.model.is_dynamic():
             total_pins_required[device] = total_pins_required.get(device, 0) + loaded_model.model_memory()
 
+    models_to_load_ids = {id(loaded_model.model) for loaded_model in models_to_load}
+    graphs_invalidated = False
+    for device, req_mem in total_memory_required.items():
+        if device == torch.device("cpu"):
+            continue
+        if req_mem * 1.1 + extra_mem <= get_free_memory(device):
+            continue
+        for loaded in current_loaded_models:
+            if id(loaded.model) not in models_to_load_ids and loaded.device == device:
+                if invalidate_model_cuda_graphs(loaded.model) > 0:
+                    graphs_invalidated = True
+    if graphs_invalidated:
+        soft_empty_cache()
+
     for device in total_memory_required:
         if device != torch.device("cpu"):
             free_memory(total_memory_required[device] * 1.1 + extra_mem,
@@ -1231,8 +1245,7 @@ def invalidate_model_cuda_graphs(model) -> int:
 def cleanup_models_gc():
     do_gc = False
 
-    for i in range(len(current_loaded_models)):
-        cur = current_loaded_models[i]
+    for cur in list(current_loaded_models):
         if cur.is_dead():
             invalidate_model_cuda_graphs(cur.real_model())
             if not do_gc:
@@ -1243,8 +1256,7 @@ def cleanup_models_gc():
         gc.collect()
         soft_empty_cache()
 
-        for i in range(len(current_loaded_models)):
-            cur = current_loaded_models[i]
+        for cur in list(current_loaded_models):
             if cur.is_dead():
                 logging.warning("WARNING, memory leak with model {}. Please make sure it is not being referenced from somewhere.".format(cur.real_model().__class__.__name__))
 

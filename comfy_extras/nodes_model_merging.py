@@ -295,6 +295,7 @@ class CLIPSave:
                 filename_prefix_ = "{}_{}".format(filename_prefix_, p)
                 replace_prefix[prefix] = ""
             replace_prefix["transformer."] = ""
+            replace_prefix["qwen4.transformer."] = ""
 
             full_output_folder, filename, counter, subfolder, filename_prefix_ = folder_paths.get_save_image_path(filename_prefix_, self.output_dir)
 

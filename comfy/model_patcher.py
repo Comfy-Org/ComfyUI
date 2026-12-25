@@ -1921,6 +1921,30 @@ class ModelPatcherDynamic(ModelPatcher):
         vbar = self._vbar_get()
         return (vbar.loaded_size() if vbar is not None else 0) + self.model.model_loaded_weight_memory
 
+    def is_vbar_fully_resident(self, device=None):
+        """Return True iff every VBAR page allocated for this model on ``device`` is resident in VRAM."""
+        target_device = self.load_device if device is None else device
+        vbar = self.model.dynamic_vbars.get(target_device, None)
+        if vbar is None:
+            return not any(
+                hasattr(m, "_v") and not getattr(m, "_comfy_host_only", False)
+                for m in self.model.modules()
+            )
+        allocated_bytes = int(getattr(vbar, "offset", 0))
+        if allocated_bytes <= 0:
+            return True
+        page_size = 32 << 20
+        required_pages = (allocated_bytes + page_size - 1) // page_size
+        get_residency = getattr(vbar, "get_residency", None)
+        if callable(get_residency):
+            residency = get_residency()
+            if len(residency) < required_pages:
+                return False
+            if any((int(residency[p]) & 1) == 0 for p in range(required_pages)):
+                return False
+            return int(vbar.loaded_size()) >= required_pages * page_size
+        return int(vbar.loaded_size()) >= allocated_bytes
+
     #Pinning is deferred to ops time. Assert against this API to avoid pin leaks.
 
     def pin_weight_to_device(self, key):
@@ -1978,6 +2002,8 @@ class ModelPatcherDynamic(ModelPatcher):
 
         num_patches = 0
         allocated_size = 0
+        if dirty or self.backup or self.backup_buffers:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
         self.restore_loaded_backups()
 
         with self.use_ejected():
@@ -2168,16 +2194,30 @@ class ModelPatcherDynamic(ModelPatcher):
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         assert not force_patch_weights #See above
         assert self.load_device != torch.device("cpu")
-        comfy.model_management.invalidate_model_cuda_graphs(self.model)
 
         vbar = self._vbar_get()
+        vbar_loaded = 0 if vbar is None else int(vbar.loaded_size())
+        selective_invalidate = getattr(self.model, "invalidate_vbar_cuda_graphs", None)
+        is_partial_vbar_eviction = (
+            vbar is not None
+            and callable(selective_invalidate)
+            and 0 < memory_to_free < vbar_loaded
+        )
+        if is_partial_vbar_eviction:
+            selective_invalidate(vbar, bytes_to_free=int(memory_to_free))
+        else:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
+
         vbar_freed = 0 if vbar is None else vbar.free_memory(memory_to_free)
         freed = vbar_freed
 
         backup_freed = 0
         if freed < memory_to_free:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
             backup_freed = self.restore_loaded_backups()
             freed += backup_freed
+        elif is_partial_vbar_eviction:
+            selective_invalidate(vbar)
 
         method = "vbar+backups" if vbar_freed and backup_freed else "vbar" if vbar_freed else "backups" if backup_freed else "none"
         free_methods = getattr(self, "_free_methods", {})
