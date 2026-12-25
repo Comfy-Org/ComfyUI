@@ -1471,11 +1471,52 @@ def detect_layer_quantization(state_dict, prefix):
             return {"mixed_ops": True}
     return None
 
+def _resolve_quant_metadata_layers(state_dict, layers, model_prefix):
+    resolved = {}
+    unresolved = []
+    for layer_key in layers:
+        candidates = []
+        if "{}.weight".format(layer_key) in state_dict:
+            candidates.append(layer_key)
+
+        if model_prefix:
+            if layer_key.startswith(model_prefix):
+                candidate = layer_key[len(model_prefix):]
+            else:
+                candidate = "{}{}".format(model_prefix, layer_key)
+            if "{}.weight".format(candidate) in state_dict and candidate not in candidates:
+                candidates.append(candidate)
+
+        if len(candidates) == 1:
+            resolved[layer_key] = candidates[0]
+        elif not candidates:
+            unresolved.append(layer_key)
+
+    if unresolved:
+        wrapper_resolutions = []
+        for wrapper in ("model.diffusion_model.", "model.model.", "model.", "net."):
+            if not all(k.startswith(wrapper) for k in unresolved):
+                continue
+            candidate_resolution = {k: k[len(wrapper):] for k in unresolved}
+            if all("{}.weight".format(k) in state_dict for k in candidate_resolution.values()):
+                wrapper_resolutions.append(candidate_resolution)
+        if len(wrapper_resolutions) == 1:
+            resolved.update(wrapper_resolutions[0])
+
+    resolved_layers = {}
+    for source, target in resolved.items():
+        config = layers[source]
+        if target not in resolved_layers:
+            resolved_layers[target] = config
+        elif json.dumps(resolved_layers[target], sort_keys=True) != json.dumps(config, sort_keys=True):
+            raise ValueError("Conflicting quantization metadata for {}.weight".format(target))
+    return resolved_layers
+
 def convert_old_quants(state_dict, model_prefix="", metadata={}):
     if metadata is None:
         metadata = {}
 
-    quant_metadata = None
+    layers = {}
     if "_quantization_metadata" not in metadata:
         scaled_fp8_key = "{}scaled_fp8".format(model_prefix)
 
@@ -1491,7 +1532,6 @@ def convert_old_quants(state_dict, model_prefix="", metadata={}):
                 full_precision_matrix_mult = False
 
             out_sd = {}
-            layers = {}
             for k in list(state_dict.keys()):
                 if k == scaled_fp8_key:
                     continue
@@ -1520,14 +1560,16 @@ def convert_old_quants(state_dict, model_prefix="", metadata={}):
                 out_sd[k_out] = w
 
             state_dict = out_sd
-            quant_metadata = {"layers": layers}
+            layers = {k: v for k, v in layers.items() if "{}.weight".format(k) in state_dict}
     else:
         quant_metadata = json.loads(metadata["_quantization_metadata"])
+        layers = _resolve_quant_metadata_layers(state_dict, quant_metadata["layers"], model_prefix)
 
-    if quant_metadata is not None:
-        layers = quant_metadata["layers"]
-        for k, v in layers.items():
-            state_dict["{}.comfy_quant".format(k)] = torch.tensor(list(json.dumps(v).encode('utf-8')), dtype=torch.uint8)
+    for k, v in layers.items():
+        marker_key = "{}.comfy_quant".format(k)
+        marker = torch.tensor(list(json.dumps(v).encode('utf-8')), dtype=torch.uint8)
+        if marker_key not in state_dict or not torch.equal(state_dict[marker_key], marker):
+            state_dict[marker_key] = marker
 
     return state_dict, metadata
 
