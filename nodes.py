@@ -2252,6 +2252,12 @@ async def load_custom_node(module_path: str, ignore=set(), module_parent="custom
         sys_module_name = module_name
     elif os.path.isdir(module_path):
         sys_module_name = module_path.replace(".", "_x_")
+    else:
+        if os.path.islink(module_path):
+            logging.warning(f"Skipping broken symlink in {module_parent}: {module_path}")
+        else:
+            logging.warning(f"Skipping invalid custom node path: {module_path}")
+        return False
 
     try:
         logging.debug("Trying to load custom node {}".format(module_path))
