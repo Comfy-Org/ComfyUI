@@ -189,6 +189,7 @@ parser.add_argument("--disable-comfy-compiler", action="store_true", help="Disab
 parser.add_argument("--assert-graph-breaks", action="store_true", help="Fail on Comfy model compiler graph breaks.")
 
 parser.add_argument("--force-non-blocking", action="store_true", help="Force ComfyUI to use non-blocking operations for all applicable tensors. This may improve performance on some non-Nvidia systems but can cause issues with some workflows.")
+parser.add_argument("--cuda-blocking-sync", action="store_true", help="Use CUDA blocking synchronization (CU_CTX_SCHED_BLOCKING_SYNC) to reduce CPU usage during GPU inference. CPU threads will sleep instead of polling while waiting for GPU operations, lowering CPU utilization, power consumption, and cooling noise at the cost of slightly higher latency.")
 
 parser.add_argument("--default-hashing-function", type=str, choices=['md5', 'sha1', 'sha256', 'sha512'], default='sha256', help="Allows you to choose the hash function to use for duplicate filename / contents comparison. Default is sha256.")
 
