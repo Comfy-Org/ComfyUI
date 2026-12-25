@@ -882,6 +882,11 @@ class PromptExecutor:
                 pending_subgraph_results = {}
                 ui_node_outputs = {}
 
+                # Prompt setup has marked the current generation's cache entries as active.
+                # Reclaim older outputs before a node can allocate more RAM.
+                if ram_release_callback is not None and not execution_list.is_empty():
+                    ram_release_callback(ram_inactive_headroom)
+
                 while not execution_list.is_empty():
                     # Each node is a scheduling point: an earlier prompt that became ready goes first,
                     # and a later prompt may start while this one waits for async nodes.
