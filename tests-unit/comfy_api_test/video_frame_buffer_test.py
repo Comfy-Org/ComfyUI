@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from comfy_api.input_impl.video_types import VideoFromFile
+from comfy_api.latest._input_impl import video_types
 from comfy_api.latest._input_impl.video_types import FrameChunks
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -52,7 +53,8 @@ def test_get_components_frames_match_a_plain_decode(tmp_path, extension):
     _write_video(path, _noise_frames(30))
     images = VideoFromFile(path).get_components().images
     with av.open(path) as container:
-        expected = np.stack([f.to_ndarray(format="gbrpf32le") for f in container.decode(video=0)])
+        expected = np.stack([f.to_ndarray(format="rgb24") for f in container.decode(video=0)])
+    expected = np.divide(expected, 255.0, dtype=np.float32)  # 8-bit sources decode exactly as code / 255
     assert images.shape == (30, 48, 64, 3)
     assert np.array_equal(images.numpy(), expected)
 
@@ -74,6 +76,33 @@ def test_rgba_frames_split_into_images_and_alpha(tmp_path):
     assert components.images.dtype == components.alpha.dtype == torch.float32
     assert torch.equal(components.images[:, 0, 0, 0], expected)
     assert torch.equal(components.alpha[:, 0, 0, 0], expected)
+
+
+class _FloatOnlyFrames(video_types.HostFrames):
+    """Stands in for an aimdo host buffer: accepts float32 frames only, as the real one does."""
+
+    def __init__(self):
+        self.list = []
+        self.count = 0
+
+    def append(self, frame):
+        assert frame.dtype == np.float32, frame.dtype
+        self.list.append(frame)
+        self.count += 1
+
+    def tensor(self):
+        return torch.from_numpy(np.stack(self.list))
+
+
+def test_mixed_image_host_buffer_and_alpha_blocks(tmp_path, monkeypatch):
+    # The image reservation succeeds and the alpha one fails: 8-bit frames must still reach the host buffer as float.
+    path = str(tmp_path / "video.mp4")
+    _write_video(path, [np.full((48, 64, 3), i * 8, dtype=np.uint8) for i in range(4)], pix_fmt="yuv444p")
+    stores = iter([_FloatOnlyFrames(), FrameChunks()])
+    monkeypatch.setattr(video_types, "frame_store", lambda: next(stores))
+    images = VideoFromFile(path).get_components().images
+    assert images.shape == (4, 48, 64, 3)
+    assert images.dtype == torch.float32
 
 
 def test_a_truncated_faststart_mp4_decodes_what_it_has(tmp_path):
