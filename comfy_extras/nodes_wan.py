@@ -1215,13 +1215,13 @@ class WanAnimateToVideo(io.ComfyNode):
             positive = node_helpers.conditioning_set_values(positive, {"face_video_pixels": face_video})
             negative = node_helpers.conditioning_set_values(negative, {"face_video_pixels": face_video * 0.0 - 1.0})
 
-        ref_images_num = max(0, ref_motion_latent_length * 4 - 3)
+        ref_frames = 0 if continue_motion is None else continue_motion.shape[0]
         if background_video is not None:
             if background_video.shape[0] > video_frame_offset:
                 background_video = background_video[video_frame_offset:]
                 background_video = comfy.utils.common_upscale(background_video[:length].movedim(-1, 1), width, height, "area", "center").movedim(1, -1)
-                if background_video.shape[0] > ref_images_num:
-                    image[ref_images_num:background_video.shape[0]] = background_video[ref_images_num:]
+                if background_video.shape[0] > ref_frames:
+                    image[ref_frames:background_video.shape[0]] = background_video[ref_frames:]
 
         mask_refmotion = torch.ones((1, 1, latent_length * 4, concat_latent_image.shape[-2], concat_latent_image.shape[-1]), device=mask.device, dtype=mask.dtype)
         if continue_motion is not None:
@@ -1239,8 +1239,14 @@ class WanAnimateToVideo(io.ComfyNode):
                 if character_mask.ndim == 4:
                     character_mask = character_mask.unsqueeze(1)
                 character_mask = comfy.utils.common_upscale(character_mask[:, :, :length], concat_latent_image.shape[-1], concat_latent_image.shape[-2], "nearest-exact", "center")
-                if character_mask.shape[2] > ref_images_num:
-                    mask_refmotion[:, :, ref_images_num:character_mask.shape[2]] = character_mask[:, :, ref_images_num:]
+                if ref_frames == 0:
+                    mask_refmotion[:, :, :4] = character_mask[:, :, :1]
+                else:
+                    mask_refmotion[:, :, :ref_frames + 3] = 0.0
+                start = max(ref_frames, 1)
+                end = min(character_mask.shape[2], latent_length * 4 - 3)
+                if end > start:
+                    mask_refmotion[:, :, start + 3:end + 3] = character_mask[:, :, start:end]
 
         concat_latent_image = torch.cat((concat_latent_image, vae.encode(image[:, :, :, :3])), dim=2)
 
