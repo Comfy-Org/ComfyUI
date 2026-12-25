@@ -3575,6 +3575,7 @@ def g32_linear_group_forward(
         if (
             adp is None
             or not adp.is_group32
+            or bool(getattr(mod, "_full_precision_mm_config", False))
             or getattr(mod, "pre_quant_scale", None) is not None
             or len(getattr(mod, "weight_function", ())) > 0
             or len(getattr(mod, "bias_function", ())) > 0

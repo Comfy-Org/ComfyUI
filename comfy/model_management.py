@@ -1249,8 +1249,7 @@ def invalidate_model_cuda_graphs(model) -> int:
 def cleanup_models_gc():
     do_gc = False
 
-    for i in range(len(current_loaded_models)):
-        cur = current_loaded_models[i]
+    for cur in list(current_loaded_models):
         if cur.is_dead():
             invalidate_model_cuda_graphs(cur.real_model())
             if not do_gc:
@@ -1261,8 +1260,7 @@ def cleanup_models_gc():
         gc.collect()
         soft_empty_cache()
 
-        for i in range(len(current_loaded_models)):
-            cur = current_loaded_models[i]
+        for cur in list(current_loaded_models):
             if cur.is_dead():
                 logging.warning("WARNING, memory leak with model {}. Please make sure it is not being referenced from somewhere.".format(cur.real_model().__class__.__name__))
 
