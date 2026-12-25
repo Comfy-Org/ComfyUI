@@ -1,0 +1,106 @@
+diff --git a/comfy/ldm/lightricks/vae/causal_video_autoencoder.py b/comfy/ldm/lightricks/vae/causal_video_autoencoder.py
+index 5d0eec5b..407beae4 100644
+--- a/comfy/ldm/lightricks/vae/causal_video_autoencoder.py
++++ b/comfy/ldm/lightricks/vae/causal_video_autoencoder.py
+@@ -1,4 +1,7 @@
+ import threading
++import logging
++import time
++import os
+ import torch
+ from torch import nn
+ from functools import partial
+@@ -539,18 +542,89 @@ class Decoder(nn.Module):
+         sample = sample_ref[0]
+         sample_ref[0] = None
+         if idx >= len(self.up_blocks):
+-            sample = self.conv_norm_out(sample)
++            def trace_final_stage(name, fn, value):
++                started = time.perf_counter()
++                logging.info(
++                    "LTX VAE final: %s start, shape=%s device=%s",
++                    name, tuple(value.shape), value.device,
++                )
++                result = fn(value)
++                logging.info(
++                    "LTX VAE final: %s op returned in %.1fs, synchronizing=%s",
++                    name, time.perf_counter() - started, value.device.type == "xpu",
++                )
++                if value.device.type == "xpu":
++                    sync_started = time.perf_counter()
++                    logging.info("LTX VAE final: %s XPU sync start", name)
++                    torch.xpu.synchronize(value.device)
++                    logging.info(
++                        "LTX VAE final: %s XPU sync done in %.1fs",
++                        name, time.perf_counter() - sync_started,
++                    )
++                logging.info(
++                    "LTX VAE final: %s done in %.1fs, shape=%s device=%s",
++                    name, time.perf_counter() - started,
++                    tuple(result.shape) if result is not None else None,
++                    result.device if result is not None else value.device,
++                )
++                return result
++
++            use_cpu_final_norm = (
++                sample.device.type == "xpu"
++                and os.environ.get("LTX25_IRIS_VAE_FINAL_NORM_CPU") == "1"
++                and isinstance(self.conv_norm_out, (nn.GroupNorm, PixelNorm))
++            )
++            logging.info(
++                "LTX VAE final: norm module=%s env_cpu_fallback=%r selected_cpu_fallback=%s",
++                type(self.conv_norm_out).__module__ + "." + type(self.conv_norm_out).__name__,
++                os.environ.get("LTX25_IRIS_VAE_FINAL_NORM_CPU"), use_cpu_final_norm,
++            )
++            if use_cpu_final_norm:
++                def conv_norm_out_cpu(value):
++                    logging.info("LTX VAE final: CPU %s fallback active", type(self.conv_norm_out).__name__)
++                    value_cpu = value.to("cpu")
++                    if isinstance(self.conv_norm_out, nn.GroupNorm):
++                        weight = self.conv_norm_out.weight.to("cpu") if self.conv_norm_out.weight is not None else None
++                        bias = self.conv_norm_out.bias.to("cpu") if self.conv_norm_out.bias is not None else None
++                        normalized = torch.nn.functional.group_norm(
++                            value_cpu, self.conv_norm_out.num_groups, weight, bias, self.conv_norm_out.eps
++                        )
++                    else:
++                        normalized = self.conv_norm_out(value_cpu)
++                    return normalized.to(value.device)
++
++                sample = trace_final_stage("conv_norm_out_cpu", conv_norm_out_cpu, sample)
++            else:
++                sample = trace_final_stage("conv_norm_out", self.conv_norm_out, sample)
+             if timestep_shift_scale is not None:
+                 shift, scale = timestep_shift_scale
+                 sample = sample * (1 + scale) + shift
+-            sample = self.conv_act(sample)
++            sample = trace_final_stage("conv_act", self.conv_act, sample)
+             if ended:
+                 mark_conv3d_ended(self.conv_out)
+-            sample = self.conv_out(sample, causal=self.causal)
++            sample = trace_final_stage(
++                "conv_out", lambda value: self.conv_out(value, causal=self.causal), sample
++            )
+             if sample is not None and sample.shape[2] > 0:
+-                sample = unpatchify(sample, patch_size_hw=self.patch_size, patch_size_t=1)
++                sample = trace_final_stage(
++                    "unpatchify",
++                    lambda value: unpatchify(value, patch_size_hw=self.patch_size, patch_size_t=1),
++                    sample,
++                )
+                 t = sample.shape[2]
++                copy_started = time.perf_counter()
++                logging.info(
++                    "LTX VAE final: output copy start, frames=%d, src=%s/%s dst=%s/%s offset=%d",
++                    t, sample.device, sample.dtype, output_buffer.device,
++                    output_buffer.dtype, output_offset[0],
++                )
+                 output_buffer[:, :, output_offset[0]:output_offset[0] + t].copy_(sample)
++                if sample.device.type == "xpu":
++                    torch.xpu.synchronize(sample.device)
++                logging.info(
++                    "LTX VAE final: output copy done in %.1fs",
++                    time.perf_counter() - copy_started,
++                )
+                 output_offset[0] += t
+             return
+ 
