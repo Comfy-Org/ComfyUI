@@ -314,17 +314,23 @@ def test_wddm_gapped_slice_compacted_before_reservation(monkeypatch):
     gc.collect()
     assert mm.get_wddm_pinned_bytes() == 0
 
-    # If contiguous() fails with CPU OOM, return original unpinned tensor cleanly.
-    gapped2 = torch.arange(16 * 4096, dtype=torch.uint8)[::4096]
+    # If contiguous() fails with CPU OOM (MemoryError or native PyTorch allocator RuntimeError),
+    # return original unpinned tensor cleanly.
+    for exc in (
+        MemoryError("simulated CPU OOM"),
+        RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 1024 bytes."),
+        RuntimeError("can't allocate memory"),
+    ):
+        gapped2 = torch.arange(16 * 4096, dtype=torch.uint8)[::4096]
 
-    def oom_contiguous(self, *args, **kwargs):
-        raise MemoryError("simulated CPU OOM")
+        def oom_contiguous(self, *args, _exc=exc, **kwargs):
+            raise _exc
 
-    monkeypatch.setattr(torch.Tensor, "contiguous", oom_contiguous)
-    out = mm.safe_pin_tensor(gapped2)
-    assert out is gapped2
-    assert not out.is_pinned()
-    assert mm.get_wddm_pinned_bytes() == 0
+        monkeypatch.setattr(torch.Tensor, "contiguous", oom_contiguous)
+        out = mm.safe_pin_tensor(gapped2)
+        assert out is gapped2
+        assert not out.is_pinned()
+        assert mm.get_wddm_pinned_bytes() == 0
 
 
 @pytest.mark.parametrize("bad_val", ["inf", "-inf", "nan", "1e309", "1e308"])
@@ -384,7 +390,15 @@ def test_moe_partial_pin_counts_only_pinned_bytes(monkeypatch):
     assert mm.get_wddm_pinned_bytes() == 0
 
 
-def test_moe_host_expert_tensors_contiguous_oom_returns_original_tuple(monkeypatch):
+@pytest.mark.parametrize(
+    "exc",
+    [
+        MemoryError("simulated CPU OOM"),
+        RuntimeError("DefaultCPUAllocator: not enough memory: you tried to allocate 1024 bytes."),
+        RuntimeError("can't allocate memory"),
+    ],
+)
+def test_moe_host_expert_tensors_contiguous_oom_returns_original_tuple(monkeypatch, exc):
     _install_fake_pinning(monkeypatch)
     monkeypatch.setattr(mm.os, "name", "posix")
 
@@ -395,7 +409,7 @@ def test_moe_host_expert_tensors_contiguous_oom_returns_original_tuple(monkeypat
     proj._nvfp4_global_scale = torch.zeros((4,), dtype=torch.float32)
 
     def oom_contiguous(self, *args, **kwargs):
-        raise MemoryError("simulated CPU OOM")
+        raise exc
 
     monkeypatch.setattr(torch.Tensor, "contiguous", oom_contiguous)
 
