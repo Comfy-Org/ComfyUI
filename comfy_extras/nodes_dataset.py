@@ -422,12 +422,7 @@ def save_images_to_folder(image_list, output_dir, prefix="image", overwrite=True
                 ):
                     img_tensor = img_tensor.permute(1, 2, 0)
 
-            # Convert to numpy and scale to 0-255
-            img_array = img_tensor.cpu().numpy()
-            img_array = np.clip(img_array * 255.0, 0, 255).astype(np.uint8)
-
-            # Convert to PIL Image
-            img = Image.fromarray(img_array)
+            img = tensor_to_pil(img_tensor)
         else:
             raise ValueError(f"Expected torch.Tensor, got {type(img_tensor)}")
 
@@ -563,6 +558,8 @@ def tensor_to_pil(img_tensor):
     """Convert tensor to PIL Image."""
     if img_tensor.dim() == 4 and img_tensor.shape[0] == 1:
         img_tensor = img_tensor.squeeze(0)
+    if img_tensor.dim() == 3 and img_tensor.shape[-1] == 1:
+        img_tensor = img_tensor.squeeze(-1)
     img_array = (img_tensor.cpu().numpy() * 255).clip(0, 255).astype(np.uint8)
     return Image.fromarray(img_array)
 
@@ -570,6 +567,8 @@ def tensor_to_pil(img_tensor):
 def pil_to_tensor(img):
     """Convert PIL Image to tensor."""
     img_array = np.array(img).astype(np.float32) / 255.0
+    if img_array.ndim == 2:
+        img_array = img_array[..., None]
     return torch.from_numpy(img_array)[None,]
 
 
