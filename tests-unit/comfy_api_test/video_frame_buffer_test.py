@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from comfy_api.input_impl.video_types import VideoFromFile
+from comfy_api.latest._input_impl import video_types
 from comfy_api.latest._input_impl.video_types import FrameChunks
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -220,3 +221,43 @@ def test_frame_chunks_make_8_bit_frames_float_at_the_end():
     assert chunks.blocks[0].dtype == np.uint8  # a quarter of the bytes while decoding
     out = chunks.tensor()
     assert out.dtype == torch.float32 and torch.equal(out, torch.from_numpy(np.stack(frames)).float() / 255.0)
+
+
+def test_host_frames_returns_none_on_windows(monkeypatch):
+    monkeypatch.setattr(video_types.comfy.memory_management, "aimdo_enabled", True)
+    monkeypatch.setattr(video_types.sys, "platform", "win32")
+    called = False
+
+    def _unexpected_host_frames():
+        nonlocal called
+        called = True
+        raise AssertionError("HostFrames should not be instantiated on win32")
+
+    monkeypatch.setattr(video_types, "HostFrames", _unexpected_host_frames)
+    assert video_types.host_frames() is None
+    assert not called
+
+
+def test_get_components_allocates_alpha_store_lazily(tmp_path, monkeypatch):
+    calls = 0
+    real_frame_store = video_types.frame_store
+
+    def _counting_frame_store():
+        nonlocal calls
+        calls += 1
+        return real_frame_store()
+
+    monkeypatch.setattr(video_types, "frame_store", _counting_frame_store)
+
+    rgb_path = str(tmp_path / "rgb.mp4")
+    _write_video(rgb_path, _noise_frames(4))
+    rgb = VideoFromFile(rgb_path).get_components()
+    assert rgb.alpha is None
+    assert calls == 1
+
+    calls = 0
+    rgba_path = str(tmp_path / "rgba.mov")
+    _write_rgba_video(rgba_path, 4)
+    rgba = VideoFromFile(rgba_path).get_components()
+    assert rgba.alpha is not None and rgba.alpha.shape == (4, 48, 64, 1)
+    assert calls == 2

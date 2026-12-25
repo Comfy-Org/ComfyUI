@@ -13,6 +13,7 @@ import numpy as np
 import math
 import os
 import struct
+import sys
 import torch
 from .._util import VideoContainer, VideoCodec, VideoComponents, normalize_crop_rect
 import comfy.memory_management
@@ -173,7 +174,9 @@ class HostFrames:
 
 
 def host_frames() -> HostFrames | None:
-    if not comfy.memory_management.aimdo_enabled:
+    # Windows bottom-up VirtualAlloc(MEM_RESERVE) of RAM + swap consumes CUDA's
+    # virtual address space and can starve aimdo VBARs and malloc_graph.
+    if not comfy.memory_management.aimdo_enabled or sys.platform == "win32":
         return None
     try:
         return HostFrames()
@@ -716,7 +719,7 @@ class VideoFromFile(VideoInput):
         with av.open(self.__file, mode='r') as container:
             return container.format.name
 
-    def _decode_frames(self, container, video_stream, audio_stream, audio_frames, alphas):
+    def _decode_frames(self, container, video_stream, audio_stream, audio_frames, alpha_store, use_host_frames=False):
         start_time, duration = self.get_active_trim_window()
 
         start_pts = int(start_time / video_stream.time_base)
@@ -771,8 +774,10 @@ class VideoFromFile(VideoInput):
                                 if comp.is_alpha or frame.format.name == "pal8":
                                     alpha_channel = True
                                     break
+                            if alpha_channel and alpha_store[0] is None:
+                                alpha_store[0] = frame_store()
                             if frame.format.name in ("yuvj420p", "yuvj422p", "yuvj444p", "rgb24", "rgba", "pal8"):
-                                if isinstance(alphas, HostFrames):  # it holds float32; blocks keep 8 bits until tensor()
+                                if use_host_frames or (alpha_channel and isinstance(alpha_store[0], HostFrames)):  # it holds float32; blocks keep 8 bits until tensor()
                                     process_image_format = lambda a: np.divide(a, 255.0, dtype=np.float32)
                                 if alpha_channel:
                                     image_format = 'rgba'
@@ -838,7 +843,9 @@ class VideoFromFile(VideoInput):
                                 img = np.ascontiguousarray(img[cy:cy + ch, cx:cx + cw])
                         img = process_image_format(img)
                         if alpha_channel:
-                            alphas.append(img[..., -1:].copy())
+                            if alpha_store[0] is None:
+                                alpha_store[0] = frame_store()
+                            alpha_store[0].append(img[..., -1:].copy())
                             img = img[..., :-1]
                         yield img
                 except av.error.InvalidDataError:
@@ -873,10 +880,23 @@ class VideoFromFile(VideoInput):
         audio = None
         audio_frames = []
         frames = frame_store()
-        alphas = frame_store()
+        alpha_store = [None]
 
-        images = frames_to_tensor(self._decode_frames(container, video_stream, audio_stream, audio_frames, alphas), frames)
-        if isinstance(alphas, HostFrames):
+        images = frames_to_tensor(
+            self._decode_frames(
+                container,
+                video_stream,
+                audio_stream,
+                audio_frames,
+                alpha_store,
+                isinstance(frames, HostFrames),
+            ),
+            frames,
+        )
+        alphas = alpha_store[0]
+        if alphas is None:
+            alphas = None
+        elif isinstance(alphas, HostFrames):
             alphas = alphas.tensor() if alphas.count > 0 else None
         else:
             alphas = alphas.tensor() if len(alphas) else None
