@@ -16,6 +16,8 @@ _STAGING_PLATFORM_BASE_URL = "https://stagingplatform.comfy.org"
 _PROD_PLATFORM_BASE_URL = "https://platform.comfy.org"
 _STAGING_BUILDER_BASE_URL = "https://stagingplatformapi.comfy.org/builder"
 _PROD_BUILDER_BASE_URL = "https://platformapi.comfy.org/builder"
+_STAGING_CATALOG_BASE_URL = "https://stagingcloud.comfy.org"
+_PROD_CATALOG_BASE_URL = "https://cloud.comfy.org"
 
 
 def _is_staging_tier(host: str) -> bool:
@@ -60,3 +62,7 @@ def builder_base_url() -> str:
 
 def platform_base_url() -> str:
     return _STAGING_PLATFORM_BASE_URL if _staging_selected() else _PROD_PLATFORM_BASE_URL
+
+
+def catalog_base_url() -> str:
+    return _STAGING_CATALOG_BASE_URL if _staging_selected() else _PROD_CATALOG_BASE_URL
