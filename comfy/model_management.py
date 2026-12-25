@@ -1034,7 +1034,22 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         if vram_set_state == VRAMState.NO_VRAM:
             lowvram_model_memory = 0.1
 
-        loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
+        try:
+            loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
+        except BaseException:
+            # Already loaded models were popped from current_loaded_models above and are only
+            # re-inserted after their own load succeeds. Unload the ones not re-inserted yet so
+            # they do not stay resident while free_memory() / unload_all_models() cannot see them.
+            # A cleanup failure must not replace the original exception or skip the other models.
+            for m in models_to_load:
+                if m.model is not None and m.model.loaded_size() > 0 and not any(m is x for x in current_loaded_models):
+                    try:
+                        m.model.detach()
+                    except Exception:
+                        logging.warning("Failed to unload %s after a failed model load", m.model.model.__class__.__name__, exc_info=True)
+                        # keep it tracked so free_memory() / unload_all_models() can still unload it later
+                        current_loaded_models.insert(0, m)
+            raise
         vram_used = 0 if is_device_cpu(torch_dev) else loaded_model.model_loaded_memory()
         ram_used = model.loaded_ram_size() if model.is_dynamic() else loaded_model.model_memory() - vram_used
         detail("Model loaded: patcher=%s model=%s ram_mb=%.1f vram_mb=%.1f", model.__class__.__name__, model.model.__class__.__name__, ram_used / (1024 ** 2), vram_used / (1024 ** 2))
