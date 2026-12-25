@@ -1109,10 +1109,20 @@ def _linear_residual(out, residual, residual_scale):
 
 
 def _fp16_linear_wanted(x):
-    """kitchen's fp16-accumulate GEMM replaces a plain linear when the user opted into
+    """kitchen's fp16 GEMM replaces a plain linear when the user opted into
         fp16 accumulation and the activation is fp16 on CUDA; weights come through cast_bias_weight."""
     return (getattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
             and x.dtype == torch.float16 and x.is_cuda)
+
+
+def _fp16_conv_wanted(x):
+    """Kitchen's fp16 conv needs the accumulation opt-in on CUDA. On ROCm it accumulates in fp32, but is
+        missing on GPUs without matrix cores, where kitchen's fallback costs an extra copy over torch's conv."""
+    if torch.version.hip is None:
+        return _fp16_linear_wanted(x)
+    ck = getattr(quant_ops, "ck", None)
+    return (x.dtype == torch.float16 and x.is_cuda and ck is not None
+            and ck.registry.get_constraints("hip", "fp16_conv3d") is not None)
 
 
 def _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps,
