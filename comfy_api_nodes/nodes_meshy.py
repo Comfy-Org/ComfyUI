@@ -102,8 +102,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "model",
-                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
-                    tooltip="meshy-7 runs on meshy-7.1.",
+                    options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"],
                 ),
                 IO.String.Input("prompt", multiline=True, default=""),
                 IO.Combo.Input("style", options=["realistic"]),
@@ -175,7 +174,7 @@ class MeshyTextToModelNode(IO.ComfyNode):
                 expr="""
                 (
                   $credits := 20
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -234,7 +233,7 @@ class MeshyRefineNode(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "model",
-                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
+                    options=["latest", "meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6"],
                     tooltip="meshy-7 runs on meshy-7.1.",
                 ),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
@@ -335,8 +334,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "model",
-                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
-                    tooltip="meshy-7 runs on meshy-7.1.",
+                    options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"],
                 ),
                 IO.Image.Input("image"),
                 IO.DynamicCombo.Input(
@@ -450,7 +448,7 @@ class MeshyImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -525,8 +523,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "model",
-                    options=["meshy-7.5", "meshy-7.1", "meshy-7", "meshy-6", "latest"],
-                    tooltip="meshy-7 runs on meshy-7.1.",
+                    options=["latest", "meshy-7.5", "meshy-7.1", "meshy-6"],
                 ),
                 IO.Autogrow.Input(
                     "images",
@@ -646,7 +643,7 @@ class MeshyMultiImageToModelNode(IO.ComfyNode):
                   $resolution := $textured ? $lookup(widgets, "should_texture.texture_resolution") : "2k";
                   $credits := ($textured ? 30 : 20)
                     + ($resolution = "8k" ? 5 : 0)
-                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "meshy-7", "latest"]) ? 5 : 0);
+                    + ((widgets.ultra_mode and widgets.model in ["meshy-7.5", "meshy-7.1", "latest"]) ? 5 : 0);
                   {"type":"usd","usd": $credits * 0.0572}
                 )
                 """,
@@ -1139,7 +1136,7 @@ class MeshyTextureNode(IO.ComfyNode):
             inputs=[
                 IO.Combo.Input(
                     "model",
-                    options=["meshy-7", "meshy-6", "latest"],
+                    options=["latest", "meshy-7", "meshy-6"],
                     tooltip="Every option textures with meshy-7.",
                 ),
                 IO.Custom("MESHY_TASK_ID,STRING").Input("meshy_task_id"),
