@@ -108,6 +108,8 @@ jobs:
             ${{ inputs.cache_tag }}_python_deps.tar
             update_comfyui_and_python_dependencies.bat
           key: ${{ runner.os }}-build-${{ inputs.cache_tag }}-${{ inputs.python_minor }}
+          restore-keys: |
+            ${{ runner.os }}-build-${{ inputs.cache_tag }}-${{ inputs.python_minor }}-
           fail-on-cache-miss: true
       - shell: bash
         run: |
