@@ -21,6 +21,12 @@ from app import product_tips
 from app.logger import setup_logger
 console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
+if args.base_directory and file_log_outputs:
+    try:
+        os.makedirs(os.path.abspath(args.base_directory), exist_ok=True)
+    except OSError:
+        pass  # folder_paths retries through its default directories and logs failures after setup.
+
 setup_logger(log_level=console_log_level, file_outputs=file_log_outputs, use_stdout=args.log_stdout)
 
 import folder_paths
