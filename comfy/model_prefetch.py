@@ -77,7 +77,10 @@ class _MallocGraphScope:
         if exc_type is None:
             malloc_graph_end()
         else:
-            cleanup_malloc_graph()
+            try:
+                cleanup_malloc_graph()
+            except Exception:
+                logging.exception("Failed to abort allocation graph while handling an exception")
 
 def malloc_graph_scope(device):
     return _MallocGraphScope(device)
@@ -233,6 +236,20 @@ def _drop_graph(module):
         graph["graph"].reset()
     del module._comfy_graph
 
+def cleanup_prefetch_queue(queue, device=None):
+    if not queue:
+        return
+    # Only the head can be pinned. Discard the remaining blocks without prefetching them.
+    head = queue[0]
+    queue.clear()
+    if isinstance(head, tuple) and len(head) == 2 and isinstance(head[1], tuple):
+        stream, (module, comfy_modules) = head
+        try:
+            if stream is not None and device is not None:
+                stream.wait_stream(comfy.model_management.current_stream(device))
+        finally:
+            cleanup_prefetched_modules(module, comfy_modules)
+
 def cleanup_prefetch_queues():
     global PREFETCH_QUEUES
     global MALLOC_GRAPH_BREAKS
@@ -248,14 +265,8 @@ def cleanup_prefetch_queues():
     except Exception as e:
         first_error = e
     for queue in queues:
-        # Only the head can have been pinned, as (offload_stream, (module, comfy_modules)). Later
-        # entries, and a head that was not reached yet, still hold the raw module or module group.
-        head = queue[0] if queue else None
-        if not isinstance(head, tuple) or len(head) != 2 or not isinstance(head[1], tuple):
-            continue
-        prefetched_module, comfy_modules = head[1]
         try:
-            cleanup_prefetched_modules(prefetched_module, comfy_modules)
+            cleanup_prefetch_queue(queue)
         except Exception as e:
             # Keep unpinning the other queues; report the first failure once they are done.
             if first_error is None:
@@ -318,11 +329,13 @@ def prefetch_queue_pop(queue, device, module, dtype=None, core=None, enable_grap
         if malloc_graph.iterate(malloc_scope if module is not None and not graph_hit else None):
             _malloc_graph_break()
 
-    consumed = queue.pop(0)
+    consumed = queue[0]
     if consumed is not None:
         offload_stream, prefetch_state = consumed
         if offload_stream is not None:
             offload_stream.wait_stream(comfy.model_management.current_stream(device))
+    queue.pop(0)
+    if consumed is not None:
         prefetched_module, comfy_modules = prefetch_state
         if comfy_modules is not None:
             cleanup_prefetched_modules(prefetched_module, comfy_modules)
