@@ -1,5 +1,7 @@
 import contextvars
 import copy
+import gc
+import weakref
 
 import pytest
 
@@ -10,7 +12,7 @@ from comfy_api.latest import io
 from comfy_execution.graph_utils import GraphBuilder
 from comfy_execution.validation import validate_loops
 from comfy_execution.utils import current_prompt_id
-from execution import PromptExecutor
+from execution import CacheType, PromptExecutor
 
 
 class Constant:
@@ -272,6 +274,71 @@ class CaptureLoopResult(nodes_loop.LoopResult):
         return super().execute(**kwargs)
 
 
+class Blob:
+    def __init__(self, value):
+        self.value = value
+
+
+class MakeBlob:
+    refs = []
+    alive = [] # How many earlier blobs were still in memory when each one was made
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"value": ("INT",)}}
+
+    RETURN_TYPES = ("BLOB",)
+    FUNCTION = "execute"
+
+    def execute(self, value):
+        self.alive.append(sum(ref() is not None for ref in self.refs))
+        blob = Blob(value)
+        self.refs.append(weakref.ref(blob))
+        return (blob,)
+
+
+class BlobValue:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"blob": ("BLOB",)}, "optional": {"index": ("INT",)}}
+
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+
+    def execute(self, blob, index=None):
+        return (blob.value,)
+
+
+class LazyBlobValue:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"first": ("INT",)}, "optional": {"blob": ("BLOB", {"lazy": True})}}
+
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+
+    def check_lazy_status(self, first, blob=None):
+        return ["blob"] if blob is None else []
+
+    def execute(self, first, blob=None):
+        return (blob.value,)
+
+
+class UnusedLazyInput:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {"first": ("INT",)}, "optional": {"unused": ("*", {"lazy": True})}}
+
+    RETURN_TYPES = ("INT",)
+    FUNCTION = "execute"
+
+    def check_lazy_status(self, first, unused=None):
+        return []
+
+    def execute(self, first, unused=None):
+        return (first,)
+
+
 class Server:
     client_id = None
 
@@ -313,6 +380,10 @@ def register_internal_loop_nodes(monkeypatch):
         "TestEmptyList": EmptyList,
         "TestIntegerList": IntegerList,
         "TestCaptureLoopState": CaptureLoopState,
+        "TestMakeBlob": MakeBlob,
+        "TestBlobValue": BlobValue,
+        "TestLazyBlobValue": LazyBlobValue,
+        "TestUnusedLazyInput": UnusedLazyInput,
     }
     for name, node in classes.items():
         monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, name, node)
@@ -668,6 +739,170 @@ def test_iteration_cache_policy_and_end_cache(cache_iterations, expected_calls):
     assert Progress.body_call_counts == [0, 1, 2] + ([2, 2, 2] if cache_iterations else [2, 3, 4])
     assert prompt["close"]["inputs"]["output_value"] == ["increment", 0]
     assert second_prompt["close"]["inputs"]["output_value"] == ["increment", 0]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE, CacheType.NONE])
+@pytest.mark.parametrize("cache_iterations", [False, True])
+def test_uncached_iterations_release_their_outputs(cache_type, cache_iterations):
+    MakeBlob.refs = []
+    MakeBlob.alive = []
+    Capture.values = []
+    prompt = {
+        "loop": {
+            "class_type": "StartLoop",
+            "inputs": {"mode": "simple", "mode.num_iterations": 3, "cache_iterations": cache_iterations},
+        },
+        "blob": {"class_type": "TestMakeBlob", "inputs": {"value": ["loop", 0]}},
+        "value": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0]}},
+        "close": {
+            "class_type": "EndLoop",
+            "inputs": {"output_value": ["value", 0], "next_iteration_value": ["value", 0], "accumulate": True},
+        },
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["close", 0]}},
+    }
+    executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 100, "ram": 0, "ram_inactive": 0})
+    run = executor.execute(prompt, "loop-release", execute_outputs=["capture"])
+    gc.collect()
+
+    assert run.success
+    assert Capture.values == [0, 1, 2]
+    assert len(MakeBlob.refs) == 3
+    # Each iteration's blob is held only by the output cache, so it survives the prompt only when iterations are cached.
+    kept = [ref() is not None for ref in MakeBlob.refs]
+    assert kept == [cache_iterations and cache_type != CacheType.NONE] * 3
+    assert MakeBlob.alive == ([0, 1, 2] if kept[0] else [0, 0, 0])
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_outer_iterations_release_outputs_read_by_an_inner_loop(cache_type):
+    MakeBlob.refs = []
+    MakeBlob.alive = []
+    Capture.values = []
+    loop = {"mode": "simple", "mode.num_iterations": 2, "cache_iterations": False}
+    prompt = {
+        "outer": {"class_type": "StartLoop", "inputs": loop},
+        "blob": {"class_type": "TestMakeBlob", "inputs": {"value": ["outer", 0]}},
+        "inner": {"class_type": "StartLoop", "inputs": {**loop, "parent_iteration": ["outer", 0]}},
+        "value": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0], "index": ["inner", 0]}},
+        "inner_close": {"class_type": "EndLoop", "inputs": {"output_value": ["value", 0], "accumulate": False}},
+        "outer_close": {"class_type": "EndLoop", "inputs": {"output_value": ["inner_close", 0], "accumulate": True}},
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["outer_close", 0]}},
+    }
+    executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 100, "ram": 0, "ram_inactive": 0})
+    run = executor.execute(prompt, "nested-loop-release", execute_outputs=["capture"])
+    gc.collect()
+
+    assert run.success
+    assert Capture.values == [0, 1]
+    # The inner Start Loop inhibits its template body, whose copy of "value" reads the outer iteration's blob.
+    assert [ref() is not None for ref in MakeBlob.refs] == [False, False]
+    assert MakeBlob.alive == [0, 0]
+
+
+def run_uncached_blob_loop(cache_type, nodes_in_loop, output, **close_inputs):
+    MakeBlob.refs = []
+    MakeBlob.alive = []
+    Capture.values = []
+    prompt = {
+        "loop": {"class_type": "StartLoop", "inputs": {"mode": "simple", "mode.num_iterations": 3, "cache_iterations": False}},
+        "blob": {"class_type": "TestMakeBlob", "inputs": {"value": ["loop", 0]}},
+        "value": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0]}},
+        **nodes_in_loop,
+        "close": {"class_type": "EndLoop", "inputs": {"output_value": output, "accumulate": True, **close_inputs}},
+        "capture": {"class_type": "TestCapture", "inputs": {"value": ["close", 0]}},
+    }
+    executor = PromptExecutor(Server(), cache_type=cache_type, cache_args={"lru": 100, "ram": 0, "ram_inactive": 0})
+    run = executor.execute(prompt, "blob-loop", execute_outputs=["capture"])
+    gc.collect()
+
+    assert run.success
+    # Every blob was made once, and none is still cached.
+    assert [ref() for ref in MakeBlob.refs] == [None, None, None]
+    # Each was freed during the run, before the next one was made, unless the next iteration reads it.
+    assert MakeBlob.alive == ([0, 1, 1] if close_inputs.get("next_iteration_value") == ["blob", 0] else [0, 0, 0])
+    return Capture.values
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_release_the_carried_value(cache_type):
+    assert run_uncached_blob_loop(cache_type, {}, ["value", 0], next_iteration_value=["blob", 0]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_keep_an_output_for_a_late_lazy_reader(cache_type):
+    # "lazy" only asks for the blob after "value", the blob's other reader, has finished.
+    lazy = {"class_type": "TestLazyBlobValue", "inputs": {"first": ["value", 0], "blob": ["blob", 0]}}
+    assert run_uncached_blob_loop(cache_type, {"lazy": lazy}, ["lazy", 0]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_keep_an_output_for_an_inner_loop_that_starts_later(cache_type):
+    nodes_in_loop = {
+        # The inner loop's length comes from the blob, so the blob has finished before the inner loop expands.
+        "count": {"class_type": "TestIncrement", "inputs": {"value": ["value", 0]}},
+        "inner": {
+            "class_type": "StartLoop",
+            "inputs": {"mode": "simple", "mode.num_iterations": ["count", 0], "cache_iterations": False, "parent_iteration": ["loop", 0]},
+        },
+        "inner_value": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0], "index": ["inner", 0]}},
+        "inner_close": {"class_type": "EndLoop", "inputs": {"output_value": ["inner_value", 0], "accumulate": True}},
+    }
+    assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["inner_close", 0]) == [0, 1, 1, 2, 2, 2]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+@pytest.mark.parametrize("unused", ["blob", "branch"])
+def test_uncached_iterations_release_an_output_linked_to_an_unused_lazy_input(cache_type, unused):
+    nodes_in_loop = {
+        "branch": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0], "index": ["loop", 0]}},
+        "lazy": {"class_type": "TestUnusedLazyInput", "inputs": {"first": ["value", 0], "unused": [unused, 0]}},
+    }
+    if unused == "blob":
+        del nodes_in_loop["branch"]
+    assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["lazy", 0]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_release_an_inner_loop_result(cache_type):
+    nodes_in_loop = {
+        "inner": {
+            "class_type": "StartLoop",
+            "inputs": {"mode": "simple", "mode.num_iterations": 1, "cache_iterations": False, "parent_iteration": ["loop", 0]},
+        },
+        "blob": {"class_type": "TestMakeBlob", "inputs": {"value": ["value", 0]}},
+        "value": {"class_type": "TestIncrement", "inputs": {"value": ["inner", 0]}},
+        "inner_close": {"class_type": "EndLoop", "inputs": {"output_value": ["blob", 0], "accumulate": False}},
+        "result": {"class_type": "TestBlobValue", "inputs": {"blob": ["inner_close", 0]}},
+    }
+    assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["result", 0]) == [1, 1, 1]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+def test_uncached_iterations_keep_an_output_for_a_later_identical_node(cache_type):
+    nodes_in_loop = {
+        # Identical to "blob", but only needed after everything that reads "blob" has finished.
+        "duplicate": {"class_type": "TestMakeBlob", "inputs": {"value": ["loop", 0]}},
+        "lazy": {"class_type": "TestLazyBlobValue", "inputs": {"first": ["value", 0], "blob": ["duplicate", 0]}},
+    }
+    assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["lazy", 0]) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("cache_type", [CacheType.CLASSIC, CacheType.LRU, CacheType.RAM_PRESSURE])
+@pytest.mark.parametrize("inner_iterations,unused", [(0, "blob"), (2, "branch")])
+def test_uncached_iterations_release_an_output_linked_to_an_unused_lazy_input_of_an_inner_loop(cache_type, inner_iterations, unused):
+    nodes_in_loop = {
+        "inner": {
+            "class_type": "StartLoop",
+            "inputs": {"mode": "simple", "mode.num_iterations": inner_iterations, "cache_iterations": False, "parent_iteration": ["loop", 0]},
+        },
+        "branch": {"class_type": "TestBlobValue", "inputs": {"blob": ["blob", 0], "index": ["inner", 0]}},
+        "lazy": {"class_type": "TestUnusedLazyInput", "inputs": {"first": ["inner", 0], "unused": [unused, 0]}},
+        "inner_close": {"class_type": "EndLoop", "inputs": {"output_value": ["lazy", 0], "accumulate": True}},
+    }
+    if unused == "blob":
+        del nodes_in_loop["branch"]
+    termination = {"terminations.termination0": ["inner_close", 0]}
+    assert run_uncached_blob_loop(cache_type, nodes_in_loop, ["value", 0], **termination) == [0, 1, 2]
 
 
 def test_iteration_cache_still_expands_when_only_termination_is_requested():

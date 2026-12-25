@@ -628,6 +628,7 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
             for cache in caches.all:
                 subcache = await cache.ensure_subcache_for(unique_id, new_node_ids)
                 subcache.clean_unused()
+            execution_list.add_consumers(new_node_ids)
             for node_id in new_output_ids:
                 execution_list.add_node(node_id)
                 execution_list.cache_link(node_id, unique_id)
