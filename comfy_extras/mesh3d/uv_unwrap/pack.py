@@ -1,6 +1,7 @@
 """Atlas packing via bitmap rasterize-and-place."""
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from typing import Tuple
@@ -15,6 +16,7 @@ import comfy.model_management
 # Numba is optional, but ~5x faster than torch on these operations, potential TODO: comfy-kitchen cuda/triton kernels as even faster alternative
 try:
     from numba import njit as _njit, prange as _prange, get_num_threads as _nb_threads
+    from numba import set_num_threads as _nb_set_threads, config as _nb_config
     _HAVE_NUMBA_PACK = True
 except ImportError:
     _HAVE_NUMBA_PACK = False
@@ -774,6 +776,28 @@ def _pack_bitmap_torch(uvs_cat, uv_offsets, chart_3d_areas, chart_uv_areas, face
     return placements, cur_w, cur_h
 
 
+def _keep_torch_threads(fn):
+    """numba's first parallel call launches its OpenMP pool. On Linux the omp backend binds to the libgomp torch has
+    already loaded, so the launch sets the calling thread's team size to NUMBA_NUM_THREADS (every core) and
+    torch.get_num_threads() stays there for the rest of the process. With OMP_NUM_THREADS / torch.set_num_threads
+    below the core count (e.g. a CPU-limited container), every later CPU op in that thread is oversubscribed.
+    Cap numba at torch's count while packing, then restore both; the packer is deterministic for any thread count."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not _HAVE_NUMBA_PACK:
+            return fn(*args, **kwargs)
+        n = torch.get_num_threads()
+        nb = _nb_threads()
+        _nb_set_threads(max(1, min(n, _nb_config.NUMBA_NUM_THREADS)))
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _nb_set_threads(nb)
+            torch.set_num_threads(n)
+    return wrapper
+
+
+@_keep_torch_threads
 def pack_bitmap_concat(
     uvs_cat: np.ndarray,          # (sumV, 2) per-chart concatenated UVs
     uv_offsets: np.ndarray,       # (n+1,)
