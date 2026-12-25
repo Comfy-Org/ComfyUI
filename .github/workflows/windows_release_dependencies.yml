@@ -69,4 +69,6 @@ jobs:
             path: |
               cu${{ inputs.cu }}_python_deps.tar
               update_comfyui_and_python_dependencies.bat
-            key: ${{ runner.os }}-build-cu${{ inputs.cu }}-${{ inputs.python_minor }}
+            # Unique per run; see windows_arm64_release_dependencies.yml for
+            # why a fixed key freezes the bundle at the first dispatch.
+            key: ${{ runner.os }}-build-cu${{ inputs.cu }}-${{ inputs.python_minor }}-${{ github.run_id }}

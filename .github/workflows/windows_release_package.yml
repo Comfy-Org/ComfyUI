@@ -38,7 +38,11 @@ jobs:
             path: |
               cu${{ inputs.cu }}_python_deps.tar
               update_comfyui_and_python_dependencies.bat
-            key: ${{ runner.os }}-build-cu${{ inputs.cu }}-${{ inputs.python_minor }}
+            # Run-specific key + prefix fallback: the newest saved bundle
+            # wins (see stable-release.yml).
+            key: ${{ runner.os }}-build-cu${{ inputs.cu }}-${{ inputs.python_minor }}-${{ github.run_id }}
+            restore-keys: |
+              ${{ runner.os }}-build-cu${{ inputs.cu }}-${{ inputs.python_minor }}-
         - shell: bash
           run: |
             mv cu${{ inputs.cu }}_python_deps.tar ../
