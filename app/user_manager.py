@@ -430,6 +430,13 @@ class UserManager():
             try:
                 body = await request.read()
 
+                if path.lower().endswith('.json'):
+                    try:
+                        json_data = json.loads(body.decode('utf-8'))
+                        body = json.dumps(json_data, indent=2).encode('utf-8')
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        pass
+
                 dir_name = os.path.dirname(path)
                 fd, tmp_path = tempfile.mkstemp(dir=dir_name)
                 try:
