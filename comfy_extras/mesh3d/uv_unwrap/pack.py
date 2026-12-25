@@ -781,16 +781,18 @@ def _keep_torch_threads(fn):
     already loaded, so the launch sets the calling thread's team size to NUMBA_NUM_THREADS (every core) and
     torch.get_num_threads() stays there for the rest of the process. With OMP_NUM_THREADS / torch.set_num_threads
     below the core count (e.g. a CPU-limited container), every later CPU op in that thread is oversubscribed.
-    Cap numba at torch's count and restore torch afterwards; the packer is deterministic for any thread count."""
+    Cap numba at torch's count while packing, then restore both; the packer is deterministic for any thread count."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if not _HAVE_NUMBA_PACK:
             return fn(*args, **kwargs)
         n = torch.get_num_threads()
+        nb = _nb_threads()
         _nb_set_threads(max(1, min(n, _nb_config.NUMBA_NUM_THREADS)))
         try:
             return fn(*args, **kwargs)
         finally:
+            _nb_set_threads(nb)
             torch.set_num_threads(n)
     return wrapper
 
