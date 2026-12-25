@@ -2127,27 +2127,36 @@ def _is_wddm_pin_error(exc: BaseException) -> bool:
 def _reserve_wddm_pin_bytes(nbytes: int, pin_budget_mib=None) -> bool:
     global _WDDM_PINNED_BYTES, _WDDM_PIN_WARNED_BUDGET
     budget = get_wddm_pin_budget_bytes(pin_budget_mib)
+    denied = False
+    first_warn = False
+    live_bytes = 0
     with _WDDM_PIN_LOCK:
         if budget <= 0 or _WDDM_PINNED_BYTES + nbytes > budget:
+            denied = True
+            live_bytes = _WDDM_PINNED_BYTES
             if not _WDDM_PIN_WARNED_BUDGET:
                 _WDDM_PIN_WARNED_BUDGET = True
-                logging.warning(
-                    "Windows WDDM pin_memory budget reached (live=%.1f MiB, requested=%.1f MiB, budget=%.1f MiB); "
-                    "keeping tensor on pageable CPU memory (override with COMFY_WDDM_PIN_BUDGET_MIB).",
-                    _WDDM_PINNED_BYTES / (1024 * 1024),
-                    nbytes / (1024 * 1024),
-                    budget / (1024 * 1024),
-                )
-            else:
-                logging.debug(
-                    "Skipping Windows WDDM pin_memory (live=%d, requested=%d, budget=%d).",
-                    _WDDM_PINNED_BYTES,
-                    nbytes,
-                    budget,
-                )
-            return False
-        _WDDM_PINNED_BYTES += nbytes
-        return True
+                first_warn = True
+        else:
+            _WDDM_PINNED_BYTES += nbytes
+    if denied:
+        if first_warn:
+            logging.warning(
+                "Windows WDDM pin_memory budget reached (live=%.1f MiB, requested=%.1f MiB, budget=%.1f MiB); "
+                "keeping tensor on pageable CPU memory (override with COMFY_WDDM_PIN_BUDGET_MIB).",
+                live_bytes / (1024 * 1024),
+                nbytes / (1024 * 1024),
+                budget / (1024 * 1024),
+            )
+        else:
+            logging.debug(
+                "Skipping Windows WDDM pin_memory (live=%d, requested=%d, budget=%d).",
+                live_bytes,
+                nbytes,
+                budget,
+            )
+        return False
+    return True
 
 
 def _release_wddm_pin_bytes(nbytes: int) -> None:

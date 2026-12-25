@@ -112,13 +112,14 @@ def test_wddm_freed_tensors_release_budget_via_weakref(monkeypatch):
     monkeypatch.setenv("COMFY_WDDM_PIN_BUDGET_MIB", "2")
 
     mib = 1024 * 1024
-    t1 = mm.safe_pin_tensor(torch.empty((mib,), dtype=torch.uint8))
     t2 = mm.safe_pin_tensor(torch.empty((mib,), dtype=torch.uint8))
-    assert t1.is_pinned() and t2.is_pinned()
-    assert mm.get_wddm_pinned_bytes() == 2 * mib
 
-    # A view created under inference_mode still keeps the underlying pinned storage alive.
+    # Allocate, pin, and view t1 inside inference_mode so the view does not retain t1 itself,
+    # proving the finalizer tracks underlying storage lifetime rather than base-tensor lifetime.
     with torch.inference_mode():
+        t1 = mm.safe_pin_tensor(torch.empty((mib,), dtype=torch.uint8))
+        assert t1.is_pinned() and t2.is_pinned()
+        assert mm.get_wddm_pinned_bytes() == 2 * mib
         view = t1[:64]
     del t1
     gc.collect()
@@ -137,6 +138,37 @@ def test_wddm_freed_tensors_release_budget_via_weakref(monkeypatch):
     del t2, t3
     gc.collect()
     assert mm.get_wddm_pinned_bytes() == 0
+
+
+def test_wddm_reserve_logs_outside_lock(monkeypatch):
+    """Budget-denied logging must run outside _WDDM_PIN_LOCK so finalizers cannot deadlock."""
+    monkeypatch.setattr(mm.os, "name", "nt")
+    monkeypatch.setenv("COMFY_WDDM_PIN_BUDGET_MIB", "1")
+    reentered = []
+
+    class _ReenteringHandler(logging.Handler):
+        def emit(self, record):
+            if "WDDM pin_memory" in record.getMessage():
+                # Must acquire and release the non-reentrant lock without blocking.
+                acquired = mm._WDDM_PIN_LOCK.acquire(timeout=1.0)
+                reentered.append(acquired)
+                if acquired:
+                    mm._WDDM_PIN_LOCK.release()
+                    mm._release_wddm_pin_bytes(0)
+
+    root_logger = logging.getLogger()
+    prev_level = root_logger.level
+    handler = _ReenteringHandler()
+    root_logger.addHandler(handler)
+    root_logger.setLevel(logging.DEBUG)
+    try:
+        assert mm._reserve_wddm_pin_bytes(2 * 1024 * 1024) is False
+        assert mm._reserve_wddm_pin_bytes(2 * 1024 * 1024) is False
+    finally:
+        root_logger.removeHandler(handler)
+        root_logger.setLevel(prev_level)
+
+    assert reentered == [True, True]
 
 
 @pytest.mark.parametrize(
