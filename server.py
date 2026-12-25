@@ -1119,11 +1119,7 @@ class PromptServer():
                     status=400
                 )
 
-            # Validate that every element is a well-formed job id before doing
-            # anything else.  An unhashable element (e.g. a nested dict or list)
-            # would cause a TypeError when used as a history dict key; a
-            # non-string or non-UUID value is never a valid id.  Reject early
-            # with 400 rather than letting the classify loop raise 500.
+            # Validate the entire batch before changing the queue.
             invalid_ids = []
             for jid in job_ids:
                 try:
@@ -1136,14 +1132,7 @@ class PromptServer():
                     status=400,
                 )
 
-            # Best-effort: cancel each id that is still running/pending; an id
-            # that has finished or never existed is a no-op rather than a reason
-            # to fail the whole batch.
-            cancelled = False
-            for jid in job_ids:
-                if _cancel_job_by_id(jid):
-                    cancelled = True
-
+            cancelled = self.prompt_queue.cancel_jobs(job_ids)
             return web.json_response({"cancelled": cancelled})
 
         @routes.get("/history")
