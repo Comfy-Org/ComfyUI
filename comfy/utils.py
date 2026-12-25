@@ -1234,6 +1234,7 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
         return out
 
     output = torch.empty([samples.shape[0], out_channels] + mult_list_upscale(samples.shape[2:]), device=output_device)
+    axis_weights = {}
 
     for b in range(samples.shape[0]):
         s = samples[b:b+1]
@@ -1261,31 +1262,39 @@ def tiled_scale_multidim(samples, function, tile=(64, 64), overlap=8, upscale_am
                 upscaled.append(round(get_pos(d, pos)))
 
             ps = function(s_in).to(output_device)
-            mask = torch.ones([1, 1] + list(ps.shape[2:]), device=output_device)
-
-            for d in range(2, dims + 2):
-                feather = round(get_scale(d - 2, overlap[d - 2]))
-                if feather >= mask.shape[d]:
-                    continue
-                for t in range(feather):
-                    a = (t + 1) / feather
-                    mask.narrow(d, t, 1).mul_(a)
-                    mask.narrow(d, mask.shape[d] - 1 - t, 1).mul_(a)
-
             o = out
             o_d = out_div
-            ps_view = ps
-            mask_view = mask
+            mask = None
             for d in range(dims):
-                l = min(ps_view.shape[d + 2], o.shape[d + 2] - upscaled[d])
-                o = o.narrow(d + 2, upscaled[d], l)
-                o_d = o_d.narrow(d + 2, upscaled[d], l)
-                if l < ps_view.shape[d + 2]:
-                    ps_view = ps_view.narrow(d + 2, 0, l)
-                    mask_view = mask_view.narrow(d + 2, 0, l)
+                size = ps.shape[d + 2]
+                length = min(size, o.shape[d + 2] - upscaled[d])
+                o = o.narrow(d + 2, upscaled[d], length)
+                o_d = o_d.narrow(d + 2, upscaled[d], length)
+                if length < size:
+                    ps = ps.narrow(d + 2, 0, length)
 
-            o.add_(ps_view * mask_view)
-            o_d.add_(mask_view)
+                feather = round(get_scale(d, overlap[d]))
+                if feather <= 1 or feather >= size:
+                    continue
+
+                # Feather before clipping. On short edge tiles the two ramps can overlap.
+                if (d, size) not in axis_weights:
+                    dtype = torch.promote_types(output.dtype, torch.float32)
+                    ramp = torch.arange(1, feather + 1, device=output.device, dtype=dtype).div_(feather).to(output.dtype)
+                    weights = output.new_ones(size)
+                    weights[:feather] = ramp
+                    weights[-feather:].mul_(ramp.flip(0))
+                    axis_weights[d, size] = weights
+                axis = axis_weights[d, size][:length].view([-1] + [1] * (dims - d - 1))
+                mask = axis if mask is None else mask * axis
+
+            if mask is None:
+                o.add_(ps)
+                o_d.add_(1)
+            else:
+                o.addcmul_(ps, mask)
+                o_d.add_(mask)
+            del ps, mask
 
             if pbar is not None:
                 pbar.update(1)
