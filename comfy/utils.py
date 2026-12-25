@@ -1522,7 +1522,8 @@ def convert_old_quants(state_dict, model_prefix="", metadata={}):
             state_dict = out_sd
             quant_metadata = {"layers": layers}
     else:
-        quant_metadata = json.loads(metadata["_quantization_metadata"])
+        metadata = metadata.copy()
+        quant_metadata = json.loads(metadata.pop("_quantization_metadata"))
 
     if quant_metadata is not None:
         layers = quant_metadata["layers"]
