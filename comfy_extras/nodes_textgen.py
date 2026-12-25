@@ -6,6 +6,7 @@ import comfy.model_state
 import comfy.model_management
 from comfy.text_encoders.token_stream import stream_generated_tokens
 from comfy_api.latest import ComfyExtension, io
+from comfy_execution.utils import current_prompt_id
 from server import PromptServer
 
 VIDEO_TOOLTIP = "Video frames as image batch. Assumed to be 24 FPS; subsampled to the model's frame rate internally."
@@ -22,7 +23,7 @@ def _generate_text(clip, tokens, node_id, **sampling):
         server.send_progress_text(text if final else text.rstrip("\ufffd"), node_id, client_id)
         return text
 
-    with ThreadPoolExecutor(max_workers=1) as decoder:
+    with ThreadPoolExecutor(max_workers=1, initializer=current_prompt_id.set, initargs=(current_prompt_id.get(),)) as decoder:
         pending = None
         next_preview = 0.0
 
