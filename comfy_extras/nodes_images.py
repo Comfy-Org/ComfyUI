@@ -1135,7 +1135,7 @@ class ImageMergeTileList(IO.ComfyNode):
         coords = SplitImageToTileList.get_grid_coords(w, h, t_w, t_h, ovlp)
 
         canvas = torch.zeros((b, h, w, c), device=device, dtype=dtype)
-        weights = torch.zeros((b, h, w, 1), device=device, dtype=dtype)
+        weights = torch.zeros((min(b, 1), h, w, 1), device=device, dtype=dtype)
 
         if ovlp > 0:
             y_w = torch.sin(math.pi * torch.linspace(0, 1, t_h, device=device, dtype=dtype))
@@ -1172,7 +1172,7 @@ class ImageMergeTileList(IO.ComfyNode):
             weights[:, y_start:y_end_actual, x_start:x_end_actual, :] += mask_crop
 
         weights[weights == 0] = 1.0
-        merged_image = canvas / weights
+        merged_image = canvas.div_(weights) if dtype.is_floating_point else canvas / weights
 
         return IO.NodeOutput(merged_image)
 
