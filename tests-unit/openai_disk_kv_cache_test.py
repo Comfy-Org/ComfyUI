@@ -485,6 +485,43 @@ class OpenAIDiskKVCacheTest(unittest.TestCase):
                 self.assertIs(q_snap, p_snap)
                 cache.clear()
 
+    def test_lookup_prefers_longer_disk_prefix_over_shorter_pending_spill(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache = HybridPrefixCache(max_slots=1, disk_dir=td, disk_max_mb=64, model_fingerprint="fp_order")
+            k_long = tuple(range(10, 34))  # 24 tokens
+            k_short = k_long[:12]  # 12 tokens
+            k_other = tuple(range(500, 512))
+
+            # Persist k_long (24 tokens) to disk, then drop it from RAM
+            cache.save(k_long, _FakeKVModel(24, fill=7))
+            cache.flush_to_disk(timeout_s=2.0)
+            self.assertIn(k_long, cache._disk_index)
+            cache.clear()
+
+            # Block the spill worker while k_short (12 tokens) is pending in memory
+            entered = threading.Event()
+            release = threading.Event()
+            orig_persist = cache._persist_snapshot_to_disk
+
+            def _blocked_persist(snap, *, is_root, model_fingerprint=None):
+                entered.set()
+                release.wait(timeout=2.0)
+                return orig_persist(snap, is_root=is_root, model_fingerprint=model_fingerprint)
+
+            with mock.patch.object(cache, "_persist_snapshot_to_disk", side_effect=_blocked_persist):
+                cache.save(k_short, _FakeKVModel(12, fill=1))
+                cache.save(k_other, _FakeKVModel(12, fill=2))  # evicts k_short -> pending
+                self.assertTrue(entered.wait(timeout=1.0))
+
+                snap = cache.lookup(k_long + (999,))
+                self.assertIsNotNone(snap)
+                assert snap is not None
+                self.assertEqual(snap.keys, k_long)
+                self.assertEqual(cache.disk_hits, 1)
+
+                release.set()
+                cache.flush_to_disk(timeout_s=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

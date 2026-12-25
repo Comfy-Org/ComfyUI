@@ -2165,9 +2165,11 @@ class HybridPrefixCache:
                         best_len = slen
                         best_is_root = is_root
 
-        # Check pending async spill queue first (zero wait for disk I/O)
+        # Compare pending async spills and disk index under one lock so we strictly keep
+        # the longest prefix match (preferring pending RAM over disk on equal length).
         best_pending: Optional[tuple[HybridPrefixSnapshot, bool]] = None
         best_pending_len = best_len
+        best_disk_rec: Optional[dict[str, Any]] = None
         with self._spill_lock:
             for p_snap, p_is_root, p_fp in self._pending_by_hash.values():
                 if p_fp != self.model_fingerprint:
@@ -2177,30 +2179,8 @@ class HybridPrefixCache:
                     if req_keys[:slen] == p_snap.keys:
                         best_pending = (p_snap, p_is_root)
                         best_pending_len = slen
-
-        if best_pending is not None:
-            p_snap, p_is_root = best_pending
-            target_pool = self._root_entries if p_is_root else self._entries
-            target_cap = self.max_root_slots if p_is_root else self.max_slots
-            if p_is_root:
-                for old_k in [k for k in list(target_pool.keys()) if k != p_snap.keys]:
-                    target_pool.pop(old_k, None)
-            target_pool[p_snap.keys] = p_snap
-            target_pool.move_to_end(p_snap.keys)
-            while len(target_pool) > target_cap:
-                _, ev_snap = target_pool.popitem(last=False)
-                if not p_is_root:
-                    self._enqueue_disk_spill(ev_snap, is_root=False)
-            self.hits += 1
-            if p_is_root:
-                self.root_hits += 1
-            return p_snap
-
-        # Check in-memory disk index (0 syscalls on miss) if disk can beat RAM match length.
-        best_disk_rec: Optional[dict[str, Any]] = None
-        with self._spill_lock:
             if self._disk_index:
-                best_disk_len = best_len
+                best_disk_len = best_pending_len
                 for d_keys, rec in self._disk_index.items():
                     slen = int(rec.get("seq_len") or 0)
                     if slen < req_len and slen > best_disk_len:
@@ -2228,6 +2208,24 @@ class HybridPrefixCache:
                 if d_is_root:
                     self.root_hits += 1
                 return restored
+
+        if best_pending is not None:
+            p_snap, p_is_root = best_pending
+            target_pool = self._root_entries if p_is_root else self._entries
+            target_cap = self.max_root_slots if p_is_root else self.max_slots
+            if p_is_root:
+                for old_k in [k for k in list(target_pool.keys()) if k != p_snap.keys]:
+                    target_pool.pop(old_k, None)
+            target_pool[p_snap.keys] = p_snap
+            target_pool.move_to_end(p_snap.keys)
+            while len(target_pool) > target_cap:
+                _, ev_snap = target_pool.popitem(last=False)
+                if not p_is_root:
+                    self._enqueue_disk_spill(ev_snap, is_root=False)
+            self.hits += 1
+            if p_is_root:
+                self.root_hits += 1
+            return p_snap
 
         if best is not None:
             pool = self._root_entries if best_is_root else self._entries
