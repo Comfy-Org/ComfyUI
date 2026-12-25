@@ -255,8 +255,12 @@ class DINOv3ViTModel(nn.Module):
         hidden_states = self.embeddings(pixel_values, bool_masked_pos=bool_masked_pos)
         position_embeddings = self.rope_embeddings(pixel_values)
 
-        for layer_module in self.layer:
+        intermediate_layers = kwargs.get("intermediate_layers", ())
+        intermediates = []
+        for i, layer_module in enumerate(self.layer):
             hidden_states = layer_module(hidden_states, position_embeddings=position_embeddings)
+            if i in intermediate_layers:
+                intermediates.append(hidden_states)
 
         if kwargs.get("skip_norm_elementwise", False):
             sequence_output = F.layer_norm(hidden_states, hidden_states.shape[-1:])
@@ -264,7 +268,7 @@ class DINOv3ViTModel(nn.Module):
             norm = self.norm.to(hidden_states.device)
             sequence_output = norm(hidden_states)
         pooled_output = sequence_output[:, 0, :]
-        return sequence_output, None, pooled_output, None
+        return sequence_output, intermediates or None, pooled_output, None
 
     def get_intermediate_sequences(self, pixel_values, indices):
         """Full token sequences (cls, registers, patches) after the given layers, each through the final norm."""
