@@ -36,6 +36,7 @@ from app.assets.services.lookup import (
     lookup_for_view,
     refresh_qualified_content,
 )
+from app.assets.services.media_kind import with_media_kind
 from app.assets.services.media_metadata import extract_media_metadata
 from app.assets.services.metadata_extract import extract_file_metadata
 from app.assets.services.path_utils import (
@@ -83,7 +84,7 @@ def _extract_system_metadata_sync(
     dims = extract_media_metadata(locator, mime_type=mime_type)
     if dims:
         system_metadata.update(dims)
-    return system_metadata
+    return with_media_kind(system_metadata, mime_type, locator)
 
 
 def _live_sibling_preview_id(session: Session, content_id: str) -> str | None:
