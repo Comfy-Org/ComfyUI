@@ -12,7 +12,7 @@ import nodes
 def composite(destination, source, x, y, mask = None, multiplier = 8, resize_source = False):
     source = source.to(destination.device)
     if resize_source:
-        source = torch.nn.functional.interpolate(source, size=(destination.shape[-2], destination.shape[-1]), mode="bilinear")
+        source = comfy.utils.common_upscale(source, destination.shape[-1], destination.shape[-2], "bilinear", "disabled")
 
     source = comfy.utils.repeat_to_batch_size(source, destination.shape[0])
 
@@ -34,7 +34,7 @@ def composite(destination, source, x, y, mask = None, multiplier = 8, resize_sou
     # of the destination
     visible_width, visible_height = (destination.shape[-1] - left + min(0, x), destination.shape[-2] - top + min(0, y),)
 
-    mask = mask[:, :, :visible_height, :visible_width]
+    mask = mask[..., :visible_height, :visible_width]
     if mask.ndim < source.ndim:
         mask = mask.unsqueeze(1)
 
