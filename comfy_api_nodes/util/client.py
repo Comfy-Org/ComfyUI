@@ -115,8 +115,10 @@ _IDEMPOTENCY_IN_FLIGHT_WAIT = 2.0
 _IDEMPOTENCY_IN_FLIGHT_MAX_WAIT = 30.0
 _ROUTER_QUEUE_STATUS = {"IN_QUEUE": "queued", "IN_PROGRESS": "processing", "COMPLETED": "completed"}
 _ROUTER_POLL_INTERVAL = 2.0
-_ROUTER_MAX_POLL_INTERVAL = 10.0
-_ROUTER_MAX_POLL_ATTEMPTS = 720
+_ROUTER_MAX_POLL_INTERVAL = 5.0
+_ROUTER_MAX_QUEUED_POLL_INTERVAL = 15.0
+_ROUTER_MAX_POLL_ATTEMPTS = 1440
+_ROUTER_MAX_RATE_LIMIT_RETRIES = 100  # for status and result calls: a 429 there says nothing about the job itself
 
 PRICE_CREDITS_HEADER = "X-Comfy-Credits-Used"
 """Proxy response header with the actual cost in Comfy credits. When present on any successful proxied response,
@@ -371,6 +373,8 @@ async def poll_op_raw(
     cancel_timeout: float = 10.0,
     extra_text: str | None = None,
     max_poll_interval: float | None = None,
+    max_queued_poll_interval: float | None = None,
+    max_retries_on_rate_limit: int = 16,
     queue_position_extractor: Callable[[dict[str, Any]], int | None] | None = None,
     server_estimate_includes_queue: bool = True,
 ) -> dict[str, Any]:
@@ -478,6 +482,7 @@ async def poll_op_raw(
                     max_retries=max_retries_per_poll,
                     retry_delay=retry_delay_per_poll,
                     retry_backoff=retry_backoff_per_poll,
+                    max_retries_on_rate_limit=max_retries_on_rate_limit,
                     wait_label="Checking",
                     as_binary=False,
                     final_label_on_success=None,
@@ -573,7 +578,12 @@ async def poll_op_raw(
                 raise Exception(msg)
 
             if max_poll_interval is not None:
-                interval = poll_interval if status != last_status else min(interval + 1.0, max_poll_interval)
+                if status != last_status:
+                    interval = poll_interval
+                elif is_queued:
+                    interval = min(interval + 1.0, max_queued_poll_interval or max_poll_interval)
+                else:
+                    interval = min(interval + 0.5, max_poll_interval)
                 last_status = status
             try:
                 await sleep_with_interrupt(interval, cls, None, None)
@@ -626,6 +636,8 @@ async def router_op_raw(
         queued_statuses=["queued"],
         poll_interval=_ROUTER_POLL_INTERVAL,
         max_poll_interval=_ROUTER_MAX_POLL_INTERVAL,
+        max_queued_poll_interval=_ROUTER_MAX_QUEUED_POLL_INTERVAL,
+        max_retries_on_rate_limit=_ROUTER_MAX_RATE_LIMIT_RETRIES,
         max_poll_attempts=max_poll_attempts,
         server_estimate_includes_queue=False,
         cancel_endpoint=ApiEndpoint(path=f"{path}/cancel", method="PUT"),
@@ -637,7 +649,7 @@ async def router_op_raw(
         read_timeout=120.0,
         max_retries=0 if failed else 10,
         retry_backoff=1.4,
-        max_retries_on_rate_limit=0 if failed else 16,
+        max_retries_on_rate_limit=0 if failed else _ROUTER_MAX_RATE_LIMIT_RETRIES,
         progress_origin_ts=started,
     )
 
@@ -1194,7 +1206,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                         if in_flight:
                             wait_time = min(max(wait_time, retry_after), remaining)
                         else:
-                            wait_time = retry_after
+                            wait_time = max(wait_time, retry_after) if is_rl else retry_after
                             if keyed and resp.headers.get(_IDEMPOTENT_REPLAYED_HEADER):
                                 cfg.idempotency_key = uuid.uuid4().hex
                         (logging.info if in_flight else logging.warning)(
@@ -1222,7 +1234,10 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                             display_callback=_display_time_progress if cfg.monitor_progress else None,
                         )
                         continue
-                    msg = _friendly_http_message(resp.status, body)
+                    if resp.status == 429 and not rate_limit_attempts and (detail := _response_detail(body)):
+                        msg = f"Rate Limit Exceeded: {detail}"
+                    else:
+                        msg = _friendly_http_message(resp.status, body)
                     request_logger.log_request_response(
                         operation_id=operation_id,
                         request_method=method,
