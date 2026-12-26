@@ -12,6 +12,7 @@ import os
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Literal, NamedTuple, TypeAlias
+from unicodedata import normalize
 
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
@@ -220,16 +221,23 @@ def build_record_tag_filter_clauses(
     return tuple(clauses)
 
 
+def build_record_name_filter_clause(name_contains: str) -> ColumnElement[bool]:
+    # File names can be stored in composed or decomposed Unicode form.
+    candidates = dict.fromkeys((name_contains, normalize("NFC", name_contains), normalize("NFD", name_contains)))
+    clauses = []
+    for candidate in candidates:
+        escaped_name, escape_character = escape_sql_like_string(candidate)
+        clauses.append(Asset.name.ilike(f"%{escaped_name}%", escape=escape_character))
+    return sa.or_(*clauses)
+
+
 def list_records_page(
     session: Session,
     spec: RecordPageSpec,
 ) -> tuple[list[Asset], dict[str, list[str]], int]:
     filters = list(build_record_tag_filter_clauses(spec.all_tags, spec.any_tags, spec.none_tags))
     if spec.name_contains:
-        escaped_name, escape_character = escape_sql_like_string(spec.name_contains)
-        filters.append(
-            Asset.name.ilike(f"%{escaped_name}%", escape=escape_character)
-        )
+        filters.append(build_record_name_filter_clause(spec.name_contains))
 
     sort_columns = {
         "name": Asset.name,
