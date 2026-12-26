@@ -18,6 +18,8 @@ from comfy_extras.nodes_mask import GrowMask
         ("cpu", torch.float64),
         ("cuda", torch.float32),
         ("cuda", torch.float16),
+        ("cuda", torch.bfloat16),
+        ("cuda", torch.float64),
         ("mps", torch.float32),
         ("mps", torch.float16),
     ],
@@ -27,6 +29,8 @@ from comfy_extras.nodes_mask import GrowMask
 def test_grow_mask_preserves_values_dtype_and_device(device, dtype, tapered_corners, expand):
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is unavailable")
+    if device == "cuda" and dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA bfloat16 is unavailable")
     if device == "mps" and not torch.backends.mps.is_available():
         pytest.skip("MPS is unavailable")
 
