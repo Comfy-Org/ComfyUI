@@ -69,7 +69,7 @@ async def _poll_video(cls: type[IO.ComfyNode], request_id: str) -> VideoStatusRe
             status_extractor=lambda x: x.status,
             progress_extractor=lambda x: getattr(x, "progress", 0),
             poll_interval=10.0,
-            max_poll_attempts=720,
+            max_poll_attempts=1440,
         )
     except PollingTimeoutError as error:
         try:

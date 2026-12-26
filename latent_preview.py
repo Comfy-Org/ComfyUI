@@ -40,8 +40,8 @@ class TAESDPreviewerImpl(LatentPreviewer):
         self.taesd = taesd
 
     def decode_latent_to_preview(self, x0):
-        # RGB only: previews are JPEG
-        x_sample = self.taesd.decode(x0[:1])[0, :3].movedim(0, 2)
+        # RGB only: previews are JPEG; a latent with several targets previews the first
+        x_sample = self.taesd.decode(x0[:1, :, 0] if x0.ndim == 5 else x0[:1])[0, :3].movedim(0, 2)
         return preview_to_image(x_sample)
 
 class TAEHVPreviewerImpl(TAESDPreviewerImpl):

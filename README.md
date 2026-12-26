@@ -29,13 +29,15 @@ ComfyUI is the AI creation engine for visual professionals who demand control ov
 
 - A visual node graph for building and reusing image, video, audio, 3D, and text workflows without code.
 - Broad native model support. This is a representative list; browse the [workflow library](https://comfy.org/workflows/) for maintained, ready-to-run templates.
-  - [Image generation](https://comfy.org/workflows/tag/text-to-image/): Stable Diffusion 1.5, SDXL, SD3.5, Flux.1, Flux.2, Qwen Image, Z-Image, Hunyuan Image 2.1, HiDream, Lumina Image 2.0, Chroma, Anima, LongCat Image, Ideogram 4, Krea 2, MageFlow, Microsoft Lens, PixelDiT, Kandinsky 5, Ernie Image and Moss Image.
-  - [Image editing](https://comfy.org/workflows/tag/image-edit/): Flux Kontext, Flux.2 Klein, Qwen Image Edit, HiDream E1.1 and O1, OmniGen2, Boogu, JoyImage Edit, MageFlow Edit, LongCat Image Edit, Fibo 2.0, Flux 3 image klein.
-  - [Video generation](https://comfy.org/workflows/tag/video-generation/): Wan 2.1 and 2.2, LTX-Video 2 and 2.3, HunyuanVideo 1.5, Kandinsky 5 Video, CogVideoX, Cosmos Predict2, Bernini-R, SCAIL 2, and Mochi.
+  - [Image generation](https://comfy.org/workflows/tag/text-to-image/) — Stable Diffusion 1.5, SDXL, SD3.5, Flux.1, Flux.2, Qwen Image, Qwen Image 2.1, Z-Image, Hunyuan Image 2.1, HiDream, Lumina Image 2.0, Chroma, Anima, LongCat Image, Ideogram 4 and 4.6, Krea 2, MageFlow, Microsoft Lens, PixelDiT, Kandinsky 5, Ernie Image, MOSS-Image, Ming-Image, SenseNova U1.5 and U1.6, MiniMax H3 Image.
+  - [Image editing](https://comfy.org/workflows/tag/image-edit/) — Flux Kontext, Flux.2 Klein, Flux 3 Image Klein, Qwen Image Edit, Qwen Image 2.1, HiDream E1.1 and O1, OmniGen2, Boogu, JoyImage Edit, MageFlow Edit, LongCat Image Edit, Fibo 2.0, MOSS-Image Edit, Ming-Image, SenseNova U1.5 and U1.6, Ideogram 4.6, MiniMax H3 Image.
+  - [Video generation](https://comfy.org/workflows/tag/video-generation/): Wan 2.1 and 2.2, LTX-Video 2 and 2.3, HunyuanVideo 1.5, Kandinsky 5 Video, CogVideoX, Cosmos Predict2, Bernini-R, SCAIL 2, and PAN2.
   - [Audio and video generation](https://comfy.org/workflows/): MiniMax H3 and LTX-AV.
-  - [Audio generation](https://comfy.org/workflows/tag/text-to-audio/): ACE-Step 1.5, Stable Audio 3, MiniMax Music 3 and Yue 2.
-  - [3D and vision](https://comfy.org/workflows/): Hunyuan3D 2.1, TripoSplat, SeedVR2, SUPIR, Depth Anything 3, MoGe, SAM 3 and 3.1, RT-DETRv4, and BiRefNet.
-  - [Text generation](https://comfy.org/workflows/tag/text-generation/): Gemma 3 and 4, Qwen3, Qwen3.5, and Qwen3-VL, including multimodal inputs.
+  - [Audio generation](https://comfy.org/workflows/tag/text-to-audio/) — ACE-Step 1.5, ACE Music V1 Flash, Stable Audio 3, MiniMax Music 3, and YuE2.
+  - [Upscaling](https://comfy.org/workflows/) — SeedVR2, SUPIR, Kandinsky ImageSR 2.0, RelayVSR, and many others provided by the [spandrel](https://github.com/chaiNNer-org/spandrel#single-image-super-resolution) library.
+  - [3D generation and texturing](https://comfy.org/workflows/) — Hunyuan3D 2.1, TripoSplat, TRELLIS.2, Pixal3D, SAM 3D Body, Direct3D-V3 and Direct3D-V3-1.1, SDForcer, UltraTex, SUPRA-Tex, [Comfy Tatami](https://comfy.org/comfy-tatami/).
+  - [Computer vision](https://comfy.org/workflows/) — Depth Anything 3, MoGe-1, MoGe-2, MoGe-3, Marigold V2, SAM 3 and 3.1, RT-DETRv4, WeVisOne-VL, BiRefNet, and BiRefNet-v2.
+  - [Text generation](https://comfy.org/workflows/tag/text-generation/) — Gemma 3 and 4, Qwen3 (including Qwen3-1.7B), Qwen3.5, Qwen3.8, Qwen3-VL (including Qwen3-VL-2B) and Muse-Glimmer-1.5-30B. Multimodal models can also accept image, video, or audio inputs.
 - Efficient local execution with asynchronous queueing, partial graph re-execution, smart VRAM and RAM management, model offloading, and support for quantized models.
 - Reusable subgraphs, workflow templates, [App Mode](https://docs.comfy.org/interface/app-mode), and a [local API](https://docs.comfy.org/development/comfyui-server/api-examples) for integrating workflows into applications.
 - Load complete checkpoints or separate diffusion models, VAEs, text encoders, LoRAs, ControlNets, adapters, and upscalers from supported model formats.
