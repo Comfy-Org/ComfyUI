@@ -116,6 +116,7 @@ _IDEMPOTENCY_IN_FLIGHT_MAX_WAIT = 30.0
 _ROUTER_QUEUE_STATUS = {"IN_QUEUE": "queued", "IN_PROGRESS": "processing", "COMPLETED": "completed"}
 _ROUTER_POLL_INTERVAL = 2.0
 _ROUTER_MAX_POLL_INTERVAL = 5.0
+_ROUTER_MAX_QUEUED_POLL_INTERVAL = 15.0
 _ROUTER_MAX_POLL_ATTEMPTS = 1440
 
 PRICE_CREDITS_HEADER = "X-Comfy-Credits-Used"
@@ -371,6 +372,7 @@ async def poll_op_raw(
     cancel_timeout: float = 10.0,
     extra_text: str | None = None,
     max_poll_interval: float | None = None,
+    max_queued_poll_interval: float | None = None,
     queue_position_extractor: Callable[[dict[str, Any]], int | None] | None = None,
     server_estimate_includes_queue: bool = True,
 ) -> dict[str, Any]:
@@ -573,7 +575,12 @@ async def poll_op_raw(
                 raise Exception(msg)
 
             if max_poll_interval is not None:
-                interval = poll_interval if status != last_status else min(interval + 0.5, max_poll_interval)
+                if status != last_status:
+                    interval = poll_interval
+                elif is_queued:
+                    interval = min(interval + 1.0, max_queued_poll_interval or max_poll_interval)
+                else:
+                    interval = min(interval + 0.5, max_poll_interval)
                 last_status = status
             try:
                 await sleep_with_interrupt(interval, cls, None, None)
@@ -626,6 +633,7 @@ async def router_op_raw(
         queued_statuses=["queued"],
         poll_interval=_ROUTER_POLL_INTERVAL,
         max_poll_interval=_ROUTER_MAX_POLL_INTERVAL,
+        max_queued_poll_interval=_ROUTER_MAX_QUEUED_POLL_INTERVAL,
         max_poll_attempts=max_poll_attempts,
         server_estimate_includes_queue=False,
         cancel_endpoint=ApiEndpoint(path=f"{path}/cancel", method="PUT"),
@@ -1194,7 +1202,7 @@ async def _request_base(cfg: _RequestConfig, expect_binary: bool):
                         if in_flight:
                             wait_time = min(max(wait_time, retry_after), remaining)
                         else:
-                            wait_time = retry_after
+                            wait_time = max(wait_time, retry_after) if is_rl else retry_after
                             if keyed and resp.headers.get(_IDEMPOTENT_REPLAYED_HEADER):
                                 cfg.idempotency_key = uuid.uuid4().hex
                         (logging.info if in_flight else logging.warning)(
