@@ -6,6 +6,7 @@ import torch
 
 import comfy.model_prefetch as prefetch
 from comfy.ldm.lightricks.av_model import LTXAVModel
+from comfy.ldm.lightricks.model import LTXVModel
 
 
 @pytest.mark.parametrize("stg", [False, True])
@@ -152,3 +153,20 @@ def test_ltxav_prefetch_owns_both_block_paths(monkeypatch, graphs, replacement, 
         expected.append(("block", i))
     expected.append("drain")
     assert events == expected
+
+
+def test_ltxv_forward_without_attention_mask():
+    # LTXV.extra_conds only passes attention_mask when the text encoder
+    # produced one, so forward must accept it being omitted entirely.
+    model = object.__new__(LTXVModel)
+    torch.nn.Module.__init__(model)
+    model._process_input = lambda x, keyframe_idxs, denoise_mask, **kwargs: (x, None, {})
+    model._prepare_timestep = lambda *args, **kwargs: (None, None, None)
+    model._prepare_context = lambda context, batch_size, x, attention_mask: (context, attention_mask)
+    model._prepare_attention_mask = lambda attention_mask, dtype: attention_mask
+    model._prepare_positional_embeddings = lambda *args: None
+    model._build_guide_self_attention_mask = lambda *args: None
+    model._process_transformer_blocks = lambda x, *args, **kwargs: x
+    model._process_output = lambda x, *args, **kwargs: x
+    x = torch.empty(1, 2, 3)
+    assert model(x, torch.ones(1), x) is x
