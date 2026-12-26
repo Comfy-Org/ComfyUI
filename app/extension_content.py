@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
-from aiohttp import web
+from aiohttp import hdrs, web
 
 
 CONTENT_SCOPE_MARKER = "@v1-"
@@ -40,6 +40,33 @@ def extension_content_revision(root: str | Path) -> str:
 
 def _content_digest(body: bytes) -> bytes:
     return hashlib.blake2b(body, digest_size=16).digest()
+
+
+def _response_range(body: bytes, value: str | None) -> tuple[bytes, int, dict[str, str]]:
+    if value is None:
+        return body, 200, {}
+    if not value.startswith("bytes=") or "," in value:
+        raise ValueError("Unsupported byte range")
+    start_value, separator, end_value = value.removeprefix("bytes=").partition("-")
+    if not separator or (not start_value and not end_value) or not body:
+        raise ValueError("Invalid byte range")
+    if not start_value:
+        suffix = int(end_value)
+        if suffix <= 0:
+            raise ValueError("Invalid byte range")
+        start = max(0, len(body) - suffix)
+        end = len(body) - 1
+    else:
+        start = int(start_value)
+        end = int(end_value) if end_value else len(body) - 1
+        if start < 0 or start >= len(body) or end < start:
+            raise ValueError("Unsatisfiable byte range")
+        end = min(end, len(body) - 1)
+    return (
+        body[start : end + 1],
+        206,
+        {hdrs.CONTENT_RANGE: f"bytes {start}-{end}/{len(body)}"},
+    )
 
 
 @dataclass(frozen=True)
@@ -136,11 +163,28 @@ def content_scoped_extension_handler(index: ExtensionContentIndex):
             or _content_digest(body) != expected_digest
         ):
             return web.Response(status=404, headers={"Cache-Control": REFUSAL_CACHE})
+        try:
+            response_body, status, range_headers = _response_range(
+                body, request.headers.get(hdrs.RANGE)
+            )
+        except (ValueError, OverflowError):
+            return web.Response(
+                status=416,
+                headers={
+                    "Cache-Control": REFUSAL_CACHE,
+                    hdrs.CONTENT_RANGE: f"bytes */{len(body)}",
+                },
+            )
         content_type, _ = mimetypes.guess_type(candidate.name)
         return web.Response(
-            body=body,
+            body=response_body,
+            status=status,
             content_type=content_type or "application/octet-stream",
-            headers={"Cache-Control": IMMUTABLE_PRIVATE_CACHE},
+            headers={
+                "Cache-Control": IMMUTABLE_PRIVATE_CACHE,
+                hdrs.ACCEPT_RANGES: "bytes",
+                **range_headers,
+            },
         )
 
     return handler

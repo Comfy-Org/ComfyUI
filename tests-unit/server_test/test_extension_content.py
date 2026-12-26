@@ -114,6 +114,41 @@ async def test_content_scoped_asset_round_trips_encoded_pack_name(
 
 
 @pytest.mark.asyncio
+async def test_content_scoped_asset_preserves_head_and_range_semantics(
+    aiohttp_client, tmp_path
+):
+    write(tmp_path, "asset.bin", "0123456789")
+    revision = extension_content_revision(tmp_path)
+    app = web.Application(middlewares=[cache_control])
+    app.router.add_get(
+        r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
+        content_scoped_extension_handler(ExtensionContentIndex({"pack": str(tmp_path)})),
+    )
+    client = await aiohttp_client(app)
+    url = f"/extensions/pack@v1-{revision}/asset.bin"
+
+    head = await client.head(url)
+    assert head.status == 200
+    assert head.headers["Accept-Ranges"] == "bytes"
+    assert await head.read() == b""
+
+    partial = await client.get(url, headers={"Range": "bytes=2-5"})
+    assert partial.status == 206
+    assert partial.headers["Content-Range"] == "bytes 2-5/10"
+    assert partial.headers["Cache-Control"] == IMMUTABLE_PRIVATE_CACHE
+    assert await partial.read() == b"2345"
+
+    suffix = await client.get(url, headers={"Range": "bytes=-3"})
+    assert suffix.status == 206
+    assert await suffix.read() == b"789"
+
+    refused = await client.get(url, headers={"Range": "bytes=20-30"})
+    assert refused.status == 416
+    assert refused.headers["Content-Range"] == "bytes */10"
+    assert refused.headers["Cache-Control"] == REFUSAL_CACHE
+
+
+@pytest.mark.asyncio
 async def test_old_revision_refuses_changed_bytes_even_with_restored_metadata(
     aiohttp_client, tmp_path
 ):
