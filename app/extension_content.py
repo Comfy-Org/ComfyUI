@@ -260,6 +260,7 @@ def content_scoped_extension_handler(index: ExtensionContentIndex):
         content_headers = {
             "Cache-Control": IMMUTABLE_PRIVATE_CACHE,
             hdrs.ACCEPT_RANGES: "bytes",
+            hdrs.CONTENT_TYPE: content_type or "application/octet-stream",
             **range_headers,
         }
         if content_encoding:
@@ -267,7 +268,6 @@ def content_scoped_extension_handler(index: ExtensionContentIndex):
         return web.Response(
             body=response_body,
             status=status,
-            content_type=content_type or "application/octet-stream",
             headers=content_headers,
         )
 

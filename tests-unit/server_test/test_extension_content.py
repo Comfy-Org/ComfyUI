@@ -115,10 +115,15 @@ async def test_content_scoped_asset_is_immutable_and_wrong_revision_is_not_cache
         content_scoped_extension_handler(index),
     )
     client = await aiohttp_client(app)
+    monkeypatch.setattr(
+        "app.extension_content.mimetypes.guess_type",
+        lambda _name: ("text/javascript; charset=utf-8", None),
+    )
 
     response = await client.get(f"/extensions/test-pack@v1-{revision}/nested/main.js")
     assert response.status == 200
     assert response.headers["Cache-Control"] == IMMUTABLE_PRIVATE_CACHE
+    assert response.headers["Content-Type"] == "text/javascript; charset=utf-8"
     assert await response.text() == "export const value = 1"
 
     reads = 0
