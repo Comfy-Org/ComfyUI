@@ -1,0 +1,139 @@
+from pathlib import Path
+
+import pytest
+from aiohttp import web
+
+from app.extension_content import (
+    ExtensionContentIndex,
+    IMMUTABLE_PRIVATE_CACHE,
+    REFUSAL_CACHE,
+    content_scoped_extension_handler,
+    content_scoped_pack,
+    extension_content_revision,
+    parse_content_scoped_pack,
+)
+from middleware.cache_middleware import cache_control
+
+
+def write(root: Path, relative: str, body: str) -> None:
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body)
+
+
+def test_revision_is_deterministic_and_covers_the_whole_pack(tmp_path):
+    write(tmp_path, "main.js", "import './nested/module.js'")
+    write(tmp_path, "nested/module.js", "export const value = 1")
+    write(tmp_path, "styles/panel.css", "body { color: red }")
+    original = extension_content_revision(tmp_path)
+
+    assert extension_content_revision(tmp_path) == original
+    write(tmp_path, "styles/panel.css", "body { color: tan }")
+    assert extension_content_revision(tmp_path) != original
+
+
+@pytest.mark.parametrize("relative", ["new.json", "nested/new.wasm", "image.png"])
+def test_revision_changes_when_a_served_file_is_added(tmp_path, relative):
+    write(tmp_path, "main.js", "export {}")
+    original = extension_content_revision(tmp_path)
+    write(tmp_path, relative, "asset")
+    assert extension_content_revision(tmp_path) != original
+
+
+def test_content_scope_reserves_raw_at_while_encoding_pack_names():
+    revision = "a" * 32
+    segment = content_scoped_pack("author@pack name", revision)
+    assert segment == f"author%40pack%20name@v1-{revision}"
+    # aiohttp exposes a decoded match segment to the handler.
+    assert parse_content_scoped_pack(f"author@pack name@v1-{revision}") == (
+        "author@pack name",
+        revision,
+    )
+
+
+@pytest.mark.asyncio
+async def test_content_scoped_asset_is_immutable_and_wrong_revision_is_not_cached(
+    aiohttp_client, tmp_path
+):
+    write(tmp_path, "nested/main.js", "export const value = 1")
+    revision = extension_content_revision(tmp_path)
+    app = web.Application(middlewares=[cache_control])
+    app.router.add_get(
+        r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
+        content_scoped_extension_handler(
+            ExtensionContentIndex({"test-pack": str(tmp_path)})
+        ),
+    )
+    client = await aiohttp_client(app)
+
+    response = await client.get(
+        f"/extensions/test-pack@v1-{revision}/nested/main.js"
+    )
+    assert response.status == 200
+    assert response.headers["Cache-Control"] == IMMUTABLE_PRIVATE_CACHE
+    assert await response.text() == "export const value = 1"
+
+    refused = await client.get(
+        f"/extensions/test-pack@v1-{'0' * 32}/nested/main.js"
+    )
+    assert refused.status == 404
+    assert refused.headers["Cache-Control"] == REFUSAL_CACHE
+
+
+@pytest.mark.asyncio
+async def test_old_revision_refuses_changed_bytes_even_with_restored_metadata(
+    aiohttp_client, tmp_path
+):
+    target = tmp_path / "main.js"
+    write(tmp_path, "main.js", "export const value = 1")
+    original_stat = target.stat()
+    index = ExtensionContentIndex({"pack": str(tmp_path)})
+    revision = index.refresh("pack").revision
+    app = web.Application(middlewares=[cache_control])
+    app.router.add_get(
+        r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
+        content_scoped_extension_handler(index),
+    )
+    client = await aiohttp_client(app)
+
+    target.write_text("export const value = 2")
+    target.touch()
+    # Restore timestamps and keep the same byte count: metadata validators can
+    # miss this mutation, while the stored content digest must not.
+    import os
+
+    os.utime(target, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    response = await client.get(f"/extensions/pack@v1-{revision}/main.js")
+    assert response.status == 404
+    assert response.headers["Cache-Control"] == REFUSAL_CACHE
+
+    refreshed = index.refresh("pack")
+    assert refreshed.revision != revision
+    current = await client.get(
+        f"/extensions/pack@v1-{refreshed.revision}/main.js"
+    )
+    assert current.status == 200
+    assert await current.text() == "export const value = 2"
+
+
+@pytest.mark.asyncio
+async def test_content_scoped_asset_refuses_traversal(aiohttp_client, tmp_path):
+    root = tmp_path / "pack"
+    root.mkdir()
+    write(root, "main.js", "export {}")
+    write(tmp_path, "secret.js", "secret")
+    revision = extension_content_revision(root)
+    app = web.Application(middlewares=[cache_control])
+    app.router.add_get(
+        r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
+        content_scoped_extension_handler(ExtensionContentIndex({"pack": str(root)})),
+    )
+    client = await aiohttp_client(app)
+
+    response = await client.get(
+        f"/extensions/pack@v1-{revision}/%2e%2e/secret.js"
+    )
+    assert response.status == 404
+    # The client/router may normalize the dot segment before route matching.
+    # Either way, the request must never receive the immutable success policy.
+    assert response.headers.get("Cache-Control") != IMMUTABLE_PRIVATE_CACHE
