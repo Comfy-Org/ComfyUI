@@ -118,6 +118,7 @@ _ROUTER_POLL_INTERVAL = 2.0
 _ROUTER_MAX_POLL_INTERVAL = 5.0
 _ROUTER_MAX_QUEUED_POLL_INTERVAL = 15.0
 _ROUTER_MAX_POLL_ATTEMPTS = 1440
+_ROUTER_MAX_RATE_LIMIT_RETRIES = 100  # for status and result calls: a 429 there says nothing about the job itself
 
 PRICE_CREDITS_HEADER = "X-Comfy-Credits-Used"
 """Proxy response header with the actual cost in Comfy credits. When present on any successful proxied response,
@@ -373,6 +374,7 @@ async def poll_op_raw(
     extra_text: str | None = None,
     max_poll_interval: float | None = None,
     max_queued_poll_interval: float | None = None,
+    max_retries_on_rate_limit: int = 16,
     queue_position_extractor: Callable[[dict[str, Any]], int | None] | None = None,
     server_estimate_includes_queue: bool = True,
 ) -> dict[str, Any]:
@@ -480,6 +482,7 @@ async def poll_op_raw(
                     max_retries=max_retries_per_poll,
                     retry_delay=retry_delay_per_poll,
                     retry_backoff=retry_backoff_per_poll,
+                    max_retries_on_rate_limit=max_retries_on_rate_limit,
                     wait_label="Checking",
                     as_binary=False,
                     final_label_on_success=None,
@@ -634,6 +637,7 @@ async def router_op_raw(
         poll_interval=_ROUTER_POLL_INTERVAL,
         max_poll_interval=_ROUTER_MAX_POLL_INTERVAL,
         max_queued_poll_interval=_ROUTER_MAX_QUEUED_POLL_INTERVAL,
+        max_retries_on_rate_limit=_ROUTER_MAX_RATE_LIMIT_RETRIES,
         max_poll_attempts=max_poll_attempts,
         server_estimate_includes_queue=False,
         cancel_endpoint=ApiEndpoint(path=f"{path}/cancel", method="PUT"),
@@ -645,7 +649,7 @@ async def router_op_raw(
         read_timeout=120.0,
         max_retries=0 if failed else 10,
         retry_backoff=1.4,
-        max_retries_on_rate_limit=0 if failed else 16,
+        max_retries_on_rate_limit=0 if failed else _ROUTER_MAX_RATE_LIMIT_RETRIES,
         progress_origin_ts=started,
     )
 
