@@ -51,6 +51,17 @@ def test_content_scope_reserves_raw_at_while_encoding_pack_names():
     )
 
 
+def test_revision_refuses_symlink_escape(tmp_path):
+    root = tmp_path / "pack"
+    root.mkdir()
+    outside = tmp_path / "secret.js"
+    outside.write_text("secret")
+    (root / "linked.js").symlink_to(outside)
+
+    with pytest.raises(ValueError, match="escapes its web root"):
+        extension_content_revision(root)
+
+
 @pytest.mark.asyncio
 async def test_content_scoped_asset_is_immutable_and_wrong_revision_is_not_cached(
     aiohttp_client, tmp_path
@@ -78,6 +89,28 @@ async def test_content_scoped_asset_is_immutable_and_wrong_revision_is_not_cache
     )
     assert refused.status == 404
     assert refused.headers["Cache-Control"] == REFUSAL_CACHE
+
+
+@pytest.mark.asyncio
+async def test_content_scoped_asset_round_trips_encoded_pack_name(
+    aiohttp_client, tmp_path
+):
+    write(tmp_path, "main.js", "export {}")
+    revision = extension_content_revision(tmp_path)
+    app = web.Application(middlewares=[cache_control])
+    app.router.add_get(
+        r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
+        content_scoped_extension_handler(
+            ExtensionContentIndex({"author@pack name": str(tmp_path)})
+        ),
+    )
+    client = await aiohttp_client(app)
+
+    response = await client.get(
+        f"/extensions/{content_scoped_pack('author@pack name', revision)}/main.js"
+    )
+    assert response.status == 200
+    assert response.headers["Cache-Control"] == IMMUTABLE_PRIVATE_CACHE
 
 
 @pytest.mark.asyncio
