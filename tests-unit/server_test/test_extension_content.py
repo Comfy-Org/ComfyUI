@@ -32,6 +32,13 @@ def test_revision_is_deterministic_and_covers_the_whole_pack(tmp_path):
     assert extension_content_revision(tmp_path) != original
 
 
+def test_revision_matches_cross_server_contract_vector(tmp_path):
+    write(tmp_path, "main.js", "import './nested/module.js'")
+    write(tmp_path, "nested/module.js", "export const value = 1")
+
+    assert extension_content_revision(tmp_path) == "c481f41d1f3df96fe71a0421774b13a3"
+
+
 @pytest.mark.parametrize("relative", ["new.json", "nested/new.wasm", "image.png"])
 def test_revision_changes_when_a_served_file_is_added(tmp_path, relative):
     write(tmp_path, "main.js", "export {}")

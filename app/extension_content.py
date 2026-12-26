@@ -23,7 +23,7 @@ REFUSAL_CACHE = "private, no-store"
 def extension_content_revision(root: str | Path) -> str:
     """Return a deterministic digest of every regular file served by *root*."""
     directory = Path(root).resolve(strict=True)
-    digest = hashlib.blake2b(digest_size=CONTENT_REVISION_HEX_LENGTH // 2)
+    digest = hashlib.sha256()
     files = sorted(
         (candidate for candidate in directory.rglob("*") if candidate.is_file()),
         key=lambda candidate: candidate.relative_to(directory).as_posix(),
@@ -34,11 +34,11 @@ def extension_content_revision(root: str | Path) -> str:
             raise ValueError(f"Extension asset escapes its web root: {candidate}")
         relative = candidate.relative_to(directory).as_posix().encode("utf-8")
         body = resolved.read_bytes()
-        digest.update(len(relative).to_bytes(4, "big"))
+        digest.update(len(relative).to_bytes(8, "big"))
         digest.update(relative)
         digest.update(len(body).to_bytes(8, "big"))
         digest.update(body)
-    return digest.hexdigest()
+    return digest.hexdigest()[:CONTENT_REVISION_HEX_LENGTH]
 
 
 def _content_digest(body: bytes) -> bytes:
@@ -127,7 +127,7 @@ class ExtensionContentIndex:
             root = Path(self.extension_roots[pack]).resolve(strict=True)
             files: dict[str, bytes] = {}
             signature = []
-            revision = hashlib.blake2b(digest_size=CONTENT_REVISION_HEX_LENGTH // 2)
+            revision = hashlib.sha256()
             candidates = sorted(
                 (candidate for candidate in root.rglob("*") if candidate.is_file()),
                 key=lambda candidate: candidate.relative_to(root).as_posix(),
@@ -145,11 +145,13 @@ class ExtensionContentIndex:
                 files[relative] = body_digest
                 stat = resolved.stat()
                 signature.append((relative, stat.st_size, stat.st_mtime_ns))
-                revision.update(len(relative_bytes).to_bytes(4, "big"))
+                revision.update(len(relative_bytes).to_bytes(8, "big"))
                 revision.update(relative_bytes)
                 revision.update(len(body).to_bytes(8, "big"))
                 revision.update(body)
-            manifest = ExtensionContentManifest(revision.hexdigest(), files)
+            manifest = ExtensionContentManifest(
+                revision.hexdigest()[:CONTENT_REVISION_HEX_LENGTH], files
+            )
             now = time.monotonic()
             self._manifests[pack] = manifest
             self._signatures[pack] = tuple(signature)
