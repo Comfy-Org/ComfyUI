@@ -35,10 +35,10 @@ CACHE_SCENARIOS = [
         "should_have_header": True,
     },
     {
-        "name": "extension_js_revalidates",
+        "name": "legacy_extension_js_is_not_stored",
         "path": "/extensions/example/web/extension.js",
         "status": 200,
-        "expected_cache": "no-cache",
+        "expected_cache": "no-store",
         "should_have_header": True,
     },
     {
@@ -210,8 +210,7 @@ class TestCacheControl:
             response, scenario["expected_cache"], scenario["should_have_header"]
         )
 
-    async def test_extension_js_revalidates_with_etag(self, aiohttp_client, tmp_path):
-        """A repeated extension request can validate the browser's stored copy."""
+    async def test_legacy_extension_js_keeps_no_store(self, aiohttp_client, tmp_path):
         extension_dir = tmp_path / "extensions" / "example" / "web"
         extension_dir.mkdir(parents=True)
         (extension_dir / "extension.js").write_text("export const value = 1;")
@@ -222,15 +221,33 @@ class TestCacheControl:
 
         first = await client.get("/extensions/example/web/extension.js")
         assert first.status == 200
-        assert first.headers["Cache-Control"] == "no-cache"
+        assert first.headers["Cache-Control"] == "no-store"
         etag = first.headers["ETag"]
 
         second = await client.get(
             "/extensions/example/web/extension.js", headers={"If-None-Match": etag}
         )
         assert second.status == 304
-        assert second.headers["Cache-Control"] == "no-cache"
+        assert second.headers["Cache-Control"] == "no-store"
         assert await second.read() == b""
+
+    async def test_scope_marker_in_query_does_not_bypass_no_store(self, mock_handler):
+        request = make_mocked_request(
+            "GET", "/extensions/pack/main.js?probe=@v1-" + "a" * 32
+        )
+        response = await cache_control(request, mock_handler)
+
+        assert response.headers["Cache-Control"] == "no-store"
+
+    async def test_scoped_success_without_immutable_header_is_not_stored(
+        self, mock_handler
+    ):
+        request = make_mocked_request(
+            "GET", "/extensions/pack@v1-" + "a" * 32 + "/main.js"
+        )
+        response = await cache_control(request, mock_handler)
+
+        assert response.headers["Cache-Control"] == "private, no-store"
 
     @pytest.mark.parametrize("ext", IMG_EXTENSIONS)
     async def test_all_image_extensions(self, ext: str, mock_handler):

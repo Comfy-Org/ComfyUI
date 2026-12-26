@@ -31,18 +31,16 @@ async def cache_control(
         ".json"
     )
 
-    if request.path.startswith("/extensions/") and "@v1-" in request.raw_path:
-        # A content-scoped success sets immutable itself. Every refusal must be
-        # uncacheable, including a normalized traversal rejected by the router
-        # before the scoped handler runs.
+    extension_segment = (
+        request.path.removeprefix("/extensions/").split("/", 1)[0]
+        if request.path.startswith("/extensions/")
+        else ""
+    )
+    if "@v1-" in extension_segment:
         if response.status >= 400:
             response.headers["Cache-Control"] = "private, no-store"
-        return response
-
-    if request.path.startswith("/extensions/") and request.path.endswith(".js"):
-        # Extension files are served with ETag and Last-Modified validators by
-        # aiohttp. Allow browsers to retain them and revalidate unchanged files.
-        response.headers.setdefault("Cache-Control", "no-cache")
+        elif "immutable" not in response.headers.get("Cache-Control", ""):
+            response.headers.setdefault("Cache-Control", "private, no-store")
         return response
 
     if request.path.endswith(".js") or request.path.endswith(".css") or is_entry_point:

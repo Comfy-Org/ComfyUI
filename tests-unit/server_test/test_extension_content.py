@@ -62,33 +62,92 @@ def test_revision_refuses_symlink_escape(tmp_path):
         extension_content_revision(root)
 
 
+def test_index_throttles_refresh_and_keeps_last_complete_manifest(tmp_path):
+    write(tmp_path, "main.js", "export const value = 1")
+    index = ExtensionContentIndex({"pack": str(tmp_path)})
+    original = index.refresh("pack")
+
+    write(tmp_path, "other.js", "export const value = 2")
+    assert index.refresh_if_stale("pack", minimum_interval=60) is original
+    updated = index.refresh_if_stale(
+        "pack", minimum_interval=0, content_recheck_interval=60
+    )
+    assert updated is not original
+
+    outside = tmp_path.parent / "outside.js"
+    outside.write_text("secret")
+    (tmp_path / "escape.js").symlink_to(outside)
+    with pytest.raises(ValueError, match="escapes its web root"):
+        index.refresh("pack")
+    assert index.get("pack") is updated
+
+
+def test_manifest_casefold_lookup_is_unique(tmp_path):
+    write(tmp_path, "Panel.js", "one")
+    index = ExtensionContentIndex({"pack": str(tmp_path)})
+    manifest = index.refresh("pack")
+
+    assert manifest.digest_for("panel.js") == manifest.files["Panel.js"]
+
+    write(tmp_path, "panel.js", "two")
+    manifest = index.refresh("pack")
+    assert manifest.digest_for("PANEL.JS") is None
+
+
 @pytest.mark.asyncio
 async def test_content_scoped_asset_is_immutable_and_wrong_revision_is_not_cached(
-    aiohttp_client, tmp_path
+    aiohttp_client, tmp_path, monkeypatch
 ):
     write(tmp_path, "nested/main.js", "export const value = 1")
     revision = extension_content_revision(tmp_path)
+    index = ExtensionContentIndex({"test-pack": str(tmp_path)})
+    index.refresh("test-pack")
     app = web.Application(middlewares=[cache_control])
     app.router.add_get(
         r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
-        content_scoped_extension_handler(
-            ExtensionContentIndex({"test-pack": str(tmp_path)})
-        ),
+        content_scoped_extension_handler(index),
     )
     client = await aiohttp_client(app)
 
-    response = await client.get(
-        f"/extensions/test-pack@v1-{revision}/nested/main.js"
-    )
+    response = await client.get(f"/extensions/test-pack@v1-{revision}/nested/main.js")
     assert response.status == 200
     assert response.headers["Cache-Control"] == IMMUTABLE_PRIVATE_CACHE
     assert await response.text() == "export const value = 1"
 
-    refused = await client.get(
-        f"/extensions/test-pack@v1-{'0' * 32}/nested/main.js"
-    )
+    reads = 0
+    original_read_bytes = Path.read_bytes
+
+    def tracked_read_bytes(path):
+        nonlocal reads
+        reads += 1
+        return original_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", tracked_read_bytes)
+    refused = await client.get(f"/extensions/test-pack@v1-{'0' * 32}/nested/main.js")
     assert refused.status == 404
     assert refused.headers["Cache-Control"] == REFUSAL_CACHE
+    assert reads == 0
+
+
+@pytest.mark.asyncio
+async def test_content_scoped_asset_preserves_content_encoding(
+    aiohttp_client, tmp_path
+):
+    (tmp_path / "asset.svgz").write_bytes(b"compressed")
+    revision = extension_content_revision(tmp_path)
+    index = ExtensionContentIndex({"pack": str(tmp_path)})
+    index.refresh("pack")
+    app = web.Application(middlewares=[cache_control])
+    app.router.add_get(
+        r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
+        content_scoped_extension_handler(index),
+    )
+    client = await aiohttp_client(app, auto_decompress=False)
+
+    response = await client.get(f"/extensions/pack@v1-{revision}/asset.svgz")
+
+    assert response.status == 200
+    assert response.headers["Content-Encoding"] == "gzip"
 
 
 @pytest.mark.asyncio
@@ -122,7 +181,9 @@ async def test_content_scoped_asset_preserves_head_and_range_semantics(
     app = web.Application(middlewares=[cache_control])
     app.router.add_get(
         r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
-        content_scoped_extension_handler(ExtensionContentIndex({"pack": str(tmp_path)})),
+        content_scoped_extension_handler(
+            ExtensionContentIndex({"pack": str(tmp_path)})
+        ),
     )
     client = await aiohttp_client(app)
     url = f"/extensions/pack@v1-{revision}/asset.bin"
@@ -177,9 +238,7 @@ async def test_old_revision_refuses_changed_bytes_even_with_restored_metadata(
 
     refreshed = index.refresh("pack")
     assert refreshed.revision != revision
-    current = await client.get(
-        f"/extensions/pack@v1-{refreshed.revision}/main.js"
-    )
+    current = await client.get(f"/extensions/pack@v1-{refreshed.revision}/main.js")
     assert current.status == 200
     assert await current.text() == "export const value = 2"
 
@@ -198,9 +257,7 @@ async def test_content_scoped_asset_refuses_traversal(aiohttp_client, tmp_path):
     )
     client = await aiohttp_client(app)
 
-    response = await client.get(
-        f"/extensions/pack@v1-{revision}/%2e%2e/secret.js"
-    )
+    response = await client.get(f"/extensions/pack@v1-{revision}/%2e%2e/secret.js")
     assert response.status == 404
     # The client/router may normalize the dot segment before route matching.
     # Either way, the request must never receive the immutable success policy.

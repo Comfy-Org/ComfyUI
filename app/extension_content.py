@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import mimetypes
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
@@ -42,7 +45,9 @@ def _content_digest(body: bytes) -> bytes:
     return hashlib.blake2b(body, digest_size=16).digest()
 
 
-def _response_range(body: bytes, value: str | None) -> tuple[bytes, int, dict[str, str]]:
+def _response_range(
+    body: bytes, value: str | None
+) -> tuple[bytes, int, dict[str, str]]:
     if value is None:
         return body, 200, {}
     if not value.startswith("bytes=") or "," in value:
@@ -74,6 +79,17 @@ class ExtensionContentManifest:
     revision: str
     files: dict[str, bytes]
 
+    def digest_for(self, relative: str) -> bytes | None:
+        exact = self.files.get(relative)
+        if exact is not None:
+            return exact
+        matches = [
+            digest
+            for path, digest in self.files.items()
+            if path.casefold() == relative.casefold()
+        ]
+        return matches[0] if len(matches) == 1 else None
+
 
 class ExtensionContentIndex:
     """Current manifests used by `/extensions` and immutable file reads."""
@@ -81,34 +97,93 @@ class ExtensionContentIndex:
     def __init__(self, extension_roots: dict[str, str]):
         self.extension_roots = extension_roots
         self._manifests: dict[str, ExtensionContentManifest] = {}
+        self._checked_at: dict[str, float] = {}
+        self._hashed_at: dict[str, float] = {}
+        self._signatures: dict[str, tuple[tuple[str, int, int], ...]] = {}
+        self._lock = threading.RLock()
 
-    def refresh(self, pack: str) -> ExtensionContentManifest:
+    def _tree_signature(self, pack: str) -> tuple[tuple[str, int, int], ...]:
         root = Path(self.extension_roots[pack]).resolve(strict=True)
-        files: dict[str, bytes] = {}
-        revision = hashlib.blake2b(digest_size=CONTENT_REVISION_HEX_LENGTH // 2)
-        candidates = sorted(
+        signature = []
+        for candidate in sorted(
             (candidate for candidate in root.rglob("*") if candidate.is_file()),
             key=lambda candidate: candidate.relative_to(root).as_posix(),
-        )
-        for candidate in candidates:
+        ):
             resolved = candidate.resolve(strict=True)
             if not resolved.is_relative_to(root):
                 raise ValueError(f"Extension asset escapes its web root: {candidate}")
-            relative = candidate.relative_to(root).as_posix()
-            relative_bytes = relative.encode("utf-8")
-            body = resolved.read_bytes()
-            body_digest = _content_digest(body)
-            files[relative] = body_digest
-            revision.update(len(relative_bytes).to_bytes(4, "big"))
-            revision.update(relative_bytes)
-            revision.update(len(body).to_bytes(8, "big"))
-            revision.update(body)
-        manifest = ExtensionContentManifest(revision.hexdigest(), files)
-        self._manifests[pack] = manifest
-        return manifest
+            stat = resolved.stat()
+            signature.append(
+                (
+                    candidate.relative_to(root).as_posix(),
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                )
+            )
+        return tuple(signature)
+
+    def refresh(self, pack: str) -> ExtensionContentManifest:
+        with self._lock:
+            root = Path(self.extension_roots[pack]).resolve(strict=True)
+            files: dict[str, bytes] = {}
+            signature = []
+            revision = hashlib.blake2b(digest_size=CONTENT_REVISION_HEX_LENGTH // 2)
+            candidates = sorted(
+                (candidate for candidate in root.rglob("*") if candidate.is_file()),
+                key=lambda candidate: candidate.relative_to(root).as_posix(),
+            )
+            for candidate in candidates:
+                resolved = candidate.resolve(strict=True)
+                if not resolved.is_relative_to(root):
+                    raise ValueError(
+                        f"Extension asset escapes its web root: {candidate}"
+                    )
+                relative = candidate.relative_to(root).as_posix()
+                relative_bytes = relative.encode("utf-8")
+                body = resolved.read_bytes()
+                body_digest = _content_digest(body)
+                files[relative] = body_digest
+                stat = resolved.stat()
+                signature.append((relative, stat.st_size, stat.st_mtime_ns))
+                revision.update(len(relative_bytes).to_bytes(4, "big"))
+                revision.update(relative_bytes)
+                revision.update(len(body).to_bytes(8, "big"))
+                revision.update(body)
+            manifest = ExtensionContentManifest(revision.hexdigest(), files)
+            now = time.monotonic()
+            self._manifests[pack] = manifest
+            self._signatures[pack] = tuple(signature)
+            self._checked_at[pack] = now
+            self._hashed_at[pack] = now
+            return manifest
+
+    def refresh_if_stale(
+        self,
+        pack: str,
+        minimum_interval: float = 1.0,
+        content_recheck_interval: float = 5.0,
+    ) -> ExtensionContentManifest:
+        with self._lock:
+            now = time.monotonic()
+            manifest = self._manifests.get(pack)
+            if (
+                manifest is not None
+                and now - self._checked_at.get(pack, 0.0) < minimum_interval
+            ):
+                return manifest
+            signature = self._tree_signature(pack)
+            self._checked_at[pack] = now
+            if (
+                manifest is not None
+                and signature == self._signatures.get(pack)
+                and now - self._hashed_at.get(pack, 0.0) < content_recheck_interval
+            ):
+                return manifest
+            return self.refresh(pack)
 
     def get(self, pack: str) -> ExtensionContentManifest:
-        return self._manifests.get(pack) or self.refresh(pack)
+        with self._lock:
+            return self._manifests.get(pack) or self.refresh(pack)
 
 
 def content_scoped_pack(pack: str, revision: str) -> str:
@@ -147,21 +222,25 @@ def content_scoped_extension_handler(index: ExtensionContentIndex):
 
         try:
             root = Path(root_value).resolve(strict=True)
-            manifest = index.get(pack)
             relative = request.match_info["path"]
+            manifest = await asyncio.to_thread(index.get, pack)
+            if manifest.revision != requested_revision:
+                return web.Response(
+                    status=404, headers={"Cache-Control": REFUSAL_CACHE}
+                )
+            expected_digest = manifest.digest_for(relative)
+            if expected_digest is None:
+                return web.Response(
+                    status=404, headers={"Cache-Control": REFUSAL_CACHE}
+                )
             candidate = (root / relative).resolve(strict=True)
             if not candidate.is_relative_to(root) or not candidate.is_file():
                 raise FileNotFoundError(relative)
-            expected_digest = manifest.files.get(relative)
             body = candidate.read_bytes()
         except (FileNotFoundError, OSError, ValueError):
             return web.Response(status=404, headers={"Cache-Control": REFUSAL_CACHE})
 
-        if (
-            manifest.revision != requested_revision
-            or expected_digest is None
-            or _content_digest(body) != expected_digest
-        ):
+        if _content_digest(body) != expected_digest:
             return web.Response(status=404, headers={"Cache-Control": REFUSAL_CACHE})
         try:
             response_body, status, range_headers = _response_range(
@@ -175,16 +254,19 @@ def content_scoped_extension_handler(index: ExtensionContentIndex):
                     hdrs.CONTENT_RANGE: f"bytes */{len(body)}",
                 },
             )
-        content_type, _ = mimetypes.guess_type(candidate.name)
+        content_type, content_encoding = mimetypes.guess_type(candidate.name)
+        content_headers = {
+            "Cache-Control": IMMUTABLE_PRIVATE_CACHE,
+            hdrs.ACCEPT_RANGES: "bytes",
+            **range_headers,
+        }
+        if content_encoding:
+            content_headers[hdrs.CONTENT_ENCODING] = content_encoding
         return web.Response(
             body=response_body,
             status=status,
             content_type=content_type or "application/octet-stream",
-            headers={
-                "Cache-Control": IMMUTABLE_PRIVATE_CACHE,
-                hdrs.ACCEPT_RANGES: "bytes",
-                **range_headers,
-            },
+            headers=content_headers,
         )
 
     return handler

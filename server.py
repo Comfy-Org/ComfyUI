@@ -445,12 +445,20 @@ class PromptServer():
 
             extensions = list(map(lambda f: "/" + os.path.relpath(f, self.web_root).replace("\\", "/"), files))
 
-            for name, dir in nodes.EXTENSION_WEB_DIRS.items():
-                manifest = self.extension_content_index.refresh(name)
+            for name in nodes.EXTENSION_WEB_DIRS:
+                try:
+                    manifest = await asyncio.to_thread(
+                        self.extension_content_index.refresh_if_stale, name
+                    )
+                except (OSError, ValueError):
+                    logging.exception("Unable to index extension web assets for %s", name)
+                    continue
                 scoped_pack = content_scoped_pack(name, manifest.revision)
-                files = glob.glob(os.path.join(glob.escape(dir), '**/*.js'), recursive=True)
-                extensions.extend(list(map(lambda f: "/extensions/" + scoped_pack +
-                    "/" + os.path.relpath(f, dir).replace("\\", "/"), files)))
+                extensions.extend(
+                    "/extensions/" + scoped_pack + "/" + relative
+                    for relative in manifest.files
+                    if relative.endswith(".js")
+                )
 
             return web.json_response(extensions)
 
