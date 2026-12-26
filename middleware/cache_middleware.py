@@ -31,8 +31,24 @@ async def cache_control(
         ".json"
     )
 
+    extension_segment = (
+        request.path.removeprefix("/extensions/").split("/", 1)[0]
+        if request.path.startswith("/extensions/")
+        else ""
+    )
+    if "@v1-" in extension_segment:
+        if response.status >= 400:
+            response.headers["Cache-Control"] = "private, no-store"
+        elif "immutable" not in response.headers.get("Cache-Control", ""):
+            response.headers.setdefault("Cache-Control", "private, no-store")
+        return response
+
     if request.path.endswith(".js") or request.path.endswith(".css") or is_entry_point:
-        if request.path not in ("/user.css", "/api/userdata/user.css", "/userdata/user.css"):
+        if request.path not in (
+            "/user.css",
+            "/api/userdata/user.css",
+            "/userdata/user.css",
+        ):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 

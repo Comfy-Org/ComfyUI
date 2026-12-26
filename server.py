@@ -48,6 +48,11 @@ from app.frontend_management import FrontendManager, parse_version
 from comfy_api.internal import _ComfyNodeInternal
 from app.assets.event_log import emit
 from app.database.db import dependencies_available
+from app.extension_content import (
+    ExtensionContentIndex,
+    content_scoped_extension_handler,
+    content_scoped_pack,
+)
 
 if dependencies_available():
     from app.assets.previews import generate_upload_preview
@@ -342,6 +347,7 @@ class PromptServer():
         self.last_prompt_id = None
         self.client_id = None
         self.workflow_metadata = {} # prompt_id -> metadata merged into that prompt's messages
+        self.extension_content_index = ExtensionContentIndex(nodes.EXTENSION_WEB_DIRS)
 
         self.on_prompt_handlers = []
 
@@ -439,10 +445,20 @@ class PromptServer():
 
             extensions = list(map(lambda f: "/" + os.path.relpath(f, self.web_root).replace("\\", "/"), files))
 
-            for name, dir in nodes.EXTENSION_WEB_DIRS.items():
-                files = glob.glob(os.path.join(glob.escape(dir), '**/*.js'), recursive=True)
-                extensions.extend(list(map(lambda f: "/extensions/" + urllib.parse.quote(
-                    name) + "/" + os.path.relpath(f, dir).replace("\\", "/"), files)))
+            for name in nodes.EXTENSION_WEB_DIRS:
+                try:
+                    manifest = await asyncio.to_thread(
+                        self.extension_content_index.refresh_if_stale, name
+                    )
+                except (OSError, ValueError):
+                    logging.exception("Unable to index extension web assets for %s", name)
+                    continue
+                scoped_pack = content_scoped_pack(name, manifest.revision)
+                extensions.extend(
+                    "/extensions/" + scoped_pack + "/" + relative
+                    for relative in manifest.files
+                    if relative.endswith(".js")
+                )
 
             return web.json_response(extensions)
 
@@ -1370,6 +1386,10 @@ class PromptServer():
         self.deploy_to_cloud_routes.add_routes(self.app)
 
         # Add routes from web extensions.
+        self.app.router.add_get(
+            r"/extensions/{pack_scope:.+@v1-[0-9a-f]{32}}/{path:.*}",
+            content_scoped_extension_handler(self.extension_content_index),
+        )
         for name, dir in nodes.EXTENSION_WEB_DIRS.items():
             self.app.add_routes([web.static('/extensions/' + name, dir)])
 
