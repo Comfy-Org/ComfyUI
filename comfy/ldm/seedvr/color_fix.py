@@ -229,7 +229,7 @@ def lab_color_transfer(
     kappa = CIELAB_KAPPA
 
     content_feat.add_(1.0).mul_(0.5).clamp_(0.0, 1.0)
-    style_feat.add_(1.0).mul_(0.5).clamp_(0.0, 1.0)
+    style_feat = style_feat.add(1.0).mul_(0.5).clamp_(0.0, 1.0)
 
     content_lab = _rgb_to_lab_batch(content_feat, rgb_to_xyz_matrix, epsilon, kappa)
     del content_feat
