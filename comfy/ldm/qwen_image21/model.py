@@ -299,7 +299,12 @@ class PrefixCache:
             unprefetched = [slot[i] for slot in self.slots if slot[i].comfy_cast_weights and not hasattr(slot[i], "_prefetch")]
             if unprefetched:
                 stack.callback(comfy.model_prefetch.cleanup_prefetched_modules, self, unprefetched)
-                comfy.model_prefetch.pin_modules(unprefetched, device)
+                offload_stream, _ = comfy.model_prefetch.pin_modules(unprefetched, device)
+                if offload_stream is not None:
+                    # Mirror prefetch_queue_pop: order the offload stream after compute before
+                    # cleanup unpins these pages. ExitStack LIFO runs this after the access
+                    # contexts exit and before the cleanup callback registered above.
+                    stack.callback(offload_stream.wait_stream, comfy.model_management.current_stream(device))
             self.values = []
             for slot in self.slots:
                 layer = slot[i]

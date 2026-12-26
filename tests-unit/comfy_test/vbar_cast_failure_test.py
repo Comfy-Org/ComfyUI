@@ -1,3 +1,4 @@
+import contextlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -625,6 +626,42 @@ def test_prefix_cache_layer_cleans_slots_when_pinning_fails(monkeypatch):
         with cache.layer(0, "cpu", write=False):
             pass
     assert cleaned == [slot]
+
+
+def test_prefix_cache_layer_waits_for_compute_before_unpinning(monkeypatch):
+    # Pages pinned outside the prefetch queue have no queue pop to order the
+    # offload stream after compute, so layer() must register that wait itself:
+    # access contexts exit first, then the wait, then cleanup unpins.
+    events = []
+
+    @contextlib.contextmanager
+    def access(device, write):
+        events.append("access-enter")
+        try:
+            yield object(), None
+        finally:
+            events.append("access-exit")
+
+    layer = SimpleNamespace(comfy_cast_weights=True, access=access)
+
+    class Slot(list):
+        template = object()
+
+    slot = Slot([layer])
+    stream = SimpleNamespace(wait_stream=lambda current: events.append(("wait", current)))
+    monkeypatch.setattr(comfy.model_prefetch, "pin_modules", lambda modules, device: (stream, False))
+    monkeypatch.setattr(
+        comfy.model_prefetch, "cleanup_prefetched_modules",
+        lambda module, modules: events.append("cleanup"),
+    )
+    monkeypatch.setattr(comfy.model_management, "current_stream", lambda device: "compute")
+    monkeypatch.setattr(comfy.memory_management, "interpret_gathered_like", lambda templates, value: [value])
+
+    cache = qwen_image21.PrefixCache([slot])
+    with cache.layer(0, "cuda", write=False):
+        events.append("body")
+
+    assert events == ["access-enter", "body", "access-exit", ("wait", "compute"), "cleanup"]
 
 
 def test_resolve_failure_does_not_record_the_new_signature():
