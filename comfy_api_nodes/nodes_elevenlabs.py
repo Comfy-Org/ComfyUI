@@ -39,7 +39,7 @@ ELEVENLABS_VOICES = [
     ("WQP7cQUF5aAS6Axh5yaa", "Elara", "female", "american"),
     ("jSuBIjxMKhqIfb0wCK1F", "Baxter", "male", "australian"),
     ("6WwXjDDEMyNmFG95zycZ", "Eldrin", "male", "british"),
-    ("fs2OqxduwXgp9foh2xjK", "Callum", "male", "american"),
+    ("5OSluWlAJntR1KG2pWaB", "Callum", "male", "american"),
     ("dvbL7qkNGZY1IqPGZAjM", "Elowen", "neutral", "american"),
     ("10NkTYmU7tSz3Kkl3Lex", "Kaelen", "male", "american"),
     ("ktkP7Nsj67dw2zcplQYt", "Lawrence", "male", "american"),
