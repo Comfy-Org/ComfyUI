@@ -6,7 +6,8 @@ import comfy.ldm.common_dit
 import comfy.model_management
 import comfy.ops
 import comfy.quant_ops
-from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+import comfy.model_prefetch
+from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, attention_flash, attention_pytorch, optimized_attention
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.flux.layers import EmbedND
 
@@ -445,3 +446,248 @@ class Kandinsky5(nn.Module):
             self,
             comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
         ).execute(x, timestep, context, y, time_dim_replace=time_dim_replace, transformer_options=transformer_options, **kwargs)
+
+
+def frame_aligned_lengths(num_tokens, frames):
+    # the first latent frame decodes to one pixel frame and takes one audio token; the rest split the remainder evenly
+    if frames == 1:
+        return [num_tokens]
+    rest = num_tokens - 1
+    return [1] + [rest * (i + 1) // (frames - 1) - rest * i // (frames - 1) for i in range(frames - 1)]
+
+
+class FrameAlignedCrossAttention(CrossAttention):
+    def forward(self, x, context, frames, context_lengths, transformer_options={}):
+        q, k, v = self.get_qkv(x, context)
+        q, k = self.query_norm(q), self.key_norm(k)
+        B, N, H, D = q.shape
+        # latent frame i attends only to its own audio tokens
+        max_len = max(context_lengths)
+        k, v = (torch.stack([torch.nn.functional.pad(g, (0, 0, 0, 0, 0, max_len - g.shape[1])) for g in t.split(context_lengths, dim=1)], dim=1).flatten(0, 1) for t in (k, v))
+        valid = torch.arange(max_len, device=x.device) < torch.tensor(context_lengths, device=x.device)[:, None]
+        mask = torch.zeros(valid.shape, dtype=q.dtype, device=x.device).masked_fill_(~valid, -torch.finfo(q.dtype).max).repeat(B, 1).unsqueeze(1)
+        q = AttentionTensorContainer(q.reshape(B * frames, N // frames, H, D).transpose(1, 2))
+        k, v = AttentionTensorContainer(k.transpose(1, 2)), AttentionTensorContainer(v.transpose(1, 2))
+        # Flash attention cannot apply the frame mask. Select its SDPA fallback directly.
+        attn = attention_pytorch if optimized_attention is attention_flash else optimized_attention
+        out = attn(q, k, v, heads=self.num_heads, mask=mask, preferred_attention=self.comfy_attention, skip_reshape=True, transformer_options=transformer_options)
+        return self.out_layer(out.reshape(B, N, -1))
+
+
+class TransformerAudioEncoderBlock(nn.Module):
+    def __init__(self, model_dim, ff_dim, head_dim, operation_settings=None):
+        super().__init__()
+        operations = operation_settings.get("operations")
+        self.self_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.self_attention = SelfAttention(model_dim, head_dim, operation_settings=operation_settings)
+        self.feed_forward_norm = operations.LayerNorm(model_dim, elementwise_affine=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+        self.feed_forward = FeedForward(model_dim, ff_dim, operation_settings=operation_settings)
+
+    def forward(self, x, freqs, transformer_options={}):
+        x = x + self.self_attention(self.self_attention_norm(x), freqs, transformer_options=transformer_options)
+        return x + self.feed_forward(self.feed_forward_norm(x))
+
+
+def apply_scale_shift_norm_split(norm, x, params, n):
+    # params rows: 0 for the clean memory and reference tokens (t = 0), 1 for the noisy tokens
+    shift, scale = params[0], params[1]
+    return torch.cat((apply_scale_shift_norm(norm, x[:, :n], scale[:, :1], shift[:, :1]), apply_scale_shift_norm(norm, x[:, n:], scale[:, 1:], shift[:, 1:])), dim=1)
+
+
+def apply_gate_sum_split(x, out, gate, n):
+    return torch.cat((apply_gate_sum(x[:, :n], out[:, :n], gate[:, :1]), apply_gate_sum(x[:, n:], out[:, n:], gate[:, 1:])), dim=1)
+
+
+class TransformerDecoderBlockS2V(TransformerDecoderBlock):
+    def __init__(self, model_dim, time_dim, ff_dim, head_dim, audio=False, operation_settings=None):
+        super().__init__(model_dim, time_dim, ff_dim, head_dim, operation_settings=operation_settings)
+        self.audio = audio
+        if audio:
+            operations = operation_settings.get("operations")
+            self.cross_attention_norm_v2a = operations.LayerNorm(model_dim, elementwise_affine=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+            self.cross_attention_v2a = FrameAlignedCrossAttention(model_dim, head_dim, operation_settings=operation_settings)
+
+    def forward(self, x, context, audio, time_embed, freqs, n_clean, frames, audio_lengths, transformer_options={}):
+        self_attn_params, cross_attn_params, ff_params = (torch.chunk(p, 3, dim=-1) for p in torch.chunk(self.visual_modulation(time_embed), 3, dim=-1))
+
+        out = apply_scale_shift_norm_split(self.self_attention_norm, x, self_attn_params, n_clean)
+        out = self.self_attention(out, freqs, transformer_options=transformer_options)
+        x = apply_gate_sum_split(x, out, self_attn_params[2], n_clean)
+
+        out = apply_scale_shift_norm_split(self.cross_attention_norm, x, cross_attn_params, n_clean)
+        out = self.cross_attention(out, context, transformer_options=transformer_options)
+        x = apply_gate_sum_split(x, out, cross_attn_params[2], n_clean)
+
+        if self.audio and audio is not None:
+            # speech conditions only the noisy tokens, through an ungated residual
+            visual = x[:, n_clean:]
+            out = self.cross_attention_v2a(self.cross_attention_norm_v2a(visual), audio, frames, audio_lengths, transformer_options=transformer_options)
+            x = torch.cat((x[:, :n_clean], visual + out), dim=1)
+
+        out = apply_scale_shift_norm_split(self.feed_forward_norm, x, ff_params, n_clean)
+        out = self.feed_forward(out)
+        return apply_gate_sum_split(x, out, ff_params[2], n_clean)
+
+
+class KandinskyS2V(nn.Module):
+    """Kandinsky S2V: one sequence [memory | reference | target], the memory being the tail of the previous chunk at 4x, 2x and 1x temporal compression."""
+
+    memory_frames = (24, 4, 2)
+    memory_scales = (4, 2, 1)
+
+    def __init__(
+        self,
+        in_visual_dim=16, n_grid=1, in_text_dim=3584, in_text_dim2=768, in_audio_dim=3584, time_dim=512,
+        model_dim=1792, ff_dim=7168, patch_size=(1, 2, 2), num_text_blocks=2, num_audio_blocks=2, num_visual_blocks=32,
+        audio_inject_layers=(), axes_dims=(16, 24, 24), rope_scale_factor=(1.0, 2.0, 2.0), ref_rope_t=40, piflow_shift=10.0,
+        dtype=None, device=None, operations=None, **kwargs
+    ):
+        super().__init__()
+        head_dim = sum(axes_dims)
+        self.dtype = dtype
+        self.in_visual_dim = in_visual_dim
+        self.n_grid = n_grid
+        self.patch_size = patch_size
+        self.rope_scale_factor = rope_scale_factor
+        self.ref_rope_t = ref_rope_t
+        self.piflow_shift = piflow_shift
+        operation_settings = {"operations": operations, "device": device, "dtype": dtype}
+
+        self.time_embeddings = TimeEmbeddings(model_dim, time_dim, operation_settings=operation_settings)
+        self.text_embeddings = TextEmbeddings(in_text_dim, model_dim, operation_settings=operation_settings)
+        self.pooled_text_embeddings = TextEmbeddings(in_text_dim2, time_dim, operation_settings=operation_settings)
+        self.audio_embeddings = TextEmbeddings(in_audio_dim, model_dim, operation_settings=operation_settings)
+        self.visual_embeddings = VisualEmbeddings(in_visual_dim * math.prod(patch_size), model_dim, patch_size, operation_settings=operation_settings)
+        for s in self.memory_scales:
+            p = tuple(x * s for x in patch_size)
+            setattr(self, "visual_embeddings_proj{}x".format(s), VisualEmbeddings(in_visual_dim * math.prod(p), model_dim, p, operation_settings=operation_settings))
+        self.mask_embeddings = operations.Embedding(3, model_dim, device=device, dtype=dtype)
+
+        self.text_transformer_blocks = nn.ModuleList([TransformerEncoderBlock(model_dim, time_dim, ff_dim, head_dim, operation_settings=operation_settings) for _ in range(num_text_blocks)])
+        self.audio_transformer_blocks = nn.ModuleList([TransformerAudioEncoderBlock(model_dim, ff_dim, head_dim, operation_settings=operation_settings) for _ in range(num_audio_blocks)])
+        self.visual_transformer_blocks = nn.ModuleList(
+            [TransformerDecoderBlockS2V(model_dim, time_dim, ff_dim, head_dim, audio=i in audio_inject_layers, operation_settings=operation_settings) for i in range(num_visual_blocks)]
+        )
+        self.out_layer = OutLayer(model_dim, time_dim, in_visual_dim * n_grid, patch_size, operation_settings=operation_settings)
+
+        self.rope_embedder_3d = EmbedND(dim=head_dim, theta=10000.0, axes_dim=axes_dims)
+        self.rope_embedder_1d = EmbedND(dim=head_dim, theta=10000.0, axes_dim=[head_dim])
+
+    def rope_1d(self, pos):
+        return self.rope_embedder_1d(pos.reshape(1, -1, 1)).movedim(1, 2)
+
+    def embed(self, embedder, latent, t_start, scale):
+        # RoPE positions count patches of the 1x embedder: a coarser embedder's token spans `scale` of them
+        x = embedder(latent)
+        axes = [torch.arange(n, device=x.device, dtype=torch.float32) * scale for n in x.shape[1:4]]
+        axes[0] += t_start
+        ids = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+        return x.flatten(1, 3), ids
+
+    def forward(self, x, timestep, context, y, audio_embed=None, reference_latent=None, reference_motion=None, transformer_options={}, **kwargs):
+        return comfy.patcher_extension.WrapperExecutor.new_class_executor(
+            self._forward,
+            self,
+            comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
+        ).execute(x, timestep, context, y, audio_embed=audio_embed, reference_latent=reference_latent, reference_motion=reference_motion, transformer_options=transformer_options, **kwargs)
+
+    def _forward(self, x, timestep, context, y, audio_embed=None, reference_latent=None, reference_motion=None, transformer_options={}, **kwargs):
+        B, C, T, H, W = x.shape
+        x = comfy.ldm.common_dit.pad_to_patch_size(x, self.patch_size)
+        device, dtype = x.device, x.dtype
+        mask_embeds = self.mask_embeddings(torch.arange(3, device=device), out_dtype=dtype)
+
+        context = self.text_embeddings(context)
+        pooled = self.pooled_text_embeddings(y)
+        time_embed = self.time_embeddings(timestep, dtype) + pooled
+        time_embed_clean = self.time_embeddings(torch.zeros_like(timestep), dtype) + pooled
+        time_embed_split = torch.stack((time_embed_clean, time_embed), dim=1)
+
+        freqs_text = self.rope_1d(torch.arange(context.shape[1], device=device, dtype=torch.float32))
+        for block in self.text_transformer_blocks:
+            context = block(context, time_embed, freqs_text, transformer_options=transformer_options)
+
+        visual, visual_ids = self.embed(self.visual_embeddings, x, 0, 1)
+        frames, h, w = x.shape[2] // self.patch_size[0], x.shape[3] // self.patch_size[1], x.shape[4] // self.patch_size[2]
+
+        audio_lengths = None
+        if audio_embed is not None:
+            audio_embed = self.audio_embeddings(audio_embed)
+            audio_lengths = frame_aligned_lengths(audio_embed.shape[1], frames)
+            freqs_audio = self.rope_1d(torch.tensor([i for i, n in enumerate(audio_lengths) for _ in range(n)], device=device, dtype=torch.float32))
+            for block in self.audio_transformer_blocks:
+                audio_embed = block(audio_embed, freqs_audio, transformer_options=transformer_options)
+
+        # the first chunk has no previous one: its memory is zeros
+        if reference_motion is None:
+            reference_motion = x.new_zeros(B, C, sum(self.memory_frames), x.shape[3], x.shape[4])
+        tokens, ids = [], []
+        start = 0
+        for frames_m, s in zip(self.memory_frames, self.memory_scales):
+            # cropped to whole patches, as the model was trained; padding would wrap the opposite edge in
+            ph, pw = self.patch_size[1] * s, self.patch_size[2] * s
+            m = reference_motion[:, :, start:start + frames_m, :reference_motion.shape[3] // ph * ph, :reference_motion.shape[4] // pw * pw]
+            m, m_ids = self.embed(getattr(self, "visual_embeddings_proj{}x".format(s)), m, start - sum(self.memory_frames), s)
+            tokens.append(m + mask_embeds[2])
+            ids.append(m_ids)
+            start += frames_m
+        if reference_latent is not None:
+            ref, ref_ids = self.embed(self.visual_embeddings, comfy.ldm.common_dit.pad_to_patch_size(reference_latent[:, :, :1], self.patch_size), self.ref_rope_t, 1)
+            tokens.append(ref + mask_embeds[1])
+            ids.append(ref_ids)
+        n_clean = sum(t.shape[1] for t in tokens)
+        tokens.append(visual + mask_embeds[0])
+        ids.append(visual_ids)
+
+        visual = torch.cat(tokens, dim=1)
+        del tokens
+        ids = torch.cat(ids) / torch.tensor(self.rope_scale_factor, device=device)
+        freqs = self.rope_embedder_3d(ids.unsqueeze(0)).movedim(1, 2)
+
+        transformer_options = transformer_options.copy()
+        blocks_replace = transformer_options.get("patches_replace", {}).get("dit", {})
+        transformer_options["total_blocks"] = len(self.visual_transformer_blocks)
+        transformer_options["block_type"] = "double"
+        prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.visual_transformer_blocks), device, transformer_options)
+        for i, block in enumerate(self.visual_transformer_blocks):
+            comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
+            transformer_options["block_index"] = i
+            if ("double_block", i) in blocks_replace:
+                def block_wrap(args):
+                    return block(args["x"], args["context"], audio_embed, args["time_embed"], args["freqs"], n_clean, frames, audio_lengths, transformer_options=args["transformer_options"])
+                visual = blocks_replace[("double_block", i)]({"x": visual, "context": context, "time_embed": time_embed_split, "freqs": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})["x"]
+            else:
+                visual = block(visual, context, audio_embed, time_embed_split, freqs, n_clean, frames, audio_lengths, transformer_options=transformer_options)
+        comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
+
+        out = self.out_layer(visual[:, n_clean:].reshape(B, frames, h, w, -1), time_embed)[:, :, :T, :H, :W]
+        if self.n_grid == 1:
+            return out
+        return self.piflow_velocity(out.reshape(B, self.n_grid, C, T, H, W), timestep, transformer_options)
+
+    def piflow_velocity(self, grid, timestep, transformer_options):
+        # pi-Flow: the heads predict velocities on a grid across a step; integrate their interpolation from this sigma
+        # to the next one of the schedule and return the constant velocity that an Euler step turns into the same result
+        sigma = float(timestep[0]) / 1000
+        later = [s for s in transformer_options["sample_sigmas"].tolist() if s < sigma - 1e-5]
+        if len(later) == 0:
+            return grid[:, -1]  # no step left: the policy's velocity at the start of a step
+        sigma_next = max(later)
+        shift, eps, n = self.piflow_shift, 1e-6, self.n_grid
+        raw_src, raw_dst = (s / (shift + (1 - shift) * s) for s in (sigma, sigma_next))
+        segment = max(raw_src - raw_dst, eps)
+        substeps = max(round((raw_src - raw_dst) * 128), 1)
+        grid = grid.float()
+        # integrate x - x_src: x drops out of the policy, so the bf16 rounding of the model input does not enter
+        delta = torch.zeros_like(grid[:, 0])
+        raw_t, sigma_t = raw_src, sigma
+        for _ in range(substeps):
+            t = min(max((raw_t - raw_dst) / segment, 0.0), 1.0) * (n - 1)
+            k = min(int(t), n - 2)
+            v = grid[:, k] * (k + 1 - t) + grid[:, k + 1] * (t - k)
+            u = (delta + sigma * v) / max(sigma_t, eps)
+            raw_t = max(raw_t - (raw_src - raw_dst) / substeps, 0.0)
+            sigma_next_t = shift * raw_t / (1 + (shift - 1) * raw_t)
+            delta = delta + u * (sigma_next_t - sigma_t)
+            sigma_t = sigma_next_t
+        return delta / (sigma_next - sigma)

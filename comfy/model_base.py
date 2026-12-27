@@ -3222,6 +3222,47 @@ class Kandinsky5(BaseModel):
 
         return out
 
+class KandinskyS2V(BaseModel):
+    def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
+        super().__init__(model_config, model_type, device=device, unet_model=comfy.ldm.kandinsky5.model.KandinskyS2V)
+        self.memory_usage_factor_conds = ("reference_latent",)
+
+    def memory_required(self, input_shape, cond_shapes={}):
+        # The first chunk also embeds 30 memory frames (zeros). Packed at 4x/2x/1x,
+        # their token count is roughly three uncompressed latent frames per sample.
+        shape = list(input_shape)
+        shape[2] += 3
+        return super().memory_required(shape, cond_shapes)
+
+    def encode_adm(self, **kwargs):
+        return kwargs["pooled_output"]
+
+    def extra_conds(self, **kwargs):
+        out = super().extra_conds(**kwargs)
+        cross_attn = kwargs.get("cross_attn", None)
+        if cross_attn is not None:
+            out['c_crossattn'] = comfy.conds.CONDRegular(cross_attn)
+
+        audio_embed = kwargs.get("audio_embed", None)
+        if audio_embed is not None:
+            out['audio_embed'] = comfy.conds.CONDRegular(audio_embed)
+
+        reference_latents = kwargs.get("reference_latents", None)
+        if reference_latents is not None:
+            out['reference_latent'] = comfy.conds.CONDRegular(self.process_latent_in(reference_latents[-1]))
+
+        reference_motion = kwargs.get("reference_motion", None)
+        if reference_motion is not None:
+            out['reference_motion'] = comfy.conds.CONDRegular(self.process_latent_in(reference_motion))
+        return out
+
+    def extra_conds_shapes(self, **kwargs):
+        out = {}
+        reference_latents = kwargs.get("reference_latents", None)
+        if reference_latents is not None:
+            out['reference_latent'] = reference_latents[-1].shape
+        return out
+
 class Kandinsky5Image(Kandinsky5):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):
         super().__init__(model_config, model_type, device=device)

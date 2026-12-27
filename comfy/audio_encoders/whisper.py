@@ -7,14 +7,14 @@ from comfy.ldm.modules.attention import optimized_attention_masked
 import comfy.ops
 
 class WhisperFeatureExtractor(nn.Module):
-    def __init__(self, n_mels=128, device=None):
+    def __init__(self, n_mels=128, device=None, chunk_length=30):
         super().__init__()
         self.sample_rate = 16000
         self.n_fft = 400
         self.hop_length = 160
         self.n_mels = n_mels
-        self.chunk_length = 30
-        self.n_samples = 480000
+        self.chunk_length = chunk_length
+        self.n_samples = chunk_length * self.sample_rate
 
         self.mel_spectrogram = comfy.audio.MelSpectrogram(
             sample_rate=self.sample_rate,

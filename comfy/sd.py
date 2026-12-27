@@ -1763,6 +1763,7 @@ class CLIPType(Enum):
     MOSS_IMAGE = 38
     FIBO2 = 39
     PAN2 = 40
+    KANDINSKY_S2V = 41
 
 
 
@@ -2270,6 +2271,9 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         elif clip_type == CLIPType.KANDINSKY5_IMAGE:
             clip_target.clip = comfy.text_encoders.kandinsky5.te(**llama_detect(clip_data))
             clip_target.tokenizer = comfy.text_encoders.kandinsky5.Kandinsky5TokenizerImage
+        elif clip_type == CLIPType.KANDINSKY_S2V:
+            clip_target.clip = comfy.text_encoders.kandinsky5.te(**llama_detect(clip_data), clip_model=comfy.text_encoders.kandinsky5.KandinskyS2VQwenModel)
+            clip_target.tokenizer = comfy.text_encoders.kandinsky5.KandinskyS2VTokenizer
         elif clip_type == CLIPType.LTXV:
             te_models = [detect_te_model(sd) for sd in clip_data]
             gemma4_models = {
