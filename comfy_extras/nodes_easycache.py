@@ -5,6 +5,7 @@ import comfy.patcher_extension
 import logging
 import torch
 import comfy.model_patcher
+import comfy.model_prefetch
 if TYPE_CHECKING:
     from uuid import UUID
 
@@ -519,11 +520,229 @@ class LazyCacheNode(io.ComfyNode):
         return io.NodeOutput(model)
 
 
+def forecast_forward_wrapper(executor, *args, **kwargs):
+    transformer_options: dict[str] = args[-1]
+    if not isinstance(transformer_options, dict):
+        transformer_options = kwargs.get("transformer_options")
+        if not transformer_options:
+            transformer_options = args[-2]
+    cache: ForecastCacheHolder = transformer_options["forecast_cache"]
+    step = cache.step_position(transformer_options["sigmas"][0].item())
+    window = transformer_options.get("context_window")
+    keys = [cache.pass_key((uuid, None if window is None else tuple(window.index_list))) for uuid in transformer_options["uuids"]]
+    # the network's own input and output, audio/video models pass one tensor per stream and each is fitted and judged alone
+    streams = args[0] if isinstance(args[0], list) else [args[0]]
+    rows = list(zip(*(s.chunk(len(keys)) for s in streams)))
+    full = cache.is_full_step(step, keys, rows)
+    if full or not all(cache.is_fresh(k) for k in keys):
+        output = executor(*args, **kwargs)
+        cache.real_calls += 1
+        # only computed steps feed the history, a stale key outside them just runs the model
+        if full:
+            cache.begin_full_step(int(step + 1e-4))
+            outputs = output if isinstance(output, list) else [output]
+            for k, d, x in zip(keys, zip(*(o.chunk(len(keys)) for o in outputs)), rows):
+                cache.observe(k, step, d, x)
+            cache.update_rate(keys)
+        return output
+    cache.forecast_calls += 1
+    forecast = [torch.cat(d) for d in zip(*(cache.forecast(k, step, x) for k, x in zip(keys, rows)))]
+    return forecast if len(forecast) > 1 else forecast[0]
+
+def forecast_predict_noise_wrapper(executor, *args, **kwargs):
+    executor.class_obj.model_options["transformer_options"]["forecast_cache"].passes = {}
+    return executor(*args, **kwargs)
+
+def forecast_sampler_wrapper(executor, guider, sigmas, *args, **kwargs):
+    guider.model_options["transformer_options"]["forecast_cache"].prepare(sigmas, guider.model_patcher.get_model_object("model_sampling"))
+    return executor(guider, sigmas, *args, **kwargs)
+
+def forecast_sample_wrapper(executor, *args, **kwargs):
+    model_options = executor.class_obj.model_options
+    cache = model_options["transformer_options"]["forecast_cache"] = model_options["transformer_options"]["forecast_cache"].clone()
+    # added here to run inside the context window wrapper, which calls the sampler once per sequential window
+    comfy.patcher_extension.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.SAMPLER_SAMPLE, "forecast_cache", forecast_sampler_wrapper, model_options, is_model_options=True)
+    try:
+        return executor(*args, **kwargs)
+    finally:
+        calls = cache.real_calls + cache.forecast_calls
+        if calls > 0:
+            logging.info(f"ForecastCache - forecast {cache.forecast_calls}/{calls} model calls ({calls / cache.real_calls:.2f}x speedup).")
+        cache.history.clear()
+        cache.fit.clear()
+
+
+class ForecastCacheHolder:
+    def __init__(self, reuse_threshold: float, start_percent: float, end_percent: float, max_skip: int):
+        self.reuse_threshold = reuse_threshold
+        self.start_percent = start_percent
+        self.end_percent = end_percent
+        self.max_skip = max_skip
+        # (uuid, context window, pass) -> last four computed calls as (step position, outputs, inputs), one tensor per stream
+        self.history = {}
+        self.fit = {}
+        self.passes = {}
+        self.real_calls = 0
+        self.forecast_calls = 0
+
+    def prepare(self, sigmas, model_sampling):
+        # once per sampler run, sequential context windows make one for each window and one more for the joint steps
+        self.sigmas = sigmas.tolist()
+        # a step landing exactly on a percent is computed, whichever way float rounding fell
+        self.start_sigma = float(model_sampling.percent_to_sigma(self.start_percent)) * (1 - 1e-5)
+        self.end_sigma = float(model_sampling.percent_to_sigma(self.end_percent)) * (1 + 1e-5)
+        self.history.clear()
+        self.fit.clear()
+        self.decided = {}
+        self.last_full = -1
+        self.last_gap = 0
+        # skip decisions follow the first conditioning, like EasyCache
+        self.ref_key = None
+        self.rate = None
+        self.change = []
+
+    def step_position(self, sigma):
+        # fractional step index, the final sigma counts as the last step
+        s = self.sigmas
+        for i in range(len(s) - 1):
+            if sigma >= s[i + 1]:
+                return min(i + max((s[i] - sigma) / max(s[i] - s[i + 1], 1e-12), 0.0), len(s) - 2.0)
+        return len(s) - 2.0
+
+    def is_full_step(self, step, keys, rows):
+        i = int(step + 1e-4)
+        if i not in self.decided:
+            sigma = self.sigmas[i]
+            full = (i < 3 or sigma > self.start_sigma or sigma <= self.end_sigma
+                    or self.rate is None or self.ref_key not in keys or self.ref_key not in self.history)
+            if not full:
+                # EasyCache's estimate: relative change of the output predicted from how far the input moved since the last computed step
+                _, d_ref, x_ref = self.history[self.ref_key][-1]
+                x = rows[keys.index(self.ref_key)]
+                self.change = [c + r * (xs[:, :xr.shape[1]] - xr.to(xs.device)).abs().mean().item() / dr.abs().mean().item()
+                               for c, r, xs, xr, dr in zip(self.change, self.rate, x, x_ref, d_ref)]
+                # gaps grow by at most one step, a long skip right after the start costs the most
+                full = max(self.change) >= self.reuse_threshold or i - self.last_full > min(self.last_gap, self.max_skip)
+            if full:
+                self.change = [0.0] * len(rows[0])
+                self.last_gap = i - self.last_full
+            self.decided[i] = full
+        return self.decided[i]
+
+    def update_rate(self, keys):
+        if self.ref_key is None:
+            self.ref_key = keys[0]
+        hist = self.history.get(self.ref_key, [])
+        if self.ref_key in keys and len(hist) >= 2:
+            (_, d1, x1), (_, d2, x2) = hist[-2:]
+            dx = [(b - a).abs().mean().item() for a, b in zip(x1, x2)]
+            dd = [(b - a).abs().mean().item() for a, b in zip(d1, d2)]
+            self.rate = [b / a if a > 0 else 0.0 for a, b in zip(dx, dd)]
+
+    def pass_key(self, key):
+        # guidance passes (SLG, PAG, SAG) re-run a cond within the same model evaluation and get their own history
+        n = self.passes.get(key, 0)
+        self.passes[key] = n + 1
+        return key + (n,)
+
+    def is_fresh(self, key):
+        return key in self.history and int(self.history[key][-1][0] + 1e-4) == self.last_full
+
+    def begin_full_step(self, step):
+        if step != self.last_full:
+            # keys missing from the previous computed step (shifting context windows, dropped conds) are not forecast again
+            self.history = {k: h for k, h in self.history.items() if h[-1][0] >= self.last_full - 1e-4}
+            self.fit = {k: f for k, f in self.fit.items() if k in self.history}
+            self.last_full = step
+
+    def observe(self, key, step, d, x):
+        device = d[0].device
+        # forecasts go back in the dtype the model returns, not always its input's
+        self.dtypes = [v.dtype for v in d]
+        hist = [(s, [v.to(device) for v in hd], [v.to(device) for v in hx]) for s, hd, hx in self.history.get(key, []) if abs(s - step) >= 1e-4][-3:]
+        # kept across steps in float32, the fits sum over whole latents; the input is cut to the output's channels
+        with comfy.model_prefetch.pause_malloc_graph():
+            hist.append((step, [v.to(torch.float32, copy=True) for v in d], [xs[:, :v.shape[1]].to(torch.float32, copy=True) for v, xs in zip(d, x)]))
+        self.history[key] = hist
+        if len(hist) < 2:
+            return
+        # per stream: output ~ r(step) + c * x, c fitted on the last computed transition, the damping beta on the last two
+        fit = []
+        for n in range(len(d)):
+            stream = [(s, hd[n], hx[n]) for s, hd, hx in hist]
+            (t1, d1, x1), (t2, d2, x2) = stream[-2:]
+            dx = x2 - x1
+            c = max((torch.sum((d2 - d1) * dx) / torch.sum(dx * dx).clamp_min(1e-20)).item(), 0.0)
+            num = den = 0.0
+            for (ta, da, xa), (tb, db, xb), (tc, dc, xc) in zip(stream, stream[1:], stream[2:]):
+                p = (db - da - c * (xb - xa)) * ((tc - tb) / (tb - ta))
+                num += torch.sum((dc - db - c * (xc - xb)) * p).item()
+                den += torch.sum(p * p).item()
+            beta = min(max(num / max(den, 1e-20), 0.0), 1.0)
+            # least-squares damping falls short the same way in every gap, so damp less
+            fit.append((c, 10 * beta / (9 * beta + 1)))
+        self.fit[key] = fit
+
+    def forecast(self, key, step, x):
+        out = []
+        for n, xs in enumerate(x):
+            hist = [(s, hd[n].to(xs.device), hx[n].to(xs.device)) for s, hd, hx in self.history[key][-3:]]
+            if key not in self.fit:
+                out.append(hist[-1][1].to(self.dtypes[n]))
+                continue
+            c, beta = self.fit[key][n]
+            (t1, d1, x1), (t2, d2, x2) = hist[-2:]
+            r1, r2 = d1 - c * x1, d2 - c * x2
+            f = torch.lerp(r2, r1, beta * ((t2 - step) / (t2 - t1))).add_(xs[:, :x2.shape[1]], alpha=c)
+            if len(hist) > 2:
+                # half the change of slope between the last two computed intervals
+                t0, d0, x0 = hist[0]
+                f.add_((r2 - r1) / (t2 - t1) - (r1 - (d0 - c * x0)) / (t1 - t0), alpha=0.5 * beta * (step - t2) ** 2 / (t2 - t1))
+            out.append(f.to(self.dtypes[n]))
+        return out
+
+    def clone(self):
+        return ForecastCacheHolder(self.reuse_threshold, self.start_percent, self.end_percent, self.max_skip)
+
+
+class ForecastCacheNode(io.ComfyNode):
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        return io.Schema(
+            node_id="ForecastCache",
+            display_name="Forecast Cache",
+            description="Skips model calls while the predicted change since the last computed step stays below the threshold and forecasts them from the last computed calls.",
+            category="advanced/debug",
+            search_aliases=["spectrum", "spectrum cache", "taylorseer"],
+            is_experimental=True,
+            inputs=[
+                io.Model.Input("model", tooltip="The model to add Forecast Cache to."),
+                io.Float.Input("reuse_threshold", min=0.0, default=0.2, max=3.0, step=0.01, tooltip="Accumulated predicted change before a step is computed again; higher is faster and less faithful."),
+                io.Float.Input("start_percent", min=0.0, default=0.15, max=1.0, step=0.01, tooltip="Steps before this are always computed. The forecast also needs three computed steps to build on.", advanced=True),
+                io.Float.Input("end_percent", min=0.0, default=0.9, max=1.0, step=0.01, tooltip="Steps from this on are always computed; forecasting the last steps costs fine detail.", advanced=True),
+                io.Int.Input("max_skip", min=1, default=2, max=100, tooltip="Most steps forecast in a row. Extrapolating past two steps smears moving parts of a video; still images tolerate more."),
+            ],
+            outputs=[
+                io.Model.Output(tooltip="The model with Forecast Cache."),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, model: io.Model.Type, reuse_threshold: float, start_percent: float, end_percent: float, max_skip: int) -> io.NodeOutput:
+        model = model.clone()
+        model.model_options["transformer_options"]["forecast_cache"] = ForecastCacheHolder(reuse_threshold, start_percent, end_percent, max_skip)
+        model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, "forecast_cache", forecast_sample_wrapper)
+        model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.PREDICT_NOISE, "forecast_cache", forecast_predict_noise_wrapper)
+        model.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, "forecast_cache", forecast_forward_wrapper)
+        return io.NodeOutput(model)
+
+
 class EasyCacheExtension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         return [
             EasyCacheNode,
             LazyCacheNode,
+            ForecastCacheNode,
         ]
 
 def comfy_entrypoint():
