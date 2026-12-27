@@ -3,6 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from fractions import Fraction
 from typing import List, Any, Dict, Optional, overload, Union
+import comfy.latent_formats
 import comfy.ops
 from comfy.ldm.trellis2.flexgemm import TorchHashMap, sparse_submanifold_conv3d
 
@@ -193,7 +194,7 @@ class SparseResBlockC2S3d(nn.Module):
         self.updown = SparseChannel2Spatial(2)
 
     def forward(self, x, subdiv = None):
-        if self.pred_subdiv:
+        if self.pred_subdiv and subdiv is None:
             subdiv = self.to_subdiv(x)
         h = x.replace(self.norm1(x.feats))
         h = h.replace(F.silu(h.feats, inplace=True))
@@ -212,6 +213,30 @@ class SparseResBlockC2S3d(nn.Module):
             return h, subdiv
         else:
             return h
+
+
+class SparseResBlockS2C3d(nn.Module):
+    def __init__(self, channels: int, out_channels: Optional[int] = None):
+        super().__init__()
+        self.channels = channels
+        self.out_channels = out_channels or channels
+
+        self.norm1 = ops.LayerNorm(channels, elementwise_affine=True, eps=1e-6)
+        self.norm2 = ops.LayerNorm(self.out_channels, elementwise_affine=False, eps=1e-6)
+        self.conv1 = SparseConv3d(channels, self.out_channels // 8, 3)
+        self.conv2 = SparseConv3d(self.out_channels, self.out_channels, 3)
+        self.updown = SparseSpatial2Channel(2)
+
+    def forward(self, x):
+        h = x.replace(self.norm1(x.feats))
+        h = h.replace(F.silu(h.feats, inplace=True))
+        h = self.updown(self.conv1(h))
+        skip = self.updown(x).feats
+        h = h.replace(self.norm2(h.feats))
+        h = h.replace(F.silu(h.feats, inplace=True))
+        h = self.conv2(h)
+        h.feats.add_(skip.reshape(skip.shape[0], self.out_channels, -1).mean(-1).to(h.feats.dtype))
+        return h
 
 
 class VarLenTensor:
@@ -752,6 +777,29 @@ class SparseLinear:
 
         return _SparseLinear(in_features, out_features, bias=bias, device=device, dtype=dtype, *args, **kwargs)
 
+class SparseUnetVaeEncoder(nn.Module):
+    def __init__(self, in_channels: int, model_channels: List[int], latent_channels: int, num_blocks: List[int]):
+        super().__init__()
+        self.latent_channels = latent_channels
+        self.input_layer = SparseLinear(in_channels, model_channels[0])
+        self.to_latent = SparseLinear(model_channels[-1], 2 * latent_channels)
+
+        self.blocks = nn.ModuleList([])
+        for i in range(len(num_blocks)):
+            self.blocks.append(nn.ModuleList([SparseConvNeXtBlock3d(model_channels[i]) for _ in range(num_blocks[i])]))
+            if i < len(num_blocks) - 1:
+                self.blocks[-1].append(SparseResBlockS2C3d(model_channels[i], model_channels[i + 1]))
+
+    def forward(self, x: SparseTensor) -> SparseTensor:
+        h = self.input_layer(x)
+        for res in self.blocks:
+            for block in res:
+                h = block(h)
+        h = h.replace(F.layer_norm(h.feats, h.feats.shape[-1:]))
+        h = self.to_latent(h)
+        # posterior mean
+        return h.replace(h.feats[:, :self.latent_channels])
+
 class SparseUnetVaeDecoder(nn.Module):
     def __init__(
         self,
@@ -770,7 +818,8 @@ class SparseUnetVaeDecoder(nn.Module):
         self.num_blocks = num_blocks
         self.pred_subdiv = pred_subdiv
 
-        self.output_layer = SparseLinear(model_channels[-1], out_channels)
+        if out_channels is not None:
+            self.output_layer = SparseLinear(model_channels[-1], out_channels)
         self.from_latent = SparseLinear(latent_channels, model_channels[0])
 
         self.blocks = nn.ModuleList([])
@@ -872,6 +921,179 @@ class FlexiDualGridVaeDecoder(SparseUnetVaeDecoder):
         out_list[0] = mesh
         return out_list[0] if len(out_list) == 1 else tuple(out_list)
 
+
+class LocalSdfField(nn.Module):
+    """SDForcer's per-voxel field: features at the 8 voxel corners from the corner projection of the voxel feature and
+    a Fourier code of the corner position. Its signed-distance output only supervises training and is not built."""
+    def __init__(self, in_channels: int, hidden_channels: int = 128, num_freqs: int = 6):
+        super().__init__()
+        self.feature_channels = min(hidden_channels // 2, 64)
+        self.corner_proj = ops.Linear(in_channels, 8 * self.feature_channels)
+        self.pos_proj = nn.Sequential(ops.Linear(6 * num_freqs, self.feature_channels), nn.LeakyReLU(0.2))
+        self.shared_mlp = nn.Sequential(
+            ops.Linear(2 * self.feature_channels, hidden_channels), nn.SiLU(),
+            ops.Linear(hidden_channels, self.feature_channels), nn.SiLU(),
+        )
+        # corners in marching-cubes order, centered on the voxel; sin and cos at frequencies pi * 2^k per axis
+        corners = torch.tensor([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]]) - 0.5
+        angles = corners.unsqueeze(-1) * (torch.pi * 2.0 ** torch.arange(num_freqs))
+        self.register_buffer("corner_code", torch.cat([angles.sin(), angles.cos()], dim=-1).reshape(8, -1), persistent=False)
+
+    def forward(self, feats: torch.Tensor) -> torch.Tensor:
+        """[N, C] voxel features -> [N, 8 * feature_channels] corner features."""
+        pos = self.pos_proj(comfy.ops.cast_to_input(self.corner_code, feats))
+        corner = self.corner_proj(feats).view(feats.shape[0], 8, -1)
+        return self.shared_mlp(torch.cat([corner, pos.expand(feats.shape[0], -1, -1)], dim=-1)).flatten(1)
+
+
+class SDForcerShapeDecoder(SparseUnetVaeDecoder):
+    """SDForcer shape decoder: the TRELLIS.2 trunk, then the corner features of a local SDF field plus a 3x3x3 sparse-conv
+    context predict the dual vertices and quad split weights; the intersection flags come from the trunk features."""
+    # upstream inference thresholds of the last subdivision logit (the decoder's own is 0): the final decode keeps
+    # ~1 % more voxels, the 512 -> high-res cascade upsample ~4 % more
+    decode_subdiv_threshold = -0.1
+    upsample_subdiv_threshold = -0.85
+    head_chunk = 65536
+
+    def __init__(
+        self,
+        resolution: int,
+        model_channels: List[int],
+        latent_channels: int,
+        num_blocks: List[int],
+        block_type: List[str],
+        up_block_type: List[str],
+        block_args: List[Dict[str, Any]],
+        voxel_margin: float = 0.5,
+    ):
+        self.resolution = resolution
+        self.voxel_margin = voxel_margin
+        super().__init__(None, model_channels, latent_channels, num_blocks, block_type, up_block_type, block_args)
+        channels = model_channels[-1]
+        self.sdf_field = LocalSdfField(channels)
+        field_channels = 8 * self.sdf_field.feature_channels
+        self.context_conv = SparseConv3d(channels, channels, 3)
+        self.context_conv.cache_neighbor_map = False
+        self.context_proj = ops.Linear(channels, field_channels, bias=False)
+        self.ovoxel_head = ops.Linear(field_channels, 4)
+        self.intersected_head = SparseLinear(channels, 3)
+
+    def set_resolution(self, resolution: int) -> None:
+        self.resolution = resolution
+
+    def upsample(self, x: SparseTensor, upsample_times: int) -> torch.Tensor:
+        h = self.from_latent(x)
+        for res in self.blocks[:upsample_times - 1]:
+            for block in res[:-1]:
+                h = block(h)
+            h, _ = res[-1](h)
+        res = self.blocks[upsample_times - 1]
+        for block in res[:-1]:
+            h = block(h)
+        subdiv = res[-1].to_subdiv(h)
+        return res[-1].updown._subdivision_plan(h, subdiv.replace(subdiv.feats > self.upsample_subdiv_threshold))[0]
+
+    def forward(self, x: SparseTensor, return_subs: bool = False):
+        h = self.from_latent(x)
+        subs = []
+        *levels, last = self.blocks
+        for i, res in enumerate(levels):
+            for block in res[:-1]:
+                h = block(h)
+            subdiv = res[-1].to_subdiv(h)
+            if i == len(levels) - 1:
+                subdiv = subdiv.replace(subdiv.feats - self.decode_subdiv_threshold)
+            h, subdiv = res[-1](h, subdiv=subdiv)
+            subs.append(SparseTensor(feats=subdiv.feats, coords=subdiv.coords, shape=subdiv.shape, scale=subdiv._scale))
+        for block in last:
+            h = block(h)
+        h = SparseTensor(feats=F.layer_norm(h.feats, h.feats.shape[-1:]), coords=h.coords, shape=h.shape, scale=h._scale)
+
+        context = self.context_conv(h).feats
+        feats = h.feats
+        ovoxel = torch.empty((feats.shape[0], 4), device=feats.device, dtype=feats.dtype)
+        for s in range(0, feats.shape[0], self.head_chunk):
+            e = s + self.head_chunk
+            ovoxel[s:e] = self.ovoxel_head(self.sdf_field(feats[s:e]) + self.context_proj(F.silu(context[s:e])))
+        del context
+        vertices = h.replace((1 + 2 * self.voxel_margin) * torch.sigmoid(ovoxel[:, :3]) - self.voxel_margin)
+        split_weight = h.replace(F.softplus(ovoxel[:, 3:]))
+        intersected_logits = self.intersected_head(h)
+        mesh = [flexible_dual_grid_to_mesh(
+            v.coords[:, 1:], v.feats, repair_intersection_parity(v.coords[:, 1:], i.feats, self.resolution), q.feats,
+            aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+            grid_size=self.resolution,
+        ) for v, i, q in zip(vertices, intersected_logits, split_weight)]
+        if return_subs:
+            return mesh, subs
+        return mesh
+
+
+# The 4 voxels around the edge each voxel owns along x, y and z.
+EDGE_RING_OFFSETS = [
+    [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],
+    [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],
+    [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],
+]
+
+
+def repair_intersection_parity(coords, flag_logit, grid_size, iters=4096, lam=0.5, max_cost=4.0):
+    """SDForcer's greedy repair of the predicted edge-intersection flags: every quad covers 4 voxel faces, and a face
+    covered by an odd number of quads leaves a hole. Each round flips the flags that fix the most odd faces
+    (score = gain - lam * |logit|, no flips with |logit| >= max_cost), until the odd count stops falling."""
+    device = coords.device
+    n = coords.shape[0]
+    flags = flag_logit > 0
+    R = grid_size + 1
+    c = coords.long()
+    keys = (c[:, 0] * R + c[:, 1]) * R + c[:, 2]
+    offsets = torch.tensor(EDGE_RING_OFFSETS, device=device)
+    offset_keys = (offsets[..., 0] * R + offsets[..., 1]) * R + offsets[..., 2]
+    ring = TorchHashMap(keys, torch.arange(n, device=device, dtype=torch.int32)).lookup_flat(
+        (keys[:, None, None] + offset_keys).reshape(-1)).view(n * 3, 4)
+    edges = (ring >= 0).all(1).nonzero(as_tuple=True)[0]
+    ring = ring[edges].long()
+    z = flag_logit.reshape(-1)[edges].float()
+    f = flags.reshape(-1)[edges]
+    # faces between consecutive voxels of each ring
+    pairs = torch.stack([torch.minimum(ring[:, k], ring[:, (k + 1) % 4]) * n + torch.maximum(ring[:, k], ring[:, (k + 1) % 4])
+                         for k in range(4)], dim=1)
+    faces, pid = torch.unique(pairs, return_inverse=True)
+    num_faces = faces.numel()
+    del ring, pairs, faces
+    cnt = torch.bincount(pid[f].reshape(-1), minlength=num_faces)
+    tie = torch.arange(f.numel(), device=device, dtype=torch.float32) * 1e-9
+    odd_hist = []
+    for _ in range(iters):
+        odd_face = (cnt % 2) == 1
+        n_odd = int(odd_face.sum())
+        odd_hist.append(n_odd)
+        if len(odd_hist) > 8 and odd_hist[-8] - n_odd <= 0:
+            break
+        e_ids = odd_face[pid].any(1).nonzero(as_tuple=True)[0]
+        odd = odd_face[pid[e_ids]]
+        gain = 2 * odd.sum(1) - 4
+        cost = torch.where(f[e_ids], z[e_ids], -z[e_ids])
+        allowed = (gain >= 2) & (cost < max_cost)
+        if not allowed.any():
+            break
+        e_ids, odd, gain, cost = e_ids[allowed], odd[allowed], gain[allowed], cost[allowed]
+        score = gain.float() - lam * cost + tie[e_ids]
+        face = pid[e_ids][odd]
+        rep = torch.arange(e_ids.numel(), device=device)[:, None].expand(-1, 4)[odd]
+        best = torch.full((num_faces,), -1e9, device=device).scatter_reduce(0, face, score[rep], "amax")
+        votes = torch.zeros(e_ids.numel(), dtype=torch.long, device=device).index_add_(0, rep, (score[rep] >= best[face]).long())
+        flip = e_ids[votes >= 2]
+        if flip.numel() == 0:
+            break
+        was = f[flip]
+        cnt.index_add_(0, pid[flip].reshape(-1), torch.where(was, -1, 1)[:, None].expand(-1, 4).reshape(-1))
+        f[flip] = ~was
+    out = flags.reshape(-1).clone()
+    out[edges] = f
+    return out.view_as(flags)
+
+
 def flexible_dual_grid_to_mesh(
     coords: torch.Tensor,
     dual_vertices: torch.Tensor,
@@ -884,11 +1106,7 @@ def flexible_dual_grid_to_mesh(
 
     device = coords.device
     # Small constant index tables — built per call (stateless), not cached on the function.
-    edge_neighbor_voxel_offset = torch.tensor([
-        [[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]],     # x-axis
-        [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]],     # y-axis
-        [[0, 0, 0], [0, 1, 0], [1, 1, 0], [1, 0, 0]],     # z-axis
-    ], dtype=torch.int, device=device).unsqueeze(0)
+    edge_neighbor_voxel_offset = torch.tensor(EDGE_RING_OFFSETS, dtype=torch.int, device=device).unsqueeze(0)
     quad_split_1 = torch.tensor([0, 1, 2, 0, 2, 3], dtype=torch.long, device=device)
     quad_split_2 = torch.tensor([0, 1, 3, 3, 1, 2], dtype=torch.long, device=device)
 
@@ -907,7 +1125,7 @@ def flexible_dual_grid_to_mesh(
 
     # Extract mesh
     N = dual_vertices.shape[0]
-    _, H, D = int(grid_size[0].item()), int(grid_size[1].item()), int(grid_size[2].item())
+    H, D = int(grid_size[1].item()) + 1, int(grid_size[2].item()) + 1  # one spare slot per axis: a +1 neighbour past the grid gets a key no voxel has
     flat_keys = coords[:, 0].long() * (H * D)
     flat_keys.add_(coords[:, 1].long() * D)
     flat_keys.add_(coords[:, 2].long())
@@ -920,7 +1138,6 @@ def flexible_dual_grid_to_mesh(
     connected_voxel = coords[n_idx].unsqueeze(1) + offsets_per_axis[axis_idx]          # (M, 4, 3)
     M = connected_voxel.shape[0]
     # flatten connected voxel coords and lookup. In-place to avoid extra memory allocation.
-    H, D = int(grid_size[1].item()), int(grid_size[2].item())
     cv = connected_voxel.reshape(-1, 3)
     conn_flat = cv[:, 0].long() * (H * D)
     conn_flat.add_(cv[:, 1].long() * D)
@@ -936,13 +1153,13 @@ def flexible_dual_grid_to_mesh(
     if split_weight is None:
         # if split 1
         atempt_triangles_0 = quad_indices[:, quad_split_1]
-        normals0 = torch.cross(mesh_vertices[atempt_triangles_0[:, 1]] - mesh_vertices[atempt_triangles_0[:, 0]], mesh_vertices[atempt_triangles_0[:, 2]] - mesh_vertices[atempt_triangles_0[:, 0]])
-        normals1 = torch.cross(mesh_vertices[atempt_triangles_0[:, 2]] - mesh_vertices[atempt_triangles_0[:, 1]], mesh_vertices[atempt_triangles_0[:, 3]] - mesh_vertices[atempt_triangles_0[:, 1]])
+        normals0 = torch.cross(mesh_vertices[atempt_triangles_0[:, 1]] - mesh_vertices[atempt_triangles_0[:, 0]], mesh_vertices[atempt_triangles_0[:, 2]] - mesh_vertices[atempt_triangles_0[:, 0]], dim=1)
+        normals1 = torch.cross(mesh_vertices[atempt_triangles_0[:, 2]] - mesh_vertices[atempt_triangles_0[:, 1]], mesh_vertices[atempt_triangles_0[:, 3]] - mesh_vertices[atempt_triangles_0[:, 1]], dim=1)
         align0 = (normals0 * normals1).sum(dim=1, keepdim=True).abs()
         # if split 2
         atempt_triangles_1 = quad_indices[:, quad_split_2]
-        normals0 = torch.cross(mesh_vertices[atempt_triangles_1[:, 1]] - mesh_vertices[atempt_triangles_1[:, 0]], mesh_vertices[atempt_triangles_1[:, 2]] - mesh_vertices[atempt_triangles_1[:, 0]])
-        normals1 = torch.cross(mesh_vertices[atempt_triangles_1[:, 2]] - mesh_vertices[atempt_triangles_1[:, 1]], mesh_vertices[atempt_triangles_1[:, 3]] - mesh_vertices[atempt_triangles_1[:, 1]])
+        normals0 = torch.cross(mesh_vertices[atempt_triangles_1[:, 1]] - mesh_vertices[atempt_triangles_1[:, 0]], mesh_vertices[atempt_triangles_1[:, 2]] - mesh_vertices[atempt_triangles_1[:, 0]], dim=1)
+        normals1 = torch.cross(mesh_vertices[atempt_triangles_1[:, 2]] - mesh_vertices[atempt_triangles_1[:, 1]], mesh_vertices[atempt_triangles_1[:, 3]] - mesh_vertices[atempt_triangles_1[:, 1]], dim=1)
         align1 = (normals0 * normals1).sum(dim=1, keepdim=True).abs()
         # select split
         mesh_triangles = torch.where(align0 > align1, atempt_triangles_0, atempt_triangles_1).reshape(-1, 3)
@@ -1057,9 +1274,9 @@ class ShapeVae(nn.Module):
     (32^3 SS latent → 64^3 dense occupancy) and shape decoder (sparse latent →
     mesh + per-stage subdivisions)."""
 
-    def __init__(self):
+    def __init__(self, sdforcer=False):
         super().__init__()
-        self.shape_dec = FlexiDualGridVaeDecoder(
+        decoder_args = dict(
             resolution=256,
             model_channels=[1024, 512, 256, 128, 64],
             latent_channels=32,
@@ -1068,6 +1285,12 @@ class ShapeVae(nn.Module):
             up_block_type=["SparseResBlockC2S3d"] * 4,
             block_args=[{}, {}, {}, {}, {}],
         )
+        if sdforcer:
+            self.shape_dec = SDForcerShapeDecoder(**decoder_args)
+            self.latent_format = comfy.latent_formats.SDForcerShapeSLAT()
+        else:
+            self.shape_dec = FlexiDualGridVaeDecoder(**decoder_args)
+            self.latent_format = comfy.latent_formats.Trellis2ShapeSLAT()
         self.struct_dec = SparseStructureDecoder(
             out_channels=1,
             latent_channels=8,
@@ -1090,10 +1313,19 @@ class ShapeVae(nn.Module):
 
 class TextureVae(nn.Module):
     """Decoder bundle from the Trellis2 texture checkpoint: sparse 3D
-    per-voxel color decoder, guided by subdivisions from a prior shape decode."""
+    per-voxel color decoder, guided by subdivisions from a prior shape decode,
+    and the encoder when the checkpoint includes it."""
 
-    def __init__(self):
+    def __init__(self, encoder=False):
         super().__init__()
+        self.txt_enc = None
+        if encoder:
+            self.txt_enc = SparseUnetVaeEncoder(
+                in_channels=6,
+                model_channels=[64, 128, 256, 512, 1024],
+                latent_channels=32,
+                num_blocks=[0, 4, 8, 16, 4],
+            )
         self.txt_dec = SparseUnetVaeDecoder(
             out_channels=6,
             model_channels=[1024, 512, 256, 128, 64],
@@ -1108,3 +1340,7 @@ class TextureVae(nn.Module):
 
     def decode_tex_slat(self, slat: 'SparseTensor', subs):
         return self.txt_dec(slat, guide_subs=subs) * 0.5 + 0.5
+
+    def encode_tex(self, coords: torch.Tensor, pbr: torch.Tensor) -> 'SparseTensor':
+        # pbr [N, 6] in [0, 1]: base_color, metallic, roughness, alpha
+        return self.txt_enc(SparseTensor(feats=pbr * 2.0 - 1.0, coords=coords))

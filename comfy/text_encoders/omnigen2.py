@@ -1,4 +1,4 @@
-from transformers import Qwen2Tokenizer
+from .tokenizer import Qwen2Tokenizer
 from comfy import sd1_clip
 import comfy.text_encoders.llama
 import os

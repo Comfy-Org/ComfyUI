@@ -4,7 +4,7 @@ import comfy.text_encoders.sd3_clip
 import comfy.text_encoders.llama
 import comfy.text_encoders.qwen3vl
 import comfy.model_management
-from transformers import T5TokenizerFast, Qwen2Tokenizer
+from .tokenizer import Qwen2Tokenizer, T5TokenizerFast
 from .bpe_tokenizer import from_tekken_json
 import torch
 import os

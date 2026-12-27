@@ -1,5 +1,6 @@
 import sqlite3
 from contextlib import closing
+from functools import partial
 
 import pytest
 from sqlalchemy import event, text
@@ -95,6 +96,7 @@ def test_backup_gives_up_when_the_destination_stays_locked(tmp_path, monkeypatch
         conn.execute("CREATE TABLE u (y)")
     holder = sqlite3.connect(destination, isolation_level=None, timeout=0)
     holder.execute("BEGIN IMMEDIATE")
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
     monkeypatch.setattr(db_module, "_BACKUP_TIMEOUT_SECONDS", 0.0)
     try:
         with pytest.raises(TimeoutError):
