@@ -1,6 +1,6 @@
 comfyui-frontend-package==1.62.3
-comfyui-workflow-templates==0.11.142
-comfyui-embedded-docs==0.5.20
+comfyui-workflow-templates==0.11.145
+comfyui-embedded-docs==0.5.21
 torch
 torchsde
 torchvision
@@ -22,7 +22,7 @@ SQLAlchemy>=2.0.0
 filelock
 av>=17.1.0
 comfy-aimdo==0.6.2
-comfy-kitchen==0.2.44
+comfy-kitchen==0.2.45
 requests
 simpleeval>=1.0.0
 blake3
