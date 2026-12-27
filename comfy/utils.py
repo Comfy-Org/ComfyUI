@@ -1129,7 +1129,23 @@ def bislerp(samples, width, height):
     return result.to(orig_dtype)
 
 def lanczos(samples, width, height):
-    #the below API is strict and expects grayscale to be squeezed
+    if hasattr(torch.ops.aten, "_upsample_lanczos2d_aa"):  # PyTorch 2.12+
+        # PyTorch 2.12 repeats the first row for single-column outputs.
+        if width == 1 and height > 1:
+            return lanczos(samples.transpose(-2, -1), height, width).transpose(-2, -1)
+        images = samples.unsqueeze(1) if samples.ndim == 3 else samples
+        images = images.cpu().float()
+        # Match Pillow's premultiplied alpha for LA and RGBA images.
+        has_alpha = images.shape[1] in (2, 4) and images.shape[-2:] != (height, width)
+        if has_alpha:
+            images = torch.cat((images[:, :-1] * images[:, -1:], images[:, -1:]), dim=1)
+        result = interpolate(images, size=(height, width), mode="lanczos", antialias=True)
+        if has_alpha:
+            alpha = result[:, -1:]
+            result[:, :-1] = torch.where(alpha > 0, result[:, :-1] / alpha, 0)
+        return result.squeeze(1).clamp_(0, 1).to(samples)
+
+    # Pillow fallback for PyTorch before 2.12.
     if samples.ndim == 4:
         samples = samples.squeeze(1) if samples.shape[1] == 1 else samples.movedim(1, -1)
     images = [Image.fromarray(np.clip(255. * image.cpu().numpy(), 0, 255).astype(np.uint8)) for image in samples]
