@@ -94,7 +94,6 @@ class TestDecodeSelectedFrames:
 
     def test_window_past_eof_clamps_to_last_real_frame(self, video_path, raw_frames):
         """strict_duration=False lets the window run past EOF; indices clamp to the last real frame."""
-        video = VideoFromFile(video_path).as_trimmed(6 / FPS, 30 / FPS, strict_duration=False)
         images = _decode(video_path, [0, 5, 100], trim=(6 / FPS, 30 / FPS)).get_components().images
         for i, raw_idx in enumerate((6, 11, 23)):
             torch.testing.assert_close(images[i], raw_frames[raw_idx], rtol=0, atol=1e-7)
