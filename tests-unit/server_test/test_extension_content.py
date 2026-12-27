@@ -4,6 +4,7 @@ import pytest
 from aiohttp import web
 
 from app.extension_content import (
+    ExtensionContentManifest,
     ExtensionContentIndex,
     IMMUTABLE_PRIVATE_CACHE,
     REFUSAL_CACHE,
@@ -96,9 +97,11 @@ def test_manifest_casefold_lookup_is_unique(tmp_path):
 
     assert manifest.digest_for("panel.js") == manifest.files["Panel.js"]
 
-    write(tmp_path, "panel.js", "two")
-    manifest = index.refresh("pack")
-    assert manifest.digest_for("PANEL.JS") is None
+    ambiguous = ExtensionContentManifest(
+        revision=manifest.revision,
+        files={"Panel.js": b"one", "panel.js": b"two"},
+    )
+    assert ambiguous.digest_for("PANEL.JS") is None
 
 
 @pytest.mark.asyncio
