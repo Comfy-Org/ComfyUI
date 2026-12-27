@@ -2786,6 +2786,7 @@ async def _happywan_generate(
                 watermark=model["watermark"],
             ),
         ),
+        max_poll_attempts=1440,
     )
     return IO.NodeOutput(
         await download_url_to_video_output(response.output.video_url),
