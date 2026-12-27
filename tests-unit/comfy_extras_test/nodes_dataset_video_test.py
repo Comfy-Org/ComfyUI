@@ -41,6 +41,7 @@ def video_path(tmp_path_factory):
 
 
 def _decode(path, indices, trim=None):
+    """Decode selected indices via _decode_selected_frames, optionally inside a trim window."""
     video = VideoFromFile(path)
     if trim is not None:
         start, duration = trim
@@ -78,12 +79,14 @@ class TestDecodeSelectedFrames:
             _decode(video_path, [0], trim=(100.0, 1.0))
 
     def test_trim_frame_count_matches_window(self, video_path):
+        """The window-relative frame count and the window decode must agree."""
         # The frame count must agree with what the window actually decodes:
         # get_frame_count is window-relative, so 12 decoded frames == 12 count.
         video = VideoFromFile(video_path).as_trimmed(6 / FPS, 12 / FPS, strict_duration=False)
         assert video.get_frame_count() == 12
 
     def test_window_past_eof_clamps_to_last_real_frame(self, video_path):
+        """With strict_duration=False, indices past the clip end clamp to its last frame."""
         # strict_duration=False lets the window run past the end of the clip;
         # indices beyond the last real frame clamp to it (duration x rate rounds up).
         video = VideoFromFile(video_path).as_trimmed(6 / FPS, 30 / FPS, strict_duration=False)
