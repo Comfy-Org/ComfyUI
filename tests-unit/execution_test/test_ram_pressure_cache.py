@@ -1,12 +1,16 @@
 import weakref
 
+import torch
+
 from comfy.cli_args import args
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
+from comfy_execution import caching
 
 
 def test_ram_release_drops_last_scanned_entry_before_rechecking_memory(monkeypatch):
-    monkeypatch.setattr(args, "cpu", True)
-    from comfy_execution import caching
-
     class Entry:
         outputs = ()
 
