@@ -167,7 +167,7 @@ SEEDANCE_25_26_MODEL_IDS = (
 
 SEEDANCE_MODEL_TOOLTIP = (
     "Seedance 2.6 for the newest model, 720p to 4k videos up to 30 seconds; "
-    "Seedance 2.6 Flash for lower-cost 720p and 1080p videos up to 30 seconds; "
+    "Seedance 2.6 Flash for lower-cost 480p to 1080p videos up to 30 seconds; "
     "Seedance 2.5 for 480p to 4k videos up to 30 seconds; "
     "Seedance 2.5 Draft for a quick 480p preview whose draft_task_id renders the 1080p or 4k final "
     "in the Seedance 2.5 Draft to Final Video node; "
@@ -2549,7 +2549,8 @@ _SEEDANCE2_PRICE_EXPR_TEMPLATE = """
                    $ratio = "3:4"  ? ($is480 ? 411.25   : $is1080 ? 2028      : $is4k ? 8100.6289 : 905.6719) :
                    $ratio = "21:9" ? ($is480 ? 418.5    : $is1080 ? 2037.9648 : $is4k ? 8100.2227 : 904.3945) :
                                      ($is480 ? 400.3125 : $is1080 ? 2025      : $is4k ? 8100      : 900);
-      $price := $contains($m, "2.6 flash") ? ($is1080 ? ($hasVideo ? 0.003575 : 0.006006) :
+      $price := $contains($m, "2.6 flash") ? ($is480  ? ($hasVideo ? 0.004576 : 0.007436) :
+                                              $is1080 ? ($hasVideo ? 0.003575 : 0.006006) :
                                                         ($hasVideo ? 0.004004 : 0.006721)) :
                 $contains($m, "2.6") ? ($is4k   ? ($hasVideo ? 0.004576 : 0.007436) :
                                         $is1080 ? ($hasVideo ? 0.011011 : 0.018304) :
@@ -2686,7 +2687,7 @@ class ByteDance2TextToVideoNode(IO.ComfyNode):
                     "model",
                     options=[
                         IO.DynamicCombo.Option("Seedance 2.6", _seedance25_text_inputs(["720p", "1080p", "4k"])),
-                        IO.DynamicCombo.Option("Seedance 2.6 Flash", _seedance25_text_inputs(["720p", "1080p"])),
+                        IO.DynamicCombo.Option("Seedance 2.6 Flash", _seedance25_text_inputs(["480p", "720p", "1080p"])),
                         IO.DynamicCombo.Option("Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"])),
                         IO.DynamicCombo.Option("Seedance 2.5 Draft", _seedance25_text_inputs(["480p"])),
                         IO.DynamicCombo.Option("Seedance 2.5 Flash", _seedance25_text_inputs(["480p", "720p"])),
@@ -2777,7 +2778,7 @@ class ByteDance2FirstLastFrameNode(IO.ComfyNode):
                             "Seedance 2.6", _seedance25_text_inputs(["720p", "1080p", "4k"], with_ratio=False)
                         ),
                         IO.DynamicCombo.Option(
-                            "Seedance 2.6 Flash", _seedance25_text_inputs(["720p", "1080p"], with_ratio=False)
+                            "Seedance 2.6 Flash", _seedance25_text_inputs(["480p", "720p", "1080p"], with_ratio=False)
                         ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"], with_ratio=False)
@@ -3069,7 +3070,7 @@ class ByteDance2ReferenceNodeV2(IO.ComfyNode):
                         IO.DynamicCombo.Option(
                             "Seedance 2.6 Flash",
                             _seedance25_reference_inputs(
-                                ["720p", "1080p"], SEEDANCE_MODELS["Seedance 2.6 Flash"], with_task_type=True
+                                ["480p", "720p", "1080p"], SEEDANCE_MODELS["Seedance 2.6 Flash"], with_task_type=True
                             ),
                         ),
                         IO.DynamicCombo.Option(
