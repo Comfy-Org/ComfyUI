@@ -892,10 +892,17 @@ def get_audio_embed_bucket_fps(audio_embed, fps=16, batch_frames=81, m=0, video_
     return batch_audio_eb, min_batch_num
 
 
+def _wan_audio_layers(audio_encoder_output):
+    layers = audio_encoder_output.get("encoded_audio_all_layers")
+    if not layers:
+        raise ValueError("Wan requires per-layer audio features. Select the audio encoder recommended for this Wan workflow in Load Audio Encoder.")
+    return layers
+
+
 def wan_sound_to_video(positive, negative, vae, width, height, length, batch_size, frame_offset=0, ref_image=None, audio_encoder_output=None, control_video=None, ref_motion=None, ref_motion_latent=None):
     latent_t = ((length - 1) // 4) + 1
     if audio_encoder_output is not None:
-        feat = torch.cat(audio_encoder_output["encoded_audio_all_layers"])
+        feat = torch.cat(_wan_audio_layers(audio_encoder_output))
         video_rate = 30
         fps = 16
         feat = linear_interpolation(feat, input_fps=50, output_fps=video_rate)
@@ -1090,7 +1097,7 @@ class WanHuMoImageToVideo(io.ComfyNode):
             negative = node_helpers.conditioning_set_values(negative, {"reference_latents": [zero_latent]}, append=True)
 
         if audio_encoder_output is not None:
-            audio_emb = torch.stack(audio_encoder_output["encoded_audio_all_layers"], dim=2)
+            audio_emb = torch.stack(_wan_audio_layers(audio_encoder_output), dim=2)
             audio_len = audio_encoder_output["audio_samples"] // 640
             audio_emb = audio_emb[:, :audio_len * 2]
 
@@ -1604,7 +1611,7 @@ class WanInfiniteTalkToVideo(io.ComfyNode):
         for audio_encoder_output in [audio_encoder_output_1, audio_encoder_output_2]:
             if audio_encoder_output is None:
                 continue
-            all_layers = audio_encoder_output["encoded_audio_all_layers"]
+            all_layers = _wan_audio_layers(audio_encoder_output)
             encoded_audio = torch.stack(all_layers, dim=0).squeeze(1)[1:]  # shape: [num_layers, T, 512]
             encoded_audio = linear_interpolation(encoded_audio, input_fps=50, output_fps=25).movedim(0, 1) # shape: [T, num_layers, 512]
             encoded_audio_list.append(encoded_audio)

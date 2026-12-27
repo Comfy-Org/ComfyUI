@@ -59,7 +59,7 @@ class KandinskyS2VImageToVideo(io.ComfyNode):
         return io.Schema(
             node_id="KandinskyS2VImageToVideo",
             category="model/conditioning/kandinsky",
-            description="Conditions one chunk of a Kandinsky S2V talking video on a reference image and speech. For a longer video, pass the chunks generated so far, joined with Batch Latents, as previous_latent: the new chunk continues from the last one and takes the next part of the speech.",
+            description="Conditions one chunk of a Kandinsky S2V talking video on a reference image and speech. To continue, use Batch Latents to join all previous chunks in order. They must have the same frame count.",
             inputs=[
                 io.Conditioning.Input("positive"),
                 io.Conditioning.Input("negative"),
@@ -69,7 +69,7 @@ class KandinskyS2VImageToVideo(io.ComfyNode):
                 io.Int.Input("length", default=125, min=1, max=nodes.MAX_RESOLUTION, step=4),
                 io.Image.Input("reference_image"),
                 io.AudioEncoderOutput.Input("audio_encoder_output", optional=True, tooltip="For a partial final chunk, append silence to the audio before encoding so it covers the full chunk. Missing encoded frames otherwise use zero embeddings."),
-                io.Latent.Input("previous_latent", optional=True, tooltip="The chunks generated so far, one per batch entry."),
+                io.Latent.Input("previous_latent", optional=True, tooltip="Connect all previous chunks in order, one per batch entry, with the same frame count. Passing only the last chunk after several chunks will misalign the speech."),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="positive"),
