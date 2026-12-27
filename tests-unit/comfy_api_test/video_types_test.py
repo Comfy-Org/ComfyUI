@@ -1360,6 +1360,34 @@ def test_trim_keeps_concatenation_rate_after_removing_first_clip(first_fps, seco
         os.unlink(second)
 
 
+@pytest.mark.parametrize("tail_frames", [25, 26])
+def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_frames):
+    slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    try:
+        parent = VideoFromList([VideoFromFile(slow), VideoFromFile(fast)])
+        tail = parent.as_trimmed((50 - tail_frames) / 25, tail_frames / 25)
+        joined = VideoFromList([VideoFromFile(fast), tail])
+        expected = tail.get_components().images.repeat_interleave(2, dim=0)
+        torch.testing.assert_close(joined.get_components().images[50:], expected)
+        assert transcode_and_probe(joined)["frames"] == 50 + 2 * tail_frames
+    finally:
+        os.unlink(slow)
+        os.unlink(fast)
+
+
+def test_trimmed_partial_frame_has_the_same_count_after_export():
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    try:
+        tail = VideoFromList([VideoFromFile(fast), VideoFromFile(slow)]).as_trimmed(1, 0.064)
+        assert transcode_and_probe(tail)["frames"] == 3
+        assert len(tail.get_components().images) == tail.get_frame_count() == 3
+    finally:
+        os.unlink(fast)
+        os.unlink(slow)
+
+
 @pytest.mark.parametrize(
     "frame_count,source_rate,target_rate,expected",
     [

@@ -444,7 +444,7 @@ def conformed_output_slot(start, end, last_slot):
     return None if slot == last_slot or slot >= end else slot
 
 
-def conformed_frame_indices(frame_count, source_rate, target_rate):
+def conformed_frame_indices(frame_count, source_rate, target_rate, duration=None):
     slots_per_frame = Fraction(target_rate) / Fraction(source_rate)
     indices = []
     for index in range(frame_count):
@@ -452,14 +452,18 @@ def conformed_frame_indices(frame_count, source_rate, target_rate):
         if slot is not None:
             indices.extend(indices[-1:] * (slot - len(indices)))
             indices.append(index)
-    indices.extend(indices[-1:] * (math.floor(frame_count * slots_per_frame + Fraction(1, 2)) - len(indices)))
+    end = frame_count * slots_per_frame
+    if duration:
+        # A trim can end partway through the last frame. Only repeat it up to the cut.
+        end = min(end, duration * target_rate)
+    indices.extend(indices[-1:] * (math.floor(end + Fraction(1, 2)) - len(indices)))
     return indices
 
 
-def conformed_frame_count(frame_count, source_rate, target_rate):
+def conformed_frame_count(frame_count, source_rate, target_rate, duration=None):
     if source_rate == target_rate:
         return frame_count
-    return len(conformed_frame_indices(frame_count, source_rate, target_rate))
+    return len(conformed_frame_indices(frame_count, source_rate, target_rate, duration))
 
 
 def conformed_waveform(audio, sample_rate, channels):
@@ -1567,7 +1571,15 @@ class VideoFromList(VideoInput):
                     self._timeline_rate = video._timeline_rate
                 if video.complete_audio is not None:
                     inherited_audio = video.complete_audio
-                self.videos.extend(video.videos)
+                # Flattening a retimed trim into a different timeline restores discarded frames.
+                if (
+                    self.videos and video._timeline_rate is not None
+                    and video._timeline_rate != self.get_frame_rate()
+                    and any(clip.get_frame_rate() != video._timeline_rate for clip in video.videos)
+                ):
+                    self.videos.append(video)
+                else:
+                    self.videos.extend(video.videos)
             elif not isinstance(video, VideoFromFile):
                 buffer = io.BytesIO()
                 video.save_to(buffer, format=VideoContainer.MKV, codec=codec)
@@ -1579,17 +1591,24 @@ class VideoFromList(VideoInput):
         self.complete_audio = complete_audio if complete_audio is not None else inherited_audio
         self.__buffer = None
 
+    @staticmethod
+    def _trim_duration(video):
+        return video.get_active_trim_window()[1] if isinstance(video, VideoFromFile) else None
+
     def get_components(self) -> VideoComponents:
         components = [video.get_components() for video in self.videos]
         frame_rate = self._timeline_rate or components[0].frame_rate
 
-        def conformed_frames(frames, source_rate):
+        def conformed_frames(video, frames, source_rate):
             if source_rate == frame_rate:
                 return frames
-            return frames[conformed_frame_indices(len(frames), source_rate, frame_rate)]
+            return frames[conformed_frame_indices(len(frames), source_rate, frame_rate, self._trim_duration(video))]
 
         try:
-            images = torch.cat([conformed_frames(component.images, component.frame_rate) for component in components])
+            images = torch.cat([
+                conformed_frames(video, component.images, component.frame_rate)
+                for video, component in zip(self.videos, components)
+            ])
         except RuntimeError as error:
             raise ValueError("Accumulated videos have incompatible frame dimensions") from error
 
@@ -1615,7 +1634,10 @@ class VideoFromList(VideoInput):
 
         alphas = [component.alpha for component in components]
         alpha = (
-            torch.cat([conformed_frames(component.alpha, component.frame_rate) for component in components])
+            torch.cat([
+                conformed_frames(video, component.alpha, component.frame_rate)
+                for video, component in zip(self.videos, components)
+            ])
             if all(value is not None for value in alphas)
             else None
         )
@@ -1657,7 +1679,7 @@ class VideoFromList(VideoInput):
     def get_frame_count(self):
         frame_rate = self.get_frame_rate()
         return sum(
-            conformed_frame_count(video.get_frame_count(), video.get_frame_rate(), frame_rate)
+            conformed_frame_count(video.get_frame_count(), video.get_frame_rate(), frame_rate, self._trim_duration(video))
             for video in self.videos
         )
 
@@ -1737,9 +1759,26 @@ class VideoFromList(VideoInput):
                 video_stream_chroma_subsampling(video_stream),
             )
 
+        # Keep nested trims lazy until export, when the muxer needs file-backed inputs.
+        sources = []
+        for video in self.videos:
+            if isinstance(video, VideoFromList):
+                if len(video.videos) == 1:
+                    video = VideoFromFile(video.get_stream_source())
+                else:
+                    # A cut can start with a single frame. Encode the selected sequence together
+                    # so packet offsets between short clips cannot stretch the intermediate video.
+                    buffer = io.BytesIO()
+                    components = VideoFromComponents(
+                        video.get_components(), video.get_bit_depth(), video.get_color_space()
+                    )
+                    components.save_to(buffer, format=VideoContainer.MKV)
+                    del components
+                    video = VideoFromFile(buffer)
+            sources.append(video)
         source_signatures = []
         shared_encode = crf is not None or color_space is not None or chroma_subsampling is not None
-        for video in self.videos:
+        for video in sources:
             with av.open(video.get_stream_source()) as container:
                 current_signature = encoded_signature(container)
                 source_signatures.append(current_signature)
@@ -1759,13 +1798,15 @@ class VideoFromList(VideoInput):
         target_codec = requested_codec if requested_codec != VideoCodec.AUTO else output_codec
         target_bit_depth = bit_depth if bit_depth is not None else source_signatures[0][4]
         target_color_space = color_space if color_space is not None else source_signatures[0][5]
+        if target_color_space is None and any(isinstance(v, VideoFromList) and len(v.videos) > 1 for v in self.videos):
+            target_color_space = self.get_color_space()
         target_frame_rate = Fraction(self.get_frame_rate())
         target_audio_rate = source_signatures[0][6]
         target_audio_layout = source_signatures[0][7]
         target_chroma_subsampling = chroma_subsampling if chroma_subsampling is not None else source_signatures[0][8]
 
         try:
-            for index, video in enumerate(self.videos):
+            for index, video in enumerate(sources):
                 container = av.open(video.get_stream_source())
                 current_signature = encoded_signature(container)
                 if shared_encode:
