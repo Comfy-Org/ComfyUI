@@ -181,10 +181,16 @@ def _decode_selected_frames(video: Input.Video, indices: list[int]) -> Input.Vid
     if last_frame is None:
         raise ValueError("Sample Video Frame: no frames could be decoded from the video")
     fallback = None
-    if any(i not in frames_by_idx for i in indices):
+    missing = sorted(i for i in indices if i not in frames_by_idx)
+    if missing:
         # Clamp missing indices to the last decoded frame of the window: the frame count
         # can be estimated above the real number of frames (duration x average_rate).
         fallback = torch.from_numpy(last_frame.to_ndarray(format="rgb24")).float() / 255.0
+        logging.warning(
+            "Sample Video Frame: requested indices %s are past the last decodable "
+            "frame of the trim window; clamping them to it.",
+            missing,
+        )
     stacked = torch.stack([frames_by_idx.get(i, fallback) for i in indices])
     return InputImpl.VideoFromComponents(
         Types.VideoComponents(images=stacked, frame_rate=video.get_frame_rate())
