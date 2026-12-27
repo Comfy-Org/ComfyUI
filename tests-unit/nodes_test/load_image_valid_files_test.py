@@ -22,6 +22,7 @@ from nodes import LoadImage  # noqa: E402
 
 @pytest.fixture
 def input_directory(tmp_path):
+    """Point the input directory at a temporary folder and restore it after the test."""
     original = folder_paths.get_input_directory()
     folder_paths.set_input_directory(str(tmp_path))
     try:
@@ -34,6 +35,7 @@ def input_directory(tmp_path):
 @pytest.mark.parametrize("annotated", [False, True])
 @pytest.mark.parametrize("spaced_name", [False, True])
 def test_real_png_pixels_mask_hash_and_replacement(input_directory, mode, annotated, spaced_name):
+    """Real PNG decode: pixels, mask inversion, cache hash and same-file replacement."""
     name = " image with spaces.png " if spaced_name else "image.png"
     path = input_directory / name
     rgb = np.array(
