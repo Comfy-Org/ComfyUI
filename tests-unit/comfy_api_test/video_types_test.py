@@ -1340,6 +1340,26 @@ def test_concatenation_conforms_clips_to_the_first_clip_frame_rate(first_fps, se
         os.unlink(second)
 
 
+@pytest.mark.parametrize("first_fps,second_fps", [(25, 50), (50, 25)])
+def test_trim_keeps_concatenation_rate_after_removing_first_clip(first_fps, second_fps):
+    first = create_transcode_source(frames=first_fps, fps=first_fps, audio_streams=0)
+    second = create_transcode_source(frames=second_fps, fps=second_fps, audio_streams=0)
+    try:
+        video = VideoFromList([VideoFromFile(first), VideoFromFile(second)])
+        tail = video.as_trimmed(1, 1)
+        assert tail.get_frame_rate() == first_fps
+        assert tail.get_frame_count() == first_fps
+        components = tail.get_components()
+        assert components.frame_rate == first_fps
+        torch.testing.assert_close(components.images, video.get_components().images[first_fps:])
+        assert transcode_and_probe(tail)["frames"] == first_fps
+        assert tail.as_cropped(0, 0, 8, 8).get_frame_rate() == first_fps
+        assert VideoFromList([tail, video]).get_frame_rate() == first_fps
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
 @pytest.mark.parametrize(
     "frame_count,source_rate,target_rate,expected",
     [

@@ -1558,10 +1558,13 @@ class VideoFromList(VideoInput):
         complete_audio: AudioInput | None = None,
         codec: VideoCodec = VideoCodec.AUTO,
     ):
+        self._timeline_rate: Fraction | None = None
         self.videos = []
         inherited_audio = None
         for video in videos:
             if isinstance(video, VideoFromList):
+                if not self.videos:
+                    self._timeline_rate = video._timeline_rate
                 if video.complete_audio is not None:
                     inherited_audio = video.complete_audio
                 self.videos.extend(video.videos)
@@ -1578,7 +1581,7 @@ class VideoFromList(VideoInput):
 
     def get_components(self) -> VideoComponents:
         components = [video.get_components() for video in self.videos]
-        frame_rate = components[0].frame_rate
+        frame_rate = self._timeline_rate or components[0].frame_rate
 
         def conformed_frames(frames, source_rate):
             if source_rate == frame_rate:
@@ -1659,7 +1662,7 @@ class VideoFromList(VideoInput):
         )
 
     def get_frame_rate(self):
-        return self.videos[0].get_frame_rate()
+        return self._timeline_rate or self.videos[0].get_frame_rate()
 
     def save_to(self, path, format=VideoContainer.AUTO, codec=VideoCodec.AUTO, metadata=None,
                 bit_depth=None, crf=None, color_space=None, preset=None, chroma_subsampling=None):
@@ -1756,7 +1759,7 @@ class VideoFromList(VideoInput):
         target_codec = requested_codec if requested_codec != VideoCodec.AUTO else output_codec
         target_bit_depth = bit_depth if bit_depth is not None else source_signatures[0][4]
         target_color_space = color_space if color_space is not None else source_signatures[0][5]
-        target_frame_rate = Fraction(self.videos[0].get_frame_rate())
+        target_frame_rate = Fraction(self.get_frame_rate())
         target_audio_rate = source_signatures[0][6]
         target_audio_layout = source_signatures[0][7]
         target_chroma_subsampling = chroma_subsampling if chroma_subsampling is not None else source_signatures[0][8]
@@ -1916,10 +1919,15 @@ class VideoFromList(VideoInput):
                 "waveform": audio["waveform"][..., start_sample:end_sample],
                 "sample_rate": sample_rate,
             })
-        return VideoFromList(selected, audio)
+        # The first surviving clip can have a different rate from the original timeline.
+        trimmed = VideoFromList(selected, audio)
+        trimmed._timeline_rate = self.get_frame_rate()
+        return trimmed
 
     def as_cropped(self, x=0, y=0, width=0, height=0):
-        return VideoFromList(
+        cropped = VideoFromList(
             [video.as_cropped(x, y, width, height) for video in self.videos],
             self.complete_audio,
         )
+        cropped._timeline_rate = self._timeline_rate
+        return cropped
