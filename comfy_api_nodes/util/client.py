@@ -608,6 +608,7 @@ async def router_op_raw(
     model: str,
     *,
     data: dict[str, Any] | BaseModel,
+    max_poll_attempts: int = _ROUTER_MAX_POLL_ATTEMPTS,
 ) -> dict[str, Any]:
     requests_path = f"/v2/models/{model}/requests"
     submit = await sync_op_raw(
@@ -625,7 +626,7 @@ async def router_op_raw(
         queued_statuses=["queued"],
         poll_interval=_ROUTER_POLL_INTERVAL,
         max_poll_interval=_ROUTER_MAX_POLL_INTERVAL,
-        max_poll_attempts=_ROUTER_MAX_POLL_ATTEMPTS,
+        max_poll_attempts=max_poll_attempts,
         server_estimate_includes_queue=False,
         cancel_endpoint=ApiEndpoint(path=f"{path}/cancel", method="PUT"),
     )
@@ -647,8 +648,11 @@ async def router_op(
     *,
     response_model: type[M],
     data: dict[str, Any] | BaseModel,
+    max_poll_attempts: int = _ROUTER_MAX_POLL_ATTEMPTS,
 ) -> M:
-    return _validate_or_raise(response_model, await router_op_raw(cls, model, data=data))
+    return _validate_or_raise(
+        response_model, await router_op_raw(cls, model, data=data, max_poll_attempts=max_poll_attempts)
+    )
 
 
 async def router_sync_op(

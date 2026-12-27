@@ -365,6 +365,11 @@ SEEDANCE2_REF_VIDEO_PIXEL_LIMITS = {
         "1080p": {"min": 407_696, "max": 8_847_360},
         "4k": {"min": 407_696, "max": 8_847_360},
     },
+    "dreamina-seedance-2-6-flash-261215": {
+        "480p": {"min": 407_696, "max": 8_847_360},
+        "720p": {"min": 407_696, "max": 8_847_360},
+        "1080p": {"min": 407_696, "max": 8_847_360},
+    },
 }
 
 SEEDANCE2_REFERENCE_LIMITS_DEFAULT = {
@@ -390,6 +395,12 @@ SEEDANCE2_REFERENCE_LIMITS = {
         "max_images": 30,
         "max_videos": 10,
         "max_audios": 10,
+        "max_total_seconds": 30.1,
+    },
+    "dreamina-seedance-2-6-flash-261215": {
+        "max_images": 10,
+        "max_videos": 5,
+        "max_audios": 5,
         "max_total_seconds": 30.1,
     },
 }
