@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import comfy.model_prefetch
 import comfy.ops
 from .whisper import WhisperFeatureExtractor, EncoderLayer
 
@@ -53,8 +54,11 @@ class Qwen25OmniAudioEncoder(nn.Module):
             x = F.gelu(self.conv1(x))
             x = F.gelu(self.conv2(x)).transpose(1, 2)
             x = x + comfy.ops.cast_to_input(sinusoids(x.shape[1], x.shape[2], x.device), x)
+            queue = comfy.model_prefetch.make_prefetch_queue(list(self.layers), x.device, {"prefetch_dynamic_vbars": True})
             for layer in self.layers:
+                comfy.model_prefetch.prefetch_queue_pop(queue, x.device, layer, malloc_scope="block")
                 x = layer(x)
+            comfy.model_prefetch.prefetch_queue_pop(queue, x.device, None, malloc_scope="block")
             out.append(x.reshape(batch, -1, x.shape[-1]))
 
         x = torch.cat(out, dim=1)

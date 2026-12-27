@@ -3253,7 +3253,12 @@ class KandinskyS2V(BaseModel):
 
         reference_motion = kwargs.get("reference_motion", None)
         if reference_motion is not None:
-            out['reference_motion'] = comfy.conds.CONDRegular(self.process_latent_in(reference_motion))
+            frames = sum(self.diffusion_model.memory_frames)
+            # Short chunks can span only part of the motion history.
+            tail = reference_motion[-math.ceil(frames / reference_motion.shape[2]):]
+            motion = tail.movedim(0, 1).flatten(1, 2)[None, :, -frames:]
+            motion = torch.nn.functional.pad(motion, (0, 0, 0, 0, frames - motion.shape[2], 0))
+            out['reference_motion'] = comfy.conds.CONDRegular(self.process_latent_in(motion))
         return out
 
     def extra_conds_shapes(self, **kwargs):

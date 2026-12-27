@@ -7,7 +7,7 @@ import comfy.model_management
 import comfy.ops
 import comfy.quant_ops
 import comfy.model_prefetch
-from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, attention_flash, attention_pytorch, optimized_attention
+from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention, optimized_attention_masked
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.flux.layers import EmbedND
 
@@ -468,9 +468,7 @@ class FrameAlignedCrossAttention(CrossAttention):
         mask = torch.zeros(valid.shape, dtype=q.dtype, device=x.device).masked_fill_(~valid, -torch.finfo(q.dtype).max).repeat(B, 1).unsqueeze(1)
         q = AttentionTensorContainer(q.reshape(B * frames, N // frames, H, D).transpose(1, 2))
         k, v = AttentionTensorContainer(k.transpose(1, 2)), AttentionTensorContainer(v.transpose(1, 2))
-        # Flash attention cannot apply the frame mask. Select its SDPA fallback directly.
-        attn = attention_pytorch if optimized_attention is attention_flash else optimized_attention
-        out = attn(q, k, v, heads=self.num_heads, mask=mask, preferred_attention=self.comfy_attention, skip_reshape=True, transformer_options=transformer_options)
+        out = optimized_attention_masked(q, k, v, heads=self.num_heads, mask=mask, preferred_attention=self.comfy_attention, skip_reshape=True, transformer_options=transformer_options)
         return self.out_layer(out.reshape(B, N, -1))
 
 
@@ -604,8 +602,11 @@ class KandinskyS2V(nn.Module):
         time_embed_split = torch.stack((time_embed_clean, time_embed), dim=1)
 
         freqs_text = self.rope_1d(torch.arange(context.shape[1], device=device, dtype=torch.float32))
+        queue = comfy.model_prefetch.make_prefetch_queue(list(self.text_transformer_blocks), device, transformer_options)
         for block in self.text_transformer_blocks:
+            comfy.model_prefetch.prefetch_queue_pop(queue, device, block, malloc_scope="block")
             context = block(context, time_embed, freqs_text, transformer_options=transformer_options)
+        comfy.model_prefetch.prefetch_queue_pop(queue, device, None, malloc_scope="block")
 
         visual, visual_ids = self.embed(self.visual_embeddings, x, 0, 1)
         frames, h, w = x.shape[2] // self.patch_size[0], x.shape[3] // self.patch_size[1], x.shape[4] // self.patch_size[2]
@@ -615,8 +616,11 @@ class KandinskyS2V(nn.Module):
             audio_embed = self.audio_embeddings(audio_embed)
             audio_lengths = frame_aligned_lengths(audio_embed.shape[1], frames)
             freqs_audio = self.rope_1d(torch.tensor([i for i, n in enumerate(audio_lengths) for _ in range(n)], device=device, dtype=torch.float32))
+            queue = comfy.model_prefetch.make_prefetch_queue(list(self.audio_transformer_blocks), device, transformer_options)
             for block in self.audio_transformer_blocks:
+                comfy.model_prefetch.prefetch_queue_pop(queue, device, block, malloc_scope="block")
                 audio_embed = block(audio_embed, freqs_audio, transformer_options=transformer_options)
+            comfy.model_prefetch.prefetch_queue_pop(queue, device, None, malloc_scope="block")
 
         # the first chunk has no previous one: its memory is zeros
         if reference_motion is None:
@@ -669,10 +673,17 @@ class KandinskyS2V(nn.Module):
         # pi-Flow: the heads predict velocities on a grid across a step; integrate their interpolation from this sigma
         # to the next one of the schedule and return the constant velocity that an Euler step turns into the same result
         sigma = float(timestep[0]) / 1000
-        later = [s for s in transformer_options["sample_sigmas"].tolist() if s < sigma - 1e-5]
-        if len(later) == 0:
-            return grid[:, -1]  # no step left: the policy's velocity at the start of a step
-        sigma_next = max(later)
+        sigmas = transformer_options["sample_sigmas"].tolist()
+        # Tolerance applies to the current timestep, not the distance to the next step.
+        index = min(range(len(sigmas)), key=lambda i: abs(sigmas[i] - sigma), default=None)
+        if index is not None and abs(sigmas[index] - sigma) <= 1e-5:
+            if index + 1 == len(sigmas) or sigmas[index + 1] == sigmas[index]:
+                return grid[:, -1]
+            sigma_next = sigmas[index + 1]
+        else:
+            sigma_next = max((s for s in sigmas if s < sigma), default=None)
+            if sigma_next is None:
+                return grid[:, -1]
         shift, eps, n = self.piflow_shift, 1e-6, self.n_grid
         raw_src, raw_dst = (s / (shift + (1 - shift) * s) for s in (sigma, sigma_next))
         segment = max(raw_src - raw_dst, eps)

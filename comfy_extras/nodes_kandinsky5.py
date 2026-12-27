@@ -87,10 +87,7 @@ class KandinskyS2VImageToVideo(io.ComfyNode):
         frame_offset = 0
         if previous_latent is not None:
             previous = previous_latent["samples"]
-            # the model reads the last 30 latent frames generated so far, which may span several short chunks
-            tail = previous[-math.ceil(30 / previous.shape[2]):]
-            motion = tail.movedim(0, 1).flatten(1, 2)[None, :, -30:]
-            values["reference_motion"] = torch.nn.functional.pad(motion, (0, 0, 0, 0, 30 - motion.shape[2], 0))
+            values["reference_motion"] = previous
             frame_offset = previous.shape[0] * ((previous.shape[2] - 1) * 4 + 1)
 
         positive = node_helpers.conditioning_set_values(positive, values)
