@@ -1295,7 +1295,13 @@ class VideoFromFile(VideoInput):
                             last_output_slot = output_slot
                         last_video_pts = frame.pts
                         last_video_end = frame.pts + frame_duration
-                        video_frame_durations[frame.pts] = frame_duration
+                        if preserve_source_timestamps:
+                            video_frame_durations[frame.pts] = frame_duration
+                        else:
+                            # A conformed frame lasts one encoder tick, not one source duration.
+                            frame.pts = output_slot
+                            frame.time_base = 1 / rate
+                            video_frame_durations[output_slot] = 1
                         # the decoded pict_type would force x264's frame types (intra-only
                         # sources like MJPEG/ProRes would come out all-keyframe)
                         frame.pict_type = 0
@@ -1346,7 +1352,7 @@ class VideoFromFile(VideoInput):
             window_fill = last_video_end - last_video_pts if video_done and last_video_pts is not None else 0
             for out_packet in out_video.encode(None):
                 duration = video_frame_durations.pop(out_packet.pts, 0)
-                if out_packet.pts == last_video_pts:
+                if preserve_source_timestamps and out_packet.pts == last_video_pts:
                     duration = max(duration, window_fill)
                 out_packet.duration = duration
                 output.mux(out_packet)
@@ -1561,19 +1567,21 @@ class VideoFromList(VideoInput):
         videos: list[VideoInput],
         complete_audio: AudioInput | None = None,
         codec: VideoCodec = VideoCodec.AUTO,
+        *,
+        _timeline_rate: Fraction | None = None,
     ):
-        self._timeline_rate: Fraction | None = None
+        self._timeline_rate = _timeline_rate
         self.videos = []
         inherited_audio = None
         for video in videos:
             if isinstance(video, VideoFromList):
-                if not self.videos:
+                if not self.videos and self._timeline_rate is None:
                     self._timeline_rate = video._timeline_rate
                 if video.complete_audio is not None:
                     inherited_audio = video.complete_audio
                 # Flattening a retimed trim into a different timeline restores discarded frames.
                 if (
-                    self.videos and video._timeline_rate is not None
+                    video._timeline_rate is not None
                     and video._timeline_rate != self.get_frame_rate()
                     and any(clip.get_frame_rate() != video._timeline_rate for clip in video.videos)
                 ):
@@ -1763,18 +1771,12 @@ class VideoFromList(VideoInput):
         sources = []
         for video in self.videos:
             if isinstance(video, VideoFromList):
-                if len(video.videos) == 1:
-                    video = VideoFromFile(video.get_stream_source())
-                else:
-                    # A cut can start with a single frame. Encode the selected sequence together
-                    # so packet offsets between short clips cannot stretch the intermediate video.
-                    buffer = io.BytesIO()
-                    components = VideoFromComponents(
-                        video.get_components(), video.get_bit_depth(), video.get_color_space()
-                    )
-                    components.save_to(buffer, format=VideoContainer.MKV)
-                    del components
-                    video = VideoFromFile(buffer)
+                # Stream through the nested timeline without materializing decoded frames.
+                # Use lossless H.264 so only the final encoder applies the requested quality.
+                buffer = io.BytesIO()
+                video.save_to(buffer, format=VideoContainer.MP4, codec=VideoCodec.H264, crf=0,
+                              chroma_subsampling=chroma_subsampling or video.get_chroma_subsampling())
+                video = VideoFromFile(buffer)
             sources.append(video)
         source_signatures = []
         shared_encode = crf is not None or color_space is not None or chroma_subsampling is not None
@@ -1961,14 +1963,11 @@ class VideoFromList(VideoInput):
                 "sample_rate": sample_rate,
             })
         # The first surviving clip can have a different rate from the original timeline.
-        trimmed = VideoFromList(selected, audio)
-        trimmed._timeline_rate = self.get_frame_rate()
-        return trimmed
+        return VideoFromList(selected, audio, _timeline_rate=self.get_frame_rate())
 
     def as_cropped(self, x=0, y=0, width=0, height=0):
-        cropped = VideoFromList(
+        return VideoFromList(
             [video.as_cropped(x, y, width, height) for video in self.videos],
             self.complete_audio,
+            _timeline_rate=self._timeline_rate,
         )
-        cropped._timeline_rate = self._timeline_rate
-        return cropped

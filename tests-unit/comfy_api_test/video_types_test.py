@@ -1361,7 +1361,7 @@ def test_trim_keeps_concatenation_rate_after_removing_first_clip(first_fps, seco
 
 
 @pytest.mark.parametrize("tail_frames", [25, 26])
-def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_frames):
+def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_frames, monkeypatch):
     slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
     fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
     try:
@@ -1370,7 +1370,15 @@ def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_fr
         joined = VideoFromList([VideoFromFile(fast), tail])
         expected = tail.get_components().images.repeat_interleave(2, dim=0)
         torch.testing.assert_close(joined.get_components().images[50:], expected)
-        assert transcode_and_probe(joined)["frames"] == 50 + 2 * tail_frames
+        retrimmed = joined.as_trimmed(1, tail_frames / 25)
+        torch.testing.assert_close(retrimmed.get_components().images, expected)
+
+        def unexpected_decode():
+            pytest.fail("Export must not materialize the entire tail")
+
+        monkeypatch.setattr(tail, "get_components", unexpected_decode)
+        exported = VideoFromFile(joined.get_stream_source()).get_components().images
+        torch.testing.assert_close(exported[50:], expected, atol=4 / 255, rtol=0)
     finally:
         os.unlink(slow)
         os.unlink(fast)
