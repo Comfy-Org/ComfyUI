@@ -76,3 +76,20 @@ class TestDecodeSelectedFrames:
         # A window that lies entirely beyond the clip decodes nothing.
         with pytest.raises(ValueError):
             _decode(video_path, [0], trim=(100.0, 1.0))
+
+    def test_trim_frame_count_matches_window(self, video_path):
+        # The frame count must agree with what the window actually decodes:
+        # get_frame_count is window-relative, so 12 decoded frames == 12 count.
+        video = VideoFromFile(video_path).as_trimmed(6 / FPS, 12 / FPS, strict_duration=False)
+        assert video.get_frame_count() == 12
+
+    def test_window_past_eof_clamps_to_last_real_frame(self, video_path):
+        # strict_duration=False lets the window run past the end of the clip;
+        # indices beyond the last real frame clamp to it (duration x rate rounds up).
+        video = VideoFromFile(video_path).as_trimmed(6 / FPS, 30 / FPS, strict_duration=False)
+        images = _decode_selected_frames(video, [0, 5, 100]).get_components().images
+        assert math.isclose(_mean(images, 0), 60, abs_tol=12)   # window frame 0 == source frame 6
+        assert math.isclose(_mean(images, 1), 110, abs_tol=12)  # window frame 5 == source frame 11
+        # Window frame 100 is past the last real frame (23): clamps to it, not to frame 0.
+        assert math.isclose(_mean(images, 2), 230, abs_tol=12)
+        assert not math.isclose(_mean(images, 2), 60, abs_tol=12)
