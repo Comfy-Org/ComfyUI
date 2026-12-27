@@ -677,7 +677,10 @@ class KandinskyS2V(nn.Module):
         # Tolerance applies to the current timestep, not the distance to the next step.
         index = min(range(len(sigmas)), key=lambda i: abs(sigmas[i] - sigma), default=None)
         if index is not None and abs(sigmas[index] - sigma) <= 1e-5:
-            if index + 1 == len(sigmas) or sigmas[index + 1] == sigmas[index]:
+            # Repeated sigmas give Euler zero-length steps before the next distinct target.
+            while index + 1 < len(sigmas) and sigmas[index + 1] == sigmas[index]:
+                index += 1
+            if index + 1 == len(sigmas):
                 return grid[:, -1]
             sigma_next = sigmas[index + 1]
         else:

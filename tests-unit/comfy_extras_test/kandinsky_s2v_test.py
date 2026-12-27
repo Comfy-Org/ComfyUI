@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from comfy.ldm.kandinsky5 import model
@@ -69,3 +70,19 @@ def test_piflow_preserves_close_sigma_steps():
     expected = model.KandinskyS2V.piflow_velocity(policy, grid, sigmas[1:2] * 1000, {"sample_sigmas": sigmas[1:]})
     torch.testing.assert_close(second, expected)
     assert not torch.allclose(second, first)
+
+
+@pytest.mark.parametrize("schedule, index", [
+    ([1.0, 1.0, 0.0], 1),
+    ([1.0, 0.8, 0.8, 0.8, 0.2, 0.0], 3),
+    ([1.0, 0.999995, 0.999995, 0.0], 2),
+    ([1.0, 0.5, 0.5], 2),
+])
+def test_piflow_duplicate_sigmas(schedule, index):
+    policy = SimpleNamespace(n_grid=2, piflow_shift=10.0)
+    grid = torch.tensor([[1.0, 3.0]])
+    sigmas = torch.tensor(schedule)
+    timestep = sigmas[index:index + 1] * 1000
+    actual = model.KandinskyS2V.piflow_velocity(policy, grid, timestep, {"sample_sigmas": sigmas})
+    expected = model.KandinskyS2V.piflow_velocity(policy, grid, timestep, {"sample_sigmas": sigmas[index:]})
+    torch.testing.assert_close(actual, expected)
