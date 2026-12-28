@@ -973,16 +973,17 @@ class ImageRotate(IO.ComfyNode):
 class ImageFlip(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = IO.MatchType.Template("input_type", [IO.Image, IO.Mask])
         return IO.Schema(
             node_id="ImageFlip",
-            search_aliases=["mirror", "reflect"],
-            display_name="Flip Image",
+            search_aliases=["mirror", "reflect", "flip mask"],
+            display_name="Flip Image/Mask",
             category="image/transform",
             inputs=[
-                IO.Image.Input("image"),
+                IO.MatchType.Input("image", template=template, display_name="image or mask"),
                 IO.Combo.Input("flip_method", options=["x-axis: vertically", "y-axis: horizontally"]),
             ],
-            outputs=[IO.Image.Output()],
+            outputs=[IO.MatchType.Output(template=template, display_name="flipped")],
         )
 
     @classmethod
