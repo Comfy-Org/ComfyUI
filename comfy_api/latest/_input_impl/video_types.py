@@ -456,6 +456,7 @@ def conformed_frame_indices(frame_count, source_rate, target_rate, duration=None
     if duration:
         # A trim can end partway through the last frame. Only repeat it up to the cut.
         end = min(end, duration * target_rate)
+        del indices[math.ceil(end):]
     indices.extend(indices[-1:] * (math.floor(end + Fraction(1, 2)) - len(indices)))
     return indices
 
@@ -1610,7 +1611,15 @@ class VideoFromList(VideoInput):
         return video.get_active_trim_window()[1] if isinstance(video, VideoFromFile) else None
 
     def get_components(self) -> VideoComponents:
-        components = [video.get_components() for video in self.videos]
+        return self._get_components(omit_audio=False)
+
+    def _get_components(self, omit_audio):
+        override = omit_audio or self.complete_audio is not None
+        components = [
+            video._get_components(omit_audio=True) if override and isinstance(video, VideoFromList)
+            else video.get_components()
+            for video in self.videos
+        ]
         frame_rate = self._timeline_rate or components[0].frame_rate
 
         def conformed_frames(video, frames, source_rate):
@@ -1627,7 +1636,9 @@ class VideoFromList(VideoInput):
             raise ValueError("Accumulated videos have incompatible frame dimensions") from error
 
         images = images[self._leading_frames:]
-        if self.complete_audio is not None:
+        if omit_audio:
+            audio = None
+        elif self.complete_audio is not None:
             sample_rate = int(self.complete_audio["sample_rate"])
             audio = AudioInput({
                 "waveform": self.complete_audio["waveform"][..., :round(len(images) / frame_rate * sample_rate)],
@@ -1694,16 +1705,28 @@ class VideoFromList(VideoInput):
 
     def get_frame_count(self):
         frame_rate = self.get_frame_rate()
-        return sum(
-            conformed_frame_count(video.get_frame_count(), video.get_frame_rate(), frame_rate, self._trim_duration(video))
-            for video in self.videos
-        ) - self._leading_frames
+        total = 0
+        for video in self.videos:
+            duration = self._trim_duration(video)
+            source_rate = video.get_frame_rate()
+            if duration and source_rate != frame_rate:
+                # File metadata rounds to the nearest frame, but decoding retains
+                # the frame that overlaps the end of a cut.
+                start, _ = video.get_active_trim_window()
+                duration = video.get_duration()
+                count = math.ceil(round((start + duration) * source_rate, 9)) - math.ceil(round(start * source_rate, 9))
+            else:
+                count = video.get_frame_count()
+            total += conformed_frame_count(count, source_rate, frame_rate, duration)
+        return total - self._leading_frames
 
     def get_frame_rate(self):
         return self._timeline_rate or self.videos[0].get_frame_rate()
 
     def save_to(self, path, format=VideoContainer.AUTO, codec=VideoCodec.AUTO, metadata=None,
-                bit_depth=None, crf=None, color_space=None, preset=None, chroma_subsampling=None):
+                bit_depth=None, crf=None, color_space=None, preset=None, chroma_subsampling=None, *, _omit_audio=False):
+        complete_audio = None if _omit_audio else self.complete_audio
+        omit_source_audio = _omit_audio or complete_audio is not None
         open_kwargs, output_format, output_codec = video_output_config(path, format, codec)
         requested_codec = VideoCodec(codec)
         output = None
@@ -1762,7 +1785,7 @@ class VideoFromList(VideoInput):
 
         def encoded_signature(container):
             video_stream = container.streams.video[0]
-            audio_stream = None if self.complete_audio is not None else last_decodable_audio_stream(container)
+            audio_stream = None if omit_source_audio else last_decodable_audio_stream(container)
             return (
                 video_stream.codec.canonical_name,
                 video_stream.codec_context.extradata,
@@ -1783,11 +1806,13 @@ class VideoFromList(VideoInput):
                 video = VideoFromList([video], _timeline_rate=self.get_frame_rate())
             if isinstance(video, VideoFromList):
                 # Stream through the nested timeline without materializing decoded frames.
-                # Use lossless H.264 so only the final encoder applies the requested quality.
+                # H.264 drops alpha. Keep the ProRes path for alpha-capable exports.
                 buffer = io.BytesIO()
-                video.save_to(buffer, format=VideoContainer.MP4, codec=VideoCodec.H264, crf=0,
+                intermediate = VideoCodec.PRORES if output_codec == VideoCodec.PRORES else VideoCodec.H264
+                video.save_to(buffer, codec=intermediate, crf=0,
                               bit_depth=bit_depth or self.get_bit_depth(),
-                              chroma_subsampling=chroma_subsampling or video.get_chroma_subsampling())
+                              chroma_subsampling=chroma_subsampling or self.get_chroma_subsampling(),
+                              _omit_audio=omit_source_audio)
                 video = VideoFromFile(buffer, start_time=float(skip / self.get_frame_rate()))
             sources.append(video)
         source_signatures = []
@@ -1858,7 +1883,7 @@ class VideoFromList(VideoInput):
                         raise ValueError(f"Video chunk {index} could not be encoded compatibly: {differences}")
                 with container:
                     video_stream = container.streams.video[0]
-                    audio_stream = None if self.complete_audio is not None else last_decodable_audio_stream(container)
+                    audio_stream = None if omit_source_audio else last_decodable_audio_stream(container)
                     if index == 0:
                         signature = current_signature
                         output = av.open(path, **open_kwargs)
@@ -1866,9 +1891,9 @@ class VideoFromList(VideoInput):
                         output_video = output.add_stream_from_template(video_stream, opaque=True)
                         if video_stream.codec.canonical_name == "prores":
                             output_video.codec_context.codec_tag = video_stream.codec_context.codec_tag
-                        if self.complete_audio is not None:
-                            source_rate = int(self.complete_audio["sample_rate"])
-                            channels = self.complete_audio["waveform"].shape[1]
+                        if complete_audio is not None:
+                            source_rate = int(complete_audio["sample_rate"])
+                            channels = complete_audio["waveform"].shape[1]
                             layout = {1: "mono", 2: "stereo", 6: "5.1"}.get(channels, "stereo")
                         elif audio_stream is not None:
                             source_rate = audio_stream.sample_rate
@@ -1908,9 +1933,9 @@ class VideoFromList(VideoInput):
                         )
 
             if output_audio is not None:
-                if self.complete_audio is not None:
-                    source_rate = int(self.complete_audio["sample_rate"])
-                    waveform = self.complete_audio["waveform"][0, :, : round(source_rate * float(video_offset))]
+                if complete_audio is not None:
+                    source_rate = int(complete_audio["sample_rate"])
+                    waveform = complete_audio["waveform"][0, :, : round(source_rate * float(video_offset))]
                     frame = av.AudioFrame.from_ndarray(
                         waveform.float().cpu().contiguous().numpy(), format="fltp", layout=audio_layout
                     )

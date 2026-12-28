@@ -1360,6 +1360,55 @@ def test_trim_keeps_concatenation_rate_after_removing_first_clip(first_fps, seco
         os.unlink(second)
 
 
+@pytest.mark.parametrize("fps,start,duration", [(50, 1.02, 0.08), (30, 1, 4 / 30)])
+def test_conformed_trim_counts_partial_last_frame(fps, start, duration):
+    first = create_transcode_source(frames=fps, fps=fps, audio_streams=0)
+    second = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    try:
+        parent = VideoFromList([VideoFromFile(first), VideoFromFile(second)])
+        trim = parent.as_trimmed(start, duration)
+        assert trim.get_frame_count() == 4
+        expected = parent.get_components().images[round(start * fps):][:4]
+        torch.testing.assert_close(trim.get_components().images, expected)
+        assert transcode_and_probe(trim)["frames"] == 4
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+def test_nested_trim_uses_outer_soundtrack():
+    slow = create_transcode_source(frames=25, fps=25)
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    try:
+        tail = VideoFromList([VideoFromFile(slow), VideoFromFile(fast)]).as_trimmed(0.96, 1.04)
+        audio = AudioInput({"waveform": torch.full((1, 1, 48000 * 3), 0.25), "sample_rate": 48000})
+        joined = VideoFromList([VideoFromFile(fast), tail], complete_audio=audio)
+        assert joined.get_components().audio["waveform"].mean().item() == pytest.approx(0.25)
+        exported = VideoFromFile(joined.get_stream_source()).get_components()
+        assert len(exported.images) == 102
+        assert exported.audio["waveform"].mean().item() == pytest.approx(0.25, abs=0.02)
+    finally:
+        os.unlink(slow)
+        os.unlink(fast)
+
+
+def test_repeated_frame_trim_preserves_prores_alpha():
+    def clip(rate):
+        images = torch.zeros(rate, 32, 32, 3)
+        alpha = torch.full((rate, 32, 32, 1), 0.25)
+        video = VideoFromComponents(VideoComponents(images=images, frame_rate=Fraction(rate), audio=None, alpha=alpha))
+        buffer = io.BytesIO()
+        video.save_to(buffer, codec=VideoCodec.PRORES, chroma_subsampling="444")
+        return VideoFromFile(buffer)
+
+    trimmed = VideoFromList([clip(50), clip(25)]).as_trimmed(1.02, 0.98)
+    output = io.BytesIO()
+    trimmed.save_to(output, codec=VideoCodec.PRORES, chroma_subsampling="444")
+    alpha = VideoFromFile(output).get_components().alpha
+    assert alpha is not None and len(alpha) == 49
+    assert alpha.mean().item() == pytest.approx(0.25, abs=0.02)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_trim_starts_on_repeated_timeline_frame(nested):
     slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
@@ -1406,7 +1455,7 @@ def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_fr
         joined.save_to(output, format=VideoContainer.MP4, codec=VideoCodec.H264, bit_depth=10, crf=0)
         high_depth = VideoFromFile(output)
         assert high_depth.get_bit_depth() == 10
-        assert len(high_depth.get_components().images) == 50 + 2 * tail_frames
+        torch.testing.assert_close(high_depth.get_components().images[50:], expected, atol=4 / 255, rtol=0)
     finally:
         os.unlink(slow)
         os.unlink(fast)
