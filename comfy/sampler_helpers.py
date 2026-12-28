@@ -174,7 +174,12 @@ def estimate_memory(model, noise_shape, conds):
                 elif math.prod(v) > math.prod(cond_shapes_min[k][0]):
                     cond_shapes_min[k] = [v]
 
-    memory_required = model.model.memory_required([noise_shape[0] * 2] + list(noise_shape[1:]), cond_shapes=cond_shapes)
+    # A single packed H3 positive has no second CFG target stream. Keep
+    # the usual batching allowance for regions, CFG and unpacked inputs.
+    single_h3 = (conds.keys() == {"positive"} and len(conds["positive"]) == 1
+                 and "minimax_h3_packed_cond_rows" in cond_shapes)
+    batch = noise_shape[0] if single_h3 else noise_shape[0] * 2
+    memory_required = model.model.memory_required([batch] + list(noise_shape[1:]), cond_shapes=cond_shapes)
     minimum_memory_required = model.model.memory_required([noise_shape[0]] + list(noise_shape[1:]), cond_shapes=cond_shapes_min)
     return memory_required, minimum_memory_required
 
