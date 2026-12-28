@@ -1,7 +1,7 @@
 from comfy import sd1_clip
 import comfy.text_encoders.llama
 from .qwen_image import QwenImageTokenizer, QwenImageTEModel
-from transformers import ByT5Tokenizer
+from .tokenizer import ByT5Tokenizer
 import os
 import re
 

@@ -10,6 +10,7 @@ import comfy.utils
 from comfy.ldm.flux.layers import EmbedND, LastLayer, MLPEmbedder, Modulation, modulated_norm, timestep_embedding
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
+from comfy.ldm.modules.torus import torus_layout, torus_refs
 
 
 class QKNorm(nn.Module):
@@ -193,6 +194,11 @@ class Flux3(nn.Module):
             start += tokens.shape[1]
         # joint sequence allocated outside the memory compiler region, filled after the image's early blocks
         x = torch.empty(B, start, img.shape[-1], device=device, dtype=img.dtype)
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling:
+            # image-only early blocks, then the joint [image, references, text] blocks
+            grids = [(0, 1)] + torus_refs(H * W, ref_shapes or (), (H, W))
+            transformer_options["torus"] = [torus_layout(H * W, [(0, 1)], [], (1, H, W), tiling, pe[0, :H * W, 0]), torus_layout(start, grids, [spans[-1][:2]], (1, H, W), tiling, pe[0, :H * W, 0])]
 
         queue = list(self.content_mode_blocks["image"]) + list(self.single_blocks)
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(queue, device, transformer_options)

@@ -1,5 +1,5 @@
 from comfy import sd1_clip
-from transformers import T5TokenizerFast
+from .tokenizer import T5TokenizerFast
 import comfy.text_encoders.t5
 import os
 

@@ -144,7 +144,7 @@ class MireloVideoToSFX(IO.ComfyNode):
             is_api_node=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(),
-                expr="""{"type":"usd","usd": 0.0132533115,"format":{"suffix":"/second"}}""",
+                expr="""{"type":"usd","usd": 0.01987996725,"format":{"suffix":"/second"}}""",
             ),
         )
 
@@ -256,8 +256,8 @@ class MireloTextToSFX(IO.ComfyNode):
                 (
                   $d := $lookup(widgets, "model.duration");
                   $type($d) = "number"
-                    ? {"type":"usd","usd": 0.0132533115 * $d}
-                    : {"type":"usd","usd": 0.0132533115,"format":{"suffix":"/second"}}
+                    ? {"type":"usd","usd": 0.01987996725 * $d}
+                    : {"type":"usd","usd": 0.01987996725,"format":{"suffix":"/second"}}
                 )
                 """,
             ),

@@ -27,6 +27,9 @@ class OpenAIImageGenerationResponse(BaseModel):
 class OpenAIImageEditRequest(BaseModel):
     background: str | None = Field(None, description="Background transparency")
     complexity: str | None = Field(None)
+    image: list[str] | None = Field(None)
+    markup: str | None = Field(None)
+    mask: str | None = Field(None)
     model: str = Field(...)
     moderation: str | None = Field(None)
     n: int | None = Field(None, description="The number of images to generate")

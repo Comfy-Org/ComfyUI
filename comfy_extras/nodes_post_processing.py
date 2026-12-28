@@ -188,18 +188,20 @@ class Quantize(io.ComfyNode):
 class Sharpen(io.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = io.MatchType.Template("input_type", [io.Image, io.Mask])
         return io.Schema(
             node_id="ImageSharpen",
-            display_name="Sharpen Image",
+            display_name="Sharpen Image/Mask",
+            search_aliases=["sharpen mask"],
             category="image/filters",
             inputs=[
-                io.Image.Input("image"),
+                io.MatchType.Input("image", template=template, display_name="image or mask"),
                 io.Int.Input("sharpen_radius", default=1, min=1, max=31, step=1, advanced=True),
                 io.Float.Input("sigma", default=1.0, min=0.1, max=10.0, step=0.01, advanced=True),
                 io.Float.Input("alpha", default=1.0, min=0.0, max=5.0, step=0.01, advanced=True),
             ],
             outputs=[
-                io.Image.Output(),
+                io.MatchType.Output(template=template, display_name="sharpened"),
             ],
         )
 
@@ -208,8 +210,9 @@ class Sharpen(io.ComfyNode):
         if sharpen_radius == 0:
             return io.NodeOutput(image)
 
-        batch_size, height, width, channels = image.shape
-        image = image.to(comfy.model_management.get_torch_device())
+        is_type_image = is_image(image)
+        image = init_image_mask_input(image, is_type_image).to(comfy.model_management.get_torch_device())
+        channels = image.shape[1]
 
         kernel_size = sharpen_radius * 2 + 1
         kernel = gaussian_kernel(kernel_size, sigma, device=image.device, dtype=image.dtype) * -(alpha*10)
@@ -218,17 +221,16 @@ class Sharpen(io.ComfyNode):
         kernel[center, center] = kernel[center, center] - kernel.sum() + 1.0
         kernel = kernel.repeat(channels, 1, 1).unsqueeze(1)
 
-        tensor_image = image.permute(0, 3, 1, 2) # Torch wants (B, C, H, W) we use (B, H, W, C)
-        tensor_image = F.pad(tensor_image, (sharpen_radius,sharpen_radius,sharpen_radius,sharpen_radius), 'reflect')
-        sharpened = F.conv2d(tensor_image, kernel, padding=center, groups=channels)[:,:,sharpen_radius:-sharpen_radius, sharpen_radius:-sharpen_radius]
-        sharpened = sharpened.permute(0, 2, 3, 1)
+        padded_image = F.pad(image, (sharpen_radius,) * 4, 'reflect')
+        sharpened = F.conv2d(padded_image, kernel, padding=center, groups=channels)[:,:,sharpen_radius:-sharpen_radius, sharpen_radius:-sharpen_radius]
+        sharpened = finalize_image_mask_input(sharpened, is_type_image)
 
         result = torch.clamp(sharpened, 0, 1)
 
         return io.NodeOutput(result.to(comfy.model_management.intermediate_device()))
 
 class ImageScaleToTotalPixels(io.ComfyNode):
-    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
+    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "ravu"]
     crop_methods = ["disabled", "center"]
 
     @classmethod
@@ -239,7 +241,7 @@ class ImageScaleToTotalPixels(io.ComfyNode):
             category="image/upscaling",
             inputs=[
                 io.Image.Input("image"),
-                io.Combo.Input("upscale_method", options=cls.upscale_methods),
+                io.Combo.Input("upscale_method", options=cls.upscale_methods, default="area"),
                 io.Float.Input("megapixels", default=1.0, min=0.01, max=16.0, step=0.01),
                 io.Int.Input("resolution_steps", default=1, min=1, max=256, advanced=True),
             ],
@@ -271,6 +273,7 @@ class ResizeType(str, Enum):
     SCALE_TOTAL_PIXELS = "scale total pixels"
     MATCH_SIZE = "match size"
     SCALE_TO_MULTIPLE = "scale to multiple"
+    STRETCH_TO_MULTIPLE = "stretch to multiple"
 
 def is_image(input: torch.Tensor) -> bool:
     # images have 4 dimensions: [batch, height, width, channels]
@@ -380,6 +383,17 @@ def scale_match_size(input: torch.Tensor, match: torch.Tensor, scale_method: str
     input = finalize_image_mask_input(input, is_type_image)
     return input
 
+def scale_to_multiple_stretch(input: torch.Tensor, multiple: int, scale_method: str) -> torch.Tensor:
+    height, width = input.shape[1:3]
+    target_w = max(width // multiple * multiple, multiple)
+    target_h = max(height // multiple * multiple, multiple)
+    if target_w == width and target_h == height:
+        return input
+    is_type_image = is_image(input)
+    input = init_image_mask_input(input, is_type_image)
+    input = comfy.utils.common_upscale(input, target_w, target_h, scale_method, "disabled")
+    return finalize_image_mask_input(input, is_type_image)
+
 def scale_to_multiple_cover(input: torch.Tensor, multiple: int, scale_method: str) -> torch.Tensor:
     if multiple <= 1:
         return input
@@ -418,12 +432,12 @@ def scale_to_multiple_cover(input: torch.Tensor, multiple: int, scale_method: st
     return input[:, y0:y1, x0:x1]
 
 class ResizeImageMaskNode(io.ComfyNode):
-    scale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
+    scale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "ravu"]
     crop_methods = ["disabled", "center"]
 
     class ResizeTypedDict(TypedDict):
         resize_type: ResizeType
-        scale_method: Literal["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
+        scale_method: Literal["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "ravu"]
         crop: Literal["disabled", "center"]
         multiplier: float
         width: int
@@ -484,13 +498,17 @@ class ResizeImageMaskNode(io.ComfyNode):
                         io.DynamicCombo.Option(ResizeType.SCALE_TO_MULTIPLE, [
                             io.Int.Input("multiple", default=8, min=1, max=MAX_RESOLUTION, step=1, tooltip="Resize so width and height are divisible by this number. Useful for latent alignment (e.g., 8 or 64)."),
                         ]),
+                        io.DynamicCombo.Option(ResizeType.STRETCH_TO_MULTIPLE, [
+                            io.Int.Input("multiple", default=8, min=1, max=MAX_RESOLUTION, step=1,
+                                         tooltip="Resize down to the nearest width and height divisible by this number, stretching slightly instead of cropping so the whole image is kept."),
+                        ]),
                     ],
                 ),
                 io.Combo.Input(
                     "scale_method",
                     options=cls.scale_methods,
                     default="area",
-                    tooltip="Interpolation algorithm. 'area' is best for downscaling, 'lanczos' for upscaling, 'nearest-exact' for pixel art.",
+                    tooltip="Use 'area' for downscaling, 'lanczos' for upscaling, and 'nearest-exact' for pixel art. 'ravu' uses edge-adaptive 2x passes and treats masks and alpha as independent luma channels.",
                 ),
             ],
             outputs=[io.MatchType.Output(template=template, display_name="resized")]
@@ -517,6 +535,8 @@ class ResizeImageMaskNode(io.ComfyNode):
             return io.NodeOutput(scale_match_size(input, resize_type["match"], scale_method, resize_type["crop"]))
         elif selected_type == ResizeType.SCALE_TO_MULTIPLE:
             return io.NodeOutput(scale_to_multiple_cover(input, resize_type["multiple"], scale_method))
+        elif selected_type == ResizeType.STRETCH_TO_MULTIPLE:
+            return io.NodeOutput(scale_to_multiple_stretch(input, resize_type["multiple"], scale_method))
         raise ValueError(f"Unsupported resize type: {selected_type}")
 
 def batch_images(images: list[torch.Tensor]) -> torch.Tensor | None:
