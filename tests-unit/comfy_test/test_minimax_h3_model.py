@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from comfy.ldm.minimax.model import MiniMaxH3Model, PackedLayout, time_shift_sigma
+from comfy.ldm.minimax.model import MiniMaxH3Model, PackedLayout, reference_keep, time_shift_sigma
 from comfy.model_sampling import CONST
 
 
@@ -113,3 +113,75 @@ def test_embed_and_pack_releases_intermediates(conditioning):
     assert torch.equal(slices["video"], outputs["video"])
     assert torch.equal(slices["audio"], outputs["audio"])
     assert torch.equal(slices["text"], context[0])
+
+
+def tiny_model():
+    return MiniMaxH3Model(
+        hidden_size=8, num_layers=0, token_refiner_num_layers=0,
+        num_attention_heads=1, attention_head_dim=8, ffn_hidden_size=8,
+        latents_dim=2, audio_latents_dim=3, text_dim=5,
+        timestep_input_dim=8, time_embed_hidden_size=8, time_embed_dim=8,
+        dtype=torch.float32, device="cpu", operations=nn,
+    )
+
+
+def test_reference_keep_drops_ratio_of_cells():
+    torch.manual_seed(0)
+    keep = reference_keep(torch.randn(1, 4, 1, 12, 18), 0.5)
+    assert keep.numel() == 27
+
+    # 6 x 9 cells: 2 x 3 tiles of 3 x 3, each giving up its share
+    keep = reference_keep(torch.randn(1, 4, 5, 12, 18), 0.7)
+    dropped = torch.ones(54, dtype=torch.bool)
+    dropped[keep] = False
+    assert int(dropped.sum()) == round(0.7 * 54)
+    per_tile = dropped.view(2, 3, 3, 3).sum(dim=(1, 3))
+    assert set(per_tile.flatten().tolist()) <= {6, 7}
+
+
+def test_reference_keep_keeps_moving_cells():
+    video = torch.zeros(1, 4, 5, 12, 18)
+    video[:, :, :, 2:4, 2:4] = torch.randn(1, 4, 5, 1, 1)  # cell (1, 1) changes over time
+    assert 1 * 9 + 1 in reference_keep(video, 0.5).tolist()
+
+
+def pruned_rows(layout, keep, frames):
+    # rows of an unpruned image + video reference layout that a layout keeping `keep` cells of both packs
+    (a_img, _, _), (a_vid, b_vid, _) = [s for s in layout.segments if s[2] == "ref_img"]
+    return torch.cat([torch.arange(a_img), a_img + keep, a_vid + (torch.arange(frames)[:, None] * 6 + keep).flatten(),
+                      torch.arange(b_vid, layout.seq_len)])
+
+
+def test_pruned_references_keep_their_positions():
+    refs = [{"kind": "image", "latent_h": 4, "latent_w": 6},
+            {"kind": "video", "latent_t": 3, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0}]
+    keep = torch.tensor([0, 2, 5])
+    full = PackedLayout(5, 2, 4, 6, 3, refs=refs)
+    pruned = PackedLayout(5, 2, 4, 6, 3, refs=[dict(r, keep=keep) for r in refs])
+    rows = pruned_rows(full, keep, 3)
+
+    assert full.cond_rows is None
+    assert pruned.seq_len == rows.numel()
+    assert torch.equal(pruned.position_ids, full.position_ids[rows])
+    assert [k for _, _, k in pruned.segments] == [k for _, _, k in full.segments]
+    assert torch.equal(pruned.cond_rows, torch.cat([keep, 6 + (torch.arange(3)[:, None] * 6 + keep).flatten()]))
+
+
+def test_embed_and_pack_packs_kept_reference_rows():
+    model = tiny_model()
+    video = torch.randn(1, 2, 1, 4, 6)
+    audio = torch.randn(1, 3, 2, 2)
+    context = torch.randn(1, 4, 8)
+    refs = [{"kind": "image", "latent_h": 4, "latent_w": 6},
+            {"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0}]
+    payload = {"cond_video_latents": [torch.randn(1, 2, 1, 4, 6), torch.randn(1, 2, 2, 4, 6)], "seed": 3}
+    keep = torch.tensor([1, 2, 4])
+    full = PackedLayout(4, 1, 4, 6, 2, refs=refs)
+    pruned = PackedLayout(4, 1, 4, 6, 2, refs=[dict(r, keep=keep) for r in refs])
+
+    with torch.no_grad():
+        packed_full = model._embed_and_pack(video, audio, context, full, payload, {})
+        packed = model._embed_and_pack(video, audio, context, pruned, payload, {})
+
+    # the kept rows, condition noise included, are the unpruned ones
+    torch.testing.assert_close(packed, packed_full[pruned_rows(full, keep, 2)], rtol=0, atol=0)

@@ -96,6 +96,38 @@ def mask_row_values(mask, latent_t, lat_h, lat_w):
     return values
 
 
+def _scaled(values):
+    return (values - values.min()) / (values.max() - values.min() + 1e-9)
+
+
+def reference_keep(latent, ratio, block=3):
+    # PCRG (arXiv:2611.22717): [1, C, T, H, W] reference latent -> indices of the 2x2-patch cells it keeps once its ratio
+    # most redundant cells are dropped. Redundancy is 1 - the spatial gradient, averaged for a video with 1 - the temporal
+    # variance; a video drops the same cells in every frame, taken in turn from each block x block tile of the frame
+    c, t, h, w = latent.shape[1:]
+    rows, cols = h // 2, w // 2
+    cells = latent[0].float().reshape(c, t, rows, 2, cols, 2).mean(dim=(3, 5)).cpu()
+    m = cells.mean(dim=(0, 1))
+    edge = torch.zeros_like(m)
+    edge[:, :-1] += (m[:, 1:] - m[:, :-1]).abs()
+    edge[:-1] += (m[1:] - m[:-1]).abs()
+    r = 1.0 - _scaled(edge.flatten())
+    if t == 1:
+        drop = r > torch.quantile(r, 1.0 - ratio)
+    else:
+        r = 0.5 * (r + 1.0 - _scaled(cells.var(dim=1).mean(dim=0).flatten()))
+        tile = (torch.arange(rows) // block).repeat_interleave(cols) * -(-cols // block) + (torch.arange(cols) // block).repeat(rows)
+        order = torch.argsort(tile - 0.5 * r)  # cells grouped by tile, most redundant first
+        counts = torch.bincount(tile)
+        count = counts[tile[order]]
+        first = counts.cumsum(0)[tile[order]] - count
+        rank = torch.empty_like(r)
+        rank[order] = (torch.arange(r.numel()) - first + 0.5) / count
+        drop = torch.zeros(r.numel(), dtype=torch.bool)
+        drop[torch.argsort(rank - 1e-3 * r)[:round(ratio * r.numel())]] = True
+    return (~drop).nonzero().flatten()
+
+
 def _frame_grid(h, w):
     # area-normalized (h, w) coordinates of one latent frame's 2x2-patch rows
     area = math.sqrt(h * w)
@@ -405,6 +437,7 @@ class PackedLayout:
 
         img_pos, img_update = [], []
         audio_pos, audio_update = [torch.zeros(0, dtype=torch.long)], [torch.zeros(0, dtype=torch.bool)]
+        cond_rows = []  # per condition latent: (patch rows, the rows that pack or None for all)
         row = text_len
 
         target_audio_w = (float(w_grid[0]), float(w_grid[-1]))
@@ -422,6 +455,7 @@ class PackedLayout:
                 if video_latent is not None:
                     vt = video_latent.shape[2]
                     n = vt * frame_rows
+                    cond_rows.append((n, None))
                     segments.append(("cond", n))
                     pos.append(_video_grid(vt, frame, cond_t))
                     img_pos.append(torch.arange(row, row + n))
@@ -440,8 +474,13 @@ class PackedLayout:
             cursor = float(text_len)
             for blk in refs:
                 kind = blk["kind"]
+                # a pruned reference packs only its kept 2x2-patch cells, each at its own position
+                keep = blk.get("keep")
                 if kind == "image":
                     r_frame, _ = _frame_grid(blk["latent_h"], blk["latent_w"])
+                    cond_rows.append((r_frame.shape[0], keep))
+                    if keep is not None:
+                        r_frame = r_frame[keep]
                     n = r_frame.shape[0]
                     g = torch.empty(n, 3, dtype=torch.float64)
                     g[:, 0] = cursor
@@ -473,6 +512,11 @@ class PackedLayout:
                         audio_pos.append(torch.arange(row, row + rt * 2))
                         audio_update.append(torch.zeros(rt * 2, dtype=torch.bool))
                         row += rt * 2
+                    cells = r_frame.shape[0]
+                    if keep is not None:
+                        r_frame = r_frame[keep]
+                        keep = (torch.arange(vt)[:, None] * cells + keep).flatten()
+                    cond_rows.append((vt * cells, keep))
                     n = vt * r_frame.shape[0]
                     segments.append(("ref_img", n))
                     pos.append(_video_grid(vt, r_frame, cursor))
@@ -502,6 +546,14 @@ class PackedLayout:
         self.img_update = torch.cat(img_update)
         self.audio_pos = torch.cat(audio_pos)
         self.audio_update = torch.cat(audio_update)
+        # rows of the concatenated condition latents that pack, None when all of them do
+        self.cond_rows = None
+        if any(keep is not None for _, keep in cond_rows):
+            offsets = [0]
+            for n, _ in cond_rows:
+                offsets.append(offsets[-1] + n)
+            self.cond_rows = torch.cat([off + (torch.arange(n) if keep is None else keep)
+                                        for off, (n, keep) in zip(offsets, cond_rows)])
         self.signature = (text_len, latent_t, latent_h, latent_w, audio_t)
         # contiguous segment table (start, stop, kind)
         # kinds: text / cond / cond_audio / ref_img / ref_audio / audio / video
@@ -610,6 +662,8 @@ class MiniMaxH3Model(nn.Module):
         audio_update = layout.audio_update.to(device)
         video_rows = patchify_video(video_x.to(torch.float32), self.patch_size)
         cond_video_rows = self._cond_video_rows(payload, device)
+        if layout.cond_rows is not None:
+            cond_video_rows = cond_video_rows[layout.cond_rows.to(device)]
 
         all_video_rows = video_rows
         if cond_video_rows is not None:

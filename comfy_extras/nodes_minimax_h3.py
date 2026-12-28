@@ -24,7 +24,7 @@ import comfy.nested_tensor
 import comfy.patcher_extension
 import comfy.utils
 import node_helpers
-from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
+from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE, reference_keep
 from comfy.ldm.minimax.vae import IMAGENET_MEAN
 from comfy_api.latest import ComfyExtension, io
 from comfy_extras.nodes_model_merging import ModelMergeBlocks
@@ -379,6 +379,39 @@ class MiniMaxH3ReferenceToVideo(io.ComfyNode):
         if ref_blocks:
             cond = node_helpers.conditioning_set_values(cond, {"minimax_refs": ref_blocks})
         return io.NodeOutput(cond, latent)
+
+
+class MiniMaxH3PruneReferences(io.ComfyNode):
+    """PCRG (arXiv:2611.22717): reference images and videos drop their most redundant tokens before sampling."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3PruneReferences",
+            display_name="Prune References for MiniMax H3",
+            category="model/conditioning/minimax",
+            description="Drops the flattest, most static tokens of each reference image and video from MiniMax H3 Reference to Video sampling (PCRG). "
+                        "The tokens that stay keep their positions. Reference tokens ride through every step, so reference-heavy generations get faster.",
+            inputs=[
+                io.Conditioning.Input("positive"),
+                io.Float.Input("video_ratio", default=0.7, min=0.0, max=1.0, step=0.05,
+                               tooltip="Share of each reference video's tokens dropped: the same cells in every frame, spread over the frame."),
+                io.Float.Input("image_ratio", default=0.5, min=0.0, max=1.0, step=0.05,
+                               tooltip="Share of each reference image's tokens dropped."),
+            ],
+            outputs=[io.Conditioning.Output(display_name="positive")],
+        )
+
+    @classmethod
+    def execute(cls, positive, video_ratio, image_ratio) -> io.NodeOutput:
+        out = []
+        for t in positive:
+            d = t[1].copy()
+            if d.get("minimax_refs"):
+                d["minimax_refs"] = [dict(blk, keep=reference_keep(blk["latent"], image_ratio if blk["kind"] == "image" else video_ratio))
+                                     if "latent" in blk else blk for blk in d["minimax_refs"]]
+            out.append([t[0], d])
+        return io.NodeOutput(out)
 
 
 class ModelMergeMiniMaxH3(io.ComfyNode):
@@ -824,6 +857,7 @@ class MiniMaxH3Extension(ComfyExtension):
             MiniMaxH3ImageToVideo,
             MiniMaxH3AddGuide,
             MiniMaxH3ReferenceToVideo,
+            MiniMaxH3PruneReferences,
             ModelMergeMiniMaxH3,
             MiniMaxH3SigmaShift,
             MiniMaxH3FunControlNetApply,
