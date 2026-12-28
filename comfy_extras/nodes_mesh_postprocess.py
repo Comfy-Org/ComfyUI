@@ -221,9 +221,11 @@ def _interp_vertex_attr(attr_v, faces, face_idx, bary, mask):
 
 def _bake_position_map(verts_np, faces_np, uvs_np, texture_size):
     """Barycentric-interpolate a per-vertex vec3 (world position, or any vec3 e.g. normals)
-    at each covered texel. Returns (attr_map [H,W,3] float32, mask [H,W] bool)."""
+    at each covered texel; faces with non-finite values cover none. Returns (attr_map [H,W,3]
+    float32, mask [H,W] bool)."""
     dev = comfy.model_management.get_torch_device()
     H = W = int(texture_size)
+    faces_np = faces_np[np.isfinite(verts_np).all(axis=1)[faces_np].all(axis=1)]
     if faces_np.shape[0] == 0:
         return np.zeros((H, W, 3), dtype=np.float32), np.zeros((H, W), dtype=bool)
 
@@ -1623,6 +1625,10 @@ class ApplyTextureToMesh(IO.ComfyNode):
         out_mesh = copy.copy(mesh)
         out_mesh.uvs = new_uvs
         out_mesh.texture = base_color.float().clamp(0.0, 1.0).cpu()
+        if out_mesh.material is not None:
+            # A loaded mesh's old factors would scale the new maps.
+            replaced = {"base_color_factor": base_color, "metallic_factor": metallic, "roughness_factor": roughness}
+            out_mesh.material = {k: v for k, v in out_mesh.material.items() if replaced.get(k) is None}
         if normal_map is not None:
             # Recompute tangents (shared helper, same normalized UVs → same basis as the bake)
             # and export the smooth normals the TBN was built on — without a NORMAL attribute the
