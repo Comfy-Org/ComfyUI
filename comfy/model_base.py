@@ -2320,6 +2320,8 @@ class MiniMaxH3(BaseModel):
         refs = kwargs.get("minimax_refs", None)
         if refs is not None:
             payload["refs"] = refs
+            if any("cache" in r for r in refs):
+                payload["reference_cache"] = {}  # per context window, filled by the first forward
         payload.update(self._cond_latents(keyframes, refs))
         if kwargs.get("minimax_visual_cond_noise_aug", None) is not None:
             payload["visual_cond_noise_aug"] = kwargs["minimax_visual_cond_noise_aug"]

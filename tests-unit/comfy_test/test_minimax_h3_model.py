@@ -119,14 +119,18 @@ def test_embed_and_pack_releases_intermediates(conditioning):
     assert torch.equal(slices["text"], context[0])
 
 
-def tiny_model():
-    return MiniMaxH3Model(
-        hidden_size=8, num_layers=0, token_refiner_num_layers=0,
+def tiny_model(num_layers=0):
+    model = MiniMaxH3Model(
+        hidden_size=8, num_layers=num_layers, token_refiner_num_layers=0,
         num_attention_heads=1, attention_head_dim=8, ffn_hidden_size=8,
         latents_dim=2, audio_latents_dim=3, text_dim=5,
-        timestep_input_dim=8, time_embed_hidden_size=8, time_embed_dim=8,
+        timestep_input_dim=8, time_embed_hidden_size=8, time_embed_dim=8, rope_inv_freq_len=1,
         dtype=torch.float32, device="cpu", operations=nn,
     )
+    for p in model.parameters():
+        nn.init.normal_(p, std=0.5)
+    model.rope.inv_freq.fill_(0.5)
+    return model.requires_grad_(False)
 
 
 def test_reference_keep_drops_ratio_of_cells():
@@ -260,3 +264,66 @@ def test_reference_importance_leaves_the_encoding_unchanged():
 
     torch.testing.assert_close(x, plain, rtol=0, atol=0)
     assert [m.shape for m in te.last_ref_importance] == [(2, 3), (2, 2)]
+
+
+def test_cached_reference_rows():
+    refs = [{"kind": "image", "latent_h": 4, "latent_w": 6, "keep": torch.tensor([0, 2, 5]), "cache": torch.tensor([2])},
+            {"kind": "video", "latent_t": 3, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0,
+             "keep": torch.tensor([0, 2, 5]), "cache": torch.tensor([0, 5])}]
+    layout = PackedLayout(5, 2, 4, 6, 3, refs=refs)
+    (a, _, _), (b, _, _) = [s for s in layout.segments if s[2] == "ref_img"]
+    assert layout.cached_rows == [a + 1] + [b + 3 * frame + i for frame in range(3) for i in (0, 2)]
+    assert PackedLayout(5, 2, 4, 6, 3, refs=[{k: v for k, v in r.items() if k != "cache"} for r in refs]).cached_rows is None
+
+
+@pytest.mark.parametrize("patched", [False, True])
+def test_reference_cache_reuses_the_first_forward(patched):
+    # with a patch on the blocks, the cache is off and every forward streams every row
+    torch.manual_seed(0)
+    model = tiny_model(num_layers=2)
+    x = [torch.randn(1, 2, 1, 4, 6), torch.randn(1, 3, 2, 2)]
+    context = torch.randn(1, 4, 8)
+    image, video = torch.randn(1, 2, 1, 4, 6), torch.randn(1, 2, 2, 4, 6)
+    refs = [{"kind": "image", "latent_h": 4, "latent_w": 6, "latent": image, "keep": torch.tensor([1, 2, 4, 5])},
+            {"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0, "latent": video,
+             "keep": torch.tensor([0, 2, 3, 5])}]
+    cached = [dict(refs[0], cache=torch.tensor([2, 5])), dict(refs[1], cache=torch.tensor([3]))]
+    streams, seen = [], []
+
+    def patch(block):
+        # an attention patch the way the sparse attention node installs one
+        def attention(h, rope_freqs=None, transformer_options={}):
+            seen.append(h.shape[0])
+            return block.attn(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+
+        def run(args, extra):
+            streams.append(args["img"].shape[0])
+            return extra["original_block"]({**args, "attention": attention})
+        return run
+
+    def forward(refs, **payload):
+        options = {"patches_replace": {"dit": {("double_block", i): patch(b) for i, b in enumerate(model.blocks)}}} if patched else {}
+        return model._forward([t.clone() for t in x], torch.tensor([500.0]), context.clone(), options,
+                              minimax_payload=dict(payload, refs=refs, cond_video_latents=[image, video], seed=3))
+
+    calls = []  # (rows in, whether only some of them query) per attention call
+    for b in model.blocks:
+        b.attn.register_forward_pre_hook(lambda m, args, kwargs: calls.append((args[0].shape[0], kwargs.get("rows") is not None)), with_kwargs=True)
+    store = {}
+    with torch.no_grad():
+        plain = forward(refs)
+        first = forward(cached, reference_cache=store)
+        later = forward(cached, reference_cache=store)
+
+    for a, b in zip(first, plain):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    n = PackedLayout(4, 1, 4, 6, 2, refs=cached).seq_len
+    if patched:
+        assert store == {} and streams == seen == [n] * 6 and calls == [(n, False)] * 6
+        for a, b in zip(later, plain):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+    else:  # the first forward stores the cached rows' attention inputs, later ones reuse them
+        assert sorted(store[None]) == [0, 1] and store[None][0].shape == (2 + 2, 8)
+        assert calls == [(n, False)] * 4 + [(n, True)] * 2
+        for a, b in zip(later, first):
+            torch.testing.assert_close(a, b)

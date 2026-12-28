@@ -400,12 +400,15 @@ class MiniMaxH3PruneReferences(io.ComfyNode):
                                tooltip="Share of each reference image's tokens that are candidates to drop."),
                 io.Float.Input("threshold", default=0.4, min=0.0, max=1.0, step=0.05,
                                tooltip="Candidates whose share of the prompt's attention, scaled to 0-1 per reference by the text encoder, is above this stay. 1 drops every candidate."),
+                io.Boolean.Input("cache", default=False,
+                                 tooltip="Run the candidates that stay through the model in the first step only and reuse them in the others: a few percent faster, "
+                                         "and holds their inputs to every block in VRAM. Off while a patch replaces the model's blocks, like Block Sparse Attention or a Fun ControlNet."),
             ],
             outputs=[io.Conditioning.Output(display_name="positive")],
         )
 
     @classmethod
-    def execute(cls, positive, video_ratio, image_ratio, threshold) -> io.NodeOutput:
+    def execute(cls, positive, video_ratio, image_ratio, threshold, cache) -> io.NodeOutput:
         out = []
         for t in positive:
             d = t[1].copy()
@@ -416,7 +419,12 @@ class MiniMaxH3PruneReferences(io.ComfyNode):
                 for blk in d["minimax_refs"]:
                     if "latent" in blk:
                         ratio = image_ratio if blk["kind"] == "image" else video_ratio
-                        blk = dict(blk, keep=reference_keep(blk["latent"], ratio, next(importance, None), threshold))
+                        keep = reference_keep(blk["latent"], ratio, next(importance, None), threshold)
+                        blk = dict(blk, keep=keep)
+                        if cache:
+                            spared = keep[~torch.isin(keep, reference_keep(blk["latent"], ratio))]
+                            if spared.numel():
+                                blk["cache"] = spared
                     refs.append(blk)
                 d["minimax_refs"] = refs
             out.append([t[0], d])
