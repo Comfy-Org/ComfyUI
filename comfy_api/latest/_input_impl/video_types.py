@@ -456,7 +456,7 @@ def conformed_frame_indices(frame_count, source_rate, target_rate, duration=None
     if duration:
         # A trim can end partway through the last frame. Only repeat it up to the cut.
         end = min(end, duration * target_rate)
-        del indices[math.ceil(end):]
+        del indices[math.ceil(round(end, 9)):]
     indices.extend(indices[-1:] * (math.floor(end + Fraction(1, 2)) - len(indices)))
     return indices
 
@@ -632,6 +632,9 @@ class VideoFromFile(VideoInput):
         Returns the number of frames in the video without materializing them as
         torch tensors.
         """
+        return self._count_frames(conforming=False)
+
+    def _count_frames(self, *, conforming: bool) -> int:
         if isinstance(self.__file, io.BytesIO):
             self.__file.seek(0)
 
@@ -652,6 +655,16 @@ class VideoFromFile(VideoInput):
                 and getattr(video_stream, "time_base", None) is not None
                 and video_stream.average_rate
             ):
+                if conforming:
+                    # Match the decoder's half-open window in stream ticks. The
+                    # container can run longer than the video when audio trails.
+                    start, duration = self.get_active_trim_window()
+                    tick = video_stream.time_base
+                    start_pts = int(start / tick)
+                    end_pts = min(int((start + duration) / tick), video_stream.duration)
+                    frames_per_tick = tick * video_stream.average_rate
+                    return max(0, math.ceil(end_pts * frames_per_tick) - math.ceil(start_pts * frames_per_tick))
+
                 raw_duration = float(video_stream.duration * video_stream.time_base)
                 if self.__start_time < 0:
                     duration_from_start = min(raw_duration, -self.__start_time)
@@ -1709,12 +1722,8 @@ class VideoFromList(VideoInput):
         for video in self.videos:
             duration = self._trim_duration(video)
             source_rate = video.get_frame_rate()
-            if duration and source_rate != frame_rate:
-                # File metadata rounds to the nearest frame, but decoding retains
-                # the frame that overlaps the end of a cut.
-                start, _ = video.get_active_trim_window()
-                duration = video.get_duration()
-                count = math.ceil(round((start + duration) * source_rate, 9)) - math.ceil(round(start * source_rate, 9))
+            if duration and source_rate != frame_rate and isinstance(video, VideoFromFile):
+                count = video._count_frames(conforming=True)
             else:
                 count = video.get_frame_count()
             total += conformed_frame_count(count, source_rate, frame_rate, duration)
@@ -1953,12 +1962,21 @@ class VideoFromList(VideoInput):
             if output is not None:
                 output.close()
 
+    def iter_file_sources(self):
+        """Inspect backing files without rendering nested timelines or their audio."""
+        for video in self.videos:
+            if isinstance(video, VideoFromList):
+                yield from video.iter_file_sources()
+            else:
+                yield video
+
     def get_stream_source(self):
         if self.__buffer is None:
-            with av.open(self.videos[0].get_stream_source()) as container:
+            with av.open(next(self.iter_file_sources()).get_stream_source()) as container:
                 output_format = VideoContainer.MOV if container.streams.video[0].codec.canonical_name == "prores" else VideoContainer.MP4
-            self.__buffer = io.BytesIO()
-            self.save_to(self.__buffer, format=output_format)
+            buffer = io.BytesIO()
+            self.save_to(buffer, format=output_format)
+            self.__buffer = buffer
         self.__buffer.seek(0)
         return self.__buffer
 

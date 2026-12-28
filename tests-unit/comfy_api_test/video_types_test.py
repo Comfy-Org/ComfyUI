@@ -825,7 +825,7 @@ def test_save_to_mp4_writes_metadata_before_media(video_components, tmp_path):
 
 def create_transcode_source(
     width=64, height=64, frames=30, fps=30, audio_streams=1, undecodable_audio=0, rotation=False,
-    container_format="mov", audio_codec="pcm_s16le",
+    container_format="mov", audio_codec="pcm_s16le", audio_seconds=None,
 ):
     """Create a temp video that save_to must transcode (mpeg4 video, so codec != h264).
 
@@ -853,9 +853,10 @@ def create_transcode_source(
             container.mux(video_stream.encode(frame.reformat(format="yuv420p")))
         # write audio in 1024-sample frames, like real decoders produce, so the
         # per-frame skip/cap logic in the transcode path actually runs
+        samples = 44100 * frames // fps if audio_seconds is None else 44100 * audio_seconds
         for stream in audio:
-            for offset in range(0, 44100 * frames // fps, 1024):
-                n = min(1024, 44100 * frames // fps - offset)
+            for offset in range(0, samples, 1024):
+                n = min(1024, samples - offset)
                 audio_frame = av.AudioFrame.from_ndarray(
                     torch.zeros(1, n, dtype=torch.int16).numpy(), format="s16", layout="mono"
                 )
@@ -1407,6 +1408,65 @@ def test_repeated_frame_trim_preserves_prores_alpha():
     alpha = VideoFromFile(output).get_components().alpha
     assert alpha is not None and len(alpha) == 49
     assert alpha.mean().item() == pytest.approx(0.25, abs=0.02)
+
+
+@pytest.mark.parametrize("first_fps,second_fps,start,duration,expected", [
+    (25, 30, 1, 7 / 25, 7),
+    (50, 25, 1.04001, 0.03999, 2),
+])
+def test_trim_count_uses_stream_ticks(first_fps, second_fps, start, duration, expected):
+    first = create_transcode_source(frames=first_fps, fps=first_fps, audio_streams=0)
+    second = create_transcode_source(frames=second_fps, fps=second_fps, audio_streams=0)
+    try:
+        trim = VideoFromList([VideoFromFile(first), VideoFromFile(second)]).as_trimmed(start, duration)
+        assert trim.get_frame_count() == expected
+        assert len(trim.get_components().images) == expected
+        assert transcode_and_probe(trim)["frames"] == expected
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+def test_trim_count_excludes_trailing_audio():
+    first = create_transcode_source(frames=50, fps=50)
+    second = create_transcode_source(frames=25, fps=25, audio_seconds=2)
+    try:
+        trim = VideoFromList([VideoFromFile(first), VideoFromFile(second)]).as_trimmed(1, 2)
+        assert trim.get_frame_count() == len(trim.get_components().images) == 50
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+def test_nested_stream_probes_do_not_export_child(monkeypatch):
+    from comfy_api_nodes.util.conversions import bake_video_rotation
+
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    slow = create_transcode_source(frames=25, fps=25)
+    try:
+        clips = [VideoFromFile(fast), VideoFromFile(slow), VideoFromFile(fast)]
+        child = VideoFromList(clips).as_trimmed(1.02, 1.98)
+        audio = AudioInput({"waveform": torch.zeros(1, 1, 96000), "sample_rate": 48000})
+        parent = VideoFromList([child], complete_audio=audio)
+        monkeypatch.setattr(child, "get_stream_source", lambda: pytest.fail("unexpected child export"))
+        assert bake_video_rotation(parent) is parent
+        assert parent.get_stream_source().read(1)
+    finally:
+        os.unlink(fast)
+        os.unlink(slow)
+
+
+def test_failed_stream_is_not_cached(monkeypatch, simple_video_file):
+    video = VideoFromList([VideoFromFile(simple_video_file)])
+
+    def fail(buffer, **kwargs):
+        buffer.write(b"partial")
+        raise ValueError("failed export")
+
+    monkeypatch.setattr(video, "save_to", fail)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="failed export"):
+            video.get_stream_source()
 
 
 @pytest.mark.parametrize("nested", [False, True])
