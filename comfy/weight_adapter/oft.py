@@ -136,6 +136,7 @@ class OFTDiff(WeightAdapterTrainBase):
 
 class OFTAdapter(WeightAdapterBase):
     name = "oft"
+    dora_scale_index = 3
 
     def __init__(self, loaded_keys, weights):
         self.loaded_keys = loaded_keys

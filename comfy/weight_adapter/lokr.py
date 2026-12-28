@@ -169,6 +169,7 @@ class LokrDiff(WeightAdapterTrainBase):
 
 class LoKrAdapter(WeightAdapterBase):
     name = "lokr"
+    dora_scale_index = 8
 
     def __init__(self, loaded_keys, weights):
         self.loaded_keys = loaded_keys

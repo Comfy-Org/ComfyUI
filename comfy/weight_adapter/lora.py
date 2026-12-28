@@ -126,6 +126,10 @@ class LoraDiff(WeightAdapterTrainBase):
 
 class LoRAAdapter(WeightAdapterBase):
     name = "lora"
+    dora_scale_index = 4
+
+    def supports_bypass(self) -> bool:
+        return super().supports_bypass() and self.weights[5] is None  # reshape changes the weight's shape
 
     def __init__(self, loaded_keys, weights):
         self.loaded_keys = loaded_keys

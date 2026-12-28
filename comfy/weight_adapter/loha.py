@@ -142,6 +142,7 @@ class LohaDiff(WeightAdapterTrainBase):
 
 class LoHaAdapter(WeightAdapterBase):
     name = "loha"
+    dora_scale_index = 7
 
     def __init__(self, loaded_keys, weights):
         self.loaded_keys = loaded_keys

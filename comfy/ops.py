@@ -1057,6 +1057,7 @@ if CUBLAS_IS_AVAILABLE:
 # ==============================================================================
 # Mixed Precision Operations
 # ==============================================================================
+from .weight_adapter.bypass import low_rank_terms
 from . import quant_ops
 from .quant_ops import (
     QuantizedTensor,
@@ -1197,6 +1198,34 @@ def _has_linear_cast_hooks(linear):
             or getattr(linear, "bias_lowvram_function", None) is not None)
 
 
+LOW_RANK_ROWS = 8192
+
+
+def _bypassed_linear_input_act(linear, x, input_act, act_weight, act_eps, residual, residual_scale):
+    """The fused op of a quantized layer plus the LoRAs that bypass its weight, if nothing else uses its forward."""
+    if (comfy.model_management.in_training or getattr(linear, "_full_precision_mm", False)
+            or type(x) is not torch.Tensor or not x.is_contiguous() or isinstance(act_weight, torch.nn.Module)
+            or (residual is not None and (residual_scale is None or residual_scale.dim() != 1))
+            or getattr(linear, "pre_quant_scale", None) is not None or getattr(linear, "input_scale", None) is not None
+            or (linear.weight.dtype != x.dtype and not _has_linear_cast_hooks(linear))):
+        return NotImplemented
+    terms = low_rank_terms(linear)
+    if terms is None:
+        return NotImplemented
+    with CastBiasWeightContext(linear, x, offloadable=True, compute_dtype=x.dtype, want_requant=True) as (weight, bias):
+        out = _try_quantized_linear_input_act(x, weight, bias, input_act, act_weight, act_eps, residual, residual_scale)
+    if out is NotImplemented:
+        return out
+
+    x = x.view(-1, x.shape[-1])
+    rows = out.view(-1, out.shape[-1])
+    for start in range(0, x.shape[0], LOW_RANK_ROWS):  # bounds the activation that has to be materialized
+        h = _eager_input_act(x[start:start + LOW_RANK_ROWS], input_act, act_weight, act_eps)
+        for term in terms:
+            term.add_(rows[start:start + LOW_RANK_ROWS], h, None if residual is None else residual_scale)
+    return out
+
+
 def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
                      residual=None, residual_scale=None):
     if isinstance(linear, CombinedLinear):
@@ -1204,6 +1233,12 @@ def linear_input_act(linear, x, input_act, act_weight=None, act_eps=0.0,
     run_every_op()
     weight = linear.weight
     quantized = isinstance(weight, QuantizedTensor)
+    if quantized and torch.is_inference_mode_enabled() and getattr(linear, "comfy_force_forward", False):
+        out = _bypassed_linear_input_act(linear, x, input_act, act_weight, act_eps, residual, residual_scale)
+        if out is not NotImplemented:
+            return out
+        x = _eager_input_act(x, input_act, act_weight, act_eps)  # release the expanded input before the projection
+        return _linear_residual(linear(x), residual, residual_scale)
     # A plain dtype change would dequantize the weight, fail the fused op's
     # layout check and repeat the cast in the module's forward.
     if (comfy.model_management.in_training or getattr(linear, "comfy_force_forward", False) or getattr(linear, "_full_precision_mm", False)
