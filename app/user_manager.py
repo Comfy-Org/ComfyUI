@@ -427,8 +427,15 @@ class UserManager():
             if not overwrite and os.path.exists(path):
                 return web.Response(status=409, text="File already exists")
 
+            user_path = self.get_request_user_filepath(request, None)
             try:
                 body = await request.read()
+                rel = os.path.relpath(path, user_path).replace(os.sep, "/")
+                if rel.endswith(".json") and rel.split("/", 1)[0] in ("workflows", "subgraphs"):
+                    try:
+                        body = json.dumps(json.loads(body), indent=2, ensure_ascii=False).encode("utf-8") + b"\n"
+                    except (TypeError, ValueError):
+                        pass
 
                 dir_name = os.path.dirname(path)
                 fd, tmp_path = tempfile.mkstemp(dir=dir_name)
@@ -446,7 +453,6 @@ class UserManager():
                     reason="Invalid filename. Please avoid special characters like :\\/*?\"<>|"
                 )
 
-            user_path = self.get_request_user_filepath(request, None)
             if full_info:
                 resp = get_file_info(path, user_path)
             else:
