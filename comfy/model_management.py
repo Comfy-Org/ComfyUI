@@ -818,9 +818,12 @@ class LoadedModel:
             use_more_vram = 1e32
         self.model_use_more_vram(use_more_vram, force_patch_weights=force_patch_weights)
 
+        return self.bind_real_model()
+
+    def bind_real_model(self):
         real_model = self.model.model
-
-
+        if self.model_finalizer is not None:
+            self.model_finalizer.detach()
         self.real_model = weakref.ref(real_model)
         self.model_finalizer = weakref.finalize(real_model, cleanup_models)
         self.model_finalizer.atexit = False
@@ -939,6 +942,25 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
                 soft_empty_cache()
     return unloaded_models
 
+def recover_failed_load(models_to_load):
+    # Models are popped from current_loaded_models before they are loaded and re-inserted after their own load
+    # succeeds. When that fails in between, unload the ones that are resident but not tracked, or track them if
+    # they can not be unloaded, so free_memory() / unload_all_models() never lose sight of them.
+    # Called while the original exception propagates: nothing raised in here may replace it.
+    for m in models_to_load:
+        model = m.model
+        if model is None:
+            continue
+        try:
+            if any(x.model is not None and model.is_clone(x.model) for x in current_loaded_models):
+                continue
+            if model.loaded_size() > 0:
+                model.detach()
+        except BaseException:
+            logging.warning("Failed to unload a model after a failed model load", exc_info=True)
+            m.bind_real_model()  # a wrapper that never finished loading is not usable by the other functions
+            current_loaded_models.insert(0, m)
+
 def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimum_memory_required=None, force_full_load=False):
     cleanup_models_gc()
     global vram_state
@@ -981,6 +1003,13 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
                 logging.info(f"Requested to load {x.model.__class__.__name__}")
             models_to_load.append(loaded_model)
 
+    try:
+        load_models_to_device(models_to_load, extra_mem, minimum_memory_required, free_for_dynamic, force_patch_weights, force_full_load)
+    except BaseException:
+        recover_failed_load(models_to_load)
+        raise
+
+def load_models_to_device(models_to_load, extra_mem, minimum_memory_required, free_for_dynamic, force_patch_weights, force_full_load):
     for loaded_model in models_to_load:
         to_unload = []
         for i in range(len(current_loaded_models)):
@@ -988,7 +1017,11 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
                 to_unload = [i] + to_unload
         for i in to_unload:
             model_to_unload = current_loaded_models.pop(i)
-            model_to_unload.model.detach(unpatch_all=False)
+            try:
+                model_to_unload.model.detach(unpatch_all=False)
+            except BaseException:
+                current_loaded_models.insert(i, model_to_unload)
+                raise
             model_to_unload.model_finalizer.detach()
 
     total_memory_required = {}
@@ -1034,22 +1067,7 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         if vram_set_state == VRAMState.NO_VRAM:
             lowvram_model_memory = 0.1
 
-        try:
-            loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
-        except BaseException:
-            # Already loaded models were popped from current_loaded_models above and are only
-            # re-inserted after their own load succeeds. Unload the ones not re-inserted yet so
-            # they do not stay resident while free_memory() / unload_all_models() cannot see them.
-            # A cleanup failure must not replace the original exception or skip the other models.
-            for m in models_to_load:
-                if m.model is not None and m.model.loaded_size() > 0 and not any(m is x for x in current_loaded_models):
-                    try:
-                        m.model.detach()
-                    except Exception:
-                        logging.warning("Failed to unload %s after a failed model load", m.model.model.__class__.__name__, exc_info=True)
-                        # keep it tracked so free_memory() / unload_all_models() can still unload it later
-                        current_loaded_models.insert(0, m)
-            raise
+        loaded_model.model_load(lowvram_model_memory, force_patch_weights=force_patch_weights)
         vram_used = 0 if is_device_cpu(torch_dev) else loaded_model.model_loaded_memory()
         ram_used = model.loaded_ram_size() if model.is_dynamic() else loaded_model.model_memory() - vram_used
         detail("Model loaded: patcher=%s model=%s ram_mb=%.1f vram_mb=%.1f", model.__class__.__name__, model.model.__class__.__name__, ram_used / (1024 ** 2), vram_used / (1024 ** 2))

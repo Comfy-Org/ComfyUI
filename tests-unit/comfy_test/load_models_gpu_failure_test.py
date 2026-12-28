@@ -60,3 +60,105 @@ def test_cleanup_failure_keeps_original_exception_and_tracks_model(monkeypatch):
     monkeypatch.setattr(diffusion_model, "detach", original_detach)
     mm.free_memory(1e30, diffusion_model.load_device)
     assert diffusion_model.loaded_size() == 0
+
+
+def _oom(*args, **kwargs):
+    raise torch.OutOfMemoryError("injected")
+
+
+def _assert_recoverable(*patchers):
+    """Every registry consumer works, every resident model is tracked, and everything can be unloaded."""
+    for m in mm.current_loaded_models:
+        assert m.real_model is not None and m.model_finalizer is not None
+    for p in patchers:
+        assert p.loaded_size() == 0 or any(p.is_clone(m.model) for m in mm.current_loaded_models)
+    mm.cleanup_models_gc()
+    mm.cleanup_models()
+    mm.free_memory(1e30, torch.device("cpu"))
+    mm.unload_all_models()
+    assert all(p.loaded_size() == 0 for p in patchers)
+    mm.load_models_gpu(list(patchers))
+    assert all(p.loaded_size() > 0 for p in patchers)
+
+
+def test_new_model_that_fails_to_load_and_to_unload_stays_usable(monkeypatch):
+    monkeypatch.setattr(mm, "current_loaded_models", [])
+    model = _patcher(2)
+    original_load = model.partially_load
+
+    def load_then_fail(*args, **kwargs):
+        original_load(*args, **kwargs)
+        raise torch.OutOfMemoryError("injected")
+
+    def failing_detach(*args, **kwargs):
+        raise RuntimeError("cleanup failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(model, "partially_load", load_then_fail)
+        mp.setattr(model, "detach", failing_detach)
+        with pytest.raises(torch.OutOfMemoryError):
+            mm.load_models_gpu([model])
+    assert model.loaded_size() > 0
+    _assert_recoverable(model)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit, mm.InterruptProcessingException])
+@pytest.mark.parametrize("method", ["detach", "loaded_size"])
+def test_cleanup_errors_never_replace_the_load_error(monkeypatch, error, method):
+    monkeypatch.setattr(mm, "current_loaded_models", [])
+    first, second, failing = _patcher(4), _patcher(3), _patcher(2)
+    mm.load_models_gpu([first, second])
+    original = getattr(second, method)
+    failed = []
+
+    def oom(*args, **kwargs):
+        failed.append(True)
+        raise torch.OutOfMemoryError("injected")
+
+    def broken(*args, **kwargs):
+        if failed:
+            raise error()
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(failing, "partially_load", oom)
+        mp.setattr(second, method, broken)
+        with pytest.raises(torch.OutOfMemoryError):
+            mm.load_models_gpu([first, second, failing])
+    assert failed
+    _assert_recoverable(first, second, failing)
+
+
+def test_models_loaded_earlier_in_the_same_call_stay_tracked(monkeypatch):
+    monkeypatch.setattr(mm, "current_loaded_models", [])
+    failing, loaded = _patcher(2), _patcher(3)
+    with monkeypatch.context() as mp:
+        mp.setattr(failing, "partially_load", _oom)
+        with pytest.raises(torch.OutOfMemoryError):
+            mm.load_models_gpu([failing, loaded])  # reversed: "loaded" is loaded first
+    assert [m.model for m in mm.current_loaded_models] == [loaded]
+    assert loaded.loaded_size() > 0
+    _assert_recoverable(failing, loaded)
+
+
+def test_failed_clone_hand_off_keeps_models_tracked(monkeypatch):
+    monkeypatch.setattr(mm, "current_loaded_models", [])
+    base, other = _patcher(4), _patcher(2)
+    mm.load_models_gpu([base, other])
+    clone = base.clone()
+    with monkeypatch.context() as mp:
+        mp.setattr(base, "detach", _oom)
+        with pytest.raises(torch.OutOfMemoryError):
+            mm.load_models_gpu([clone, other])  # "other" is handed off before the clone's base fails
+    _assert_recoverable(base, other)
+
+
+def test_failure_while_measuring_memory_keeps_models_tracked(monkeypatch):
+    monkeypatch.setattr(mm, "current_loaded_models", [])
+    model = _patcher(2)
+    mm.load_models_gpu([model])
+    with monkeypatch.context() as mp:
+        mp.setattr(mm.LoadedModel, "model_memory_required", _oom)
+        with pytest.raises(torch.OutOfMemoryError):
+            mm.load_models_gpu([model])
+    _assert_recoverable(model)
