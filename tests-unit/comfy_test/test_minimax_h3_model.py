@@ -4,8 +4,12 @@ import pytest
 import torch
 from torch import nn
 
+import comfy.ops
 from comfy.ldm.minimax.model import MiniMaxH3Model, PackedLayout, reference_keep, time_shift_sigma
 from comfy.model_sampling import CONST
+from comfy.text_encoders.llama import Llama2_, Qwen3VL_8BConfig
+from comfy.text_encoders.minimax import IMPORTANCE_LAYER, MiniMaxQwen3VL
+from comfy.text_encoders.qwen_vl import qwen2vl_mrope_position_ids
 
 
 def make_model(video_output, audio_output):
@@ -185,3 +189,74 @@ def test_embed_and_pack_packs_kept_reference_rows():
 
     # the kept rows, condition noise included, are the unpruned ones
     torch.testing.assert_close(packed, packed_full[pruned_rows(full, keep, 2)], rtol=0, atol=0)
+
+
+def test_reference_keep_spares_important_cells():
+    torch.manual_seed(0)
+    image = torch.randn(1, 4, 1, 12, 18)
+    importance = torch.zeros(6, 9)
+    importance[0, :3] = 1.0  # the first three cells
+    assert reference_keep(image, 0.5, importance).tolist() == sorted(set(reference_keep(image, 0.5).tolist()) | {0, 1, 2})
+    assert reference_keep(image, 0.5, torch.ones(3, 3)).numel() == 54  # a map on another grid is resized to the cells
+
+
+def tiny_qwen3vl():
+    # the layers of a Qwen3-VL text model, and a prompt after <Picture 1>: [2 x 3 tokens] <Video 1>: [2 x 2] [2 x 2]
+    config = Qwen3VL_8BConfig(vocab_size=8, hidden_size=32, intermediate_size=32, num_hidden_layers=IMPORTANCE_LAYER + 1,
+                              num_attention_heads=4, num_key_value_heads=2)
+    config.head_dim = 8
+    config.rope_dims = [2, 1, 1]
+    te = MiniMaxQwen3VL.__new__(MiniMaxQwen3VL)
+    nn.Module.__init__(te)
+    te.model = Llama2_(config, device="cpu", dtype=torch.float32, ops=comfy.ops.manual_cast)
+    for p in te.parameters():
+        nn.init.normal_(p, std=0.5)
+    refs = [{"type": "image", "index": 4, "size": 6, "extra": {"grid": torch.tensor([[1, 4, 6]]), "ref": 0}},
+            {"type": "image", "index": 13, "size": 4, "extra": {"grid": torch.tensor([[1, 4, 4]]), "ref": 1}},
+            {"type": "image", "index": 20, "size": 4, "extra": {"grid": torch.tensor([[1, 4, 4]]), "ref": 1}}]
+    for e in refs:
+        e["extra"]["deepstack"] = [torch.randn(e["size"], 32) for _ in range(3)]
+    return te, refs
+
+
+def test_reference_importance_matches_the_attention_weights():
+    torch.manual_seed(0)
+    te, refs = tiny_qwen3vl()
+    position_ids = qwen2vl_mrope_position_ids(refs, 29, "cpu")
+    hidden = torch.randn(1, 29, 32)
+
+    maps = te.reference_importance(hidden, position_ids, refs)
+
+    layer = te.model.layers[IMPORTANCE_LAYER]
+    seen = {}
+
+    def attention(q, k, v, heads, mask=None, skip_reshape=False, **kwargs):
+        seen.update(q=q[0], k=k[0].repeat_interleave(2, dim=0))
+        return torch.zeros(1, 29, 32)
+
+    layer.self_attn(layer.input_layernorm(hidden), freqs_cis=te.model.compute_freqs_cis(position_ids, "cpu"), optimized_attention=attention)
+    scores = seen["q"] @ seen["k"].transpose(1, 2) / 8 ** 0.5
+    mass = scores.masked_fill(torch.ones(29, 29, dtype=torch.bool).triu(1), float("-inf")).softmax(-1)[:, 24:].sum(dim=(0, 1))
+
+    def scaled(m):
+        low, high = torch.quantile(m.flatten(), torch.tensor([0.01, 0.99]))
+        return (m.clamp(low, high) - low) / (high - low + 1e-9)
+
+    assert len(maps) == 2
+    torch.testing.assert_close(maps[0], scaled(mass[4:10].view(2, 3)))
+    torch.testing.assert_close(maps[1], scaled((mass[13:17] + mass[20:24]).view(2, 2) / 2))
+
+
+def test_reference_importance_leaves_the_encoding_unchanged():
+    torch.manual_seed(0)
+    te, refs = tiny_qwen3vl()
+    embeds = torch.randn(1, 29, 32)
+    untagged = [dict(e, extra={k: v for k, v in e["extra"].items() if k != "ref"}) for e in refs]
+
+    with torch.no_grad():  # the layers write into their input
+        plain, _ = te(None, embeds=embeds.clone(), embeds_info=untagged)
+        assert te.last_ref_importance is None
+        x, _ = te(None, embeds=embeds.clone(), embeds_info=refs)
+
+    torch.testing.assert_close(x, plain, rtol=0, atol=0)
+    assert [m.shape for m in te.last_ref_importance] == [(2, 3), (2, 2)]

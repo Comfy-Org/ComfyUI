@@ -390,26 +390,35 @@ class MiniMaxH3PruneReferences(io.ComfyNode):
             node_id="MiniMaxH3PruneReferences",
             display_name="Prune References for MiniMax H3",
             category="model/conditioning/minimax",
-            description="Drops the flattest, most static tokens of each reference image and video from MiniMax H3 Reference to Video sampling (PCRG). "
-                        "The tokens that stay keep their positions. Reference tokens ride through every step, so reference-heavy generations get faster.",
+            description="Drops the flattest, most static tokens of each reference image and video from MiniMax H3 Reference to Video sampling (PCRG), "
+                        "except those the prompt attends to. The tokens that stay keep their positions. Reference tokens ride through every step, so reference-heavy generations get faster.",
             inputs=[
                 io.Conditioning.Input("positive"),
                 io.Float.Input("video_ratio", default=0.7, min=0.0, max=1.0, step=0.05,
-                               tooltip="Share of each reference video's tokens dropped: the same cells in every frame, spread over the frame."),
+                               tooltip="Share of each reference video's tokens that are candidates to drop: the same cells in every frame, spread over the frame."),
                 io.Float.Input("image_ratio", default=0.5, min=0.0, max=1.0, step=0.05,
-                               tooltip="Share of each reference image's tokens dropped."),
+                               tooltip="Share of each reference image's tokens that are candidates to drop."),
+                io.Float.Input("threshold", default=0.4, min=0.0, max=1.0, step=0.05,
+                               tooltip="Candidates whose share of the prompt's attention, scaled to 0-1 per reference by the text encoder, is above this stay. 1 drops every candidate."),
             ],
             outputs=[io.Conditioning.Output(display_name="positive")],
         )
 
     @classmethod
-    def execute(cls, positive, video_ratio, image_ratio) -> io.NodeOutput:
+    def execute(cls, positive, video_ratio, image_ratio, threshold) -> io.NodeOutput:
         out = []
         for t in positive:
             d = t[1].copy()
             if d.get("minimax_refs"):
-                d["minimax_refs"] = [dict(blk, keep=reference_keep(blk["latent"], image_ratio if blk["kind"] == "image" else video_ratio))
-                                     if "latent" in blk else blk for blk in d["minimax_refs"]]
+                # one importance map per image and video reference, in the order the references pack
+                importance = iter(d.get("minimax_ref_importance") or [])
+                refs = []
+                for blk in d["minimax_refs"]:
+                    if "latent" in blk:
+                        ratio = image_ratio if blk["kind"] == "image" else video_ratio
+                        blk = dict(blk, keep=reference_keep(blk["latent"], ratio, next(importance, None), threshold))
+                    refs.append(blk)
+                d["minimax_refs"] = refs
             out.append([t[0], d])
         return io.NodeOutput(out)
 

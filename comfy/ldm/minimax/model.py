@@ -100,10 +100,11 @@ def _scaled(values):
     return (values - values.min()) / (values.max() - values.min() + 1e-9)
 
 
-def reference_keep(latent, ratio, block=3):
-    # PCRG (arXiv:2611.22717): [1, C, T, H, W] reference latent -> indices of the 2x2-patch cells it keeps once its ratio
-    # most redundant cells are dropped. Redundancy is 1 - the spatial gradient, averaged for a video with 1 - the temporal
-    # variance; a video drops the same cells in every frame, taken in turn from each block x block tile of the frame
+def reference_keep(latent, ratio, importance=None, threshold=0.4, block=3):
+    # PCRG (arXiv:2611.22717): [1, C, T, H, W] reference latent -> indices of the 2x2-patch cells it keeps. Its ratio most
+    # redundant cells are dropped unless their importance (a [rows, columns] map in [0, 1] from the text encoder) is above
+    # threshold. Redundancy is 1 - the spatial gradient, averaged for a video with 1 - the temporal variance; a video
+    # drops the same cells in every frame, taken in turn from each block x block tile of the frame
     c, t, h, w = latent.shape[1:]
     rows, cols = h // 2, w // 2
     cells = latent[0].float().reshape(c, t, rows, 2, cols, 2).mean(dim=(3, 5)).cpu()
@@ -125,6 +126,9 @@ def reference_keep(latent, ratio, block=3):
         rank[order] = (torch.arange(r.numel()) - first + 0.5) / count
         drop = torch.zeros(r.numel(), dtype=torch.bool)
         drop[torch.argsort(rank - 1e-3 * r)[:round(ratio * r.numel())]] = True
+    if importance is not None:
+        importance = nn.functional.interpolate(importance[None, None].float().cpu(), size=(rows, cols), mode="bilinear", align_corners=False)
+        drop &= importance.flatten() <= threshold
     return (~drop).nonzero().flatten()
 
 
