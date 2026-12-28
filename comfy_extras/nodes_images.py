@@ -612,7 +612,7 @@ class ResizeAndPadImage(IO.ComfyNode):
                 IO.Int.Input("target_width", default=512, min=1, max=nodes.MAX_RESOLUTION, step=1),
                 IO.Int.Input("target_height", default=512, min=1, max=nodes.MAX_RESOLUTION, step=1),
                 IO.Combo.Input("padding_color", options=["white", "black"], advanced=True),
-                IO.Combo.Input("interpolation", options=["area", "bicubic", "nearest-exact", "bilinear", "lanczos"], advanced=True),
+                IO.Combo.Input("interpolation", options=["area", "bicubic", "nearest-exact", "bilinear", "lanczos", "ravu"], advanced=True),
             ],
             outputs=[IO.Image.Output()],
         )
@@ -973,16 +973,17 @@ class ImageRotate(IO.ComfyNode):
 class ImageFlip(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = IO.MatchType.Template("input_type", [IO.Image, IO.Mask])
         return IO.Schema(
             node_id="ImageFlip",
-            search_aliases=["mirror", "reflect"],
-            display_name="Flip Image",
+            search_aliases=["mirror", "reflect", "flip mask"],
+            display_name="Flip Image/Mask",
             category="image/transform",
             inputs=[
-                IO.Image.Input("image"),
+                IO.MatchType.Input("image", template=template, display_name="image or mask"),
                 IO.Combo.Input("flip_method", options=["x-axis: vertically", "y-axis: horizontally"]),
             ],
-            outputs=[IO.Image.Output()],
+            outputs=[IO.MatchType.Output(template=template, display_name="flipped")],
         )
 
     @classmethod
@@ -1009,7 +1010,7 @@ class ImageScaleToMaxDimension(IO.ComfyNode):
                 IO.Image.Input("image"),
                 IO.Combo.Input(
                     "upscale_method",
-                    options=["area", "lanczos", "bilinear", "nearest-exact", "bilinear", "bicubic"],
+                    options=["area", "lanczos", "bilinear", "nearest-exact", "bilinear", "bicubic", "ravu"],
                 ),
                 IO.Int.Input("largest_size", default=512, min=0, max=MAX_RESOLUTION, step=1),
             ],
