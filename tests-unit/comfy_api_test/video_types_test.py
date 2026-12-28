@@ -1360,6 +1360,27 @@ def test_trim_keeps_concatenation_rate_after_removing_first_clip(first_fps, seco
         os.unlink(second)
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_trim_starts_on_repeated_timeline_frame(nested):
+    slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    try:
+        tail = VideoFromFile(slow)
+        if nested:
+            tail = VideoFromList([tail, VideoFromFile(fast)]).as_trimmed(1, 1)
+        parent = VideoFromList([VideoFromFile(fast), tail])
+        expected = parent.get_components().images[51:]
+        trimmed = parent.as_trimmed(1.02, 0.98)
+        assert trimmed.get_frame_count() == 49
+        torch.testing.assert_close(trimmed.get_components().images, expected)
+        torch.testing.assert_close(trimmed.as_trimmed(0.02).get_components().images, expected[1:])
+        exported = VideoFromFile(trimmed.get_stream_source()).get_components().images
+        torch.testing.assert_close(exported, expected, atol=4 / 255, rtol=0)
+    finally:
+        os.unlink(slow)
+        os.unlink(fast)
+
+
 @pytest.mark.parametrize("tail_frames", [25, 26])
 def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_frames, monkeypatch):
     slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
@@ -1379,6 +1400,13 @@ def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_fr
         monkeypatch.setattr(tail, "get_components", unexpected_decode)
         exported = VideoFromFile(joined.get_stream_source()).get_components().images
         torch.testing.assert_close(exported[50:], expected, atol=4 / 255, rtol=0)
+
+        # A one-frame lead must not shorten the 10-bit intermediate through B-frame reordering.
+        output = io.BytesIO()
+        joined.save_to(output, format=VideoContainer.MP4, codec=VideoCodec.H264, bit_depth=10, crf=0)
+        high_depth = VideoFromFile(output)
+        assert high_depth.get_bit_depth() == 10
+        assert len(high_depth.get_components().images) == 50 + 2 * tail_frames
     finally:
         os.unlink(slow)
         os.unlink(fast)
