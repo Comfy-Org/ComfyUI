@@ -43,3 +43,38 @@ class MuseImageResponse(BaseModel):
     output_format: str | None = Field(None)
     background: str | None = Field(None)
     usage: MuseImageUsage | None = Field(None)
+
+
+class MuseVideoImageReference(BaseModel):
+    image_url: str = Field(...)
+
+
+class MuseVideoAudioReference(BaseModel):
+    audio_url: str = Field(...)
+
+
+class MuseVideoVideoReference(BaseModel):
+    video_url: str = Field(...)
+
+
+class MuseVideoRequest(BaseModel):
+    model: str = Field(...)
+    prompt: str = Field(...)
+    duration: int = Field(..., ge=4, le=30)
+    ratio: str | None = Field(None)
+    reference_images: list[MuseVideoImageReference] | None = Field(None)
+    reference_audios: list[MuseVideoAudioReference] | None = Field(None)
+    reference_videos: list[MuseVideoVideoReference] | None = Field(None)
+    previous_video: MuseVideoVideoReference | None = Field(None)
+
+
+class MuseVideoError(BaseModel):
+    code: str | None = Field(None)
+    message: str | None = Field(None)
+
+
+class MuseVideoResponse(BaseModel):
+    id: str | None = Field(None)
+    status: str | None = Field(None)
+    url: str | None = Field(None)
+    error: MuseVideoError | None = Field(None)

@@ -75,7 +75,8 @@ def test_lock_held_by_another_comfyui(db_path, caplog):
     assert "Or give this ComfyUI its own database" not in error  # it already has --database-url
 
 
-def test_database_locked_by_another_program(db_path, caplog):
+def test_database_locked_by_another_program(db_path, caplog, monkeypatch):
+    monkeypatch.setattr(db_module.args, "database_url", f"sqlite:///{db_path}?timeout=0")
     sqlite3.connect(db_path).close()
     other = sqlite3.connect(db_path, isolation_level=None)
     other.execute("BEGIN EXCLUSIVE")

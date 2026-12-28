@@ -127,6 +127,7 @@ independent of weight quantization. Supply one object or an ordered list:
 
 ```json
 [
+  {"attention": "comfy_kitchen_spark", "keep_percent": 20.0},
   {"attention": "comfy_kitchen_sol", "tau": 1.0},
   {"attention": "comfy_kitchen_int8"}
 ]
@@ -138,11 +139,16 @@ skipped. An empty list or no available preference leaves normal attention
 selection in effect. Explicit attention overrides take priority. Saving
 preserves the full preference list, including unsupported entries.
 
-Only the two methods above are accepted. SOL exposes `tau` (default `1.0`);
-higher values route fewer blocks through exact attention. Other SOL options use
-Comfy Kitchen defaults. SOL requires matching FP16/BF16 Q/K/V inputs with head
-dimension 128. Masked calls use PyTorch attention; `low_precision_attention=False`
-does not disable SOL.
+Spark groups tokens by key similarity. Its `keep_percent` (default `20.0`)
+sets the percentage of key blocks each query block keeps for exact attention.
+Use a value greater than 0 and less than 100. The Spark kernel requires FP16 or
+BF16 Q/K/V tensors of the same shape at a supported head dimension. Masked
+calls use PyTorch attention.
+
+SOL exposes `tau` (default `1.0`). Higher values route fewer blocks through
+exact attention. Other SOL options use Comfy Kitchen defaults. SOL requires
+matching FP16/BF16 Q/K/V inputs at a supported head dimension. Masked calls use
+PyTorch attention. `low_precision_attention=False` does not disable SOL.
 
 Implementation: [format registry](comfy/quant_ops.py),
 [loaders and serialization](comfy/ops.py),

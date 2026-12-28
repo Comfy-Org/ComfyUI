@@ -2,6 +2,7 @@ import os
 import shutil
 import sqlite3
 from contextlib import closing
+from functools import partial
 
 from app.database import db
 from comfy.cli_args import database_default_path
@@ -177,6 +178,7 @@ def test_legacy_copy_skipped_when_its_wal_cannot_be_checkpointed(monkeypatch, tm
     reader.execute("BEGIN")
     reader.execute("SELECT x FROM t").fetchall()  # an open read pins the WAL
 
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, timeout=0))
     monkeypatch.setattr(db.args, "database_url", None)
     monkeypatch.setattr(db, "get_legacy_default_db_path", lambda: str(legacy_db))
 
