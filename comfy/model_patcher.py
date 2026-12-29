@@ -1022,7 +1022,13 @@ class ModelPatcher:
             for param_name, param in own.items():
                 key = key_param_name_to_key(n, param_name)
                 if key in self.patches and key not in self.backup:
-                    self.patch_weight_to_device(key, device_to=param.device)
+                    try:
+                        self.patch_weight_to_device(key, device_to=param.device)
+                    except BaseException:
+                        # The backup is made before the patch is calculated. Without this a
+                        # retry would take the leftover backup for an applied patch.
+                        self.backup.pop(key, None)
+                        raise
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
         with self.use_ejected():

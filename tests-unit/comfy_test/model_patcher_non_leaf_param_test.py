@@ -1,6 +1,7 @@
 import pytest
 import torch
 
+import comfy.lora
 import comfy.model_patcher
 import comfy.ops
 import comfy.utils
@@ -53,3 +54,25 @@ def test_non_leaf_module_param_patch_is_not_applied_twice():
     mp.partially_load(torch.device("cpu"), extra_memory=1e32)
     assert torch.equal(mp.model.block.modulation, torch.ones(1, 6, 8))
     mp.unpatch_model(torch.device("cpu"))
+
+
+def test_failed_non_leaf_patch_is_applied_on_retry(monkeypatch):
+    mp = _patcher()
+    original = comfy.lora.calculate_weight
+    fail = [True]
+
+    def fail_once(patches, weight, key, *args, **kwargs):
+        if key == "block.modulation" and fail:
+            fail.clear()
+            raise RuntimeError("injected")
+        return original(patches, weight, key, *args, **kwargs)
+
+    monkeypatch.setattr(comfy.lora, "calculate_weight", fail_once)
+    with pytest.raises(RuntimeError, match="injected"):
+        mp.patch_model(torch.device("cpu"))
+    assert torch.equal(mp.model.block.modulation, torch.zeros(1, 6, 8))
+
+    mp.patch_model(torch.device("cpu"))
+    assert torch.equal(mp.model.block.modulation, torch.ones(1, 6, 8))
+    mp.unpatch_model(torch.device("cpu"))
+    assert torch.equal(mp.model.block.modulation, torch.zeros(1, 6, 8))
