@@ -110,3 +110,63 @@ def test_rgba_provenance_survives_save_image_and_crop(tmp_path):
         assert torch.equal(pixels[..., 3], (frame[..., 3] * 255).byte())
         cropped = pixels[13:-9, 19:-11].float().unsqueeze(0) / 255
         assert read_batch(cropped) == [record]
+
+
+def export_context(source, transform="ImageScale"):
+    from comfy_execution.graph import DynamicPrompt
+
+    execution_list = MagicMock()
+    execution_list.dynprompt = DynamicPrompt({
+        "1": {"class_type": "VAEDecode", "inputs": {}},
+        "2": {"class_type": transform, "inputs": {"image": ["1", 0]}},
+        "3": {"class_type": "SaveImage", "inputs": {"images": ["2", 0]}},
+    })
+    execution_list.output_cache.get_local.return_value.outputs = [[source]]
+    return execution_list
+
+
+@pytest.mark.parametrize("saver", [nodes.SaveImage, nodes.PreviewImage])
+def test_export_repairs_only_missing_frames(tmp_path, saver, monkeypatch):
+    from comfy_execution.utils import CurrentNodeContext
+
+    monkeypatch.setattr(cli_args, "disable_metadata", True)
+    assert saver.INPUT_TYPES()["hidden"]["execution_list"] == "EXECUTION_LIST"
+    marked = embed_batch(torch.full((2, 376, 376, 3), 0.5), PROVENANCE)
+    expected = read_batch(marked)
+    edited = marked.clone()
+    edited[0].fill_(0.6)
+    assert read_batch(edited) == [None, expected[1]]
+    node = saver()
+    node.output_dir = str(tmp_path)
+    with CurrentNodeContext("prompt", "3", 0):
+        result = node.save_images(edited, execution_list=export_context(marked))
+    output, = result["result"]
+    assert read_batch(output) == expected
+    assert torch.equal(output[1], edited[1])
+    assert torch.all(edited[0] == 0.6)
+    for i, file in enumerate(result["ui"]["images"]):
+        with Image.open(tmp_path / file["filename"]) as png:
+            assert not png.info
+            np.testing.assert_array_equal(np.asarray(png), (output[i] * 255).byte().numpy())
+
+
+def test_export_skips_ambiguous_missing_or_conflicting_sources(caplog):
+    from comfy_execution.utils import CurrentNodeContext
+    from comfy_extras.image_provenance import restore_for_export
+
+    clean = torch.full((1, 320, 320, 3), 0.5)
+    source = embed_batch(clean, PROVENANCE)
+    different = embed_batch(clean, PROVENANCE)
+    with CurrentNodeContext("prompt", "3", 0):
+        assert restore_for_export(clean, export_context(clean)) is clean
+        for kind in ("ImageBatch", "ImageFromBatch", "CustomTransform", "LoadImage"):
+            assert restore_for_export(clean, export_context(source, kind)) is clean
+        context = export_context(source)
+        batch = clean.repeat(2, 1, 1, 1)
+        assert restore_for_export(batch, context) is batch
+        assert restore_for_export(different, context) is different
+        assert "Conflicting" in caplog.text
+        context.output_cache.get_local.return_value = None
+        assert restore_for_export(clean, context) is clean
+    with CurrentNodeContext("prompt", "3", 1):
+        assert restore_for_export(clean, export_context(source)) is clean

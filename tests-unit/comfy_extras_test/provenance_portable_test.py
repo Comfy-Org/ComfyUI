@@ -1,0 +1,51 @@
+import numpy as np
+import pytest
+
+from comfy_extras.image_provenance import payload, portable, watermark
+
+
+def test_portable_saturation_and_offsets():
+    # Fixed Blood v1 outputs also exercise the codec on hosts without a native binary.
+    pixels = np.full((320, 320, 3), 128, dtype=np.uint8)
+    pixels[:8, :8] = np.array([255, 255, 0, 0, 0, 0, 255, 255])[:, None]
+    pixels[:8, 8:16] = 255 - pixels[:8, :8]
+    pixels[:8, 16:24] = 0
+    pixels[:8, 24:32] = 255
+    portable.mark(pixels, np.zeros(1600, dtype=np.uint8))
+    np.testing.assert_array_equal(pixels[0, :8, 0], [251, 253, 2, 4, 4, 2, 253, 251])
+    votes = portable.votes(pixels)
+    assert votes.shape == (40, 40) and votes.dtype == np.int32
+    np.testing.assert_array_equal(votes[0, :5], [-573, -573, -735, -735, -735])
+    shifted = portable.votes(pixels, x=3, y=6)
+    np.testing.assert_array_equal(shifted[0, :5], [-691, -711, -499, -629, -735])
+    assert not shifted[:, -1].any() and not shifted[-1].any()
+
+
+def test_portable_roundtrip_without_library(monkeypatch):
+    monkeypatch.setattr(watermark, "_library", lambda: None)
+    rng = np.random.default_rng(31)
+    pixels = rng.integers(0, 256, (663, 853, 4), dtype=np.uint8)
+    record = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    marked = watermark.embed(pixels, record)
+    np.testing.assert_array_equal(marked[..., 3], pixels[..., 3])
+    np.testing.assert_array_equal(marked[656:], pixels[656:])
+    np.testing.assert_array_equal(marked[:, 848:], pixels[:, 848:])
+    assert watermark.extract(marked) == record
+    assert watermark.extract(marked[9:-13, 17:-6]) == record
+
+
+@pytest.mark.parametrize("channels", [3, 4])
+def test_portable_matches_blood(channels):
+    library = watermark._library()
+    if library is None:
+        pytest.skip("No bundled Blood library on this platform")
+    rng = np.random.default_rng(44)
+    pixels = rng.integers(0, 256, (703, 797, channels), dtype=np.uint8)
+    pixels[:128, :, :3] = np.where(pixels[:128, :, :3] < 128, 0, 255)
+    bits = rng.integers(0, 2, 1600, dtype=np.uint8)
+    native = pixels.copy()
+    watermark._call(library.mark_tile_v1, native, bits)
+    portable.mark(pixels, bits)
+    np.testing.assert_array_equal(pixels, native)
+    for x, y in [(0, 0), (3, 6), (7, 1), (7, 7)]:
+        np.testing.assert_array_equal(portable.votes(pixels, x, y), watermark._votes(native, x, y))
