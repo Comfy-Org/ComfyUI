@@ -1356,8 +1356,7 @@ class CFGGuider:
             self.model_options = orig_model_options
             self.model_patcher.hook_mode = orig_hook_mode
             self.model_patcher.restore_hook_patches()
-
-        del self.conds
+            del self.conds
 
         if len(latent_shapes) > 1:
             output = comfy.nested_tensor.NestedTensor(comfy.utils.unpack_latents(output, latent_shapes))
