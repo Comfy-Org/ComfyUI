@@ -4,6 +4,7 @@ import numpy as np
 
 _BASIS = np.array([12, 5, -5, -12, -12, -5, 5, 12], dtype=np.int32)
 STILL = (1471, 72)
+GRAIN = (1471, 288)
 VIDEO = (3400, 72)
 LEGACY = (1471, 0)
 _SIDE = 40
@@ -38,6 +39,16 @@ def _residual(value, step):
 def _textured(blocks, threshold):
     green = blocks[..., 1].astype(np.int16)
     return np.abs(np.diff(green, axis=-2)).sum(axis=(-2, -1)) >= threshold
+
+
+def still_profile(pixels):
+    """Treat weak variation as grain if even the quietest areas look textured."""
+    rows, cols = pixels.shape[0] // 8, pixels.shape[1] // 8
+    blocks = pixels[: rows * 8, : cols * 8].reshape(rows, 8, cols, 8, -1).swapaxes(1, 2)
+    # Sample at most 64 x 64 complete blocks, independent of the image dimensions.
+    sample = blocks[:: (rows + 63) // 64, :: (cols + 63) // 64]
+    active = _textured(sample, STILL[1])
+    return GRAIN if np.count_nonzero(active) * 10 >= 9 * active.size else STILL
 
 
 def _shift(rgb, delta):

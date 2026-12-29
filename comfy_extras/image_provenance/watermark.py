@@ -101,7 +101,7 @@ def embed(pixels: np.ndarray, record: dict, *, frame_index=None) -> np.ndarray:
         raise ValueError(f"Watermark requires both dimensions to be at least {MIN_SIZE} pixels")
     result = pixels.copy(order="C")
     bits = _bits(record)
-    profile = portable.STILL if frame_index is None else portable.VIDEO
+    profile = portable.still_profile(result) if frame_index is None else portable.VIDEO
     shift = None
     if frame_index is not None:
         shift = _PHASES[frame_index % SIDE]
@@ -184,14 +184,20 @@ def extract(pixels: np.ndarray, *, search_crop: bool = True) -> dict | None:
     if min(pixels.shape[:2]) < MIN_SIZE:
         return None
     pixels = np.ascontiguousarray(pixels)
-    record = _unpack(_votes(pixels)) or _unpack(_votes(pixels, profile=portable.LEGACY))
+    # A crop or edit can change the estimated grain level. Try both thresholds
+    # without assuming the reader still has the original scene statistics.
+    record = (
+        _unpack(_votes(pixels))
+        or _unpack(_votes(pixels, profile=portable.GRAIN))
+        or _unpack(_votes(pixels, profile=portable.LEGACY))
+    )
     if not record:
         scores, strength = _align_video(pixels)
         if strength >= 68:
             record = _unpack(scores)
     if record or not search_crop:
         return record
-    return _crop(pixels, portable.STILL) or _crop(pixels, portable.LEGACY)
+    return _crop(pixels, portable.STILL) or _crop(pixels, portable.GRAIN) or _crop(pixels, portable.LEGACY)
 
 
 def _crop(pixels, profile):
@@ -226,7 +232,7 @@ def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
     if min(pixels.shape[:2]) >= MIN_SIZE:
         pixels = np.ascontiguousarray(pixels)
         step, threshold = portable.STILL
-        profiles = [(step, threshold * factor) for factor in (2, 4, 6)]
+        profiles = [(step, threshold * factor) for factor in (2, 6)]
         profiles.extend((round(step * gain), threshold) for gain in (0.75, 1.25, 1.5))
         for profile in profiles:
             claim = _unpack(_votes(pixels, profile=profile))

@@ -35,7 +35,7 @@ def test_portable_roundtrip_without_library(monkeypatch):
 
 
 @pytest.mark.parametrize("channels", [3, 4])
-@pytest.mark.parametrize("profile", [portable.STILL, portable.VIDEO, portable.LEGACY])
+@pytest.mark.parametrize("profile", [portable.STILL, portable.GRAIN, portable.VIDEO, portable.LEGACY])
 def test_portable_matches_blood(channels, profile):
     library = watermark._library()
     if library is None:
@@ -60,3 +60,23 @@ def test_recovery_handles_contrast_change():
     contrast = np.rint((marked.astype(float) - 128) * 1.25 + 128).astype(np.uint8)
     assert watermark.extract(contrast, search_crop=False) is None
     assert watermark.recover(contrast)[0] == record
+
+def test_fine_grain_sky_and_different_crop_statistics():
+    rng = np.random.default_rng(750)
+    pixels = rng.integers(126, 134, (513, 827, 3), dtype=np.uint8)
+    pixels[:200, :120] = 129
+    pixels[:, 560:] = rng.integers(40, 190, (513, 267, 3), dtype=np.uint8)
+    assert portable.still_profile(pixels) == portable.GRAIN
+    record = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    marked = watermark.embed(pixels, record)
+    difference = pixels[:, :560] ^ marked[:, :560]
+    difference[3::8, 3::8, 2] &= 254
+    assert not difference.any()
+    assert watermark.extract(marked) == record
+    crop = marked[11:372, 4:408]
+    assert portable.still_profile(crop) == portable.STILL
+    assert watermark.extract(crop) == record
+    # The same reader must still recognize old marks created on noisy inputs.
+    old = pixels.copy()
+    portable.mark(old, watermark._bits(record), portable.STILL)
+    assert watermark.extract(old) == record
