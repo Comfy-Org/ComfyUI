@@ -869,12 +869,12 @@ class GetImageSize(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="GetImageSize",
-            search_aliases=["dimensions", "resolution", "image info"],
-            display_name="Get Image Size",
-            description="Returns the width, height, and batch size of the image.",
+            search_aliases=["dimensions", "resolution", "image info", "get mask size"],
+            display_name="Get Image/Mask Size",
+            description="Returns the width, height, and batch size of the image or mask.",
             category="image",
             inputs=[
-                IO.Image.Input("image"),
+                IO.MultiType.Input("image", [IO.Image, IO.Mask], display_name="image or mask"),
             ],
             outputs=[
                 IO.Int.Output(display_name="width"),
@@ -891,7 +891,7 @@ class GetImageSize(IO.ComfyNode):
         batch_size = image.shape[0]
 
         # Send progress text to display size on the node
-        if cls.hidden.unique_id:
+        if cls.hidden is not None and cls.hidden.unique_id:
             PromptServer.instance.send_progress_text(f"width: {width}, height: {height}\n batch size: {batch_size}", cls.hidden.unique_id)
 
         return IO.NodeOutput(width, height, batch_size)
