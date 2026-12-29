@@ -66,7 +66,7 @@ class ReadImageProvenance(io.ComfyNode):
             description="Read unsigned BP1 pixel claims as JSON. A null entry means no claim was recovered. This cannot authenticate origin.",
             inputs=[
                 io.Image.Input("images"),
-                io.Boolean.Input("try_recovery", default=False, tooltip="Also try alternate texture thresholds, contrast, sharpening and common resize ratios."),
+                io.Boolean.Input("try_recovery", default=False, tooltip="Also check rotations, mirrored views, contrast, sharpening and common resize ratios."),
             ],
             outputs=[io.String.Output(display_name="records_json")],
         )
@@ -105,13 +105,16 @@ class ReadVideoProvenance(io.ComfyNode):
             category="video/provenance",
             is_experimental=True,
             description="Connect the images output of Get Video Components. Combine evidence from one clip. Returns one unsigned record or null when missing or conflicting.",
-            inputs=[io.Image.Input("images")],
+            inputs=[
+                io.Image.Input("images"),
+                io.Boolean.Input("try_recovery", default=False, optional=True, tooltip="Check all quarter turns and mirror orientations. Slower on long clips."),
+            ],
             outputs=[io.String.Output(display_name="record_json")],
         )
 
     @classmethod
-    def execute(cls, images):
-        return io.NodeOutput(json.dumps(image_provenance.read_video(images), ensure_ascii=False))
+    def execute(cls, images, try_recovery=False):
+        return io.NodeOutput(json.dumps(image_provenance.read_video(images, try_recovery), ensure_ascii=False))
 
 
 class ImageProvenanceExtension(ComfyExtension):

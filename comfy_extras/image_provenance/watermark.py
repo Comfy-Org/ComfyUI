@@ -4,6 +4,7 @@ import ctypes as ct
 import platform
 import sys
 from functools import lru_cache
+from heapq import heappush, heappushpop
 from hashlib import sha256, shake_256
 from pathlib import Path
 
@@ -140,7 +141,7 @@ def _votes(pixels, x=0, y=0, profile=portable.STILL):
     return votes
 
 
-def _unpack(votes):
+def _unpack(votes, *, recovery=False):
     encoded = (votes.ravel() > 0).astype(np.uint8) ^ _MASK
     if np.count_nonzero(encoded[_ORDER[:128]]) > 30:
         return None
@@ -152,11 +153,48 @@ def _unpack(votes):
     # have the least certain bits. Each erasure costs one parity byte.
     strength = np.abs(votes.ravel()[_ORDER[128:]]).reshape(-1, 8).min(axis=1)
     weakest = np.argsort(strength).tolist()
-    for n in (12, 24, 36):
+    counts = (2, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 36) if recovery else (12, 24, 36)
+    candidate = None
+    for n in counts:
         record = payload.decode(packet, erasures=weakest[:n])
         if record:
-            return record
-    return None
+            if candidate and candidate != record:
+                return None
+            candidate = record
+            if not recovery:
+                break
+    return candidate
+
+
+def _keep_strongest(heap, scores, strength, index):
+    # Use the public pilot alone to rank copies. Keep memory bounded on
+    # long videos. The sequence index breaks ties without comparing arrays.
+    if strength >= 68:
+        push = heappush if len(heap) < 12 else heappushpop
+        push(heap, (strength, index, scores))
+
+
+def _consensus(heap):
+    if not heap:
+        return None
+    # Confidence-weighted mean. The common denominator cancels in both
+    # the bit decision and the ranking of the weakest bytes.
+    votes = sum(strength * scores.astype(np.float64) for strength, _, scores in heap)
+    return _unpack(votes, recovery=True)
+
+
+def _recover_tiles(pixels, profile):
+    # A local edit can overwhelm an otherwise readable mark. Compare
+    # complete copies on the original grid after ordinary pooling fails.
+    height, width = pixels.shape[:2]
+    heap = []
+    for y in range(0, height - MIN_SIZE + 1, MIN_SIZE):
+        for x in range(0, width - MIN_SIZE + 1, MIN_SIZE):
+            tile = np.ascontiguousarray(pixels[y:y + MIN_SIZE, x:x + MIN_SIZE])
+            votes = _votes(tile, profile=profile)
+            strength = np.sign(votes.ravel()) @ _PILOT
+            _keep_strongest(heap, votes, strength, y * width + x)
+    return _consensus(heap)
 
 
 def _align_video(votes):
@@ -174,33 +212,59 @@ def _video_votes(frame, *, extended=False):
     yield _align_video(_votes(frame, profile=portable.VIDEO))
 
 
-def extract_video(frames):
+def _orient(array, index):
+    # Four quarter turns, then the same four views with a reflection.
+    return np.rot90(np.fliplr(array) if index >= 4 else array, index % 4)
+
+
+@lru_cache(maxsize=1)
+def _orientation_pilots():
+    # One axis reversal negates the diagonal coefficient. Its half-step
+    # offset then swaps the bit centers. Transform the pilot instead of
+    # repeating the block projection on seven full-sized copies.
+    base = _PILOT.reshape(SIDE, SIDE)
+    bank = [_orient(base, i) * (-1 if (i % 2) ^ (i >= 4) else 1) for i in range(8)]
+    return np.fft.rfft2(np.stack(bank)).conj()
+
+
+def _frame_votes(frame, try_recovery):
+    for view in range(8 if try_recovery else 1):
+        pixels = np.ascontiguousarray(_orient(frame, view) if view else frame)
+        for index, (scores, strength) in enumerate(_video_votes(pixels, extended=True)):
+            yield (view, index), scores, strength
+
+
+def extract_video(frames, *, try_recovery=False):
     """Combine temporal evidence for one clip, rejecting conflicting readable records."""
     totals = {}
+    strongest = {}
     candidate = None
-    for frame in frames:
+    for position, frame in enumerate(frames):
         _check(frame)
         if min(frame.shape[:2]) < MIN_SIZE:
             continue
-        carriers = _video_votes(np.ascontiguousarray(frame), extended=True)
-        for index, (scores, strength) in enumerate(carriers):
+        for index, scores, strength in _frame_votes(frame, try_recovery):
             if strength < 44:
                 continue
+            if try_recovery:
+                _keep_strongest(strongest.setdefault(index, []), scores, strength, position)
             totals[index] = totals.get(index, 0) + scores.astype(np.float64)
             record = _unpack(scores)
             if record is not None:
                 if candidate is not None and record != candidate:
                     return None
                 candidate = record
-    for total in totals.values():
-        combined = _unpack(total)
+    for index, total in totals.items():
+        combined = _unpack(total, recovery=try_recovery)
+        if try_recovery and combined is None:
+            combined = _consensus(strongest[index])
         if candidate and combined and candidate != combined:
             return None
         candidate = combined or candidate
     return candidate
 
 
-def extract(pixels: np.ndarray, *, search_crop: bool = True) -> dict | None:
+def extract(pixels: np.ndarray, *, search_crop: bool = True, orientations: bool = False) -> dict | None:
     """Return the unverified pixel claim, or None for no recoverable BP1 record."""
     _check(pixels)
     if min(pixels.shape[:2]) < MIN_SIZE:
@@ -219,27 +283,33 @@ def extract(pixels: np.ndarray, *, search_crop: bool = True) -> dict | None:
                 return record
     if search_crop:
         for profile in _STILL_PROFILES:
-            record = _crop(pixels, profile)
+            record = _crop(pixels, profile, orientations)
             if record:
                 return record
     return None
 
 
-def _crop(pixels, profile):
+def _crop(pixels, profile, orientations=False):
     # For each possible position of the 8x8 grid use circular correlation to
     # find the strongest pilot match. Bound the search cost on big negatives.
     patch = np.ascontiguousarray(pixels[: 2 * MIN_SIZE, : 2 * MIN_SIZE])
+    pilots = _orientation_pilots() if orientations and profile[1] == -1 else _PILOT_FFT[None]
     candidates = []
     for y in range(8):
         for x in range(8):
             votes = _votes(patch, x, y, profile)
-            corr = np.fft.irfft2(np.fft.rfft2(np.sign(votes)) * _PILOT_FFT)
-            row, col = np.unravel_index(np.argmax(corr), corr.shape)
-            if corr[row, col] >= 67:
-                candidates.append((corr[row, col], x, y, row, col))
-    for _, x, y, row, col in sorted(candidates, reverse=True)[:8]:
+            corr = np.fft.irfft2(np.fft.rfft2(np.sign(votes)) * pilots)
+            view, row, col = np.unravel_index(np.argmax(corr), corr.shape)
+            if corr[view, row, col] >= 67:
+                candidates.append((corr[view, row, col], x, y, row, col, int(view)))
+    for _, x, y, row, col, view in sorted(candidates, reverse=True)[:8]:
         aligned = np.roll(_votes(pixels, x, y, profile), (-row, -col), axis=(0, 1))
-        record = _unpack(aligned)
+        if view:
+            # Reflections are self-inverse. Undo a pure rotation in reverse.
+            aligned = _orient(aligned, view if view >= 4 else -view)
+            if (view % 2) ^ (view >= 4):
+                aligned = -aligned
+        record = _unpack(aligned, recovery=orientations)
         if record:
             return record
     return None
@@ -247,7 +317,7 @@ def _crop(pixels, profile):
 
 def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
     """Try the original first, then bounded filtering and scale guesses in memory."""
-    claim = extract(pixels)
+    claim = extract(pixels, orientations=True)
     if claim:
         return claim, "direct_or_crop"
     if pixels.shape[0] * pixels.shape[1] > 8_000_000:
@@ -256,6 +326,10 @@ def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
     # sharpening can also change the apparent spacing of the luma coefficients.
     if min(pixels.shape[:2]) >= MIN_SIZE:
         pixels = np.ascontiguousarray(pixels)
+        for base in (portable.SOFT, portable.DETAIL):
+            claim = _recover_tiles(pixels, base)
+            if claim:
+                return claim, "tile_consensus"
         step, threshold = portable.STILL
         profiles = [(step, threshold * factor) for factor in (2, 6)]
         profiles.extend((round(step * gain), threshold) for gain in (0.75, 1.25, 1.5))
@@ -266,6 +340,10 @@ def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
             if claim:
                 return claim, f"profile_{profile[0]}_{profile[1]}"
     image = Image.fromarray(pixels)
+    if min(image.size) >= MIN_SIZE:
+        claim, method = _deskew(image)
+        if claim:
+            return claim, method
     for amount in (150, 40):
         adjusted = image.filter(ImageFilter.UnsharpMask(radius=1, percent=amount, threshold=0))
         claim = extract(np.asarray(adjusted), search_crop=False)
@@ -279,4 +357,58 @@ def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
         claim = extract(np.asarray(resized), search_crop=False)
         if claim:
             return claim, f"resize_{size[0]}x{size[1]}"
+    return None, None
+
+
+def _transforms():
+    for degrees in (0.5, 1, 2, 0.25, 3, 5, 10, 15, 30, 45):
+        yield "rotate", -degrees
+        yield "rotate", degrees
+    # A one-pixel drift per tile separates adjacent shear hypotheses.
+    for drift in range(1, 11):
+        for slope in (drift / MIN_SIZE, -drift / MIN_SIZE):
+            yield "shear_x", slope
+            yield "shear_y", slope
+
+
+def _correct(image, method, value, center):
+    if method == "rotate":
+        return image.rotate(value, resample=Image.Resampling.BICUBIC, center=center)
+    cx, cy = center
+    if method == "shear_x":
+        matrix = (1, value, -value * cy, 0, 1, 0)
+    else:
+        matrix = (1, 0, 0, value, 1, -value * cx)
+    return image.transform(image.size, Image.Transform.AFFINE, matrix, Image.Resampling.BICUBIC)
+
+
+def _deskew(image):
+    # One centered tile plus a seven-pixel border covers every grid
+    # origin. Use a cheap luma probe before resampling a full RGB image.
+    side = MIN_SIZE + 7
+    left, top = ((n - side) // 2 for n in image.size)
+    probe = image.crop((left, top, left + side, top + side)).convert("L")
+    center = image.width / 2 - left, image.height / 2 - top
+    candidates = []
+    for method, value in _transforms():
+        patch = _correct(probe, method, value, center)
+        projection = portable.diagonal_probe(np.asarray(patch))
+        for profile in (portable.SOFT, portable.DETAIL):
+            step = profile[0]
+            scores = np.abs(portable._residual(projection + step // 2, step)) - step // 2
+            correlations = np.fft.irfft2(np.fft.rfft2(np.sign(scores)) * _PILOT_FFT)
+            y, x, row, col = np.unravel_index(np.argmax(correlations), correlations.shape)
+            strength = correlations[y, x, row, col]
+            if strength < 67:
+                continue
+            aligned = np.roll(scores[y, x], (-row, -col), axis=(0, 1))
+            claim = _unpack(aligned, recovery=True)
+            if claim:
+                return claim, f"{method}_{value}"
+            candidates.append((strength, method, value, profile))
+    for _, method, value, profile in sorted(candidates, reverse=True)[:4]:
+        corrected = _correct(image, method, value, (image.width / 2, image.height / 2))
+        claim = _crop(np.asarray(corrected), profile, orientations=True)
+        if claim:
+            return claim, f"{method}_{value}"
     return None, None

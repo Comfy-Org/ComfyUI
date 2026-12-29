@@ -125,3 +125,11 @@ def votes(pixels: np.ndarray, x=0, y=0, profile=STILL) -> np.ndarray:
             score = np.where(_textured(blocks, threshold), score, sparse)
         np.add.at(result, grid, score)
     return result
+
+
+def diagonal_probe(luma):
+    """Compute the diagonal projection at all 64 offsets in one tile."""
+    windows = np.lib.stride_tricks.sliding_window_view
+    horizontal = windows(luma, 8, axis=1) @ _VECTOR
+    values = windows(horizontal, 8, axis=0) @ _VECTOR
+    return values.reshape(_SIDE, 8, _SIDE, 8).transpose(1, 3, 0, 2)

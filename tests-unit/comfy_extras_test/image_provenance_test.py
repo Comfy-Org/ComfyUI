@@ -210,3 +210,25 @@ def test_video_rejects_single_image():
 
     with pytest.raises(ValueError, match="two frames"):
         EmbedVideoProvenance.execute(torch.zeros(1, 320, 320, 3), PROVENANCE)
+
+
+def test_recovery_nodes_preserve_inputs_and_reject_video_conflicts():
+    import json
+
+    from comfy_extras.nodes_image_provenance import ReadImageProvenance, ReadVideoProvenance
+
+    source = torch.full((4, 336, 432, 3), 0.5)
+    video = embed_batch(source, PROVENANCE, frames_per_clip=2)
+    expected = read_batch(video[:1])[0]
+    rotated = video.rot90(1, (1, 2)).flip(2)
+    original = rotated.clone()
+    assert json.loads(ReadVideoProvenance.execute(rotated[:2], True)[0]) == expected
+    assert json.loads(ReadVideoProvenance.execute(rotated, True)[0]) is None
+    assert torch.equal(rotated, original)
+    marked = embed_batch(source[:1], PROVENANCE)
+    expected = read_batch(marked)
+    turned = marked.rot90(1, (1, 2)).flip(1)
+    assert json.loads(ReadImageProvenance.execute(turned, True)[0]) == expected
+    image = Image.fromarray((marked[0] * 255).byte().numpy())
+    skewed = torch.from_numpy(np.array(image.rotate(0.5, Image.Resampling.BICUBIC)))
+    assert json.loads(ReadImageProvenance.execute(skewed[None].float() / 255, True)[0]) == expected

@@ -54,10 +54,10 @@ def embed_batch(images, provenance, frames_per_clip=1):
     return result
 
 
-def read_video(images):
+def read_video(images, try_recovery=False):
     from .watermark import extract_video
 
-    return extract_video(_pixels(frame) for frame in images)
+    return extract_video((_pixels(frame) for frame in images), try_recovery=try_recovery)
 
 
 def read_batch(images, try_recovery=False):

@@ -10,6 +10,14 @@ Still images use a diagonal low-frequency luminance coefficient. Its basis is th
 
 Use RGB or RGBA images of at least 320×320. The decoders warn and pass unsupported shapes through unchanged. Marking converts each frame to 8-bit pixels on CPU, preserves quantized alpha, checks the record, and returns float32 images on the original device. Patterning may still be visible in textured or noisy regions. Compression, cropping or editing can destroy the mark. The JSON array holds one unsigned claim or null per image. Anyone can copy or forge a claim. The reader cannot prove origin or legal compliance. There is no geographic policy enforcement.
 
+## Optional reader recovery
+
+Set `try_recovery` on **Read Image Provenance** or **Read Video Provenance**. This only changes inspection. No pixels are written and the encoder receives no new inputs. A quarter turn or reflection changes the placement and sign of the diagonal pattern in a predictable way, so the image reader checks all eight orientations during crop alignment. The clip reader checks the same orientations per frame and keeps their votes separate. It can take several times longer.
+
+On stills up to eight megapixels the reader can also check a centered tile for a fixed-canvas rotation or shear. It tests both signs of 0.25°, 0.5°, 1°, 2°, 3°, 5°, 10°, 15°, 30° and 45°, plus horizontal and vertical shear up to 10 pixels of drift per 320 pixels. The pilot selects promising corrections for a second pass. These guesses can miss arbitrary angles, local distortion or combinations of edits. A successful match does not identify the actual transform.
+
+Recovery can combine up to twelve strong complete tiles or aligned frames, weighting by agreement with the known pilot. On damaged evidence it can ask Reed–Solomon to treat different sets of uncertain bytes as missing. Every candidate still has to pass CRC-32, format and field validation. CRC-32 covers the record before the checksum, including padding. It cannot authenticate the publisher or detect a transplanted valid record.
+
 ## Video
 
 For temporal VAE output shaped [batch, frames, height, width, channels], both decoders share one record across the frames of each clip before flattening. Different batch members have distinct IDs. A four-dimensional IMAGE batch is ambiguous and keeps independent still-image records. To assemble a clip from such frames, disable intermediate embedding and connect **Embed Video Provenance** once after the last edit, before **Create Video**. It expects all frames of a single clip in order and requires settings. Avoid applying both paths to the same clip.

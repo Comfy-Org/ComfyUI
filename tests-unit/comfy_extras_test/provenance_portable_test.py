@@ -182,3 +182,76 @@ def test_intermediate_chroma_copy_and_missing_color_tags():
     data = np.rint(yuv + [0, 128, 128]).clip(0, 255).astype(np.uint8)
     unknown = np.array(Image.frombytes("YCbCr", (584, 336), data.tobytes()).convert("RGB"))
     assert watermark.extract_video([unknown]) == claim
+
+
+def test_crc_rejects_record_even_with_valid_parity():
+    from reedsolo import RSCodec
+
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    packet = payload.encode(claim)
+    changed = bytearray(packet[:-40])
+    changed[-1] ^= 1
+    # Correct parity cannot compensate for an incorrect CRC.
+    assert payload.decode(bytes(RSCodec(40).encode(changed))) is None
+    assert payload.decode(packet) == claim
+
+
+def test_soft_byte_recovery_and_confidence_limit():
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    scores = watermark._bits(claim).astype(float) * 2 - 1
+    data = watermark._ORDER[128::8]
+    # 21 wrong bytes. Only two are ranked below all the correct bytes.
+    scores[data[:21]] *= -1
+    scores[data[:2]] *= 0.01
+    scores[data[21:61]] *= 0.3
+    assert watermark._unpack(scores) is None
+    assert watermark._unpack(scores, recovery=True) == claim
+    heap = []
+    for index in range(40):
+        watermark._keep_strongest(heap, scores, 64 + index, index)
+    assert len(heap) == 12 and heap[0][0] == 92
+    assert watermark._consensus(heap) == claim
+
+
+def test_recover_after_local_damage():
+    pixels = np.full((640, 640, 3), 123, dtype=np.uint8)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    marked = watermark.embed(pixels, claim)
+    marked[:320, :] = 123
+    marked[320:, :320] = 123
+    assert watermark._recover_tiles(marked, portable.SOFT) == claim
+
+
+@pytest.mark.parametrize("view", range(8))
+def test_recover_diagonal_after_crop_and_orientation(view):
+    pixels = np.full((673, 887, 4), 124, dtype=np.uint8)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    crop = watermark.embed(pixels, claim)[17:517, 45:598]
+    sample = np.rot90(crop if view < 4 else crop[:, ::-1], view % 4)
+    before = sample.copy()
+    assert watermark.recover(sample)[0] == claim
+    np.testing.assert_array_equal(before, sample)
+
+
+@pytest.mark.parametrize("axis", ["x", "y"])
+def test_reader_corrects_fixed_canvas_shear(axis):
+    from PIL import Image
+
+    pixels = np.full((677, 839, 3), 137, dtype=np.uint8)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    source = Image.fromarray(watermark.embed(pixels, claim))
+    slope = 0.017
+    matrix = (1, slope, -slope * source.height / 2, 0, 1, 0) if axis == "x" else (1, 0, 0, slope, 1, -slope * source.width / 2)
+    edited = source.transform(source.size, Image.Transform.AFFINE, matrix, Image.Resampling.BICUBIC)
+    assert watermark.recover(np.asarray(edited))[0] == claim
+
+
+def test_probe_agrees_with_reference_at_each_offset():
+    luma = np.random.default_rng(376).integers(0, 256, (327, 327), dtype=np.uint8)
+    rgb = np.repeat(luma[..., None], 3, axis=2)
+    probe = portable.diagonal_probe(luma)
+    step, _ = portable.SOFT
+    for y in range(8):
+        for x in range(8):
+            votes = np.abs(portable._residual(probe[y, x] + step // 2, step)) - step // 2
+            np.testing.assert_array_equal(votes, portable.votes(rgb, x, y, portable.SOFT))
