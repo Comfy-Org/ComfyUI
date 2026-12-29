@@ -115,7 +115,8 @@ def reference_keep(latent, ratio, importance=None, threshold=0.4, block=3):
     edge[:-1] += (m[1:] - m[:-1]).abs()
     r = 1.0 - _scaled(edge.flatten())
     if t == 1:
-        drop = r > torch.quantile(r, 1.0 - ratio)
+        drop = torch.zeros(r.numel(), dtype=torch.bool)
+        drop[torch.argsort(r, descending=True, stable=True)[:round(ratio * r.numel())]] = True
     else:
         r = 0.5 * (r + 1.0 - _scaled(cells.var(dim=1).mean(dim=0).flatten()))
         tile = (torch.arange(rows) // block).repeat_interleave(cols) * -(-cols // block) + (torch.arange(cols) // block).repeat(rows)

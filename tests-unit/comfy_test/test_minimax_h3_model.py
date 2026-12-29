@@ -138,6 +138,8 @@ def test_reference_keep_drops_ratio_of_cells():
     torch.manual_seed(0)
     keep = reference_keep(torch.randn(1, 4, 1, 12, 18), 0.5)
     assert keep.numel() == 27
+    assert reference_keep(torch.zeros(1, 4, 1, 12, 18), 0.5).numel() == 27  # a flat picture: every cell ties
+    assert reference_keep(torch.randn(1, 4, 1, 12, 18), 1.0).numel() == 0
 
     # 6 x 9 cells: 2 x 3 tiles of 3 x 3, each giving up its share
     keep = reference_keep(torch.randn(1, 4, 5, 12, 18), 0.7)
