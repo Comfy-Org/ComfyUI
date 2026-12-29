@@ -23,6 +23,7 @@ import struct
 import ctypes
 import os
 import comfy.memory_management
+import comfy.file_weights
 import comfy.storage
 from comfy import ravu
 from comfy.anonymous_file import create_anonymous_file
@@ -201,6 +202,8 @@ def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
                 if not return_metadata:
                     metadata = None
             else:
+                track = not DISABLE_MMAP and device.type == "cpu" and os.getenv("COMFY_FILE_WEIGHTS") == "1"
+                original = os.stat(ckpt) if track else None
                 with safetensors.safe_open(ckpt, framework="pt", device=device.type) as f:
                     sd = {}
                     for k in f.keys():
@@ -210,6 +213,8 @@ def load_torch_file(ckpt, safe_load=False, device=None, return_metadata=False):
                         sd[k] = tensor
                     if return_metadata:
                         metadata = f.metadata()
+                if track:
+                    comfy.file_weights.mark_state_dict(sd, ckpt, original)
         except Exception as e:
             if len(e.args) > 0:
                 message = e.args[0]
