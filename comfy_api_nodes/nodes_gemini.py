@@ -1499,9 +1499,9 @@ class GeminiImage2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model}", method="POST"),
+            f"vertexai/{model}",
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -1911,9 +1911,9 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model_id}", method="POST"),
+            f"vertexai/{model_id}",
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -2206,9 +2206,9 @@ class GeminiNanoBanana3(IO.ComfyNode):
         if system_prompt and mask is None:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            "vertexai/gemini-nano-banana-pro-3",
             data=GeminiImageGenerateContentRequest(
                 contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
                 generationConfig=GeminiImageGenerationConfig(
@@ -2295,9 +2295,9 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                     frame = downscale_image_tensor(frame, total_pixels=int(pixels * 0.9))
                     png = tensor_to_bytesio(frame, total_pixels=None)
                 image_url = await upload_file_to_comfyapi(cls, png, png.name, "image/png")
-                response = await sync_op(
+                response = await router_op(
                     cls,
-                    ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+                    "vertexai/gemini-nano-banana-pro-3",
                     data=GeminiImageGenerateContentRequest(
                         contents=[
                             GeminiContent(
@@ -2514,9 +2514,9 @@ class GeminiNanoBanana3SVG(IO.ComfyNode):
         gemini_system_prompt = None
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            "vertexai/gemini-nano-banana-pro-3",
             data=GeminiImageGenerateContentRequest(
                 contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
                 generationConfig=GeminiImageGenerationConfig(
