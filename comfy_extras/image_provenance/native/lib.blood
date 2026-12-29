@@ -1,0 +1,90 @@
+namespace pixelmark
+
+// One bit per 8x8 block. Integer approximation of the JPEG horizontal
+// frequency-2 basis, replicated over eight rows. Squared norm = 5408.
+priv const BASIS: [i32; 8] = [12, 5, -5, -12, -12, -5, 5, 12]
+priv const STEP: i32 = 1471 // about 20 units of the normalized coefficient
+priv const SIDE: u64 = 40
+
+priv fn project(p: [u8], start: u64, stride: u64, channels: u64) -> i32 {
+    let sum: i32 = 0
+    for y in 0..8u64 {
+        let base = start + stride * y
+        for x in 0..8u64 {
+            let i = base + channels * x
+            let luma = (77 * p[i].to_i32() + 150 * p[i+1].to_i32() + 29 * p[i+2].to_i32() + 128) / 256
+            sum = sum + BASIS[x] * luma
+        }
+    }
+    sum
+}
+
+// Center the remainder around zero, even when projecting a falling edge.
+priv fn residual(value: i32) -> i32 {
+    (value + 513 * STEP) % (2 * STEP) - STEP
+}
+
+priv fn shift(mut p: [u8], start: u64, stride: u64, channels: u64, delta: i32) {
+    for x in 0..8u64 {
+        let scaled = BASIS[x] * delta
+        let d = (scaled + (if scaled < 0 { -2704 } else { 2704 })) / 5408
+        if d == 0 { continue }
+        for y in 0..8u64 {
+            let base = start + y * stride + x * channels
+            for k in 0..3u64 {
+                let v = p[base+k].to_i32() + d
+                p[base+k] = (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8()
+            }
+        }
+    }
+}
+
+priv fn valid(size: u64, width: u64, channels: u64) -> bool {
+    width >= 8 && width <= 65536 && (channels == 3 || channels == 4)
+        && size % (width * channels) == 0 && size / (width * channels) >= 8
+        && size / (width * channels) <= 65536
+}
+
+@export("mark_tile_v1")
+pub fn mark(mut pixels: [u8], width: u64, channels: u64, bits: [u8]) -> i32 {
+    if !valid(pixels.len(), width, channels) || bits.len() != SIDE * SIDE { return -1 }
+    let stride = width * channels
+    let height = pixels.len() / stride
+    if width < SIDE * 8 || height < SIDE * 8 { return -1 }
+    for bit in bits { if bit > 1 { return -1 } }
+    for by in 0..(height / 8) {
+        for bx in 0..(width / 8) {
+            let target = bits[(by % SIDE) * SIDE + (bx % SIDE)].to_i32() * STEP
+            let at = (by * stride + bx * channels) * 8
+            // When clipping blocks convergence, switch once to the other
+            // neighboring coefficient center with the same parity.
+            for attempt in 0..6u64 {
+                let d = residual(target - project(pixels, at, stride, channels))
+                if attempt == 3 && (d >= STEP / 2 || d <= -STEP / 2) {
+                    d = d + (if d < 0 { 2 * STEP } else { -2 * STEP })
+                }
+                if attempt > 0 && d >= -300 && d <= 300 { break }
+                shift(mut pixels, at, stride, channels, d)
+            }
+        }
+    }
+    1
+}
+
+@export("read_tile_v1")
+pub fn read(pixels: [u8], width: u64, channels: u64, dx: u64, dy: u64, mut votes: [i32]) -> i32 {
+    if !valid(pixels.len(), width, channels) || votes.len() != SIDE * SIDE || dx >= 8 || dy >= 8 { return -1 }
+    let stride = width * channels
+    let height = pixels.len() / stride
+    for i in 0..votes.len() { votes[i] = 0 }
+    for by in 0..((height - dy) / 8) {
+        for bx in 0..((width - dx) / 8) {
+            let at = (by * 8 + dy) * stride + (bx * 8 + dx) * channels
+            let d = residual(project(pixels, at, stride, channels))
+            let index = (by % SIDE) * SIDE + (bx % SIDE)
+            // Positive votes favor one. Sum repeated tiles before deciding.
+            votes[index] = votes[index] + (if d < 0 { -d } else { d }) - STEP / 2
+        }
+    }
+    1
+}

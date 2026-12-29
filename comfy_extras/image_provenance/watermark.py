@@ -1,0 +1,177 @@
+"""Native grid modulation with deterministic bit placement and crop synchronization."""
+
+import ctypes as ct
+import platform
+import sys
+from functools import lru_cache
+from hashlib import sha256, shake_256
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageFilter
+
+from . import payload
+
+SIDE = 40
+MIN_SIZE = SIDE * 8
+_CELLS = SIDE * SIDE
+# A fixed, public shuffle disperses adjacent bytes and camouflages zero padding.
+# The first 128 cells stay fixed to locate a tile after cropping.
+_SHUFFLE = shake_256(b"BP1/order").digest(4 * _CELLS)
+_ORDER = np.argsort(np.frombuffer(_SHUFFLE, dtype="<u4"), kind="stable")
+_MASK = np.unpackbits(np.frombuffer(shake_256(b"BP1/mask").digest(200), dtype=np.uint8))
+_PILOT = np.zeros(_CELLS)
+_PILOT[_ORDER[:128]] = _MASK[_ORDER[:128]].astype(float) * 2 - 1
+_PILOT_FFT = np.fft.rfft2(_PILOT.reshape(SIDE, SIDE)).conj()
+
+
+@lru_cache(maxsize=1)
+def _library():
+    machine = platform.machine().lower()
+    arch = "x86_64" if machine == "amd64" else machine
+    system = "windows" if sys.platform == "win32" else sys.platform
+    ext = {"darwin": ".dylib", "linux": ".so", "windows": ".dll"}.get(system)
+    root = Path(__file__).parent / "native"
+    target = f"{system}-{arch}/pixelmark{ext}"
+    hashes = {name: digest for digest, name in (line.split() for line in (root / "SHA256SUMS").read_text().splitlines())}
+    if target not in hashes:
+        raise RuntimeError(f"No image provenance library for {system}-{arch}. See {root.parent / 'README.md'}")
+    path = root / target
+    if not path.is_file() or sha256(path.read_bytes()).hexdigest() != hashes[target]:
+        raise RuntimeError(f"Missing or mismatched image provenance binary: {path}")
+    try:
+        lib = ct.CDLL(str(path))
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot load image provenance library {path}: {exc}"
+        ) from exc
+    buf = [ct.c_void_p, ct.c_size_t]
+    lib.mark_tile_v1.argtypes = buf + [ct.c_uint64] * 2 + buf
+    lib.read_tile_v1.argtypes = buf + [ct.c_uint64] * 4 + buf
+    lib.blood_last_trap_code.argtypes = []
+    for fn in [lib.mark_tile_v1, lib.read_tile_v1, lib.blood_last_trap_code]:
+        fn.restype = ct.c_int32
+    return lib
+
+
+def _call(fn, pixels, buffer, *offset):
+    result = fn(
+        pixels.ctypes.data,
+        pixels.size,
+        pixels.shape[1],
+        pixels.shape[2],
+        *offset,
+        buffer.ctypes.data,
+        buffer.size,
+    )
+    trap = _library().blood_last_trap_code()
+    if trap or result != 1:
+        raise RuntimeError(f"Blood pixel codec rejected the call (result={result}, trap={trap})")
+
+
+def _check(pixels):
+    if (
+        not isinstance(pixels, np.ndarray)
+        or pixels.ndim != 3
+        or pixels.dtype != np.uint8
+        or pixels.shape[-1] not in (3, 4)
+    ):
+        raise ValueError("Expected an H×W×3 or H×W×4 uint8 array")
+    if max(pixels.shape[:2]) > 65536 or pixels.shape[0] * pixels.shape[1] > 64_000_000:
+        raise ValueError("Image exceeds 64 megapixels or 65536 pixels per side")
+
+
+def _bits(record):
+    bits = _MASK.copy()
+    bits[_ORDER[128:]] ^= np.unpackbits(np.frombuffer(payload.encode(record), dtype=np.uint8))
+    return bits
+
+
+def embed(pixels: np.ndarray, record: dict) -> np.ndarray:
+    """Return a marked copy. Never emit an image that fails immediate recovery."""
+    _check(pixels)
+    if min(pixels.shape[:2]) < MIN_SIZE:
+        raise ValueError(f"Watermark requires both dimensions to be at least {MIN_SIZE} pixels")
+    result = pixels.copy(order="C")
+    _call(_library().mark_tile_v1, result, _bits(record))
+    if _unpack(_votes(result)) != record:
+        raise RuntimeError("Pixel disclosure could not be verified after embedding")
+    return result
+
+
+def _votes(pixels, x=0, y=0):
+    votes = np.empty((SIDE, SIDE), dtype=np.int32)
+    _call(_library().read_tile_v1, pixels, votes, x, y)
+    return votes
+
+
+def _unpack(votes):
+    encoded = (votes.ravel() > 0).astype(np.uint8) ^ _MASK
+    if np.count_nonzero(encoded[_ORDER[:128]]) > 30:
+        return None
+    packet = np.packbits(encoded[_ORDER[128:]]).tobytes()
+    record = payload.decode(packet)
+    if record:
+        return record
+    # With a matching pilot and damaged data, tell Reed-Solomon which bytes
+    # have the least certain bits. Each erasure costs one parity byte.
+    strength = np.abs(votes.ravel()[_ORDER[128:]]).reshape(-1, 8).min(axis=1)
+    weakest = np.argsort(strength).tolist()
+    for n in (12, 24, 36):
+        record = payload.decode(packet, erasures=weakest[:n])
+        if record:
+            return record
+    return None
+
+
+def extract(pixels: np.ndarray, *, search_crop: bool = True) -> dict | None:
+    """Return the unverified pixel claim, or None for no recoverable BP1 record."""
+    _check(pixels)
+    if min(pixels.shape[:2]) < MIN_SIZE:
+        return None
+    pixels = np.ascontiguousarray(pixels)
+    record = _unpack(_votes(pixels))
+    if record or not search_crop:
+        return record
+
+    # For each possible position of the 8x8 grid use circular correlation to
+    # find the strongest pilot match. Bound the search cost on big negatives.
+    patch = np.ascontiguousarray(pixels[: 2 * MIN_SIZE, : 2 * MIN_SIZE])
+    candidates = []
+    for y in range(8):
+        for x in range(8):
+            votes = _votes(patch, x, y)
+            corr = np.fft.irfft2(np.fft.rfft2(np.sign(votes)) * _PILOT_FFT)
+            row, col = np.unravel_index(np.argmax(corr), corr.shape)
+            if corr[row, col] >= 67:
+                candidates.append((corr[row, col], x, y, row, col))
+    for _, x, y, row, col in sorted(candidates, reverse=True)[:8]:
+        aligned = np.roll(_votes(pixels, x, y), (-row, -col), axis=(0, 1))
+        record = _unpack(aligned)
+        if record:
+            return record
+    return None
+
+
+def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
+    """Try the original first, then bounded filtering and scale guesses in memory."""
+    claim = extract(pixels)
+    if claim:
+        return claim, "direct_or_crop"
+    if pixels.shape[0] * pixels.shape[1] > 8_000_000:
+        return None, None
+    image = Image.fromarray(pixels)
+    for amount in (150, 40):
+        adjusted = image.filter(ImageFilter.UnsharpMask(radius=1, percent=amount, threshold=0))
+        claim = extract(np.asarray(adjusted), search_crop=False)
+        if claim:
+            return claim, f"unsharp_{amount}"
+    for scale in (2, 4 / 3, 1.25, 0.5, 2 / 3, 0.8):
+        size = tuple(round(side * scale) for side in image.size)
+        if min(size) < MIN_SIZE or max(size) > 65536 or size[0] * size[1] > 8_000_000:
+            continue
+        resized = image.resize(size, Image.Resampling.LANCZOS)
+        claim = extract(np.asarray(resized), search_crop=False)
+        if claim:
+            return claim, f"resize_{size[0]}x{size[1]}"
+    return None, None
