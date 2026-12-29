@@ -10,8 +10,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter
 
-from . import payload, portable
+from . import chroma, payload, portable
 
+_STILL_PROFILES = (portable.SOFT, portable.DETAIL, portable.STILL, portable.GRAIN, portable.LEGACY)
 SIDE = 40
 MIN_SIZE = SIDE * 8
 _CELLS = SIDE * SIDE
@@ -94,16 +95,23 @@ _PHASES = tuple((7 * i % SIDE, 13 * i % SIDE) for i in range(SIDE))
 _PILOTS = np.stack([np.roll(_PILOT.reshape(SIDE, SIDE), shift, axis=(0, 1)) for shift in _PHASES])
 
 
-def embed(pixels: np.ndarray, record: dict, *, frame_index=None) -> np.ndarray:
+def embed(pixels: np.ndarray, record: dict, *, frame_index=None, frame_count=None) -> np.ndarray:
     """Return a marked copy. Never emit an image that fails immediate recovery."""
     _check(pixels)
     if min(pixels.shape[:2]) < MIN_SIZE:
         raise ValueError(f"Watermark requires both dimensions to be at least {MIN_SIZE} pixels")
     result = pixels.copy(order="C")
     bits = _bits(record)
-    profile = portable.still_profile(result) if frame_index is None else portable.VIDEO
+    profile = portable.still_profile(result) if frame_index is None else portable.SPARSE
     shift = None
     if frame_index is not None:
+        # An odd period alternates between the two frame parities. Give
+        # short clips a second anchor before the usual interval elapses.
+        anchor, offset = divmod(frame_index, chroma.PERIOD)
+        if frame_index == 1 and frame_count is not None and frame_count <= chroma.PERIOD:
+            anchor, offset = 1, 0
+        if offset == 0:
+            chroma.mark(result, np.roll(bits.reshape(SIDE, SIDE), _PHASES[anchor % SIDE], axis=(0, 1)))
         shift = _PHASES[frame_index % SIDE]
         bits = np.roll(bits.reshape(SIDE, SIDE), shift, axis=(0, 1)).ravel()
     lib = _library()
@@ -147,35 +155,43 @@ def _unpack(votes):
     return None
 
 
-def _align_video(pixels):
-    votes = _votes(pixels, profile=portable.VIDEO)
+def _align_video(votes):
     correlation = (_PILOTS * np.sign(votes)).sum(axis=(1, 2))
     best = int(correlation.argmax())
     dy, dx = _PHASES[best]
     return np.roll(votes, (-dy, -dx), axis=(0, 1)), correlation[best]
 
 
+def _video_votes(frame):
+    # Keep the carriers separate. Their units and spatial phases differ.
+    yield _align_video(_votes(frame, profile=portable.SPARSE))
+    yield _align_video(chroma.votes(frame))
+    yield _align_video(_votes(frame, profile=portable.VIDEO))
+
+
 def extract_video(frames):
     """Combine temporal evidence for one clip, rejecting conflicting readable records."""
-    total = np.zeros((SIDE, SIDE), dtype=np.int64)
+    totals = {}
     candidate = None
     for frame in frames:
         _check(frame)
         if min(frame.shape[:2]) < MIN_SIZE:
             continue
-        scores, strength = _align_video(np.ascontiguousarray(frame))
-        if strength < 40:
-            continue
-        total += scores
-        record = _unpack(scores)
-        if record is not None:
-            if candidate is not None and record != candidate:
-                return None
-            candidate = record
-    combined = _unpack(total)
-    if candidate and combined and candidate != combined:
-        return None
-    return combined or candidate
+        for index, (scores, strength) in enumerate(_video_votes(np.ascontiguousarray(frame))):
+            if strength < 44:
+                continue
+            totals[index] = totals.get(index, 0) + scores.astype(np.float64)
+            record = _unpack(scores)
+            if record is not None:
+                if candidate is not None and record != candidate:
+                    return None
+                candidate = record
+    for total in totals.values():
+        combined = _unpack(total)
+        if candidate and combined and candidate != combined:
+            return None
+        candidate = combined or candidate
+    return candidate
 
 
 def extract(pixels: np.ndarray, *, search_crop: bool = True) -> dict | None:
@@ -184,20 +200,23 @@ def extract(pixels: np.ndarray, *, search_crop: bool = True) -> dict | None:
     if min(pixels.shape[:2]) < MIN_SIZE:
         return None
     pixels = np.ascontiguousarray(pixels)
-    # A crop or edit can change the estimated grain level. Try both thresholds
-    # without assuming the reader still has the original scene statistics.
-    record = (
-        _unpack(_votes(pixels))
-        or _unpack(_votes(pixels, profile=portable.GRAIN))
-        or _unpack(_votes(pixels, profile=portable.LEGACY))
-    )
-    if not record:
-        scores, strength = _align_video(pixels)
+    # Crops and edits can change scene statistics. Check both diagonal
+    # amplitudes and retain the original horizontal profiles for old files.
+    for profile in _STILL_PROFILES:
+        record = _unpack(_votes(pixels, profile=profile))
+        if record:
+            return record
+    for scores, strength in _video_votes(pixels):
         if strength >= 68:
             record = _unpack(scores)
-    if record or not search_crop:
-        return record
-    return _crop(pixels, portable.STILL) or _crop(pixels, portable.GRAIN) or _crop(pixels, portable.LEGACY)
+            if record:
+                return record
+    if search_crop:
+        for profile in _STILL_PROFILES:
+            record = _crop(pixels, profile)
+            if record:
+                return record
+    return None
 
 
 def _crop(pixels, profile):
@@ -234,6 +253,8 @@ def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
         step, threshold = portable.STILL
         profiles = [(step, threshold * factor) for factor in (2, 6)]
         profiles.extend((round(step * gain), threshold) for gain in (0.75, 1.25, 1.5))
+        for base in (portable.SOFT, portable.DETAIL):
+            profiles.extend((round(base[0] * gain), base[1]) for gain in (0.75, 1.25, 4 / 3))
         for profile in profiles:
             claim = _unpack(_votes(pixels, profile=profile))
             if claim:

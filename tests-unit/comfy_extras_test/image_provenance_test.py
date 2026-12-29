@@ -177,14 +177,14 @@ def test_export_skips_ambiguous_missing_or_conflicting_sources(caplog):
         assert restore_for_export(clean, export_context(source)) is clean
 
 
-def test_smooth_sky_uses_only_one_blue_bit_per_block():
+def test_smooth_sky_preserves_block_row_and_column_means():
     sky = torch.linspace(0.61, 0.81, 512).view(1, 512, 1, 1).expand(1, 512, 512, 3)
     marked = embed_batch(sky, PROVENANCE)
-    changed = (marked * 255).byte() ^ (sky * 255).byte()
-    assert not changed[..., :2].any()
-    assert changed.max().item() == 1
-    changed[:, 3::8, 3::8, 2] = 0
-    assert not changed.any()
+    changed = (marked * 255).short() - (sky * 255).short()
+    assert changed.abs().max().item() <= 2
+    tiles = changed.reshape(64, 8, 64, 8, 3)
+    assert not tiles.sum(dim=1).any()
+    assert not tiles.sum(dim=3).any()
     assert read_batch(marked)[0] == read_batch(marked[:, 17:470, 29:490])[0] is not None
 
 

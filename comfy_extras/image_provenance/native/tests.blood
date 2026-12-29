@@ -8,6 +8,7 @@ test "reject invalid buffers before writing" {
     assert read(image, 0, 3, 0, 0, 1471, 72, mut votes) == -1
     assert read(image, 8, 3, 8, 0, 1471, 72, mut votes) == -1
     assert read(image, 8, 3, 0, 0, 0, 72, mut votes) == -1
+    assert read(image, 8, 3, 0, 0, 2048, -2, mut votes) == -1
     for byte in image { assert byte == 128 }
 }
 
@@ -33,4 +34,19 @@ test "video profile survives extraction before compression" {
     assert mark(mut pixels, 320, 3, 3400, 72, bits) == 1
     assert read(pixels, 320, 3, 0, 0, 3400, 72, mut votes) == 1
     for vote in votes { assert vote > 16 }
+}
+
+test "diagonal profile changes opposite corners together and leaves alpha and the center alone" {
+    let pixels: [u8; 409600] = [128; 409600]
+    let bits: [u8; 1600] = [0; 1600]
+    for i in 0..800u64 { bits[i*2] = 1 }
+    let votes: [i32; 1600] = [0; 1600]
+    assert mark(mut pixels, 320, 4, 2048, -2, bits) == -1
+    assert mark(mut pixels, 320, 4, 2048, -1, bits) == 1
+    assert pixels[0] == 129 && pixels[7*4] == 127
+    assert pixels[7*1280] == 127 && pixels[7*1280+7*4] == 129
+    assert pixels[3*1280+3*4+2] == 128
+    for i in 0..102400u64 { assert pixels[i*4+3] == 128 }
+    assert read(pixels, 320, 4, 0, 0, 2048, -1, mut votes) == 1
+    for i in 0..1600u64 { assert votes[i] == (if bits[i] == 1 { 956 } else { -956 }) }
 }

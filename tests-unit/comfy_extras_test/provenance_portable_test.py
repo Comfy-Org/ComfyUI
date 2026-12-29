@@ -35,7 +35,7 @@ def test_portable_roundtrip_without_library(monkeypatch):
 
 
 @pytest.mark.parametrize("channels", [3, 4])
-@pytest.mark.parametrize("profile", [portable.STILL, portable.GRAIN, portable.VIDEO, portable.LEGACY])
+@pytest.mark.parametrize("profile", [portable.SOFT, portable.DETAIL, portable.STILL, portable.GRAIN, portable.VIDEO, portable.SPARSE, portable.LEGACY])
 def test_portable_matches_blood(channels, profile):
     library = watermark._library()
     if library is None:
@@ -66,17 +66,78 @@ def test_fine_grain_sky_and_different_crop_statistics():
     pixels = rng.integers(126, 134, (513, 827, 3), dtype=np.uint8)
     pixels[:200, :120] = 129
     pixels[:, 560:] = rng.integers(40, 190, (513, 267, 3), dtype=np.uint8)
-    assert portable.still_profile(pixels) == portable.GRAIN
+    assert portable.still_profile(pixels) == portable.DETAIL
     record = payload.new_record("Example", "Generator", "1", "org/model", "created")
     marked = watermark.embed(pixels, record)
-    difference = pixels[:, :560] ^ marked[:, :560]
-    difference[3::8, 3::8, 2] &= 254
-    assert not difference.any()
+    difference = marked[:, :560].astype(np.int16) - pixels[:, :560]
+    blocks = difference[:512].reshape(64, 8, 70, 8, 3)
+    assert not blocks.sum(axis=1).any()
+    assert not blocks.sum(axis=3).any()
+    assert np.max(np.abs(difference)) <= 4
     assert watermark.extract(marked) == record
     crop = marked[11:372, 4:408]
-    assert portable.still_profile(crop) == portable.STILL
+    assert portable.still_profile(crop) == portable.SOFT
     assert watermark.extract(crop) == record
     # The same reader must still recognize old marks created on noisy inputs.
-    old = pixels.copy()
-    portable.mark(old, watermark._bits(record), portable.STILL)
-    assert watermark.extract(old) == record
+    for profile in (portable.STILL, portable.GRAIN, portable.LEGACY):
+        old = pixels.copy()
+        portable.mark(old, watermark._bits(record), profile)
+        assert watermark.extract(old) == record
+        assert watermark.extract(old[11:372, 4:408]) == record
+
+
+@pytest.mark.parametrize("quality", [85, 90, 95])
+def test_jpeg_crop_preserves_record(quality):
+    from io import BytesIO
+
+    from PIL import Image
+
+    # A gradient and a noisy region, both cropped off the original 8x8 grid.
+    rng = np.random.default_rng(47)
+    image = np.linspace(45, 205, 1104).astype(np.uint8)[:, None, None]
+    image = np.broadcast_to(image, (1104, 720, 3)).copy()
+    noise = rng.integers(-30, 31, size=image[528:].shape, dtype=np.int16)
+    image[528:] = (image[528:] + noise).astype(np.uint8)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    marked = watermark.embed(image, claim)
+    for y in (17, 563):
+        for source, expected in ((image, None), (marked, claim)):
+            with BytesIO() as buf:
+                Image.fromarray(source[y:y + 500, 39:539]).save(buf, "JPEG", quality=quality, subsampling=2)
+                with Image.open(buf) as jpg:
+                    assert watermark.extract(np.array(jpg)) == expected
+
+
+@pytest.mark.parametrize("length", [2, 5, 11])
+def test_video_both_parities_without_low_bits(length):
+    rng = np.random.default_rng(45)
+    pixels = rng.integers(70, 186, (351, 613, 4), dtype=np.uint8)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    decoded = []
+    for t in range(length):
+        marked = watermark.embed(pixels, claim, frame_index=t, frame_count=length)
+        assert watermark.extract(marked, search_crop=False) == claim
+        np.testing.assert_array_equal(marked[..., 3], pixels[..., 3])
+        diff = np.abs(marked.astype(np.int16) - pixels)
+        assert diff.max() <= 16
+        if t % 5 and not (length <= 5 and t == 1):
+            assert not diff[..., :2].any()
+        marked[..., 2] &= 254
+        decoded.append(marked)
+    for offset in (0, 1):
+        assert watermark.extract_video(decoded[offset::2]) == claim
+    assert watermark.extract_video([pixels] * length) is None
+
+
+def test_legacy_video_and_conflicting_carriers():
+    pixels = np.random.default_rng(40).integers(35, 212, (320, 320, 3), dtype=np.uint8)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    other = payload.new_record("Example", "Generator", "1", "org/other", "created")
+    legacy = pixels.copy()
+    bits = np.roll(watermark._bits(claim).reshape(40, 40), (7, 13), axis=(0, 1))
+    portable.mark(legacy, bits, portable.VIDEO)
+    legacy[..., 2] &= 254
+    assert watermark.extract_video([legacy, legacy]) == claim
+    anchor = watermark.embed(pixels, other, frame_index=0)
+    anchor[..., 2] &= 254
+    assert watermark.extract_video([legacy, anchor]) is None

@@ -46,8 +46,8 @@ def embed_batch(images, provenance, frames_per_clip=1):
         if position == 0:
             record = new_record(**provenance)
         phase = position if frames_per_clip > 1 else None
-        pixels = embed(_pixels(frame), record, frame_index=phase)
-        records.append((record, phase))
+        pixels = embed(_pixels(frame), record, frame_index=phase, frame_count=frames_per_clip)
+        records.append((record, phase, frames_per_clip))
         result[index].copy_(torch.from_numpy(pixels).float().div_(255.0))
     # Keep claims on this specific node output, never in a process-wide last-image slot.
     result._comfy_provenance = tuple(records)
@@ -129,7 +129,7 @@ def restore_for_export(images, execution_list):
 
     # The PNG writer must quantize in the same precision as the reader.
     result = images.float()
-    for index, (frame, (record, phase)) in enumerate(zip(result, records)):
+    for index, (frame, (record, phase, frames_per_clip)) in enumerate(zip(result, records)):
         pixels = _pixels(frame)
         present = extract(pixels)
         if present is not None:
@@ -138,6 +138,6 @@ def restore_for_export(images, execution_list):
             continue
         if result is images:
             result = images.clone()
-        repaired = embed(pixels, record, frame_index=phase)
+        repaired = embed(pixels, record, frame_index=phase, frame_count=frames_per_clip)
         result[index].copy_(torch.from_numpy(repaired).float().div_(255.0))
     return result
