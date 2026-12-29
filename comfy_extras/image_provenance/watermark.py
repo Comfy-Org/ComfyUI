@@ -221,6 +221,17 @@ def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
         return claim, "direct_or_crop"
     if pixels.shape[0] * pixels.shape[1] > 8_000_000:
         return None, None
+    # Grain can make a previously smooth region look textured. Contrast and
+    # sharpening can also change the apparent spacing of the luma coefficients.
+    if min(pixels.shape[:2]) >= MIN_SIZE:
+        pixels = np.ascontiguousarray(pixels)
+        step, threshold = portable.STILL
+        profiles = [(step, threshold * factor) for factor in (2, 4, 6)]
+        profiles.extend((round(step * gain), threshold) for gain in (0.75, 1.25, 1.5))
+        for profile in profiles:
+            claim = _unpack(_votes(pixels, profile=profile))
+            if claim:
+                return claim, f"profile_{profile[0]}_{profile[1]}"
     image = Image.fromarray(pixels)
     for amount in (150, 40):
         adjusted = image.filter(ImageFilter.UnsharpMask(radius=1, percent=amount, threshold=0))

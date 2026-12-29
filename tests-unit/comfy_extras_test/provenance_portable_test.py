@@ -51,3 +51,12 @@ def test_portable_matches_blood(channels, profile):
     np.testing.assert_array_equal(pixels, native)
     for x, y in [(0, 0), (3, 6), (7, 1), (7, 7)]:
         np.testing.assert_array_equal(portable.votes(pixels, x, y, profile), watermark._votes(native, x, y, profile))
+
+
+def test_recovery_handles_contrast_change():
+    pixels = np.random.default_rng(774).integers(60, 195, size=(320, 320, 3), dtype=np.uint8)
+    record = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    marked = watermark.embed(pixels, record)
+    contrast = np.rint((marked.astype(float) - 128) * 1.25 + 128).astype(np.uint8)
+    assert watermark.extract(contrast, search_crop=False) is None
+    assert watermark.recover(contrast)[0] == record
