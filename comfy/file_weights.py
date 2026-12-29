@@ -10,7 +10,11 @@ Unloading an unmodified weight then means pointing the module at the file tensor
 
 import ctypes
 import dataclasses
+import json
+import mmap
 import os
+import queue
+import struct
 import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +22,7 @@ from typing import NamedTuple
 
 import torch
 
+import comfy.model_management
 from comfy.quant_ops import QuantizedTensor
 
 _REGISTRY = "_comfy_file_weights"
@@ -37,6 +42,17 @@ class FileMapping:
         self._finalizer = weakref.finalize(self, os.close, self._file)
         self._finalizer.atexit = False
         self._state = self._stat()
+        self.size = self._state[0]
+        self.address = None  # of the first byte of the file in this process
+
+    def fileno(self):
+        return self._file
+
+    def tensor_offsets(self):
+        """File offset of every tensor by name."""
+        header_size = struct.unpack("<Q", os.pread(self._file, 8, 0))[0]
+        header = json.loads(os.pread(self._file, header_size, 8))
+        return {name: 8 + header_size + info["data_offsets"][0] for name, info in header.items() if name != "__metadata__"}
 
     def _stat(self):
         stat = os.fstat(self._file)
@@ -70,6 +86,11 @@ def mark_state_dict(state_dict, path, original=None):
         raise RuntimeError("Checkpoint changed during load: {}".format(path))
     for tensor in state_dict.values():
         tensor.untyped_storage()._comfy_file_mapping = mapping
+    if sys.platform == "linux":
+        offsets = mapping.tensor_offsets()
+        addresses = {tensor.data_ptr() - offsets[name] for name, tensor in state_dict.items() if tensor.numel() > 0}
+        if len(addresses) == 1:  # all tensors view one mapping of the whole file
+            mapping.address = addresses.pop()
 
 
 def stored(tensor):
@@ -205,11 +226,24 @@ def _is_on(module, device):
     return device is None or all(tensor.device == device for tensors in (module.parameters(), module.buffers()) for tensor in tensors)
 
 
-def move_module(module, device):
+def _to_device(weight, data, device):
+    """A file-backed weight on another device, whose bytes are in data already."""
+    if not isinstance(weight, QuantizedTensor):
+        return data
+    params = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in vars(weight._params).items()}
+    return weight._copy_with(qdata=data, params=type(weight._params)(**params))
+
+
+def move_module(module, device, loader=None):
     """module.to(device) that records where its file-backed parameters came from."""
     if _is_on(module, device):
         return
     sources = file_parameters(module) if device.type != "cpu" else {}
+    if loader is not None:
+        for name, tensor in sources.items():
+            loaded = loader.take(tensor)
+            if loaded is not None:
+                module._parameters[name] = torch.nn.Parameter(loaded, requires_grad=False)
     module.to(device)
     for name, tensor in sources.items():
         remember(module, name, tensor)
@@ -233,6 +267,14 @@ def move_unbacked(module, device):
             module._buffers[name] = buf.to(device)
 
 
+MIN_READ_SIZE = 1024 ** 2
+
+
+def _is_streamable(tensor):
+    data = stored(tensor)
+    return is_file_backed(tensor) and data.is_contiguous() and data.numel() * data.element_size() >= MIN_READ_SIZE
+
+
 _MADV_WILLNEED = 3
 _MADV_POPULATE_READ = 22  # Linux 5.14
 
@@ -246,7 +288,6 @@ class Readahead:
     WORKERS = 6
     CHUNK = 16 * 1024 ** 2
     WINDOW = 1024 ** 3
-    MIN_SIZE = 1024 ** 2
 
     def __init__(self, tensors):
         self._pool = None
@@ -259,35 +300,39 @@ class Readahead:
             return
         for tensor in tensors:
             data = stored(tensor)
-            if is_file_backed(tensor) and data.is_contiguous() and data.numel() * data.element_size() >= self.MIN_SIZE:
-                if data.data_ptr() not in self._index:
-                    self._index[data.data_ptr()] = len(self._items)
-                    self._items.append((data.data_ptr(), data.numel() * data.element_size()))
+            if _is_streamable(tensor) and data.data_ptr() not in self._index:
+                self._index[data.data_ptr()] = len(self._items)
+                self._items.append((data.data_ptr(), data.numel() * data.element_size()))
         if len(self._items) > 0:
-            self._libc = ctypes.CDLL(None, use_errno=True)
-            self._libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
-            self._pool = ThreadPoolExecutor(self.WORKERS, thread_name_prefix="weight-readahead")
+            self._start()
+
+    def _start(self):
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._libc.madvise.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+        self._pool = ThreadPoolExecutor(self.WORKERS, thread_name_prefix="weight-readahead")
 
     def _populate(self, start, size):
         # advisory: on any failure the copy itself faults the pages in
         if self._libc.madvise(start, size, _MADV_POPULATE_READ) != 0:
             self._libc.madvise(start, size, _MADV_WILLNEED)
 
-    def _submit(self, position):
+    def _reads(self, position):
         address, size = self._items[position]
-        page = os.sysconf("SC_PAGE_SIZE")
         stop = address + size
-        self._pending[position] = [self._pool.submit(self._populate, start, min(self.CHUNK, stop - start))
-                                   for start in range(address - address % page, stop, self.CHUNK)]
-        self._ahead += size
+        return [(self._populate, start, min(self.CHUNK, stop - start))
+                for start in range(address - address % mmap.PAGESIZE, stop, self.CHUNK)]
+
+    def _submit(self, position):
+        self._pending[position] = [self._pool.submit(*read) for read in self._reads(position)]
+        self._ahead += self._items[position][1]
 
     def wait(self, tensor):
-        """Return once the tensor is resident, and queue the tensors that are consumed after it."""
+        """Return once the tensor was read, and queue the tensors that are consumed after it."""
         if self._pool is None or not is_file_backed(tensor):
-            return
+            return None
         position = self._index.get(stored(tensor).data_ptr())
         if position is None:
-            return
+            return None
         while self._next < len(self._items) and (self._next <= position or self._ahead < self.WINDOW):
             self._submit(self._next)
             self._next += 1
@@ -296,6 +341,12 @@ class Readahead:
             self._ahead -= self._items[position][1]
             for future in futures:
                 future.result()
+        return position
+
+    def take(self, tensor):
+        """The tensor on the target device if this reader puts it there, None if the caller has to copy it."""
+        self.wait(tensor)
+        return None
 
     def __enter__(self):
         return self
@@ -303,3 +354,193 @@ class Readahead:
     def __exit__(self, *exc):
         if self._pool is not None:
             self._pool.shutdown(wait=True, cancel_futures=True)
+
+
+class DirectReader(Readahead):
+    """Read file-backed tensors into device memory with several threads and one small staging buffer per thread.
+
+    The mapping is not touched, so the weights take neither anonymous memory nor page table entries. Only ranges
+    that were written to in this process, which the file knows nothing about, are copied from the mapping. Ranges
+    that the page cache holds are read from it. For the others a file that would fill a large part of the memory is read
+    with O_DIRECT, which leaves the page cache as it is, smaller files are read through it.
+    """
+
+    WORKERS = 8
+    CHUNK = 4 * 1024 ** 2
+    WINDOW = 512 * 1024 ** 2
+    CACHED_FILE_FRACTION = 0.25
+
+    def __init__(self, tensors, device):
+        self._device = device
+        self._loaded = {}  # position -> tensor on the device
+        self._mappings = {}  # address of a tensor -> (tensor, mapping)
+        self._pagemap = None
+        self._direct_files = {}  # mapping -> file opened with O_DIRECT, None to read through the page cache
+        tensors = list(tensors)
+        for tensor in tensors:
+            data = stored(tensor)
+            if _is_streamable(tensor):
+                self._mappings.setdefault(data.data_ptr(), (data, data.untyped_storage()._comfy_file_mapping))
+        try:
+            super().__init__(tensors)
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+
+    @classmethod
+    def supports(cls, tensors, device):
+        return (sys.platform == "linux" and os.access("/proc/self/pagemap", os.R_OK)
+                and device is not None and comfy.model_management.is_device_cuda(device)
+                and all(stored(t).untyped_storage()._comfy_file_mapping.address is not None for t in tensors if _is_streamable(t)))
+
+    def _start(self):
+        self._libc = ctypes.CDLL(None, use_errno=True)
+        self._libc.mincore.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p)
+        memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        for _, mapping in self._mappings.values():
+            if mapping not in self._direct_files:
+                self._direct_files[mapping] = self._open_direct(mapping) if mapping.size > memory * self.CACHED_FILE_FRACTION else None
+        self._pagemap = os.open("/proc/self/pagemap", os.O_RDONLY | os.O_CLOEXEC)
+        self._staging = queue.SimpleQueue()
+        pin = self._device.type == "cuda" and not comfy.model_management.args.disable_pinned_memory
+        for _ in range(self.WORKERS):
+            buffer = self._allocate_staging(pin)
+            stream = torch.cuda.Stream(self._device) if self._device.type == "cuda" else None
+            self._staging.put((buffer[-buffer.data_ptr() % mmap.PAGESIZE:], stream))
+        self._pool = ThreadPoolExecutor(self.WORKERS, thread_name_prefix="weight-reader")
+
+    def _allocate_staging(self, pin):
+        size = self.CHUNK + 3 * mmap.PAGESIZE
+        try:
+            return torch.empty(size, dtype=torch.uint8, pin_memory=pin)
+        except RuntimeError:
+            return torch.empty(size, dtype=torch.uint8)
+
+    @staticmethod
+    def _open_direct(mapping):
+        try:
+            return os.open(f"/proc/self/fd/{mapping.fileno()}", os.O_RDONLY | os.O_DIRECT | os.O_CLOEXEC)
+        except OSError:
+            return None  # not supported by the file system
+
+    @staticmethod
+    def _pages(address, size):
+        start = address - address % mmap.PAGESIZE
+        return start, (address + size - start + mmap.PAGESIZE - 1) // mmap.PAGESIZE
+
+    def _is_modified(self, address, size):
+        """Whether a page of the range is a private copy instead of a page of the file."""
+        start, pages = self._pages(address, size)
+        entries = os.pread(self._pagemap, pages * 8, start // mmap.PAGESIZE * 8)
+        # bit 63: present, bit 62: swapped, bit 61: page of a file
+        if len(entries) != pages * 8:
+            return True
+        state = (torch.frombuffer(bytearray(entries), dtype=torch.int64) >> 61) & 7
+        return bool(((state != 0) & (state & 1 == 0)).any())
+
+    def _is_cached(self, address, size):
+        start, pages = self._pages(address, size)
+        state = ctypes.create_string_buffer(pages)
+        return self._libc.mincore(start, pages * mmap.PAGESIZE, state) == 0 and all(b & 1 for b in state.raw)
+
+    @staticmethod
+    def _read(file, buffer, offset):
+        done = 0
+        while done < len(buffer):
+            n = os.preadv(file, [buffer[done:]], offset + done)
+            if n == 0:
+                break
+            done += n
+        return done
+
+    def _transfer(self, mapping, offset, output, ready):
+        if not mapping.unchanged():
+            raise RuntimeError("Checkpoint changed or truncated during load: {}".format(mapping.path))
+        buffer, stream = staging = self._staging.get()
+        try:
+            size = output.numel()
+            view = memoryview(buffer.numpy())
+            skip = 0
+            direct = self._direct_files[mapping]
+            address = mapping.address + offset
+            if self._is_modified(address, size):
+                ctypes.memmove(buffer.data_ptr(), address, size)
+                done = size
+            elif direct is not None and not self._is_cached(address, size):
+                skip = offset % mmap.PAGESIZE
+                aligned = -(-(skip + size) // mmap.PAGESIZE) * mmap.PAGESIZE
+                try:
+                    done = self._read(direct, view[:aligned], offset - skip)
+                except OSError:
+                    skip = 0
+                    done = self._read(mapping.fileno(), view[:size], offset)
+            else:
+                done = self._read(mapping.fileno(), view[:size], offset)
+            if done < skip + size:
+                raise RuntimeError("The checkpoint {} was truncated while the model was in use, load the model again.".format(mapping.path))
+            self._copy(buffer[skip:skip + size], output, stream, ready)
+        finally:
+            self._staging.put(staging)
+
+    @staticmethod
+    def _copy(source, output, stream, ready):
+        with torch.inference_mode():
+            if stream is None:
+                output.copy_(source)
+                return
+            with torch.cuda.stream(stream):
+                stream.wait_event(ready)  # the memory can still be in use by the stream it was allocated on
+                output.copy_(source, non_blocking=True)
+                stream.synchronize()
+
+    def _reads(self, position):
+        address, size = self._items[position]
+        data, mapping = self._mappings[address]
+        with torch.inference_mode(False):
+            loaded = torch.empty(data.shape, dtype=data.dtype, device=self._device)
+        self._loaded[position] = loaded
+        output = loaded.flatten().view(torch.uint8)
+        ready = torch.cuda.current_stream(self._device).record_event() if self._device.type == "cuda" else None
+        offset = address - mapping.address
+        reads = []
+        start = 0
+        while start < size:
+            stop = min(size, start + self.CHUNK - (offset + start) % mmap.PAGESIZE)
+            reads.append((self._transfer, mapping, offset + start, output[start:stop], ready))
+            start = stop
+        return reads
+
+    def take(self, tensor):
+        position = self.wait(tensor)
+        if position is None or position not in self._loaded:
+            return None
+        loaded = self._loaded.pop(position)
+        data = stored(tensor)
+        if data.dtype != loaded.dtype or data.shape != loaded.shape or not data.is_contiguous():
+            return None
+        return _to_device(tensor, loaded, self._device)
+
+    def __exit__(self, *exc):
+        super().__exit__(*exc)
+        self._loaded.clear()
+        self._mappings.clear()
+        self._staging = None
+        for file in self._direct_files.values():
+            if file is not None:
+                os.close(file)
+        self._direct_files.clear()
+        if self._pagemap is not None:
+            os.close(self._pagemap)
+            self._pagemap = None
+
+
+def weight_reader(tensors, device):
+    """Context manager that reads file-backed tensors ahead of their use, given in the order of use."""
+    tensors = list(tensors)
+    if DirectReader.supports(tensors, device):
+        try:
+            return DirectReader(tensors, device)
+        except OSError:
+            # Opening pagemap may fail even when the file is readable.
+            pass
+    return Readahead(tensors)

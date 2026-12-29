@@ -1147,7 +1147,7 @@ class ModelPatcher:
                 reads += [param for key, param in named(to_patch) if key in self.patches]
                 reads += [param for key, param in named(load_completely) if key not in self.patches]
 
-            with comfy.file_weights.Readahead(reads) as readahead:
+            with comfy.file_weights.weight_reader(reads, device_to) as reader:
                 for x in to_patch:
                     n = x[1]
                     m = x[2]
@@ -1159,7 +1159,11 @@ class ModelPatcher:
                         key = key_param_name_to_key(n, param)
                         self.unpin_weight(key)
                         if key in self.patches:
-                            readahead.wait(param_value)
+                            loaded = reader.take(param_value)
+                            if loaded is not None:
+                                comfy.utils.set_attr_param(self.model, key, loaded)
+                                comfy.file_weights.remember(m, param, param_value)
+                                del loaded
                         self.patch_weight_to_device(key, device_to=device_to)
                     if comfy.model_management.is_device_cuda(device_to):
                         torch.cuda.synchronize()
@@ -1168,9 +1172,7 @@ class ModelPatcher:
                     m.comfy_patched_weights = True
 
                 for x in load_completely:
-                    for param in x[2].parameters(recurse=False):
-                        readahead.wait(param)
-                    comfy.file_weights.move_module(x[2], device_to)
+                    comfy.file_weights.move_module(x[2], device_to, reader)
 
             for x in offloaded:
                 n = x[1]

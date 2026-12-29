@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import sys
 
 import pytest
 import safetensors.torch
@@ -15,6 +16,7 @@ import comfy.file_weights as file_weights
 import comfy.model_management
 import comfy.model_patcher
 import comfy.ops
+import comfy.sd
 import comfy.utils
 from comfy.quant_ops import QuantizedTensor
 
@@ -364,7 +366,7 @@ def test_inplace_patching_copies_the_backup(loaded):
 
 def test_readahead_bounds_the_window(tmp_path, monkeypatch):
     path = str(tmp_path / "model.safetensors")
-    size = 2 * file_weights.Readahead.MIN_SIZE
+    size = 2 * file_weights.MIN_READ_SIZE
     reference = {str(i): torch.randint(0, 255, (size,), dtype=torch.uint8) for i in range(8)}
     safetensors.torch.save_file(reference, path)
     tensors = [comfy.utils.load_torch_file(path)[str(i)] for i in range(8)]
@@ -389,6 +391,158 @@ def test_readahead_can_be_abandoned(tmp_path):
             readahead.wait(tensors[0])
             raise comfy.model_management.InterruptProcessingException()
 
+
+linux_only = pytest.mark.skipif(sys.platform != "linux", reason="O_DIRECT and mincore")
+
+
+@pytest.fixture
+def large_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(file_weights, "MIN_READ_SIZE", 1)
+    monkeypatch.setattr(file_weights.DirectReader, "CHUNK", 64 * 1024)
+    monkeypatch.setattr(file_weights.DirectReader, "WINDOW", 256 * 1024)
+    path = str(tmp_path / "model.safetensors")
+    sizes = [1, 4095, 4096, 4097, 64 * 1024, 64 * 1024 + 3, 300_001, 1_000_000]
+    # the header padding and odd sizes put most tensors at unaligned offsets
+    reference = {str(i): torch.randint(0, 255, (size,), dtype=torch.uint8) for i, size in enumerate(sizes)}
+    safetensors.torch.save_file(reference, path)
+    return path, reference
+
+
+def drop_page_cache(path):
+    file = os.open(path, os.O_RDONLY)
+    os.fsync(file)
+    os.posix_fadvise(file, 0, 0, os.POSIX_FADV_DONTNEED)
+    os.close(file)
+
+
+@linux_only
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("fraction", [0.0, 1.0])
+def test_direct_reader_returns_the_file_content(large_checkpoint, monkeypatch, fraction, cold):
+    path, reference = large_checkpoint
+    monkeypatch.setattr(file_weights.DirectReader, "CACHED_FILE_FRACTION", fraction)
+    sd = comfy.utils.load_torch_file(path)
+    if cold:
+        drop_page_cache(path)
+    order = list(sd)[::-1]
+    with file_weights.DirectReader([sd[k] for k in order], CPU) as reader:
+        for key in order[1:] + order[:1]:
+            loaded = reader.take(sd[key])
+            assert torch.equal(loaded, reference[key])
+            assert not file_weights.is_file_backed(loaded) and not loaded.is_inference()
+            assert reader.take(sd[key]) is None  # handed out once
+        assert reader._ahead == 0
+        assert reader.take(torch.zeros(5)) is None
+
+
+@linux_only
+def test_direct_reader_falls_back_when_direct_reads_fail(large_checkpoint, monkeypatch):
+    path, reference = large_checkpoint
+    monkeypatch.setattr(file_weights.DirectReader, "CACHED_FILE_FRACTION", 0.0)
+    monkeypatch.setattr(file_weights.DirectReader, "_is_cached", lambda self, address, size: False)
+    read = file_weights.DirectReader._read
+    sd = comfy.utils.load_torch_file(path)
+    with file_weights.DirectReader(sd.values(), CPU) as reader:
+        direct = [file for file in reader._direct_files.values() if file is not None]
+
+        def fail(file, buffer, offset):
+            if file in direct:
+                raise OSError(22, "Invalid argument")
+            return read(file, buffer, offset)
+
+        monkeypatch.setattr(file_weights.DirectReader, "_read", staticmethod(fail))
+        for key, tensor in sd.items():
+            assert torch.equal(reader.take(tensor), reference[key])
+
+
+@linux_only
+def test_direct_reader_reports_a_truncated_file(large_checkpoint):
+    path, _ = large_checkpoint
+    sd = comfy.utils.load_torch_file(path)
+    os.truncate(path, os.path.getsize(path) - 500_000)
+    last = max(sd.values(), key=lambda t: t.data_ptr())
+    with pytest.raises(RuntimeError, match="truncated"):
+        with file_weights.DirectReader([last], CPU) as reader:
+            reader.take(last)
+
+
+@linux_only
+def test_direct_reader_keeps_reading_a_replaced_file(large_checkpoint):
+    path, reference = large_checkpoint
+    sd = comfy.utils.load_torch_file(path)
+    safetensors.torch.save_file({"0": torch.zeros(2_000_000)}, path + ".new")
+    os.replace(path + ".new", path)
+    with file_weights.DirectReader(sd.values(), CPU) as reader:
+        for key, tensor in sd.items():
+            assert torch.equal(reader.take(tensor), reference[key])
+
+
+@linux_only
+def test_direct_reader_can_be_abandoned(large_checkpoint):
+    path, _ = large_checkpoint
+    sd = comfy.utils.load_torch_file(path)
+    with pytest.raises(comfy.model_management.InterruptProcessingException):
+        with file_weights.DirectReader(sd.values(), CPU) as reader:
+            reader.take(sd["0"])
+            raise comfy.model_management.InterruptProcessingException()
+    assert not reader._loaded
+
+
+@linux_only
+@pytest.mark.parametrize("offload_device", [CPU, GPU])
+def test_model_loads_through_the_direct_reader(loaded, symbolic_patches, free_vram, monkeypatch, offload_device):
+    model, reference, _ = loaded
+    taken = []
+    take = file_weights.DirectReader.take
+    monkeypatch.setattr(file_weights, "MIN_READ_SIZE", 1)
+    monkeypatch.setattr(file_weights.DirectReader, "supports", classmethod(lambda cls, tensors, device: True))
+    monkeypatch.setattr(file_weights.DirectReader, "take",
+                        lambda self, tensor: (taken.append(result := take(self, tensor)), result)[1])
+    patcher = comfy.model_patcher.ModelPatcher(model, GPU, offload_device)
+    add_patch(patcher)
+    load(patcher)
+    assert sum(t is not None for t in taken) == LAYERS
+    assert all(layer.weight.device == GPU for layer in model.layers)
+    assert isinstance(model.layers[0].weight, QuantizedTensor) == ("layers.0.weight_scale" in reference)
+    assert file_weights.source(model.layers[0], "weight") is not None
+    backup, = patcher.backup.values()
+    assert (backup.weight.device == GPU) == (offload_device == GPU)
+    patcher.detach()
+    if offload_device == CPU:
+        assert_from_file(model, reference)
+
+
+
+@linux_only
+@pytest.mark.parametrize("fraction", [0.0, 1.0])
+def test_direct_reader_sees_weights_written_in_place(large_checkpoint, monkeypatch, fraction):
+    path, reference = large_checkpoint
+    monkeypatch.setattr(file_weights.DirectReader, "CACHED_FILE_FRACTION", fraction)
+    sd = comfy.utils.load_torch_file(path)
+    sd["7"][500_000] = reference["7"][500_000] = 255 - int(reference["7"][500_000])
+    sd["3"].add_(1)
+    reference["3"].add_(1)
+    drop_page_cache(path)
+    with file_weights.DirectReader(sd.values(), CPU) as reader:
+        for key, tensor in sd.items():
+            assert torch.equal(reader.take(tensor), reference[key])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_vae_weights_stay_on_the_file(tmp_path, dtype):
+    from comfy.taesd.taesd import TAESD
+
+    reference = {f"taesd_{part}.{k}": torch.randn(v.shape).to(dtype) for part in ("encoder", "decoder")
+                 for k, v in getattr(TAESD(), f"taesd_{part}").state_dict().items()}
+    path = str(tmp_path / "vae.safetensors")
+    safetensors.torch.save_file(reference, path)
+    vae = comfy.sd.VAE(sd=comfy.utils.load_torch_file(path), device=CPU, dtype=torch.float32)
+    weights = dict(vae.first_stage_model.named_parameters())
+    for key, value in reference.items():
+        assert weights[key].dtype == torch.float32 and torch.equal(weights[key], value.float())
+        # converted weights cannot be read from the file again
+        assert file_weights.is_file_backed(weights[key]) == (dtype == torch.float32)
+    assert vae.decode(torch.zeros(1, 4, 4, 4)).shape == (1, 32, 32, 3)
 
 def test_patching_without_a_device(loaded, symbolic_patches):
     model, reference, _ = loaded
@@ -430,3 +584,28 @@ def test_checksum_detects_swapped_adjacent_words():
     before = file_weights._checksum(data)
     data[:2] = data[:2].flip(0)
     assert not torch.equal(before, file_weights._checksum(data))
+
+
+@linux_only
+def test_direct_reader_rejects_mismatched_alias(large_checkpoint):
+    path, _ = large_checkpoint
+    tensor = max(comfy.utils.load_torch_file(path).values(), key=lambda t: t.numel())
+    with file_weights.DirectReader([tensor, tensor[:10]], CPU) as reader:
+        assert reader.take(tensor[:10]) is None
+
+
+@linux_only
+def test_unavailable_pagemap_falls_back(large_checkpoint, monkeypatch):
+    path, _ = large_checkpoint
+    tensors = list(comfy.utils.load_torch_file(path).values())
+    monkeypatch.setattr(file_weights.DirectReader, "supports", lambda *args: True)
+    original = os.open
+
+    def restrict(path, *args, **kwargs):
+        if path == "/proc/self/pagemap":
+            raise PermissionError(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", restrict)
+    with file_weights.weight_reader(iter(tensors), CPU) as reader:
+        assert type(reader) is file_weights.Readahead
