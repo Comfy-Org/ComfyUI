@@ -103,7 +103,9 @@ def test_two_rejections_then_accepted_buffer_is_used(monkeypatch):
     assert len(accepted) == 1
     # weight and bias were cast into views of the accepted buffer, not fresh allocations
     assert all(r is not None for r in cast_r)
-    assert all(r.untyped_storage().data_ptr() == accepted[0].untyped_storage().data_ptr() for r in cast_r)
+    # data_ptr() is 0 for every meta tensor, so compare the storages themselves
+    assert all(r.untyped_storage()._cdata == accepted[0].untyped_storage()._cdata for r in cast_r)
+    assert torch.empty(1, device="meta").untyped_storage()._cdata != accepted[0].untyped_storage()._cdata
     assert weight.shape == (64, 64) and bias.shape == (64,)
 
 
