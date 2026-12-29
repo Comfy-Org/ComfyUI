@@ -291,3 +291,47 @@ async def test_listuserdata_v2_url_encoded_path(aiohttp_client, app, tmp_path):
     assert entry["name"] == "file.txt"
     # Ensure the path is correctly decoded and uses forward slash
     assert entry["path"] == "my dir/file.txt"
+
+
+async def test_listuserdata_v2_literal_percent_in_path(aiohttp_client, tmp_path):
+    user_dir = tmp_path / "default"
+    target_dir = user_dir / "100%20pure"
+    target_dir.mkdir(parents=True)
+    (target_dir / "file.txt").write_text("content")
+
+    with (
+        patch("folder_paths.get_user_directory", return_value=str(tmp_path)),
+        patch("folder_paths.get_public_user_directory", return_value=str(user_dir)),
+    ):
+        um = UserManager()
+        app = web.Application()
+        routes = web.RouteTableDef()
+        um.add_routes(routes)
+        app.add_routes(routes)
+
+        client = await aiohttp_client(app)
+        resp = await client.get("/v2/userdata?path=100%2520pure")
+        assert resp.status == 200
+        data = await resp.json()
+        assert len(data) == 1
+        assert data[0]["name"] == "file.txt"
+        assert data[0]["path"] == "100%20pure/file.txt"
+
+
+async def test_listuserdata_v2_rejects_traversal_without_double_unquote(aiohttp_client, tmp_path):
+    user_dir = tmp_path / "default"
+    user_dir.mkdir(parents=True)
+
+    with (
+        patch("folder_paths.get_user_directory", return_value=str(tmp_path)),
+        patch("folder_paths.get_public_user_directory", return_value=str(user_dir)),
+    ):
+        um = UserManager()
+        app = web.Application()
+        routes = web.RouteTableDef()
+        um.add_routes(routes)
+        app.add_routes(routes)
+
+        client = await aiohttp_client(app)
+        resp = await client.get("/v2/userdata?path=..%2F..")
+        assert resp.status == 400

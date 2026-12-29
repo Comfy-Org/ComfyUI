@@ -90,7 +90,7 @@ class UserManager():
 
         return user
 
-    def get_request_user_filepath(self, request, file, type="userdata", create_dir=True):
+    def get_request_user_filepath(self, request, file, type="userdata", create_dir=True, unquote=True):
         if type == "userdata":
             root_dir = folder_paths.get_user_directory()
         else:
@@ -108,7 +108,7 @@ class UserManager():
 
         if file is not None:
             # Check if filename is url encoded
-            if "%" in file:
+            if unquote and "%" in file:
                 file = parse.unquote(file)
 
             # prevent leaving /{type}/{user}
@@ -257,22 +257,17 @@ class UserManager():
                    - size (for files): The size in bytes.
                    - modified (for files): The last modified timestamp (Unix epoch).
             """
+            # aiohttp/yarl already percent-decodes query parameter values once.
             requested_rel_path = request.rel_url.query.get('path', '')
-
-            # URL-decode the path parameter
-            try:
-                requested_rel_path = parse.unquote(requested_rel_path)
-            except Exception as e:
-                logging.warning(f"Failed to decode path parameter: {requested_rel_path}, Error: {e}")
-                return web.Response(status=400, text="Invalid characters in path parameter")
-
 
             # Check user validity and get the absolute path for the requested directory
             try:
                  base_user_path = self.get_request_user_filepath(request, None, create_dir=False)
 
                  if requested_rel_path:
-                     target_abs_path = self.get_request_user_filepath(request, requested_rel_path, create_dir=False)
+                     target_abs_path = self.get_request_user_filepath(
+                         request, requested_rel_path, create_dir=False, unquote=False
+                     )
                  else:
                      target_abs_path = base_user_path
 
