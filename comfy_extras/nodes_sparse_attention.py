@@ -46,8 +46,9 @@ class SparseAttnPatch:
     resets the state when the sampling run ends."""
 
     def __init__(self, tau, topk_ratio, vsa, spark_attn, sigma_start, sigma_end, min_tokens,
-                 dense_blocks, sink_conditioning, extra_tokens, verbose):
+                 dense_blocks, sink_conditioning, extra_tokens, verbose, tau_min=0.0):
         self.tau = tau
+        self.tau_min = tau_min
         self.topk_ratio = topk_ratio
         self.extra_tokens = extra_tokens
         self.vsa = vsa
@@ -61,10 +62,22 @@ class SparseAttnPatch:
         self.installed = set()    # the override closures this patch has put on the hook
         self.reset()
 
+    def prepare_step(self, timestep, model_sampling):
+        """Update step_tau from the current step's sigma via unshifted t^4."""
+        if not (0.0 < self.tau_min < self.tau) or timestep is None:
+            self.step_tau = self.tau
+            return
+        sigmas = model_sampling.sigmas
+        s = timestep.reshape(-1)[0].to(sigmas.device, sigmas.dtype)
+        idx = int(torch.searchsorted(sigmas, s).item())
+        t = min(max(idx / max(len(sigmas) - 1, 1), 0.0), 1.0)
+        self.step_tau = self.tau - (self.tau - self.tau_min) * (t ** 4)
+
     def reset(self):
         self.pooled = {}          # (block, rows) -> (kmean, vscale) from the previous step
         self.plans = {}           # small LRU of row-order plans (VSA tiles, text_and_audio)
         self.plan_rope = None
+        self.step_tau = self.tau
         self._logged = set()
 
     def log_once(self, key, message):
@@ -86,7 +99,7 @@ class SparseAttnPatch:
             chunks, n, heads, freqs, qk_norm_weights,
             kmean=None if first else pooled[0],
             vscale=None if first else pooled[1],
-            tau=self.tau, topk_ratio=self.topk_ratio, token_aug=self.extra_tokens, **kwargs)
+            tau=self.step_tau, topk_ratio=self.topk_ratio, token_aug=self.extra_tokens, **kwargs)
         pooled[0].copy_(kmean)
         pooled[1].copy_(vscale)
         self.pooled[key] = pooled
@@ -268,7 +281,7 @@ def make_attention_override(patch: SparseAttnPatch, previous):
         extra = {"key_order_from": sink[1] * BLOCK_SIZE} if patch.spark_attn else {}   # as on the H3 path
         if q.dtype == torch.float32 and (torch.version.hip or torch.cuda.get_device_capability(q.device) >= (8, 0)):
             qs, ks, vs = (t.to(torch.bfloat16) for t in (qs, ks, vs))
-        out = ck.sol_attn(qs, ks, vs, tau=patch.tau, scale=kwargs.get("scale"),
+        out = ck.sol_attn(qs, ks, vs, tau=patch.step_tau, scale=kwargs.get("scale"),
                           sink_blocks=list(sink), sink_q=list(sink_q), topk_ratio=patch.topk_ratio,
                           token_aug=patch.extra_tokens, **extra).to(q.dtype)
         mode = f", key-grouped from row {extra['key_order_from']}" if extra else ""
@@ -446,7 +459,7 @@ def make_chunked_override(patch: SparseAttnPatch):
 
 
 def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, start_percent, end_percent, min_tokens,
-                                 dense_blocks, sink_conditioning, extra_tokens, verbose):
+                                 dense_blocks, sink_conditioning, extra_tokens, verbose, tau_min=0.0):
     model_sampling = model.get_model_object("model_sampling")
     if vsa and extra_tokens:
         # VSA weights were trained against their sparse pattern, don't pull the attention toward dense
@@ -454,15 +467,20 @@ def apply_block_sparse_attention(model, *, tau, topk_ratio, vsa, spark_attn, sta
         extra_tokens = 0
     if spark_attn:   # the per-row summary of the unselected blocks takes their place
         extra_tokens = 0
-    patch = SparseAttnPatch(tau=tau, topk_ratio=topk_ratio, vsa=vsa, spark_attn=spark_attn,
+    patch = SparseAttnPatch(tau=tau, topk_ratio=topk_ratio, vsa=vsa, spark_attn=spark_attn, tau_min=tau_min,
                             sigma_start=float(model_sampling.percent_to_sigma(start_percent)),
                             sigma_end=float(model_sampling.percent_to_sigma(end_percent)),
                             min_tokens=min_tokens, dense_blocks=dense_blocks,
                             sink_conditioning=sink_conditioning, extra_tokens=extra_tokens, verbose=verbose)
     m = model.clone()
     install_override(patch, m.model_options["transformer_options"])
+
+    def on_prepare_state(model_patcher, timestep, model_options):
+        patch.prepare_step(timestep, model_patcher.get_model_object("model_sampling"))
+        install_override(patch, model_options["transformer_options"])
+
     m.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_PREPARE_STATE, "block_sparse_attention",
-                            lambda model_patcher, timestep, model_options: install_override(patch, model_options["transformer_options"]))
+                            on_prepare_state)
     m.add_callback_with_key(comfy.patcher_extension.CallbacksMP.ON_CLEANUP,
                             "block_sparse_attention", lambda model_patcher: patch.reset())
 
@@ -506,6 +524,14 @@ class BlockSparseAttention(io.ComfyNode):
                                                "block reaches each query row as one weighted summary key. "
                                                "Higher is closer to dense."),
                     ]),
+                    io.DynamicCombo.Option("spark-attn-adaptive", [
+                        io.Float.Input("tau", default=1.25, min=0.0, max=4.0, step=0.05,
+                                       tooltip="Threshold in score-distribution sigmas at low noise. Higher is sparser: "
+                                               "0.9 keeps ~18% of key blocks exact, 1.25 ~11%, 1.95 ~2.6%."),
+                        io.Float.Input("tau_min", default=0.55, min=0.0, max=4.0, step=0.05,
+                                       tooltip="High-noise threshold. Tapers to tau over denoising via t^4. "
+                                               "0 disables the taper."),
+                    ]),
                     io.DynamicCombo.Option("sol-attn", [
                         io.Float.Input("tau", default=1.3, min=0.0, max=4.0, step=0.05,
                                        tooltip="Threshold in score-distribution sigmas. Higher is sparser: "
@@ -525,6 +551,7 @@ class BlockSparseAttention(io.ComfyNode):
                     ]),
                 ], tooltip="Method used to choose key blocks for full token-level attention. "
                            "spark-attn: Spark-Attn (arXiv:2611.24256) is training-free; it regroups each head's tokens so every block holds similar keys, keeps a fixed percentage of key blocks exactly and summarizes the rest per query row. "
+                           "spark-attn-adaptive: Spark-Attn with Sol-Attn's adaptive tau selection and a high-noise tau_min taper instead of a fixed keep_percent. "
                            "sol-attn: Sparsifying Online Attention uses a training-free adaptive threshold for each attention head and query block. "
                            "sla: Sparse-Linear Attention keeps a fixed percentage of the highest-scoring key blocks; use only with model weights trained for this pattern. "
                            "vsa: Video Sparse Attention (FastVideo) uses 3D video tiling and a learned coarse attention branch; requires model weights trained with VSA, such as FastH3."),
@@ -539,7 +566,7 @@ class BlockSparseAttention(io.ComfyNode):
                 io.Int.Input("extra_tokens", default=256, min=0, max=256, step=64, advanced=True,
                              tooltip="Extra top-scoring tokens each query block attends beyond its selected "
                                      "blocks. Closer to dense for more attention time; 256 recommended, 0 disables. "
-                                     "Used by sol-attn and sla; ignored by spark-attn and vsa."),
+                                     "Used by sol-attn and sla; ignored by spark-attn, spark-attn-adaptive and vsa."),
                 io.Combo.Input("sink_conditioning", options=["exact_kv", "exact_kv_and_rows", "text_and_audio", "off"],
                                default="exact_kv_and_rows", advanced=True,
                                tooltip="MiniMax-H3 only. exact_kv: every query attends the packed text/audio/"
@@ -562,9 +589,10 @@ class BlockSparseAttention(io.ComfyNode):
         patched_model = apply_block_sparse_attention(
             model,
             tau=selection.get("tau", 1.3),
-            topk_ratio=0.0 if mode == "sol-attn" else selection["keep_percent"] / 100.0,
+            tau_min=selection.get("tau_min", 0.0),
+            topk_ratio=0.0 if mode in ("sol-attn", "spark-attn-adaptive") else selection["keep_percent"] / 100.0,
             vsa=mode == "vsa",
-            spark_attn=mode == "spark-attn",
+            spark_attn=mode in ("spark-attn", "spark-attn-adaptive"),
             start_percent=start_percent,
             end_percent=end_percent,
             min_tokens=min_tokens,
