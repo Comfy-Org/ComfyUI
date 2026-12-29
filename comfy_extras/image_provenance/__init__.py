@@ -1,4 +1,4 @@
-"""Optional still-image provenance at the IMAGE boundary."""
+"""Optional image and video provenance at the IMAGE boundary."""
 
 import logging
 
@@ -15,14 +15,14 @@ def inputs():
     }
 
 
-def mark_decoded(images, provenance):
+def mark_decoded(images, provenance, frames_per_clip):
     if images.ndim != 4 or images.shape[-1] not in (3, 4) or min(images.shape[1:3]) < 320:
         logging.warning("Skipping image provenance: expected RGB or RGBA frames of at least 320x320.")
         return images
     if provenance is None:
         provenance = dict(provider="ComfyUI", system="ComfyUI", version=comfyui_version.__version__,
                           model_id="unspecified", action="created", assistive=False)
-    return embed_batch(images, provenance)
+    return embed_batch(images, provenance, frames_per_clip)
 
 
 def _pixels(image):
@@ -33,20 +33,31 @@ def _pixels(image):
     return np.clip(255.0 * array, 0, 255).astype(np.uint8)
 
 
-def embed_batch(images, provenance):
+def embed_batch(images, provenance, frames_per_clip=1):
     from .payload import new_record
     from .watermark import embed
 
+    if frames_per_clip < 1 or len(images) % frames_per_clip:
+        raise ValueError("Expected whole clips with a positive frame count")
     result = torch.empty_like(images, dtype=torch.float32)
     records = []
     for index, frame in enumerate(images):
-        record = new_record(**provenance)
-        pixels = embed(_pixels(frame), record)
-        records.append(record)
+        position = index % frames_per_clip
+        if position == 0:
+            record = new_record(**provenance)
+        phase = position if frames_per_clip > 1 else None
+        pixels = embed(_pixels(frame), record, frame_index=phase)
+        records.append((record, phase))
         result[index].copy_(torch.from_numpy(pixels).float().div_(255.0))
     # Keep claims on this specific node output, never in a process-wide last-image slot.
     result._comfy_provenance = tuple(records)
     return result
+
+
+def read_video(images):
+    from .watermark import extract_video
+
+    return extract_video(_pixels(frame) for frame in images)
 
 
 def read_batch(images, try_recovery=False):
@@ -89,7 +100,7 @@ def _source_records(execution_list):
         seen.add(node_id)
         node = graph.get_node(node_id)
         kind = node["class_type"]
-        if kind in ("VAEDecode", "VAEDecodeTiled", "EmbedImageProvenance"):
+        if kind in ("VAEDecode", "VAEDecodeTiled", "EmbedImageProvenance", "EmbedVideoProvenance"):
             entry = execution_list.output_cache.get_local(node_id)
             if entry is None or not entry.outputs:
                 return None
@@ -118,7 +129,7 @@ def restore_for_export(images, execution_list):
 
     # The PNG writer must quantize in the same precision as the reader.
     result = images.float()
-    for index, (frame, record) in enumerate(zip(result, records)):
+    for index, (frame, (record, phase)) in enumerate(zip(result, records)):
         pixels = _pixels(frame)
         present = extract(pixels)
         if present is not None:
@@ -127,6 +138,6 @@ def restore_for_export(images, execution_list):
             continue
         if result is images:
             result = images.clone()
-        repaired = embed(pixels, record)
+        repaired = embed(pixels, record, frame_index=phase)
         result[index].copy_(torch.from_numpy(repaired).float().div_(255.0))
     return result

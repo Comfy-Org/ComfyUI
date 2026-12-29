@@ -46,10 +46,11 @@ def _library():
             f"Cannot load image provenance library {path}: {exc}"
         ) from exc
     buf = [ct.c_void_p, ct.c_size_t]
-    lib.mark_tile_v1.argtypes = buf + [ct.c_uint64] * 2 + buf
-    lib.read_tile_v1.argtypes = buf + [ct.c_uint64] * 4 + buf
+    profile = [ct.c_int32, ct.c_int32]
+    lib.mark_tile_v2.argtypes = buf + [ct.c_uint64] * 2 + profile + buf
+    lib.read_tile_v2.argtypes = buf + [ct.c_uint64] * 4 + profile + buf
     lib.blood_last_trap_code.argtypes = []
-    for fn in [lib.mark_tile_v1, lib.read_tile_v1, lib.blood_last_trap_code]:
+    for fn in [lib.mark_tile_v2, lib.read_tile_v2, lib.blood_last_trap_code]:
         fn.restype = ct.c_int32
     return lib
 
@@ -87,28 +88,43 @@ def _bits(record):
     return bits
 
 
-def embed(pixels: np.ndarray, record: dict) -> np.ndarray:
+# Change the spatial location of every coded bit between frames. A pilot lets
+# the reader align each frame independently of the clip's start time.
+_PHASES = tuple((7 * i % SIDE, 13 * i % SIDE) for i in range(SIDE))
+_PILOTS = np.stack([np.roll(_PILOT.reshape(SIDE, SIDE), shift, axis=(0, 1)) for shift in _PHASES])
+
+
+def embed(pixels: np.ndarray, record: dict, *, frame_index=None) -> np.ndarray:
     """Return a marked copy. Never emit an image that fails immediate recovery."""
     _check(pixels)
     if min(pixels.shape[:2]) < MIN_SIZE:
         raise ValueError(f"Watermark requires both dimensions to be at least {MIN_SIZE} pixels")
     result = pixels.copy(order="C")
+    bits = _bits(record)
+    profile = portable.STILL if frame_index is None else portable.VIDEO
+    shift = None
+    if frame_index is not None:
+        shift = _PHASES[frame_index % SIDE]
+        bits = np.roll(bits.reshape(SIDE, SIDE), shift, axis=(0, 1)).ravel()
     lib = _library()
     if lib is None:
-        portable.mark(result, _bits(record))
+        portable.mark(result, bits, profile)
     else:
-        _call(lib.mark_tile_v1, result, _bits(record))
-    if _unpack(_votes(result)) != record:
+        _call(lib.mark_tile_v2, result, bits, *profile)
+    scores = _votes(result, profile=profile)
+    if shift is not None:
+        scores = np.roll(scores, (-shift[0], -shift[1]), axis=(0, 1))
+    if _unpack(scores) != record:
         raise RuntimeError("Pixel disclosure could not be verified after embedding")
     return result
 
 
-def _votes(pixels, x=0, y=0):
+def _votes(pixels, x=0, y=0, profile=portable.STILL):
     lib = _library()
     if lib is None:
-        return portable.votes(pixels, x, y)
+        return portable.votes(pixels, x, y, profile)
     votes = np.empty((SIDE, SIDE), dtype=np.int32)
-    _call(lib.read_tile_v1, pixels, votes, x, y)
+    _call(lib.read_tile_v2, pixels, votes, x, y, *profile)
     return votes
 
 
@@ -131,29 +147,67 @@ def _unpack(votes):
     return None
 
 
+def _align_video(pixels):
+    votes = _votes(pixels, profile=portable.VIDEO)
+    correlation = (_PILOTS * np.sign(votes)).sum(axis=(1, 2))
+    best = int(correlation.argmax())
+    dy, dx = _PHASES[best]
+    return np.roll(votes, (-dy, -dx), axis=(0, 1)), correlation[best]
+
+
+def extract_video(frames):
+    """Combine temporal evidence for one clip, rejecting conflicting readable records."""
+    total = np.zeros((SIDE, SIDE), dtype=np.int64)
+    candidate = None
+    for frame in frames:
+        _check(frame)
+        if min(frame.shape[:2]) < MIN_SIZE:
+            continue
+        scores, strength = _align_video(np.ascontiguousarray(frame))
+        if strength < 40:
+            continue
+        total += scores
+        record = _unpack(scores)
+        if record is not None:
+            if candidate is not None and record != candidate:
+                return None
+            candidate = record
+    combined = _unpack(total)
+    if candidate and combined and candidate != combined:
+        return None
+    return combined or candidate
+
+
 def extract(pixels: np.ndarray, *, search_crop: bool = True) -> dict | None:
     """Return the unverified pixel claim, or None for no recoverable BP1 record."""
     _check(pixels)
     if min(pixels.shape[:2]) < MIN_SIZE:
         return None
     pixels = np.ascontiguousarray(pixels)
-    record = _unpack(_votes(pixels))
+    record = _unpack(_votes(pixels)) or _unpack(_votes(pixels, profile=portable.LEGACY))
+    if not record:
+        scores, strength = _align_video(pixels)
+        if strength >= 68:
+            record = _unpack(scores)
     if record or not search_crop:
         return record
+    return _crop(pixels, portable.STILL) or _crop(pixels, portable.LEGACY)
 
+
+def _crop(pixels, profile):
     # For each possible position of the 8x8 grid use circular correlation to
     # find the strongest pilot match. Bound the search cost on big negatives.
     patch = np.ascontiguousarray(pixels[: 2 * MIN_SIZE, : 2 * MIN_SIZE])
     candidates = []
     for y in range(8):
         for x in range(8):
-            votes = _votes(patch, x, y)
+            votes = _votes(patch, x, y, profile)
             corr = np.fft.irfft2(np.fft.rfft2(np.sign(votes)) * _PILOT_FFT)
             row, col = np.unravel_index(np.argmax(corr), corr.shape)
             if corr[row, col] >= 67:
                 candidates.append((corr[row, col], x, y, row, col))
     for _, x, y, row, col in sorted(candidates, reverse=True)[:8]:
-        aligned = np.roll(_votes(pixels, x, y), (-row, -col), axis=(0, 1))
+        aligned = np.roll(_votes(pixels, x, y, profile), (-row, -col), axis=(0, 1))
         record = _unpack(aligned)
         if record:
             return record

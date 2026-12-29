@@ -15,7 +15,7 @@ class ImageProvenanceSettings(io.ComfyNode):
             display_name="Image Provenance Settings",
             category="image/provenance",
             is_experimental=True,
-            description="Connect to VAE Decode or Embed Image Provenance. All labels are public. Use at most 111 UTF-8 bytes in total. Each image gets a new content ID and UTC timestamp.",
+            description="Connect to VAE Decode or an Embed Provenance node. All labels are public. Use at most 111 UTF-8 bytes in total. Each image or temporal clip gets a new content ID and UTC timestamp.",
             inputs=[
                 io.String.Input("provider", default="", tooltip="Public provider name. Never enter a user ID."),
                 io.String.Input("system", default="", tooltip="Generating system name."),
@@ -76,9 +76,47 @@ class ReadImageProvenance(io.ComfyNode):
         return io.NodeOutput(json.dumps(image_provenance.read_batch(images, try_recovery), ensure_ascii=False))
 
 
+class EmbedVideoProvenance(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="EmbedVideoProvenance",
+            display_name="Embed Video Provenance",
+            category="video/provenance",
+            is_experimental=True,
+            description="Mark one sequence of frames with a shared public claim. For manually assembled clips, disable earlier marking and connect this before Create Video.",
+            inputs=[io.Image.Input("images"), ImageProvenance.Input("provenance")],
+            outputs=[io.Image.Output()],
+        )
+
+    @classmethod
+    def execute(cls, images, provenance):
+        if len(images) < 2:
+            raise ValueError("Video embedding needs at least two frames")
+        return io.NodeOutput(image_provenance.embed_batch(images, provenance, len(images)))
+
+
+class ReadVideoProvenance(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="ReadVideoProvenance",
+            display_name="Read Video Provenance",
+            category="video/provenance",
+            is_experimental=True,
+            description="Connect the images output of Get Video Components. Combine evidence from one clip. Returns one unsigned record or null when missing or conflicting.",
+            inputs=[io.Image.Input("images")],
+            outputs=[io.String.Output(display_name="record_json")],
+        )
+
+    @classmethod
+    def execute(cls, images):
+        return io.NodeOutput(json.dumps(image_provenance.read_video(images), ensure_ascii=False))
+
+
 class ImageProvenanceExtension(ComfyExtension):
     async def get_node_list(self):
-        return [ImageProvenanceSettings, EmbedImageProvenance, ReadImageProvenance]
+        return [ImageProvenanceSettings, EmbedImageProvenance, ReadImageProvenance, EmbedVideoProvenance, ReadVideoProvenance]
 
 
 async def comfy_entrypoint():

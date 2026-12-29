@@ -3,7 +3,6 @@ namespace pixelmark
 // One bit per 8x8 block. Integer approximation of the JPEG horizontal
 // frequency-2 basis, replicated over eight rows. Squared norm = 5408.
 priv const BASIS: [i32; 8] = [12, 5, -5, -12, -12, -5, 5, 12]
-priv const STEP: i32 = 1471 // about 20 units of the normalized coefficient
 priv const SIDE: u64 = 40
 
 priv fn project(p: [u8], start: u64, stride: u64, channels: u64) -> i32 {
@@ -20,8 +19,25 @@ priv fn project(p: [u8], start: u64, stride: u64, channels: u64) -> i32 {
 }
 
 // Center the remainder around zero, even when projecting a falling edge.
-priv fn residual(value: i32) -> i32 {
-    (value + 513 * STEP) % (2 * STEP) - STEP
+priv fn residual(value: i32, step: i32) -> i32 {
+    (value + 1025 * step) % (2 * step) - step
+}
+
+// Column offsets leave vertical green differences unchanged unless clipping occurs.
+// Early exit saves most of the work on textured blocks.
+priv fn textured(p: [u8], start: u64, stride: u64, channels: u64, threshold: i32) -> bool {
+    if threshold == 0 { return true }
+    let total: i32 = 0
+    for y in 1..8u64 {
+        let base = start + y * stride + 1
+        for x in 0..8u64 {
+            let i = base + x * channels
+            let d = p[i].to_i32() - p[i-stride].to_i32()
+            total = total + (if d < 0 { -d } else { d })
+        }
+        if total >= threshold { return true }
+    }
+    false
 }
 
 priv fn shift(mut p: [u8], start: u64, stride: u64, channels: u64, delta: i32) {
@@ -45,8 +61,9 @@ priv fn valid(size: u64, width: u64, channels: u64) -> bool {
         && size / (width * channels) <= 65536
 }
 
-@export("mark_tile_v1")
-pub fn mark(mut pixels: [u8], width: u64, channels: u64, bits: [u8]) -> i32 {
+@export("mark_tile_v2")
+pub fn mark(mut pixels: [u8], width: u64, channels: u64, step: i32, texture: i32, bits: [u8]) -> i32 {
+    if step < 1024 || step > 4096 || texture < 0 { return -1 }
     if !valid(pixels.len(), width, channels) || bits.len() != SIDE * SIDE { return -1 }
     let stride = width * channels
     let height = pixels.len() / stride
@@ -54,25 +71,34 @@ pub fn mark(mut pixels: [u8], width: u64, channels: u64, bits: [u8]) -> i32 {
     for bit in bits { if bit > 1 { return -1 } }
     for by in 0..(height / 8) {
         for bx in 0..(width / 8) {
-            let target = bits[(by % SIDE) * SIDE + (bx % SIDE)].to_i32() * STEP
+            let bit = bits[(by % SIDE) * SIDE + (bx % SIDE)]
+            let target = bit.to_i32() * step
             let at = (by * stride + bx * channels) * 8
-            // When clipping blocks convergence, switch once to the other
-            // neighboring coefficient center with the same parity.
-            for attempt in 0..6u64 {
-                let d = residual(target - project(pixels, at, stride, channels))
-                if attempt == 3 && (d >= STEP / 2 || d <= -STEP / 2) {
-                    d = d + (if d < 0 { 2 * STEP } else { -2 * STEP })
+            let sparse = at + 3 * stride + 3 * channels + 2
+            if textured(pixels, at, stride, channels, texture) {
+                // When clipping blocks convergence, switch once to the other
+                // neighboring coefficient center with the same parity.
+                for attempt in 0..6u64 {
+                    let d = residual(target - project(pixels, at, stride, channels), step)
+                    if attempt == 3 && (d >= step / 2 || d <= -step / 2) {
+                        d = d + (if d < 0 { 2 * step } else { -2 * step })
+                    }
+                    if attempt > 0 && d >= -300 && d <= 300 { break }
+                    shift(mut pixels, at, stride, channels, d)
                 }
-                if attempt > 0 && d >= -300 && d <= 300 { break }
-                shift(mut pixels, at, stride, channels, d)
+            }
+            // One blue bit covers flat blocks and blocks that clipped below threshold.
+            if texture > 0 {
+                pixels[sparse] = (pixels[sparse] / 2) * 2 + bit
             }
         }
     }
     1
 }
 
-@export("read_tile_v1")
-pub fn read(pixels: [u8], width: u64, channels: u64, dx: u64, dy: u64, mut votes: [i32]) -> i32 {
+@export("read_tile_v2")
+pub fn read(pixels: [u8], width: u64, channels: u64, dx: u64, dy: u64, step: i32, texture: i32, mut votes: [i32]) -> i32 {
+    if step < 1024 || step > 4096 || texture < 0 { return -1 }
     if !valid(pixels.len(), width, channels) || votes.len() != SIDE * SIDE || dx >= 8 || dy >= 8 { return -1 }
     let stride = width * channels
     let height = pixels.len() / stride
@@ -80,10 +106,15 @@ pub fn read(pixels: [u8], width: u64, channels: u64, dx: u64, dy: u64, mut votes
     for by in 0..((height - dy) / 8) {
         for bx in 0..((width - dx) / 8) {
             let at = (by * 8 + dy) * stride + (bx * 8 + dx) * channels
-            let d = residual(project(pixels, at, stride, channels))
             let index = (by % SIDE) * SIDE + (bx % SIDE)
+            if !textured(pixels, at, stride, channels, texture) {
+                let sparse = at + 3 * stride + 3 * channels + 2
+                votes[index] = votes[index] + (if pixels[sparse] % 2 == 1 { 16 } else { -16 })
+                continue
+            }
+            let d = residual(project(pixels, at, stride, channels), step)
             // Positive votes favor one. Sum repeated tiles before deciding.
-            votes[index] = votes[index] + (if d < 0 { -d } else { d }) - STEP / 2
+            votes[index] = votes[index] + (if d < 0 { -d } else { d }) - step / 2
         }
     }
     1

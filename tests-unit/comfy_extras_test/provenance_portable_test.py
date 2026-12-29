@@ -11,12 +11,12 @@ def test_portable_saturation_and_offsets():
     pixels[:8, 8:16] = 255 - pixels[:8, :8]
     pixels[:8, 16:24] = 0
     pixels[:8, 24:32] = 255
-    portable.mark(pixels, np.zeros(1600, dtype=np.uint8))
+    portable.mark(pixels, np.zeros(1600, dtype=np.uint8), portable.LEGACY)
     np.testing.assert_array_equal(pixels[0, :8, 0], [251, 253, 2, 4, 4, 2, 253, 251])
-    votes = portable.votes(pixels)
+    votes = portable.votes(pixels, profile=portable.LEGACY)
     assert votes.shape == (40, 40) and votes.dtype == np.int32
     np.testing.assert_array_equal(votes[0, :5], [-573, -573, -735, -735, -735])
-    shifted = portable.votes(pixels, x=3, y=6)
+    shifted = portable.votes(pixels, x=3, y=6, profile=portable.LEGACY)
     np.testing.assert_array_equal(shifted[0, :5], [-691, -711, -499, -629, -735])
     assert not shifted[:, -1].any() and not shifted[-1].any()
 
@@ -35,17 +35,19 @@ def test_portable_roundtrip_without_library(monkeypatch):
 
 
 @pytest.mark.parametrize("channels", [3, 4])
-def test_portable_matches_blood(channels):
+@pytest.mark.parametrize("profile", [portable.STILL, portable.VIDEO, portable.LEGACY])
+def test_portable_matches_blood(channels, profile):
     library = watermark._library()
     if library is None:
         pytest.skip("No bundled Blood library on this platform")
     rng = np.random.default_rng(44)
     pixels = rng.integers(0, 256, (703, 797, channels), dtype=np.uint8)
     pixels[:128, :, :3] = np.where(pixels[:128, :, :3] < 128, 0, 255)
+    pixels[128:216, :, :3] = 170
     bits = rng.integers(0, 2, 1600, dtype=np.uint8)
     native = pixels.copy()
-    watermark._call(library.mark_tile_v1, native, bits)
-    portable.mark(pixels, bits)
+    watermark._call(library.mark_tile_v2, native, bits, *profile)
+    portable.mark(pixels, bits, profile)
     np.testing.assert_array_equal(pixels, native)
     for x, y in [(0, 0), (3, 6), (7, 1), (7, 7)]:
-        np.testing.assert_array_equal(portable.votes(pixels, x, y), watermark._votes(native, x, y))
+        np.testing.assert_array_equal(portable.votes(pixels, x, y, profile), watermark._votes(native, x, y, profile))

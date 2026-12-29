@@ -75,20 +75,25 @@ def test_explicit_embed_rejects_small_images():
         embed_batch(images, PROVENANCE)
 
 
-def test_decode_marks_each_frame_after_assembly(decoder):
+def test_decode_groups_frames_by_clip_after_assembly(decoder):
     node, vae, kwargs = decoder
-    frames = torch.full((1, 2, 384, 384, 3), 0.5)
+    frames = torch.full((2, 2, 384, 384, 3), 0.5)
     vae.decode.return_value = vae.decode_tiled.return_value = frames
 
-    (decoded,) = node.decode(vae, {"samples": torch.zeros(1, 4, 2, 48, 48)}, embed_provenance=True, provenance=PROVENANCE, **kwargs)
+    (decoded,) = node.decode(vae, {"samples": torch.zeros(2, 4, 2, 48, 48)}, embed_provenance=True, provenance=PROVENANCE, **kwargs)
 
-    assert decoded.shape == (2, 384, 384, 3)
+    assert decoded.shape == (4, 384, 384, 3)
     records = read_batch(decoded)
     for record in records:
         assert PROVENANCE.items() <= record.items()
         assert UUID(record["uid"]).version == 4
         assert record["timestamp"].endswith("Z")
-    assert records[0]["uid"] != records[1]["uid"]
+    assert records[0] == records[1] and records[2] == records[3]
+    assert records[0]["uid"] != records[2]["uid"]
+    from comfy_extras.image_provenance import read_video
+    assert read_video(decoded[:2]) == records[0]
+    assert read_video(decoded[2:]) == records[2]
+    assert read_video(decoded) is None
 
 
 def test_rgba_provenance_survives_save_image_and_crop(tmp_path):
@@ -99,7 +104,7 @@ def test_rgba_provenance_survives_save_image_and_crop(tmp_path):
     marked = embed_batch(images, PROVENANCE)
     assert torch.equal(images, original)
     records = read_batch(marked)
-    assert all(records)
+    assert all(records) and records[0] != records[1]
 
     saver = nodes.SaveImage()
     saver.output_dir = str(tmp_path)
@@ -170,3 +175,38 @@ def test_export_skips_ambiguous_missing_or_conflicting_sources(caplog):
         assert restore_for_export(clean, context) is clean
     with CurrentNodeContext("prompt", "3", 1):
         assert restore_for_export(clean, export_context(source)) is clean
+
+
+def test_smooth_sky_uses_only_one_blue_bit_per_block():
+    sky = torch.linspace(0.61, 0.81, 512).view(1, 512, 1, 1).expand(1, 512, 512, 3)
+    marked = embed_batch(sky, PROVENANCE)
+    changed = (marked * 255).byte() ^ (sky * 255).byte()
+    assert not changed[..., :2].any()
+    assert changed.max().item() == 1
+    changed[:, 3::8, 3::8, 2] = 0
+    assert not changed.any()
+    assert read_batch(marked)[0] == read_batch(marked[:, 17:470, 29:490])[0] is not None
+
+
+def test_video_recovers_from_frames_with_a_missing_band():
+    import json
+
+    from comfy_extras.nodes_image_provenance import EmbedVideoProvenance, ReadVideoProvenance
+    from comfy_extras.image_provenance.watermark import extract
+
+    source = torch.full((12, 320, 320, 3), 0.5)
+    frames = EmbedVideoProvenance.execute(source, PROVENANCE)[0]
+    expected = read_batch(frames[:1])[0]
+    assert expected is not None
+    frames[:, :80] = 0
+    assert not any(extract((frame * 255).byte().numpy(), search_crop=False) for frame in frames)
+    # The reader has no start time, source tensor, metadata or original frame numbers.
+    assert json.loads(ReadVideoProvenance.execute(frames[2:].flip(0))[0]) == expected
+    assert json.loads(ReadVideoProvenance.execute(source)[0]) is None
+
+
+def test_video_rejects_single_image():
+    from comfy_extras.nodes_image_provenance import EmbedVideoProvenance
+
+    with pytest.raises(ValueError, match="two frames"):
+        EmbedVideoProvenance.execute(torch.zeros(1, 320, 320, 3), PROVENANCE)

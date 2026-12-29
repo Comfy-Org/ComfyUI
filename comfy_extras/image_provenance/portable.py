@@ -3,7 +3,9 @@
 import numpy as np
 
 _BASIS = np.array([12, 5, -5, -12, -12, -5, 5, 12], dtype=np.int32)
-_STEP = 1471
+STILL = (1471, 72)
+VIDEO = (3400, 72)
+LEGACY = (1471, 0)
 _SIDE = 40
 
 
@@ -29,8 +31,13 @@ def _project(rgb):
     return luma.sum(axis=-2, dtype=np.int32) @ _BASIS
 
 
-def _residual(value):
-    return (value + _STEP) % (2 * _STEP) - _STEP
+def _residual(value, step):
+    return (value + step) % (2 * step) - step
+
+
+def _textured(blocks, threshold):
+    green = blocks[..., 1].astype(np.int16)
+    return np.abs(np.diff(green, axis=-2)).sum(axis=(-2, -1)) >= threshold
 
 
 def _shift(rgb, delta):
@@ -40,39 +47,50 @@ def _shift(rgb, delta):
     rgb[...] = np.clip(rgb + shifts.astype(np.int16)[..., None, :, None], 0, 255)
 
 
-def mark(pixels: np.ndarray, bits: np.ndarray) -> None:
+def mark(pixels: np.ndarray, bits: np.ndarray, profile=STILL) -> None:
     """Mark complete 8x8 RGB blocks in place, preserving alpha and the partial edges."""
     if min(pixels.shape[:2]) < _SIDE * 8 or bits.size != _SIDE * _SIDE or np.any(bits > 1):
         raise ValueError("Expected a 320x320 or larger image and 1600 binary values")
-    targets = bits.reshape(_SIDE, _SIDE).astype(np.int32) * _STEP
+    step, threshold = profile
+    targets = bits.reshape(_SIDE, _SIDE).astype(np.int32)
     for blocks, grid in _strips(pixels):
-        target = targets[grid]
-        _shift(blocks, _residual(target - _project(blocks)))
+        coded = targets[grid]
+        target = coded * step
+        textured = _textured(blocks, threshold)
+        _shift(blocks, _residual(target - _project(blocks), step) * textured)
         # Retry only the blocks that missed their target, usually due to clipping.
-        delta = _residual(target - _project(blocks))
-        row, col = np.nonzero(np.abs(delta) > 300)
+        delta = _residual(target - _project(blocks), step)
+        row, col = np.nonzero(textured & (np.abs(delta) > 300))
         d = delta[row, col]
         for attempt in range(1, 6):
             if not row.size:
                 break
             active = blocks[row, col]
             if attempt == 3:
-                switch = np.abs(d) >= _STEP // 2
-                d[switch] -= np.sign(d[switch]) * (2 * _STEP)
+                switch = np.abs(d) >= step // 2
+                d[switch] -= np.sign(d[switch]) * (2 * step)
             _shift(active, d)
             blocks[row, col] = active
             if attempt < 5:
-                remaining = _residual(target[row, col] - _project(active))
+                remaining = _residual(target[row, col] - _project(active), step)
                 retry = np.abs(remaining) > 300
                 row, col, d = row[retry], col[retry], remaining[retry]
 
+        if threshold:
+            blue = blocks[..., 3, 3, 2]
+            blue[...] = (blue & 254) | coded
 
-def votes(pixels: np.ndarray, x=0, y=0) -> np.ndarray:
+
+def votes(pixels: np.ndarray, x=0, y=0, profile=STILL) -> np.ndarray:
     """Accumulate signed evidence on the repeating 40x40 grid."""
     if not (0 <= x < 8 and 0 <= y < 8):
         raise ValueError("Offsets must be in the range 0 to 7")
+    step, threshold = profile
     result = np.zeros((_SIDE, _SIDE), dtype=np.int32)
     for blocks, grid in _strips(pixels[y:, x:]):
-        score = np.abs(_residual(_project(blocks))) - _STEP // 2
+        score = np.abs(_residual(_project(blocks), step)) - step // 2
+        if threshold:
+            sparse = np.where(blocks[..., 3, 3, 2] & 1, 16, -16)
+            score = np.where(_textured(blocks, threshold), score, sparse)
         np.add.at(result, grid, score)
     return result

@@ -4,9 +4,10 @@ test "reject invalid buffers before writing" {
     let image: [u8; 192] = [128; 192]
     let bits: [u8; 1600] = [0; 1600]
     let votes: [i32; 1600] = [0; 1600]
-    assert mark(mut image, 8, 3, bits) == -1
-    assert read(image, 0, 3, 0, 0, mut votes) == -1
-    assert read(image, 8, 3, 8, 0, mut votes) == -1
+    assert mark(mut image, 8, 3, 1471, 72, bits) == -1
+    assert read(image, 0, 3, 0, 0, 1471, 72, mut votes) == -1
+    assert read(image, 8, 3, 8, 0, 1471, 72, mut votes) == -1
+    assert read(image, 8, 3, 0, 0, 0, 72, mut votes) == -1
     for byte in image { assert byte == 128 }
 }
 
@@ -15,7 +16,21 @@ test "opaque and clipped regions recover all bits" {
     let bits: [u8; 1600] = [0; 1600]
     for i in 0..800u64 { bits[i*2] = 1 }
     let votes: [i32; 1600] = [0; 1600]
-    assert mark(mut pixels, 320, 3, bits) == 1
-    assert read(pixels, 320, 3, 0, 0, mut votes) == 1
+    assert mark(mut pixels, 320, 3, 1471, 72, bits) == 1
+    for i in 0..307200u64 { if i % 3 != 2 { assert pixels[i] == 255 } }
+    assert read(pixels, 320, 3, 0, 0, 1471, 72, mut votes) == 1
     for i in 0..1600u64 { assert (votes[i] > 0) == (bits[i] == 1) }
+}
+
+
+test "video profile survives extraction before compression" {
+    let pixels: [u8; 307200] = [120; 307200]
+    for i in 0..320u64 {
+        for x in 0..960u64 { pixels[i*960+x] = (80 + (i % 4) * 10).to_u8() }
+    }
+    let bits: [u8; 1600] = [1; 1600]
+    let votes: [i32; 1600] = [0; 1600]
+    assert mark(mut pixels, 320, 3, 3400, 72, bits) == 1
+    assert read(pixels, 320, 3, 0, 0, 3400, 72, mut votes) == 1
+    for vote in votes { assert vote > 16 }
 }

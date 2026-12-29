@@ -343,10 +343,11 @@ class VAEDecode:
             latent = latent.unbind()[0]
 
         images = vae.decode(latent)
-        if len(images.shape) == 5: #Combine batches
-            images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+        frames_per_clip = images.shape[1] if images.ndim == 5 else 1
+        if images.ndim == 5:
+            images = images.flatten(0, 1)
         if embed_provenance:
-            images = image_provenance.mark_decoded(images, provenance)
+            images = image_provenance.mark_decoded(images, provenance, frames_per_clip)
         return (images, )
 
 class VAEDecodeTiled:
@@ -383,10 +384,11 @@ class VAEDecodeTiled:
 
         compression = vae.spacial_compression_decode()
         images = vae.decode_tiled(latent, tile_x=tile_size // compression, tile_y=tile_size // compression, overlap=overlap // compression, tile_t=temporal_size, overlap_t=temporal_overlap)
-        if len(images.shape) == 5: #Combine batches
-            images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
+        frames_per_clip = images.shape[1] if images.ndim == 5 else 1
+        if images.ndim == 5:
+            images = images.flatten(0, 1)
         if embed_provenance:
-            images = image_provenance.mark_decoded(images, provenance)
+            images = image_provenance.mark_decoded(images, provenance, frames_per_clip)
         return (images, )
 
 class VAEEncode:
