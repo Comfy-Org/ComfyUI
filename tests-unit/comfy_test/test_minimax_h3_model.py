@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 import comfy.ops
+from comfy.context_windows import IndexListContextWindow
 from comfy.ldm.minimax.model import MiniMaxH3Model, PackedLayout, reference_keep, time_shift_sigma
 from comfy.model_sampling import CONST
 from comfy.text_encoders.llama import Llama2_, Qwen3VL_8BConfig
@@ -313,8 +314,10 @@ def test_reference_cache_reuses_the_first_forward(patched):
             return extra["original_block"]({**args, "attention": attention})
         return run
 
-    def forward(refs, **payload):
+    def forward(refs, window=None, **payload):
         options = {"patches_replace": {"dit": {("double_block", i): patch(b) for i, b in enumerate(model.blocks)}}} if patched else {}
+        if window is not None:
+            options["context_window"] = IndexListContextWindow(window, total_frames=2)
         return model._forward([t.clone() for t in x], torch.tensor([500.0]), context.clone(), options,
                               minimax_payload=dict(payload, refs=refs, cond_video_latents=[image, video], seed=3))
 
@@ -339,3 +342,11 @@ def test_reference_cache_reuses_the_first_forward(patched):
         assert calls == [(n, False)] * 4 + [(n, True)] * 2
         for a, b in zip(later, first):
             torch.testing.assert_close(a, b)
+
+        # each context window fills its own store first
+        calls.clear()
+        with torch.no_grad():
+            for window in ([0], [1], [0]):
+                forward(cached, window=window, reference_cache=store)
+        assert sorted(k for k in store if k is not None) == [(0,), (1,)] and all(sorted(v) == [0, 1] for v in store.values())
+        assert calls == [(n, False)] * 4 + [(n, True)] * 2
