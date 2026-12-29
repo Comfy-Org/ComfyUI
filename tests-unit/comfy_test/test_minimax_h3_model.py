@@ -7,6 +7,7 @@ from torch import nn
 import comfy.ops
 from comfy.context_windows import IndexListContextWindow
 from comfy.ldm.minimax.model import MiniMaxH3Model, PackedLayout, reference_keep, time_shift_sigma
+from comfy.model_base import MiniMaxH3, MiniMaxH3Payload
 from comfy.model_sampling import CONST
 from comfy.text_encoders.llama import Llama2_, Qwen3VL_8BConfig
 from comfy.text_encoders.minimax import IMPORTANCE_LAYER, MiniMaxQwen3VL
@@ -314,10 +315,8 @@ def test_reference_cache_reuses_the_first_forward(patched):
             return extra["original_block"]({**args, "attention": attention})
         return run
 
-    def forward(refs, window=None, **payload):
+    def forward(refs, **payload):
         options = {"patches_replace": {"dit": {("double_block", i): patch(b) for i, b in enumerate(model.blocks)}}} if patched else {}
-        if window is not None:
-            options["context_window"] = IndexListContextWindow(window, total_frames=2)
         return model._forward([t.clone() for t in x], torch.tensor([500.0]), context.clone(), options,
                               minimax_payload=dict(payload, refs=refs, cond_video_latents=[image, video], seed=3))
 
@@ -346,7 +345,36 @@ def test_reference_cache_reuses_the_first_forward(patched):
         # each context window fills its own store first
         calls.clear()
         with torch.no_grad():
-            for window in ([0], [1], [0]):
-                forward(cached, window=window, reference_cache=store)
+            for window in ((0,), (1,), (0,)):
+                forward(cached, reference_cache=store, reference_window=window)
         assert sorted(k for k in store if k is not None) == [(0,), (1,)] and all(sorted(v) == [0, 1] for v in store.values())
         assert calls == [(n, False)] * 4 + [(n, True)] * 2
+
+
+def test_sequential_windows_keep_their_own_reference_cache():
+    # sequential warmup windows sample without the context handler: the resized payload names the window
+    torch.manual_seed(0)
+    model = tiny_model(num_layers=2)
+    base = MiniMaxH3.__new__(MiniMaxH3)
+    x = [torch.randn(1, 2, 2, 4, 6), torch.randn(1, 3, 2, 5)]
+    context = torch.randn(1, 4, 8)
+    # as long as the target, so each window conditions on its own frames of it
+    refs = [{"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0, "latent": torch.randn(1, 2, 2, 4, 6),
+             "keep": torch.tensor([0, 2, 3, 5]), "cache": torch.tensor([3])}]
+
+    def sample(index_list, **payload):
+        audio = base.map_context_window_to_modalities(index_list, [t.shape for t in x], 2)[1]
+        window = IndexListContextWindow(index_list, dim=2, total_frames=2,
+                                        modality_windows={1: IndexListContextWindow(audio, dim=3, total_frames=x[1].shape[-1])})
+        payload = base.resize_cond_for_context_window("minimax_payload", MiniMaxH3Payload(dict(payload, refs=refs, seed=3)), window, x[0], "cpu").cond
+        return model._forward([window.get_tensor(x[0]), window.get_window_for_modality(1).get_tensor(x[1])], torch.tensor([500.0]),
+                              context.clone(), {}, minimax_payload=payload)
+
+    store = {}
+    with torch.no_grad():
+        cached = [sample(w, reference_cache=store) for w in ([0], [1])]
+        plain = [sample(w) for w in ([0], [1])]
+
+    assert sorted(store) == [(0,), (1,)]
+    for a, b in zip(cached[1], plain[1]):  # the second window's first forward stores its own rows
+        torch.testing.assert_close(a, b, rtol=0, atol=0)

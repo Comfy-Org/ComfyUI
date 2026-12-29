@@ -937,8 +937,7 @@ class MiniMaxH3Model(nn.Module):
         stores = payload.get("reference_cache")
         # the cache streams fewer rows than the layout has: off while patches replace blocks or seamless tiling wraps the attention
         if layout.cached_rows is not None and stores is not None and not (transformer_options.get("patches_replace", {}).get("dit") or transformer_options.get("seamless_tiling")):
-            window = transformer_options.get("context_window")
-            inputs = stores.setdefault(None if window is None else tuple(window.index_list), {})
+            inputs = stores.setdefault(payload.get("reference_window"), {})
             cache = ReferenceCache(layout, inputs, len(self.blocks), device)
             if not cache.filling:
                 h = h[cache.live]
