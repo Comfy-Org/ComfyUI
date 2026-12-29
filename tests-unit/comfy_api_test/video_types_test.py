@@ -1693,3 +1693,109 @@ def test_save_to_preset_transcodes_playable_output(tmp_path):
         assert tuple(saved.images.shape[1:3]) == (16, 16)
     finally:
         os.unlink(source)
+
+
+def create_flash_and_beep(audio_start, container_format="mp4", timestamp_base=0.0):
+    """4 s video whose only white frame and only beep are both at 3 s; audio starts at audio_start"""
+    sample_rate, fps, seconds, event = 48000, 25, 4, 3
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format=container_format) as container:
+        video_stream = container.add_stream("h264", rate=fps)
+        video_stream.width = video_stream.height = 64
+        video_stream.pix_fmt = "yuv420p"
+        audio_stream = container.add_stream("aac", rate=sample_rate, layout="mono")
+        packets = []
+        for i in range(seconds * fps):
+            image = np.full((64, 64, 3), 255 if i == event * fps else 0, dtype=np.uint8)
+            frame = av.VideoFrame.from_ndarray(image, format="rgb24").reformat(format="yuv420p")
+            frame.pts = i + round(timestamp_base * fps)
+            frame.time_base = Fraction(1, fps)
+            packets += video_stream.encode(frame)
+        packets += video_stream.encode(None)
+        time = np.arange(seconds * sample_rate) / sample_rate
+        beep = np.where((time >= event) & (time < event + 0.1), 0.8 * np.sin(2 * np.pi * 1000 * time), 0)
+        for offset in range(round(audio_start * sample_rate), len(beep), 1024):
+            samples = np.ascontiguousarray(beep[None, offset:offset + 1024], dtype=np.float32)
+            audio_frame = av.AudioFrame.from_ndarray(samples, format="fltp", layout="mono")
+            audio_frame.sample_rate = sample_rate
+            audio_frame.time_base = Fraction(1, sample_rate)
+            audio_frame.pts = offset + round(timestamp_base * sample_rate)
+            packets += audio_stream.encode(audio_frame)
+        packets += audio_stream.encode(None)
+        for packet in sorted((p for p in packets if p.dts is not None), key=lambda p: p.dts * p.time_base):
+            container.mux(packet)
+    buffer.seek(0)
+    return buffer
+
+
+def beep_minus_flash(images, frame_rate, waveform, sample_rate):
+    flash = np.flatnonzero(images.mean(dim=(1, 2, 3)).numpy() > 0.5)[0] / float(frame_rate)
+    beep = np.flatnonzero(np.abs(waveform) > 0.2)[0] / sample_rate
+    return beep - flash
+
+
+LATE_AUDIO_CASES = [
+    pytest.param(0, "mp4", 0.0, {}, id="audio from the start"),
+    pytest.param(0.5, "mp4", 0.0, {}, id="audio 0.5 s late"),
+    pytest.param(2, "mp4", 0.0, {}, id="audio 2 s late"),
+    pytest.param(2, "mp4", 0.0, {"start_time": 1, "duration": 2.5}, id="trim starts before the audio"),
+    pytest.param(0.5, "mp4", 0.0, {"start_time": 1, "duration": 2.5}, id="trim starts after the audio"),
+    pytest.param(0, "mpegts", 1.4, {}, id="both streams start at 1.4 s"),
+    pytest.param(0.5, "mpegts", 1.4, {}, id="audio 0.5 s late after 1.4 s"),
+]
+
+
+@pytest.mark.parametrize("audio_start, container_format, timestamp_base, trim", LATE_AUDIO_CASES)
+def test_get_components_keeps_late_audio_in_sync(audio_start, container_format, timestamp_base, trim):
+    source = create_flash_and_beep(audio_start, container_format, timestamp_base)
+    components = VideoFromFile(source, **trim).get_components()
+    waveform, sample_rate = components.audio["waveform"], components.audio["sample_rate"]
+
+    assert beep_minus_flash(components.images, components.frame_rate, waveform[0, 0].numpy(), sample_rate) == pytest.approx(0, abs=0.03)
+    if trim:
+        assert waveform.shape[-1] <= trim["duration"] * sample_rate
+
+
+@pytest.mark.parametrize("audio_start, container_format, timestamp_base, trim", LATE_AUDIO_CASES)
+def test_save_to_transcode_keeps_late_audio_in_sync(audio_start, container_format, timestamp_base, trim):
+    source = create_flash_and_beep(audio_start, container_format, timestamp_base)
+    buffer = io.BytesIO()
+    VideoFromFile(source, **trim).save_to(buffer, format=VideoContainer.MP4, codec=VideoCodec.H264, crf=20)
+
+    # read the timestamps a player uses, not the ones this module reports
+    buffer.seek(0)
+    with av.open(buffer) as container:
+        flash = next(f.time for f in container.decode(video=0) if f.to_ndarray(format="gray").mean() > 128)
+    buffer.seek(0)
+    with av.open(buffer) as container:
+        beep = next(
+            f.time + loud[0] / f.sample_rate
+            for f in container.decode(audio=0)
+            if len(loud := np.flatnonzero(np.abs(f.to_ndarray()[0]) > 0.2))
+        )
+    assert beep - flash == pytest.approx(0, abs=0.03)
+
+
+def test_audio_after_the_last_frame_does_not_pad_past_the_video():
+    """A broken audio timestamp must not allocate hours of silence"""
+    buffer = io.BytesIO()
+    with av.open(buffer, mode="w", format="matroska") as container:
+        video_stream = container.add_stream("h264", rate=25)
+        video_stream.width = video_stream.height = 64
+        video_stream.pix_fmt = "yuv420p"
+        audio_stream = container.add_stream("aac", rate=48000, layout="mono")
+        for _ in range(25):
+            container.mux(video_stream.encode(av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), dtype=np.uint8), format="rgb24")))
+        container.mux(video_stream.encode(None))
+        audio_frame = av.AudioFrame.from_ndarray(np.zeros((1, 1024), dtype=np.float32), format="fltp", layout="mono")
+        audio_frame.sample_rate = 48000
+        audio_frame.pts = 3600 * 48000
+        container.mux(audio_stream.encode(audio_frame))
+        container.mux(audio_stream.encode(None))
+    buffer.seek(0)
+
+    components = VideoFromFile(buffer).get_components()
+    assert components.audio["waveform"].shape[-1] < 2 * 48000
+
+    result = transcode_and_probe(VideoFromFile(buffer))
+    assert result["frames"] == 25
