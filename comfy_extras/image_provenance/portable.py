@@ -133,3 +133,29 @@ def diagonal_probe(luma):
     horizontal = windows(luma, 8, axis=1) @ _VECTOR
     values = windows(horizontal, 8, axis=0) @ _VECTOR
     return values.reshape(_SIDE, 8, _SIDE, 8).transpose(1, 3, 0, 2)
+
+
+def reconstruction_votes(pixels):
+    """Pool smooth blocks on the original grid after a lossy reconstruction."""
+    total = np.zeros((_SIDE, _SIDE))
+    weight = np.zeros_like(total)
+    for blocks, grid in _strips(pixels):
+        luma = blocks @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+        # High-contrast coefficients wrap to other quantization intervals.
+        # Their signs become unreliable after a VAE round trip.
+        confidence = 1 / (1 + (luma.var(axis=(-2, -1)) / 4) ** 3)
+        projection = np.einsum("ijkl,kl->ij", luma, _DIAGONAL) / 204
+        np.add.at(total, grid, projection * confidence)
+        np.add.at(weight, grid, confidence)
+
+    measured = total / np.maximum(weight, 0.25)
+    measured /= max(np.abs(measured).mean(), 0.25)
+    estimate = measured
+    # Neighboring blocks share edges with opposite signs. Subtract their
+    # estimated leakage using bounded soft decisions on the repeating grid.
+    for _ in range(5):
+        signs = np.clip(2 * estimate, -1, 1)
+        estimate = measured.copy()
+        for axis in (0, 1):
+            estimate += 0.24 * np.roll(signs, 1, axis) + 0.16 * np.roll(signs, -1, axis)
+    return estimate, weight

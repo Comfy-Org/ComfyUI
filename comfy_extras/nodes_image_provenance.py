@@ -66,7 +66,7 @@ class ReadImageProvenance(io.ComfyNode):
             description="Read unsigned BP1 pixel claims as JSON. A null entry means no claim was recovered. This cannot authenticate origin.",
             inputs=[
                 io.Image.Input("images"),
-                io.Boolean.Input("try_recovery", default=False, tooltip="Also check rotations, mirrored views, contrast, sharpening and common resize ratios."),
+                io.Boolean.Input("try_recovery", default=False, tooltip="Also try VAE reconstruction, rotations, mirrored views, contrast, sharpening and common resize ratios."),
             ],
             outputs=[io.String.Output(display_name="records_json")],
         )

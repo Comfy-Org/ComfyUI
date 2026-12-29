@@ -255,3 +255,41 @@ def test_probe_agrees_with_reference_at_each_offset():
         for x in range(8):
             votes = np.abs(portable._residual(probe[y, x] + step // 2, step)) - step // 2
             np.testing.assert_array_equal(votes, portable.votes(rgb, x, y, portable.SOFT))
+
+
+def test_reconstruction_uses_only_pixels_and_rejects_flat_inputs():
+    # Model neighboring blocks with opposite edge polarity after smoothing.
+    record = payload.new_record("Example", "VAE", "1", "org/model", "altered")
+    signs = watermark._bits(record).astype(float).reshape(40, 40) * 2 - 1
+    strength = signs.copy()
+    for axis in (0, 1):
+        strength -= 0.24 * np.roll(signs, 1, axis) + 0.16 * np.roll(signs, -1, axis)
+    blocks = strength[:, :, None, None] * portable._DIAGONAL / 49
+    y = np.tile(blocks.transpose(0, 2, 1, 3).reshape(320, 320), (3, 3))
+    y += np.random.default_rng(7).normal(0, 0.45, y.shape)
+    image = np.repeat(np.rint(128 + y).astype(np.uint8)[..., None], 3, axis=2)
+    original = image.copy()
+    assert watermark._reconstruction(image) == record
+    assert np.array_equal(original, image)
+    assert watermark._reconstruction(np.full_like(image, 128)) is None
+
+
+@pytest.mark.parametrize("extra", [0, 1, 2, 3])
+def test_bit_erasure_budget(extra):
+    record = payload.new_record("Example", "VAE", "1", "model", "created")
+    bits = np.unpackbits(np.frombuffer(payload.encode(record), dtype=np.uint8))
+    order = np.random.default_rng(443).permutation(bits.size)
+    bits[order[:288:2]] ^= 1
+    bits[order[288:288 + extra]] ^= 1
+    packet = np.packbits(bits).tobytes()
+    assert payload.decode(packet) is None
+    assert payload.decode_soft(packet, order[:288].tolist()) == (record if extra <= 2 else None)
+
+
+def test_soft_recovery_requires_crc_and_independent_observations():
+    record = payload.new_record("Example", "VAE", "1", "model", "created")
+    data = bytearray(payload.encode(record)[:144])
+    data[9] ^= 1
+    invalid = bytes(payload._ECC.encode(data))
+    assert payload.decode_soft(invalid, list(range(288))) is None
+    assert payload.decode_soft(payload.encode(record), [0] * 288) is None

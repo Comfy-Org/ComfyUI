@@ -2,6 +2,7 @@
 
 import unicodedata
 from datetime import datetime, timezone
+from functools import lru_cache
 from struct import Struct
 from uuid import UUID, uuid4
 from zlib import crc32
@@ -107,3 +108,66 @@ def decode(packet: bytes, *, erasures: list[int] | None = None) -> dict | None:
         return record
     except (ReedSolomonError, ValueError, IndexError, ZeroDivisionError):
         return None
+
+
+@lru_cache(maxsize=1)
+def _parity_columns():
+    # The existing systematic Reed-Solomon code is linear over bits. A column
+    # is the change in its 40 parity bytes when one packet bit is flipped.
+    data = [int.from_bytes(_ECC.encode((1 << i).to_bytes(_DATA_SIZE, "big"))[_DATA_SIZE:], "big")
+            for i in reversed(range(_DATA_SIZE * 8))]
+    return tuple(data + [1 << i for i in reversed(range(320))])
+
+
+def decode_soft(packet: bytes, weakest: list[int]) -> dict | None:
+    """Correct scattered bit losses using existing parity, without guessing fields."""
+    if len(packet) != 184 or len(weakest) != 288:
+        return None
+    columns = _parity_columns()
+    basis = {}
+
+    def reduce_column(value, mask):
+        remainder = 0
+        while value:
+            index = value.bit_length() - 1
+            if index in basis:
+                vector, flips = basis[index]
+                value ^= vector
+                mask ^= flips
+            else:
+                remainder |= 1 << index
+                value ^= 1 << index
+        return remainder, mask
+
+    # Reserve 32 parity constraints for up to two additional bit errors.
+    # Reject dependent erasures and ambiguous solutions.
+    for pos in weakest:
+        vector, flips = reduce_column(columns[pos], 1 << (1471 - pos))
+        if not vector:
+            return None
+        basis[vector.bit_length() - 1] = vector, flips
+
+    expected = _ECC.encode(packet[:_DATA_SIZE])[_DATA_SIZE:]
+    syndrome = int.from_bytes(expected, "big") ^ int.from_bytes(packet[_DATA_SIZE:], "big")
+    target, correction = reduce_column(syndrome, 0)
+    if target:
+        seen = {0: 0}
+        extra = None
+        erased = set(weakest)
+        for pos, column in enumerate(columns):
+            if pos in erased:
+                continue
+            key, mask = reduce_column(column, 1 << (1471 - pos))
+            if key in seen:
+                return None
+            if key ^ target in seen:
+                if extra is not None:
+                    return None
+                extra = mask ^ seen[key ^ target]
+            seen[key] = mask
+        if extra is None:
+            return None
+        correction ^= extra
+
+    corrected = (int.from_bytes(packet, "big") ^ correction).to_bytes(len(packet), "big")
+    return decode(corrected)

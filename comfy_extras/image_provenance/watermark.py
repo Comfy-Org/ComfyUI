@@ -315,6 +315,24 @@ def _crop(pixels, profile, orientations=False):
     return None
 
 
+def _reconstruction(pixels):
+    estimate, weight = portable.reconstruction_votes(pixels)
+    if np.count_nonzero(estimate.ravel() * _PILOT > 0) < 98:
+        return None
+    claim = _unpack(estimate, recovery=True)
+    if claim:
+        return claim
+    data = _ORDER[128:]
+    packet = np.packbits(((estimate.ravel() > 0).astype(np.uint8) ^ _MASK)[data]).tobytes()
+    # Different cells can have very different counts of usable repetitions.
+    for score in (estimate, estimate * np.sqrt(weight)):
+        weakest = np.argsort(np.abs(score.ravel()[data]), kind="stable")[:288]
+        claim = payload.decode_soft(packet, weakest.tolist())
+        if claim:
+            return claim
+    return None
+
+
 def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
     """Try the original first, then bounded filtering and scale guesses in memory."""
     claim = extract(pixels, orientations=True)
@@ -326,6 +344,10 @@ def recover(pixels: np.ndarray) -> tuple[dict | None, str | None]:
     # sharpening can also change the apparent spacing of the luma coefficients.
     if min(pixels.shape[:2]) >= MIN_SIZE:
         pixels = np.ascontiguousarray(pixels)
+        if min(pixels.shape[:2]) >= 2 * MIN_SIZE:
+            claim = _reconstruction(pixels)
+            if claim:
+                return claim, "reconstruction"
         for base in (portable.SOFT, portable.DETAIL):
             claim = _recover_tiles(pixels, base)
             if claim:
