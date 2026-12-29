@@ -1,9 +1,9 @@
 import torch
-from tokenizers import Tokenizer
 
 import comfy.ops
 from comfy.ldm.minimax_music.ar import CFG_SCALE, CFG_TOP_K, MAX_AUDIO_FRAMES, MiniMaxMusic3AR
 from comfy.ldm.minimax_music.prompt import SPECIAL_TOKEN_IDS, build_prompt
+from comfy.text_encoders.tokenizer import tokenizer_from_json
 
 
 MODEL_CONFIG = {
@@ -42,7 +42,7 @@ class MiniMaxMusic3Tokenizer:
         if torch.is_tensor(tokenizer_json):
             tokenizer_json = tokenizer_json.detach().cpu().numpy().tobytes()
         self.tokenizer_json = tokenizer_json
-        self.tokenizer = Tokenizer.from_str(tokenizer_json.decode("utf-8"))
+        self.tokenizer = tokenizer_from_json(tokenizer_json)
         for token, expected in SPECIAL_TOKEN_IDS.items():
             if self.tokenizer.token_to_id(token) != expected:
                 raise ValueError(f"MiniMax Music3 tokenizer mismatch for {token}")

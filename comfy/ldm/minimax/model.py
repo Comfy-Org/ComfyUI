@@ -20,6 +20,7 @@ import math
 
 import torch
 import torch.nn as nn
+from comfy_kitchen.backends import eager
 
 import comfy.ldm.common_dit
 import comfy.ldm.modules.torus
@@ -189,13 +190,13 @@ class Attention(nn.Module):
             # fused per-head RMSNorm + partial split-half rope, in place on the qkv buffer
             q = q.view(1, s, self.heads, self.head_dim)
             k = k.view(1, s, self.heads, self.head_dim)
-            qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
-            kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
             rot = rope_freqs.shape[-3] * 2
             if comfy.model_management.in_training:
-                q, k = comfy.quant_ops.ck.rms_rope_split_half(
-                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
+                with self.q_norm.cast_weight(q) as (qw, _), self.k_norm.cast_weight(k) as (kw, _):
+                    q, k = eager.rms_rope_split_half(q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
             else:
+                qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
+                kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
                 comfy.quant_ops.ck.rms_rope_split_half_(
                     q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
             q = q[0]
@@ -268,6 +269,8 @@ def _mod_scale_shift(h, shift, scale, segments):
 
 def _mod_gate(x, gate, other, segments):
     # other is the fresh attn/mlp output: accumulate the gated residual into the stream in place, one fused kernel per segment
+    if comfy.model_management.in_training:
+        x = x.clone()
     for a, b, row in segments:
         x[a:b].addcmul_(other[a:b], _mod_row(gate, row, x.dtype))
     return x
@@ -321,7 +324,7 @@ class DiTBlock(nn.Module):
         h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
         x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
         h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
-        if h.shape[0] <= MLP_CHUNK_TOKENS:
+        if h.shape[0] <= MLP_CHUNK_TOKENS or comfy.model_management.in_training:
             return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
         # halves the [tokens, 2 * ffn] fc1 buffer
         for hs in h.tensor_split(2):

@@ -148,6 +148,8 @@ BYTEPLUS_TASK_STATUS_ENDPOINT = "/proxy/byteplus/api/v3/contents/generations/tas
 BYTEPLUS_SEEDANCE2_TASK_STATUS_ENDPOINT = "/proxy/byteplus-seedance2/api/v3/contents/generations/tasks"  # + /{task_id}
 
 SEEDANCE_MODELS = {
+    "Seedance 2.6": "dreamina-seedance-2-6-261215",
+    "Seedance 2.6 Flash": "dreamina-seedance-2-6-flash-261215",
     "Seedance 2.5": "dreamina-seedance-2-5-260628",
     "Seedance 2.5 Draft": "dreamina-seedance-2-5-260628",
     "Seedance 2.5 Flash": "dreamina-seedance-2-5-flash-261115",
@@ -156,8 +158,17 @@ SEEDANCE_MODELS = {
     "Seedance 2.0 Mini": "dreamina-seedance-2-0-mini",
 }
 
+SEEDANCE_25_26_MODEL_IDS = (
+    "dreamina-seedance-2-6-261215",
+    "dreamina-seedance-2-6-flash-261215",
+    "dreamina-seedance-2-5-260628",
+    "dreamina-seedance-2-5-flash-261115",
+)
+
 SEEDANCE_MODEL_TOOLTIP = (
-    "Seedance 2.5 for the newest model, videos up to 30 seconds, 4k and mp4/mov output; "
+    "Seedance 2.6 for the newest model, 720p to 4k videos up to 30 seconds; "
+    "Seedance 2.6 Flash for lower-cost 480p to 1080p videos up to 30 seconds; "
+    "Seedance 2.5 for 480p to 4k videos up to 30 seconds; "
     "Seedance 2.5 Draft for a quick 480p preview whose draft_task_id renders the 1080p or 4k final "
     "in the Seedance 2.5 Draft to Final Video node; "
     "Seedance 2.5 Flash for 480p and 720p videos up to 30 seconds; "
@@ -2529,7 +2540,7 @@ _SEEDANCE2_PRICE_EXPR_TEMPLATE = """
   $hasVideo := __HAS_VIDEO__;
   $ready := $type($m) = "string" and $type($res) = "string" and ($auto or $type($dur) = "number");
   $ready ? (
-    $contains($m, "2.5") ? (
+    $contains($m, "2.5") or $contains($m, "2.6") ? (
       $is480 := $res = "480p";
       $is1080 := $res = "1080p";
       $is4k := $res = "4k";
@@ -2538,7 +2549,13 @@ _SEEDANCE2_PRICE_EXPR_TEMPLATE = """
                    $ratio = "3:4"  ? ($is480 ? 411.25   : $is1080 ? 2028      : $is4k ? 8100.6289 : 905.6719) :
                    $ratio = "21:9" ? ($is480 ? 418.5    : $is1080 ? 2037.9648 : $is4k ? 8100.2227 : 904.3945) :
                                      ($is480 ? 400.3125 : $is1080 ? 2025      : $is4k ? 8100      : 900);
-      $price := $contains($m, "flash") ? ($hasVideo ? 0.006149 : 0.01001) :
+      $price := $contains($m, "2.6 flash") ? ($is480  ? ($hasVideo ? 0.004576 : 0.007436) :
+                                              $is1080 ? ($hasVideo ? 0.003575 : 0.006006) :
+                                                        ($hasVideo ? 0.004004 : 0.006721)) :
+                $contains($m, "2.6") ? ($is4k   ? ($hasVideo ? 0.004576 : 0.007436) :
+                                        $is1080 ? ($hasVideo ? 0.011011 : 0.018304) :
+                                                  ($hasVideo ? 0.01001 : 0.016731)) :
+                $contains($m, "flash") ? ($hasVideo ? 0.006149 : 0.01001) :
                 $is4k   ? ($hasVideo ? 0.004147 : 0.006721) :
                 $is1080 ? ($hasVideo ? 0.01001 : 0.016731) :
                           ($hasVideo ? 0.009152 : 0.015301);
@@ -2590,6 +2607,7 @@ async def _seedance2_poll_video_task(
             response_model=TaskStatusResponse,
             status_extractor=lambda r: r.status,
             poll_interval=9,
+            max_poll_attempts=600,
         )
     except Exception as exc:
         if _SEEDANCE_AUDIO_POLICY_CODE in str(exc):
@@ -2661,13 +2679,15 @@ class ByteDance2TextToVideoNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="ByteDance2TextToVideoNode",
-            display_name="ByteDance Seedance 2.5 Text to Video",
+            display_name="ByteDance Seedance 2.6 Text to Video",
             category="partner/video/ByteDance",
-            description="Generate video using Seedance 2.5 or 2.0 models based on a text prompt.",
+            description="Generate video using Seedance 2.6, 2.5, or 2.0 models based on a text prompt.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option("Seedance 2.6", _seedance25_text_inputs(["720p", "1080p", "4k"])),
+                        IO.DynamicCombo.Option("Seedance 2.6 Flash", _seedance25_text_inputs(["480p", "720p", "1080p"])),
                         IO.DynamicCombo.Option("Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"])),
                         IO.DynamicCombo.Option("Seedance 2.5 Draft", _seedance25_text_inputs(["480p"])),
                         IO.DynamicCombo.Option("Seedance 2.5 Flash", _seedance25_text_inputs(["480p", "720p"])),
@@ -2746,14 +2766,20 @@ class ByteDance2FirstLastFrameNode(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="ByteDance2FirstLastFrameNode",
-            display_name="ByteDance Seedance 2.5 First-Last-Frame to Video",
+            display_name="ByteDance Seedance 2.6 First-Last-Frame to Video",
             category="partner/video/ByteDance",
-            description="Generate video using Seedance 2.5 or 2.0 from a first frame image "
+            description="Generate video using Seedance 2.6, 2.5, or 2.0 from a first frame image "
             "and optional last frame image.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6", _seedance25_text_inputs(["720p", "1080p", "4k"], with_ratio=False)
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6 Flash", _seedance25_text_inputs(["480p", "720p", "1080p"], with_ratio=False)
+                        ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.5", _seedance25_text_inputs(["480p", "720p", "1080p", "4k"], with_ratio=False)
                         ),
@@ -2863,8 +2889,8 @@ class ByteDance2FirstLastFrameNode(IO.ComfyNode):
         if last_frame is not None and last_frame_asset_id:
             raise ValueError("Provide only one of last_frame or last_frame_asset_id, not both.")
 
-        if model_id in ("dreamina-seedance-2-5-260628", "dreamina-seedance-2-5-flash-261115"):
-            # 2.5 accepts ratio="adaptive" only here and keeps the first frame's own aspect
+        if model_id in SEEDANCE_25_26_MODEL_IDS:
+            # 2.5 and 2.6 accept ratio="adaptive" only here and keep the first frame's own aspect
             # (a 1920x1088 frame yields 850x482, not a grid ratio), so pre-sizing the frames to a
             # supported pixel pair would crop framing the model would otherwise have preserved.
             request_ratio = "adaptive"
@@ -3027,14 +3053,26 @@ class ByteDance2ReferenceNodeV2(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="ByteDance2ReferenceNodeV2",
-            display_name="ByteDance Seedance 2.5 Reference to Video",
+            display_name="ByteDance Seedance 2.6 Reference to Video",
             category="partner/video/ByteDance",
-            description="Generate, edit, or extend video using Seedance 2.5 or 2.0 with reference "
+            description="Generate, edit, or extend video using Seedance 2.6, 2.5, or 2.0 with reference "
             "images, videos, and audio. Supports multimodal reference, video editing, and video extension.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6",
+                            _seedance25_reference_inputs(
+                                ["720p", "1080p", "4k"], SEEDANCE_MODELS["Seedance 2.6"], with_task_type=True
+                            ),
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Seedance 2.6 Flash",
+                            _seedance25_reference_inputs(
+                                ["480p", "720p", "1080p"], SEEDANCE_MODELS["Seedance 2.6 Flash"], with_task_type=True
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Seedance 2.5",
                             _seedance25_reference_inputs(
@@ -3127,9 +3165,7 @@ class ByteDance2ReferenceNodeV2(IO.ComfyNode):
         limits = seedance2_reference_limits(model_id)
 
         if not reference_images and not reference_videos and not reference_image_assets and not reference_video_assets:
-            if model_id not in ("dreamina-seedance-2-5-260628", "dreamina-seedance-2-5-flash-261115") or not (
-                reference_audios or reference_audio_assets
-            ):
+            if model_id not in SEEDANCE_25_26_MODEL_IDS or not (reference_audios or reference_audio_assets):
                 raise ValueError("At least one reference image or video or asset is required.")
 
         total_images = len(reference_images) + len(reference_image_assets)
@@ -3371,7 +3407,7 @@ class ByteDance2DraftToFinalVideoNode(IO.ComfyNode):
                 IO.String.Input(
                     "draft_task_id",
                     default="",
-                    tooltip="The draft_task_id output of a Seedance 2.5 node run with the Seedance 2.5 Draft "
+                    tooltip="The draft_task_id output of a Seedance node run with the Seedance 2.5 Draft "
                     "model, or a pasted draft task ID. Set that node's seed control to fixed, otherwise the "
                     "next run generates a new draft instead of reusing the one you reviewed. A draft can be "
                     "rendered for 7 days after it was created.",

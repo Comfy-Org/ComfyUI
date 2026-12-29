@@ -2024,10 +2024,15 @@ class Trellis2(BaseModel):
         # CONDConstant: shared across pos/neg
         for k in ("trellis2_coords", "trellis2_coord_counts",
                   "trellis2_generation_mode", "trellis2_shape_slat",
-                  "trellis2_proj_feats", "trellis2_model_frame"):
+                  "trellis2_proj_feats", "trellis2_model_frame", "trellis2_texture_guide"):
             v = kwargs.get(k)
             if v is not None:
                 out[k] = comfy.conds.CONDConstant(v)
+        coords, proj_feats = kwargs.get("trellis2_coords"), kwargs.get("trellis2_proj_feats")
+        if coords is not None and proj_feats is not None:
+            proj_feats = self.diffusion_model.stage_proj_feats(kwargs.get("trellis2_generation_mode"), proj_feats, kwargs.get("proj_feat_pack"),
+                                                               coords.to(kwargs["device"]), kwargs.get("trellis2_coord_resolution"))
+            out["trellis2_proj_feats"] = comfy.conds.CONDConstant(proj_feats)
         return out
 
 class Direct3DV3(BaseModel):
@@ -2294,8 +2299,9 @@ class MiniMaxH3(BaseModel):
         cross_attn = kwargs.get("cross_attn", None)
         if cross_attn is not None:
             # run condition_proj + token refiner once per sampling instead of per step
-            cross_attn = self.diffusion_model.preprocess_text_embeds(
-                cross_attn.to(device=kwargs["device"], dtype=self.get_dtype_inference()))
+            if not comfy.model_management.in_training:
+                cross_attn = self.diffusion_model.preprocess_text_embeds(
+                    cross_attn.to(device=kwargs["device"], dtype=self.get_dtype_inference()))
             out['c_crossattn'] = comfy.conds.CONDRegular(cross_attn)
 
         latent_shapes = kwargs.get("latent_shapes", None)

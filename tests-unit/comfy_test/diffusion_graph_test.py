@@ -51,10 +51,15 @@ def test_graph_path_preserves_tiny_cpu_forward(monkeypatch, kind):
     candidate = cls(**kwargs, **common)
     candidate.load_state_dict(state)
     candidate.diffusion_graphs = True
+    if kind == "qwen21":
+        candidate.reset_prefix_cache(True)
+        assert not candidate.can_cache_prefix({})
     output = candidate(*inputs)
     torch.testing.assert_close(output, reference(*inputs), rtol=0, atol=0)
-    if kind == "krea2":
-        output.square().mean().backward()
+    output.square().mean().backward()
+    if kind == "qwen21":
+        assert candidate.transformer_blocks[0].attn.to_k.weight.grad is not None
+    else:
         assert candidate.blocks[0].attn.wq.weight.grad is not None
 
 
@@ -87,7 +92,6 @@ def test_qwen_records_only_ready_positive_cache(monkeypatch, ready, negative, gr
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("cached", [False, True])
 def test_qwen_cache_pins_surround_prefetch_and_replay(monkeypatch, graphs, replay, cached):
-    monkeypatch.setattr(comfy.model_management, "in_training", True)
     model = QwenImage21Transformer2DModel(
         in_channels=4, out_channels=4, num_layers=2, attention_head_dim=16,
         num_attention_heads=2, context_in_dim=8, mlp_ratio=2, axes_dims_rope=(4, 6, 6),

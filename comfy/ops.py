@@ -73,6 +73,16 @@ try:
                 SDPBackend.EFFICIENT_ATTENTION,
                 SDPBackend.MATH,
             ]
+            SDPA_PRIORITY_OVERRIDES = {}
+            if comfy.model_management.WINDOWS and comfy.model_management.is_nvidia():
+                for device in comfy.model_management.get_all_torch_devices():
+                    capability = torch.cuda.get_device_capability(device)
+                    if capability == (9, 0) or capability[0] == 10:
+                        SDPA_PRIORITY_OVERRIDES[device] = [
+                            SDPBackend.CUDNN_ATTENTION,
+                            SDPBackend.FLASH_ATTENTION,
+                            *SDPA_BACKEND_PRIORITY[2:],
+                        ]
 
             SDPA_CONTIGUOUS_KV_L2_SIZE = 0
             if comfy.model_management.is_amd():
@@ -89,7 +99,10 @@ try:
                     kwargs["enable_gqa"] = False
                 if SDPA_CONTIGUOUS_KV_L2_SIZE and sum(t.shape[-2] * t.shape[-1] for t in (k, v) if not t.is_contiguous()) * k.element_size() > SDPA_CONTIGUOUS_KV_L2_SIZE:
                     k, v = k.contiguous(), v.contiguous()
-                with sdpa_kernel(SDPA_BACKEND_PRIORITY, set_priority=True):
+                priority = SDPA_BACKEND_PRIORITY
+                if SDPA_PRIORITY_OVERRIDES:
+                    priority = SDPA_PRIORITY_OVERRIDES.get(q.device, priority)
+                with sdpa_kernel(priority, set_priority=True):
                     if kwargs.get("enable_gqa", False) and attn_mask is not None and q.shape[-3] != k.shape[-3]:
                         dropout_p = args[1] if len(args) > 1 else kwargs.get("dropout_p", 0.0)
                         is_causal = args[2] if len(args) > 2 else kwargs.get("is_causal", False)
@@ -694,6 +707,8 @@ class disable_weight_init:
 
         def _conv_forward(self, input, weight, bias, autopad=None, *args, **kwargs):
             if autopad == "causal_zero":
+                if input.ndim == 5 and input.shape[2] == 1 and self.padding[0] == 0 and self.padding_mode == "zeros":
+                    return torch.nn.functional.conv2d(input.squeeze(2), weight[:, :, -1], bias, self.stride[1:], self.padding[1:], self.dilation[1:], self.groups).unsqueeze(2)
                 weight = weight[:, :, -input.shape[2]:, :, :]
             if NVIDIA_MEMORY_CONV_BUG_WORKAROUND and weight.dtype in (torch.float16, torch.bfloat16):
                 out = torch.cudnn_convolution(input, weight, self.padding, self.stride, self.dilation, self.groups, benchmark=False, deterministic=False, allow_tf32=True)
@@ -779,6 +794,17 @@ class disable_weight_init:
                 return self.forward_comfy_cast_weights(*args, **kwargs)
             else:
                 return super().forward(*args, **kwargs)
+
+    class CenteredRMSNorm(RMSNorm):
+        def forward_comfy_cast_weights(self, input):
+            x = input.float()
+            with self.cast_weight(x) as (weight, _):
+                weight = weight + 1.0 if weight is not None else None
+                return torch.nn.functional.rms_norm(x, self.normalized_shape, weight, self.eps).to(input.dtype)
+
+        def forward(self, input):
+            run_every_op()
+            return self.forward_comfy_cast_weights(input)
 
     class ConvTranspose2d(torch.nn.ConvTranspose2d, CastWeightBiasOp):
         def reset_parameters(self):
@@ -935,6 +961,9 @@ class manual_cast(disable_weight_init):
         comfy_cast_weights = True
 
     class RMSNorm(disable_weight_init.RMSNorm):
+        comfy_cast_weights = True
+
+    class CenteredRMSNorm(disable_weight_init.CenteredRMSNorm):
         comfy_cast_weights = True
 
     class Embedding(disable_weight_init.Embedding):

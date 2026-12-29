@@ -483,8 +483,8 @@ async def build_gemini_media_parts(
                     f"Too much media to send inline (over {max_inline_bytes // (1024 * 1024)}MB{detail}). "
                     "Reduce the number or size of attached media."
                 )
-        if kind == "video" and video_processing == "agentic":
-            part.mediaProcessing = "AGENTIC"
+        if kind == "video" and video_processing in ("auto", "agentic"):
+            part.mediaProcessing = video_processing.upper()
         parts.append(part)
     return parts
 
@@ -693,7 +693,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
         "usd": [0.00572, 0.0286],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
       }
-      : ($contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
+      : ($contains($m, "helium") or $contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
         "type": "list_usd",
         "usd": [0.002145, 0.010725],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
@@ -714,6 +714,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
+    "Gemini Helium": "gemini-helium",
     "Gemini 4 Neon": "gemini-4-neon",
     "Gemini 4 Hydrogen": "gemini-4-hydrogen",
     "Gemini 4 Argon": "gemini-4-argon",
@@ -839,17 +840,19 @@ def _gemini_v3_model_inputs(
     max_output_tokens: int,
     sampling: bool = True,
     agentic_video: bool = False,
+    auto_video: bool = False,
 ) -> list[Input]:
     video_processing_inputs: list[Input] = (
         [
             IO.Combo.Input(
                 "video_processing",
-                options=["static", "agentic"],
+                options=["auto", "static", "agentic"] if auto_video else ["static", "agentic"],
                 default="static",
                 tooltip="How the model reads the attached video. "
-                "`static` samples frames at a fixed rate and sends all of them as context; "
+                + ("`auto` uses `static` up to about 5 minutes and `agentic` for longer videos; " if auto_video else "")
+                + "`static` samples frames at a fixed rate and sends all of them as context; "
                 "`agentic` lets the model navigate the timeline itself and load only the frames, "
-                "audio or transcript it needs, which costs far fewer input tokens on long videos.",
+                "audio or transcript it needs, which usually costs far fewer input tokens on long videos.",
             )
         ]
         if agentic_video
@@ -1050,6 +1053,17 @@ class GeminiNodeV3(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Gemini Helium",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                                auto_video=True,
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Gemini 4 Neon",
                             _gemini_v3_model_inputs(
@@ -1485,9 +1499,9 @@ class GeminiImage2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model}", method="POST"),
+            f"vertexai/{model}",
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -1897,9 +1911,9 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model_id}", method="POST"),
+            f"vertexai/{model_id}",
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -2192,9 +2206,9 @@ class GeminiNanoBanana3(IO.ComfyNode):
         if system_prompt and mask is None:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            "vertexai/gemini-nano-banana-pro-3",
             data=GeminiImageGenerateContentRequest(
                 contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
                 generationConfig=GeminiImageGenerationConfig(
@@ -2281,9 +2295,9 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                     frame = downscale_image_tensor(frame, total_pixels=int(pixels * 0.9))
                     png = tensor_to_bytesio(frame, total_pixels=None)
                 image_url = await upload_file_to_comfyapi(cls, png, png.name, "image/png")
-                response = await sync_op(
+                response = await router_op(
                     cls,
-                    ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+                    "vertexai/gemini-nano-banana-pro-3",
                     data=GeminiImageGenerateContentRequest(
                         contents=[
                             GeminiContent(
@@ -2500,9 +2514,9 @@ class GeminiNanoBanana3SVG(IO.ComfyNode):
         gemini_system_prompt = None
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            "vertexai/gemini-nano-banana-pro-3",
             data=GeminiImageGenerateContentRequest(
                 contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
                 generationConfig=GeminiImageGenerationConfig(
@@ -3008,6 +3022,7 @@ class GeminiVideoOmniV2(IO.ComfyNode):
         )
 
 
+GEMINI_DECISION_MODELS = ["gemini-decision-2", "gemini-decision-1"]
 GEMINI_DECISION_PRICE_BADGE = IO.PriceBadge(
     expr="""{"type":"usd","usd":0.143,"format":{"approximate":true,"suffix":" per 1M tokens"}}""",
 )
@@ -3107,7 +3122,7 @@ class GeminiDecisionYesNo(IO.ComfyNode):
             "Connect `result` to an If/Else Switch node to choose between two paths.",
             search_aliases=["if", "condition", "check", "filter", "classify", "verify", "yes no", "boolean"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3123,7 +3138,8 @@ class GeminiDecisionYesNo(IO.ComfyNode):
                     max=0.99,
                     step=0.01,
                     tooltip="The answer is yes when the probability of yes is at least this value. "
-                    "Clear yes answers score about 0.85 to 0.92, so 0.9 or more rejects many of them.",
+                    "Clear yes answers score about 0.97 to 0.99 with gemini-decision-2 "
+                    "and about 0.85 to 0.92 with gemini-decision-1.",
                 ),
                 *_decision_inputs(),
             ],
@@ -3174,7 +3190,7 @@ class GeminiDecisionChoice(IO.ComfyNode):
             "Connect `choice` to a Branch node whose inputs carry the option names, or use `option_index`.",
             search_aliases=["classify", "category", "route", "select", "label", "choose"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3244,7 +3260,7 @@ class GeminiDecisionPickImage(IO.ComfyNode):
             description="Pick one image from a batch. Connect `index` to Get Image from Batch to keep the picked image.",
             search_aliases=["pick best", "best image", "select image", "best of", "rank images"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3314,7 +3330,7 @@ class GeminiDecisionScore(IO.ComfyNode):
             "Connect `result` to an If/Else Switch node to act on the score.",
             search_aliases=["rate", "rating", "quality", "grade", "judge", "evaluate"],
             inputs=[
-                IO.Combo.Input("model", options=["gemini-decision-1"]),
+                IO.Combo.Input("model", options=GEMINI_DECISION_MODELS),
                 IO.String.Input(
                     "question",
                     multiline=True,
@@ -3328,7 +3344,7 @@ class GeminiDecisionScore(IO.ComfyNode):
                     max=10.0,
                     step=0.1,
                     tooltip="`result` is true when the score is at least this value. "
-                    "Clean, sharp images score about 7 to 8, badly damaged ones about 3 to 5.",
+                    "Clean, sharp images score about 7 to 8.5, badly damaged ones about 2 to 5.",
                 ),
                 *_decision_inputs(),
             ],
