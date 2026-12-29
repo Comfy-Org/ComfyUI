@@ -110,6 +110,10 @@ def embed(pixels: np.ndarray, record: dict, *, frame_index=None, frame_count=Non
         anchor, offset = divmod(frame_index, chroma.PERIOD)
         if frame_index == 1 and frame_count is not None and frame_count <= chroma.PERIOD:
             anchor, offset = 1, 0
+        # Color edges interfere with Cr after 4:2:0 compression. Add one
+        # displaced copy between anchors only on high-variation frames.
+        if offset == chroma.PERIOD // 2 and chroma.high_variation(result):
+            anchor, offset = anchor + SIDE // 2, 0
         if offset == 0:
             chroma.mark(result, np.roll(bits.reshape(SIDE, SIDE), _PHASES[anchor % SIDE], axis=(0, 1)))
         shift = _PHASES[frame_index % SIDE]
@@ -162,13 +166,12 @@ def _align_video(votes):
     return np.roll(votes, (-dy, -dx), axis=(0, 1)), correlation[best]
 
 
-def _video_votes(frame, *, include_interior=False):
+def _video_votes(frame, *, extended=False):
     # Keep the carriers separate. Their units and spatial phases differ.
     yield _align_video(_votes(frame, profile=portable.SPARSE))
-    yield _align_video(chroma.votes(frame))
+    for votes in chroma.votes(frame, extended=extended):
+        yield _align_video(votes)
     yield _align_video(_votes(frame, profile=portable.VIDEO))
-    if include_interior:
-        yield _align_video(chroma.votes(frame, interior=True))
 
 
 def extract_video(frames):
@@ -179,7 +182,7 @@ def extract_video(frames):
         _check(frame)
         if min(frame.shape[:2]) < MIN_SIZE:
             continue
-        carriers = _video_votes(np.ascontiguousarray(frame), include_interior=True)
+        carriers = _video_votes(np.ascontiguousarray(frame), extended=True)
         for index, (scores, strength) in enumerate(carriers):
             if strength < 44:
                 continue

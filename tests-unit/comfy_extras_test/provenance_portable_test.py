@@ -112,6 +112,7 @@ def test_jpeg_crop_preserves_record(quality):
 def test_video_both_parities_without_low_bits(length):
     rng = np.random.default_rng(45)
     pixels = rng.integers(70, 186, (351, 613, 4), dtype=np.uint8)
+    pixels[..., :3] = pixels[..., :1]  # Luma texture with no chroma edges.
     claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
     decoded = []
     for t in range(length):
@@ -160,3 +161,24 @@ def test_video_chroma_bleed_on_block_boundaries():
         assert watermark.extract(frame, search_crop=False) is None
         frames.append(frame)
     assert watermark.extract_video(frames) == claim
+
+
+def test_intermediate_chroma_copy_and_missing_color_tags():
+    from comfy_extras.image_provenance import chroma
+
+    pixels = np.full((336, 584, 3), 128, dtype=np.uint8)
+    for strip in chroma._strips(pixels):
+        strip[:, ::2] = (198, 94, 172)
+        strip[:, 1::2] = (58, 162, 84)
+    assert chroma.high_variation(pixels)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    frame = watermark.embed(pixels, claim, frame_index=2, frame_count=12)
+    frame[..., 2] &= 254
+    assert watermark.extract_video([frame]) == claim
+    # A BT.709 frame decoded using the BT.601 conversion after losing its tags.
+    from PIL import Image
+
+    yuv = frame @ np.array([[0.2126, -0.11457, 0.5], [0.7152, -0.38543, -0.454153], [0.0722, 0.5, -0.045847]])
+    data = np.rint(yuv + [0, 128, 128]).clip(0, 255).astype(np.uint8)
+    unknown = np.array(Image.frombytes("YCbCr", (584, 336), data.tobytes()).convert("RGB"))
+    assert watermark.extract_video([unknown]) == claim
