@@ -421,6 +421,7 @@ class MiniMaxH3PruneReferences(io.ComfyNode):
                         ratio = image_ratio if blk["kind"] == "image" else video_ratio
                         keep = reference_keep(blk["latent"], ratio, next(importance, None), threshold)
                         blk = dict(blk, keep=keep)
+                        blk.pop("cache", None)  # set by an earlier Prune References node
                         if cache:
                             spared = keep[~torch.isin(keep, reference_keep(blk["latent"], ratio))]
                             if spared.numel():

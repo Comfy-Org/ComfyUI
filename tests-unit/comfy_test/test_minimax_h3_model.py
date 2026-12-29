@@ -10,6 +10,7 @@ from comfy.model_sampling import CONST
 from comfy.text_encoders.llama import Llama2_, Qwen3VL_8BConfig
 from comfy.text_encoders.minimax import IMPORTANCE_LAYER, MiniMaxQwen3VL
 from comfy.text_encoders.qwen_vl import qwen2vl_mrope_position_ids
+from comfy_extras.nodes_minimax_h3 import MiniMaxH3PruneReferences
 
 
 def make_model(video_output, audio_output):
@@ -275,6 +276,15 @@ def test_cached_reference_rows():
     assert layout.cached_rows == [a + 1] + [b + 3 * frame + i for frame in range(3) for i in (0, 2)]
     assert PackedLayout(5, 2, 4, 6, 3, refs=[{k: v for k, v in r.items() if k != "cache"} for r in refs]).cached_rows is None
 
+
+def test_prune_references_replaces_an_earlier_cache():
+    torch.manual_seed(0)
+    refs = [{"kind": "image", "latent": torch.randn(1, 4, 1, 12, 18)}]
+    positive = [[torch.zeros(1, 4, 8), {"minimax_refs": refs, "minimax_ref_importance": [torch.ones(6, 9)]}]]
+    cached = MiniMaxH3PruneReferences.execute(positive, video_ratio=0.7, image_ratio=0.5, threshold=0.4, cache=True)[0]
+    assert cached[0][1]["minimax_refs"][0]["cache"].numel() == 27  # the candidates the prompt spares
+    pruned = MiniMaxH3PruneReferences.execute(cached, video_ratio=0.7, image_ratio=0.5, threshold=0.4, cache=False)[0]
+    assert "cache" not in pruned[0][1]["minimax_refs"][0]
 
 @pytest.mark.parametrize("patched", [False, True])
 def test_reference_cache_reuses_the_first_forward(patched):
