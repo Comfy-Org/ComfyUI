@@ -25,7 +25,8 @@ import torch.nn.functional as F
 import comfy.model_management
 import comfy.ops
 import comfy.sd1_clip
-from .llama import apply_rope
+import comfy_kitchen
+from .llama import rope_matrix
 from .qwen3vl import Qwen3VL, Qwen3VLSDTokenizer
 from .qwen_vl import smart_resize
 
@@ -124,10 +125,11 @@ class MiniMaxQwen3VL(Qwen3VL):
         layer = self.model.layers[IMPORTANCE_LAYER]
         attn = layer.self_attn
         x = layer.input_layernorm(hidden)
-        q = attn.q_norm(attn.q_proj(x).view(1, seq, attn.num_heads, attn.head_dim).transpose(1, 2))
+        q = attn.q_norm(attn.q_proj(x[:, start:]).view(1, seq - start, attn.num_heads, attn.head_dim).transpose(1, 2))
         k = attn.k_norm(attn.k_proj(x).view(1, seq, attn.num_kv_heads, attn.head_dim).transpose(1, 2))
-        q, k = apply_rope(q, k, self.model.compute_freqs_cis(position_ids, x.device))
-        q, k = q[0, :, start:].float(), k[0].float()
+        rope = rope_matrix(self.model.compute_freqs_cis(position_ids, x.device)).unsqueeze(0)  # [1, 1, seq, head_dim / 2, 2, 2]
+        q = comfy_kitchen.apply_rope_split_half1(q, rope[:, :, start:])[0].float()
+        k = comfy_kitchen.apply_rope_split_half1(k, rope)[0].float()
         future = torch.ones(seq - start, seq - start, dtype=torch.bool, device=x.device).triu_(1)
         mass = torch.zeros(seq, device=x.device)
         for head in range(attn.num_heads):
