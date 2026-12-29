@@ -36,6 +36,7 @@ class TestFeatureFlags:
         assert features["supports_preview_metadata"] is True
         assert "supports_model_type_tags" in features
         assert features["supports_model_type_tags"] is True
+        assert features["supports_model_download_destination_selection"] is True
         assert "max_upload_size" in features
         assert isinstance(features["max_upload_size"], (int, float))
 

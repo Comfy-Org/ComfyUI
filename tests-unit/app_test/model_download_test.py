@@ -128,3 +128,54 @@ def test_model_download_redirects_stay_on_known_hosts():
     assert not _valid_download_url('https://other-worker.account.r2.cloudflarestorage.com/a', redirect=True)
     assert not _valid_download_url('https://127.0.0.1/a', redirect=True)
     assert not _valid_download_url('http://huggingface.co/a')
+
+
+@pytest.mark.asyncio
+async def test_download_uses_selected_configured_path(
+    aiohttp_client, manager_app, monkeypatch, tmp_path
+):
+    manager, app = manager_app
+    default = tmp_path / 'vae'
+    alternate = tmp_path / 'shared' / 'vae'
+    monkeypatch.setattr(folder_paths, 'folder_names_and_paths', {
+        'vae': ([str(default), str(alternate)], {'.safetensors'})
+    })
+    monkeypatch.setattr(model_download, '_valid_download_url', lambda url, redirect=False: True)
+
+    source = web.Application()
+    async def serve_model(request):
+        return web.Response(body=b'weights', content_type='application/octet-stream')
+
+    source.router.add_get('/model', serve_model)
+    source_client = await aiohttp_client(source)
+    client = await aiohttp_client(app)
+    response = await client.post('/models/download', json={'models': [
+        {'name': 'default.safetensors', 'directory': 'vae', 'url': str(source_client.make_url('/model'))},
+        {'name': 'alternate.safetensors', 'directory': 'vae', 'url': str(source_client.make_url('/model')), 'path_index': 1},
+    ]})
+    assert response.status == 202
+    await asyncio.gather(*tuple(manager.tasks))
+    assert (default / 'default.safetensors').read_bytes() == b'weights'
+    assert (alternate / 'alternate.safetensors').read_bytes() == b'weights'
+    assert not (default / 'alternate.safetensors').exists()
+
+
+@pytest.mark.parametrize('path_index', [-1, 1, True, '1', '/tmp', None])
+@pytest.mark.asyncio
+async def test_download_rejects_invalid_destination_index(
+    aiohttp_client, manager_app, monkeypatch, tmp_path, path_index
+):
+    manager, app = manager_app
+    monkeypatch.setattr(folder_paths, 'folder_names_and_paths', {
+        'vae': ([str(tmp_path)], {'.safetensors'})
+    })
+    client = await aiohttp_client(app)
+    response = await client.post('/models/download', json={'models': [{
+        'name': 'model.safetensors',
+        'directory': 'vae',
+        'url': 'https://huggingface.co/org/repo/resolve/main/model.safetensors',
+        'path_index': path_index,
+    }]})
+    assert response.status == 400
+    assert manager.batches == {}
+    assert list(tmp_path.iterdir()) == []

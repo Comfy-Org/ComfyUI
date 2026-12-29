@@ -126,9 +126,12 @@ class ModelDownloadManager:
         if len(url) > 4096 or not _valid_download_url(url):
             raise ValueError('unsupported model URL')
         paths = folder_paths.get_folder_paths(directory)
-        if not paths:
-            raise ValueError('model directory has no configured path')
-        destination = os.path.join(paths[0], name)
+        path_index = model.get('path_index', 0)
+        # Choose only from the model type's configured roots, never a client path.
+        if (not isinstance(path_index, int) or isinstance(path_index, bool)
+                or not 0 <= path_index < len(paths)):
+            raise ValueError('invalid model directory path index')
+        destination = os.path.join(paths[path_index], name)
         return ModelDownload(name, directory, url, destination)
 
     async def _run_batch(self, downloads: list[ModelDownload]):
