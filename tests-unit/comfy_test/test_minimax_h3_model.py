@@ -352,7 +352,8 @@ def test_reference_cache_reuses_the_first_forward(patched):
 
 
 def test_sequential_windows_keep_their_own_reference_cache():
-    # sequential warmup windows sample without the context handler: the resized payload names the window
+    # sequential warmup windows sample without the context handler, and so without the joint pass's causal anchor:
+    # the resized payload names the window and its anchor
     torch.manual_seed(0)
     model = tiny_model(num_layers=2)
     base = MiniMaxH3.__new__(MiniMaxH3)
@@ -362,19 +363,23 @@ def test_sequential_windows_keep_their_own_reference_cache():
     refs = [{"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0, "latent": torch.randn(1, 2, 2, 4, 6),
              "keep": torch.tensor([0, 2, 3, 5]), "cache": torch.tensor([3])}]
 
-    def sample(index_list, **payload):
+    def sample(index_list, anchor=None, **payload):
         audio = base.map_context_window_to_modalities(index_list, [t.shape for t in x], 2)[1]
         window = IndexListContextWindow(index_list, dim=2, total_frames=2,
                                         modality_windows={1: IndexListContextWindow(audio, dim=3, total_frames=x[1].shape[-1])})
+        if anchor is not None:
+            window.causal_anchor_index = anchor  # the frame before the window, which causal_window_fix adds in the joint pass
         payload = base.resize_cond_for_context_window("minimax_payload", MiniMaxH3Payload(dict(payload, refs=refs, seed=3)), window, x[0], "cpu").cond
         return model._forward([window.get_tensor(x[0]), window.get_window_for_modality(1).get_tensor(x[1])], torch.tensor([500.0]),
                               context.clone(), {}, minimax_payload=payload)
 
+    windows = [([0], None), ([1], None), ([1], 0)]  # the warmup windows, then the joint pass's second window
     store = {}
     with torch.no_grad():
-        cached = [sample(w, reference_cache=store) for w in ([0], [1])]
-        plain = [sample(w) for w in ([0], [1])]
+        cached = [sample(w, anchor, reference_cache=store) for w, anchor in windows]
+        plain = [sample(w, anchor) for w, anchor in windows]
 
-    assert sorted(store) == [(0,), (1,)]
-    for a, b in zip(cached[1], plain[1]):  # the second window's first forward stores its own rows
-        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    assert set(store) == {((0,), None), ((1,), None), ((1,), 0)}
+    for c, p in zip(cached, plain):  # each window's first forward stores its own rows
+        for a, b in zip(c, p):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)

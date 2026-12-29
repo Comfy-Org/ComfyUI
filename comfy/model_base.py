@@ -2425,8 +2425,9 @@ class MiniMaxH3(BaseModel):
             if payload.get("keyframes") or any(r["kind"] in ("video", "video_audio") and r["latent_t"] == window.total_frames for r in payload.get("refs") or []):
                 payload = self._window_payload(payload, window)
             if "reference_cache" in payload:
-                # a cache per window, the sequential warmup ones included: they sample without the context handler
-                payload = dict(payload, reference_window=tuple(window.index_list))
+                # a cache per window, the sequential warmup ones included: they sample without the context handler,
+                # so without the causal anchor frame the joint pass adds to the same window
+                payload = dict(payload, reference_window=(tuple(window.index_list), getattr(window, "causal_anchor_index", None)))
             return cond_value._copy_with(payload)
         return super().resize_cond_for_context_window(cond_key, cond_value, window, x_in, device, retain_index_list=retain_index_list)
 
