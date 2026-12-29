@@ -954,8 +954,9 @@ def recover_failed_load(models_to_load):
         try:
             if any(x.model is not None and model.is_clone(x.model) for x in current_loaded_models):
                 continue
-            if model.loaded_size() > 0:
-                model.detach()
+            # Not gated on loaded_size(): a load that failed half way has already moved or patched weights but only
+            # sets the counter at the end.
+            model.detach()
         except BaseException:
             logging.warning("Failed to unload a model after a failed model load", exc_info=True)
             m.bind_real_model()  # a wrapper that never finished loading is not usable by the other functions

@@ -1,9 +1,14 @@
 import pytest
 import torch
 
-import comfy.model_management as mm
-import comfy.model_patcher
-import comfy.ops
+from comfy.cli_args import args as cli_args
+
+if not torch.cuda.is_available():
+    cli_args.cpu = True
+
+import comfy.model_management as mm  # noqa: E402
+import comfy.model_patcher  # noqa: E402
+import comfy.ops  # noqa: E402
 
 
 def _patcher(n):
@@ -161,4 +166,25 @@ def test_failure_while_measuring_memory_keeps_models_tracked(monkeypatch):
         mp.setattr(mm.LoadedModel, "model_memory_required", _oom)
         with pytest.raises(torch.OutOfMemoryError):
             mm.load_models_gpu([model])
+    _assert_recoverable(model)
+
+
+def test_load_that_fails_before_the_counter_is_set_is_undone(monkeypatch):
+    monkeypatch.setattr(mm, "current_loaded_models", [])
+    model = _patcher(1)
+    original_weight = model.model[0].weight.detach().clone()
+    model.add_patches({"0.weight": (torch.ones(64, 64),)}, 1.0, 1.0)
+    original_load = model.partially_load
+
+    def fail_half_way(*args, **kwargs):
+        original_load(*args, **kwargs)
+        model.model.model_loaded_weight_memory = 0  # ModelPatcher.load() sets this only at its end
+        raise torch.OutOfMemoryError("injected")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(model, "partially_load", fail_half_way)
+        with pytest.raises(torch.OutOfMemoryError):
+            mm.load_models_gpu([model])
+    assert not model.backup
+    assert torch.equal(model.model[0].weight, original_weight)
     _assert_recoverable(model)
