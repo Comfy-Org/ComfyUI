@@ -32,6 +32,11 @@ def mark(frame, bits):
         blocks[..., :2] = np.clip(blocks[..., :2] + shifts[:, :, None, None, :], 0, 255)
 
 
-def votes(frame):
-    values = np.hstack([_project(blocks) for blocks in _strips(frame)])
+def votes(frame, *, interior=False):
+    # Chroma subsampling and filtering mix colors at block boundaries.
+    # Retry the clip with only the inner 6x6 pixels of each block.
+    blocks = _strips(frame)
+    if interior:
+        blocks = (b[:, :, 1:-1, 1:-1] for b in blocks)
+    values = np.hstack([_project(b) for b in blocks])
     return np.abs(portable._residual(values, _STEP)) - _STEP / 2

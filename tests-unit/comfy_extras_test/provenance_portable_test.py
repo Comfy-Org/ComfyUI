@@ -141,3 +141,22 @@ def test_legacy_video_and_conflicting_carriers():
     anchor = watermark.embed(pixels, other, frame_index=0)
     anchor[..., 2] &= 254
     assert watermark.extract_video([legacy, anchor]) is None
+
+
+def test_video_chroma_bleed_on_block_boundaries():
+    from comfy_extras.image_provenance import chroma
+
+    pixels = np.full((320, 320, 3), 128, dtype=np.uint8)
+    claim = payload.new_record("Example", "Generator", "1", "org/model", "created")
+    frames = []
+    for t in (0, 10):
+        frame = watermark.embed(pixels, claim, frame_index=t)
+        frame[..., 2] &= 254
+        # Mix in the opposite color shift at the edge of each cell.
+        for strip in chroma._strips(frame):
+            edge = np.ones((8, 8), dtype=bool)
+            edge[1:-1, 1:-1] = False
+            strip[:, :, edge] = 256 - strip[:, :, edge].astype(np.int16)
+        assert watermark.extract(frame, search_crop=False) is None
+        frames.append(frame)
+    assert watermark.extract_video(frames) == claim

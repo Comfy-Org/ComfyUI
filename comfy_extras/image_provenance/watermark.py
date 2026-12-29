@@ -162,11 +162,13 @@ def _align_video(votes):
     return np.roll(votes, (-dy, -dx), axis=(0, 1)), correlation[best]
 
 
-def _video_votes(frame):
+def _video_votes(frame, *, include_interior=False):
     # Keep the carriers separate. Their units and spatial phases differ.
     yield _align_video(_votes(frame, profile=portable.SPARSE))
     yield _align_video(chroma.votes(frame))
     yield _align_video(_votes(frame, profile=portable.VIDEO))
+    if include_interior:
+        yield _align_video(chroma.votes(frame, interior=True))
 
 
 def extract_video(frames):
@@ -177,7 +179,8 @@ def extract_video(frames):
         _check(frame)
         if min(frame.shape[:2]) < MIN_SIZE:
             continue
-        for index, (scores, strength) in enumerate(_video_votes(np.ascontiguousarray(frame))):
+        carriers = _video_votes(np.ascontiguousarray(frame), include_interior=True)
+        for index, (scores, strength) in enumerate(carriers):
             if strength < 44:
                 continue
             totals[index] = totals.get(index, 0) + scores.astype(np.float64)
