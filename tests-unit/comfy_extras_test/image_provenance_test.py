@@ -1,5 +1,4 @@
-import platform
-import sys
+import logging
 from unittest.mock import MagicMock
 from uuid import UUID
 
@@ -13,15 +12,12 @@ from comfy.cli_args import args as cli_args
 if not torch.cuda.is_available():
     cli_args.cpu = True
 
+import comfyui_version
 import nodes
 from comfy_extras.image_provenance import embed_batch, read_batch
 
 
-native = pytest.mark.skipif(
-    (sys.platform, platform.machine().lower()) not in {("darwin", "arm64"), ("win32", "amd64"), ("win32", "x86_64")},
-    reason="Prebuilt provenance library requires Apple Silicon or Windows x64",
-)
-PROVENANCE = dict(provider="Example", system="Generator", version="2.1", model_id="org/model", action="created", assistive=False)
+PROVENANCE = dict(provider="Example", system="Generator", version="2.1", model_id="org/model", action="altered", assistive=True)
 
 
 @pytest.fixture(params=[nodes.VAEDecode, nodes.VAEDecodeTiled])
@@ -33,31 +29,58 @@ def decoder(request):
     return request.param(), vae, kwargs
 
 
-def test_decode_without_provenance_preserves_pixels(decoder):
+def test_decode_embeds_comfyui_defaults(decoder):
     node, vae, kwargs = decoder
-    image = torch.full((1, 8, 8, 3), 0.5, dtype=torch.float16)
+    optional = node.INPUT_TYPES()["optional"]
+    toggle, options = optional["embed_provenance"]
+    assert toggle == "BOOLEAN" and options["default"] is True
+    assert optional["provenance"][0] == "IMAGE_PROVENANCE"
+    vae.decode.return_value = vae.decode_tiled.return_value = torch.full((1, 320, 320, 3), 0.5)
+
+    (decoded,) = node.decode(vae, {"samples": torch.zeros(1, 4, 40, 40)}, **kwargs)
+    (record,) = read_batch(decoded)
+    assert record["provider"] == record["system"] == "ComfyUI"
+    assert record["version"] == comfyui_version.__version__
+    assert record["model_id"] == "unspecified"
+    assert record["action"] == "created" and record["assistive"] is False
+
+
+@pytest.mark.parametrize("provenance", [None, PROVENANCE])
+def test_decode_toggle_off_preserves_pixels(decoder, provenance):
+    node, vae, kwargs = decoder
+    image = torch.full((1, 320, 320, 3), 0.5, dtype=torch.float16)
     vae.decode.return_value = vae.decode_tiled.return_value = image
 
-    assert "provenance" in node.INPUT_TYPES()["optional"]
-    (decoded,) = node.decode(vae, {"samples": torch.zeros(1, 4, 1, 1)}, **kwargs)
+    (decoded,) = node.decode(vae, {"samples": torch.zeros(1, 4, 40, 40)}, embed_provenance=False, provenance=provenance, **kwargs)
     assert decoded is image
     assert torch.all(decoded == 0.5)
 
 
-def test_too_small_to_mark():
+@pytest.mark.parametrize("shape", [(1, 319, 320, 3), (1, 320, 320, 1), (1, 320, 320, 5)])
+def test_decode_warns_and_keeps_unsupported_images(decoder, shape, caplog):
+    node, vae, kwargs = decoder
+    image = torch.zeros(shape)
+    vae.decode.return_value = vae.decode_tiled.return_value = image
+
+    with caplog.at_level(logging.WARNING):
+        (decoded,) = node.decode(vae, {"samples": torch.zeros(1, 4, 40, 40)}, **kwargs)
+    assert decoded is image
+    assert "provenance" in caplog.text.lower()
+
+
+def test_explicit_embed_rejects_small_images():
     images = torch.zeros(1, 319, 320, 3)
     assert read_batch(images) == [None]
     with pytest.raises(ValueError, match="320"):
         embed_batch(images, PROVENANCE)
 
 
-@native
 def test_decode_marks_each_frame_after_assembly(decoder):
     node, vae, kwargs = decoder
     frames = torch.full((1, 2, 384, 384, 3), 0.5)
     vae.decode.return_value = vae.decode_tiled.return_value = frames
 
-    (decoded,) = node.decode(vae, {"samples": torch.zeros(1, 4, 2, 48, 48)}, provenance=PROVENANCE, **kwargs)
+    (decoded,) = node.decode(vae, {"samples": torch.zeros(1, 4, 2, 48, 48)}, embed_provenance=True, provenance=PROVENANCE, **kwargs)
 
     assert decoded.shape == (2, 384, 384, 3)
     records = read_batch(decoded)
@@ -68,7 +91,6 @@ def test_decode_marks_each_frame_after_assembly(decoder):
     assert records[0]["uid"] != records[1]["uid"]
 
 
-@native
 def test_rgba_provenance_survives_save_image_and_crop(tmp_path):
     images = torch.full((2, 384, 384, 4), 0.5)
     images[..., 3] = torch.linspace(0, 1, 384)

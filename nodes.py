@@ -327,7 +327,7 @@ class VAEDecode:
                 "samples": ("LATENT", {"tooltip": "The latent to be decoded."}),
                 "vae": ("VAE", {"tooltip": "The VAE model used for decoding the latent."})
             },
-            "optional": {"provenance": ("IMAGE_PROVENANCE", {"tooltip": "Embed public provenance in 8-bit image pixels after decoding."})},
+            "optional": image_provenance.inputs(),
         }
     RETURN_TYPES = ("IMAGE",)
     OUTPUT_TOOLTIPS = ("The decoded image.",)
@@ -337,7 +337,7 @@ class VAEDecode:
     DESCRIPTION = "Decodes latent images back into pixel space images."
     SEARCH_ALIASES = ["decode", "decode latent", "latent to image", "render latent"]
 
-    def decode(self, vae, samples, provenance=None):
+    def decode(self, vae, samples, embed_provenance=True, provenance=None):
         latent = samples["samples"]
         if latent.is_nested:
             latent = latent.unbind()[0]
@@ -345,8 +345,8 @@ class VAEDecode:
         images = vae.decode(latent)
         if len(images.shape) == 5: #Combine batches
             images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
-        if provenance is not None:
-            images = image_provenance.embed_batch(images, provenance)
+        if embed_provenance:
+            images = image_provenance.mark_decoded(images, provenance)
         return (images, )
 
 class VAEDecodeTiled:
@@ -358,13 +358,13 @@ class VAEDecodeTiled:
                              "temporal_size": ("INT", {"default": 64, "min": 8, "max": 4096, "step": 4, "tooltip": "Only used for video VAEs: Amount of frames to decode at a time.", "advanced": True}),
                              "temporal_overlap": ("INT", {"default": 8, "min": 4, "max": 4096, "step": 4, "tooltip": "Only used for video VAEs: Amount of frames to overlap.", "advanced": True}),
                             },
-                "optional": {"provenance": ("IMAGE_PROVENANCE", {"tooltip": "Embed public provenance after tile assembly."})}}
+                "optional": image_provenance.inputs()}
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "decode"
 
     CATEGORY = "model/latent"
 
-    def decode(self, vae, samples, tile_size, overlap=64, temporal_size=64, temporal_overlap=8, provenance=None):
+    def decode(self, vae, samples, tile_size, overlap=64, temporal_size=64, temporal_overlap=8, embed_provenance=True, provenance=None):
         if tile_size < overlap * 4:
             overlap = tile_size // 4
         if temporal_size < temporal_overlap * 2:
@@ -385,8 +385,8 @@ class VAEDecodeTiled:
         images = vae.decode_tiled(latent, tile_x=tile_size // compression, tile_y=tile_size // compression, overlap=overlap // compression, tile_t=temporal_size, overlap_t=temporal_overlap)
         if len(images.shape) == 5: #Combine batches
             images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
-        if provenance is not None:
-            images = image_provenance.embed_batch(images, provenance)
+        if embed_provenance:
+            images = image_provenance.mark_decoded(images, provenance)
         return (images, )
 
 class VAEEncode:

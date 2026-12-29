@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter
 
-from . import payload
+from . import payload, portable
 
 SIDE = 40
 MIN_SIZE = SIDE * 8
@@ -35,7 +35,7 @@ def _library():
     target = f"{system}-{arch}/pixelmark{ext}"
     hashes = {name: digest for digest, name in (line.split() for line in (root / "SHA256SUMS").read_text().splitlines())}
     if target not in hashes:
-        raise RuntimeError(f"No image provenance library for {system}-{arch}. See {root.parent / 'README.md'}")
+        return None
     path = root / target
     if not path.is_file() or sha256(path.read_bytes()).hexdigest() != hashes[target]:
         raise RuntimeError(f"Missing or mismatched image provenance binary: {path}")
@@ -93,15 +93,22 @@ def embed(pixels: np.ndarray, record: dict) -> np.ndarray:
     if min(pixels.shape[:2]) < MIN_SIZE:
         raise ValueError(f"Watermark requires both dimensions to be at least {MIN_SIZE} pixels")
     result = pixels.copy(order="C")
-    _call(_library().mark_tile_v1, result, _bits(record))
+    lib = _library()
+    if lib is None:
+        portable.mark(result, _bits(record))
+    else:
+        _call(lib.mark_tile_v1, result, _bits(record))
     if _unpack(_votes(result)) != record:
         raise RuntimeError("Pixel disclosure could not be verified after embedding")
     return result
 
 
 def _votes(pixels, x=0, y=0):
+    lib = _library()
+    if lib is None:
+        return portable.votes(pixels, x, y)
     votes = np.empty((SIDE, SIDE), dtype=np.int32)
-    _call(_library().read_tile_v1, pixels, votes, x, y)
+    _call(lib.read_tile_v1, pixels, votes, x, y)
     return votes
 
 

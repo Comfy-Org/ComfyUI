@@ -1,7 +1,29 @@
 """Optional still-image provenance at the IMAGE boundary."""
 
+import logging
+
 import numpy as np
 import torch
+
+import comfyui_version
+
+
+def inputs():
+    return {
+        "embed_provenance": ("BOOLEAN", {"default": True, "tooltip": "Embed public provenance in 8-bit pixels for RGB/RGBA images at least 320x320. Turn off to keep original precision."}),
+        "provenance": ("IMAGE_PROVENANCE", {"tooltip": "Supply provider, model and action. Defaults to ComfyUI, unspecified model, created."}),
+    }
+
+
+def mark_decoded(images, provenance):
+    if images.ndim != 4 or images.shape[-1] not in (3, 4) or min(images.shape[1:3]) < 320:
+        logging.warning("Skipping image provenance: expected RGB or RGBA frames of at least 320x320.")
+        return images
+    if provenance is None:
+        provenance = dict(provider="ComfyUI", system="ComfyUI", version=comfyui_version.__version__,
+                          model_id="unspecified", action="created", assistive=False)
+    return embed_batch(images, provenance)
+
 
 
 def _pixels(image):
