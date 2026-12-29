@@ -48,8 +48,40 @@ class TGrow(nn.Module):
         x = self.conv(x)
         return x.reshape(-1, C, H, W)
 
+class _H3Frames:
+    """Collect serial H3 inference frames directly in temporal output order."""
+
+    def __init__(self, tokens, upscale, trim, device):
+        self.raw = tokens * upscale
+        self.chunk = 5 * upscale
+        self.trim = trim
+        chunks = (tokens + 4) // 5
+        self.length = chunks * (self.chunk - trim) - 3 * upscale
+        self.device = device
+        self.index = 0
+        self.frames = None
+
+    def append(self, frame):
+        group, offset = divmod(self.index, self.chunk)
+        self.index += 1
+        if self.frames is None:
+            self.frames = frame.new_empty((frame.size(0), self.length, *frame.shape[1:]), device=self.device)
+        dst = group * (self.chunk - self.trim) + offset - self.trim
+        if offset >= self.trim and dst < self.length:
+            self.frames[:, dst].copy_(frame)
+
+    def finish(self):
+        if self.index != self.raw:
+            raise RuntimeError("Unexpected temporal expansion in H3 preview decoder")
+        # A partial final chunk can leave retained zero padding after tail removal.
+        group, offset = divmod(self.raw, self.chunk)
+        written = group * (self.chunk - self.trim) + max(0, offset - self.trim)
+        self.frames[:, written:].zero_()
+        return self.frames
+
+
 def apply_model_with_memblocks(model, x, parallel, show_progress_bar, output_device=None,
-                               patch_size=1, decode=False):
+                               patch_size=1, decode=False, frame_sink=None):
 
     B, T, C, H, W = x.shape
     if parallel:
@@ -86,7 +118,10 @@ def apply_model_with_memblocks(model, x, parallel, show_progress_bar, output_dev
             if i == len(model):
                 if decode and patch_size > 1:
                     xt = F.pixel_shuffle(xt, patch_size)
-                out.append(xt.to(output_device))
+                if frame_sink is None:
+                    out.append(xt.to(output_device))
+                else:
+                    frame_sink.append(xt)
                 del xt
             else:
                 b = model[i]
@@ -118,7 +153,7 @@ def apply_model_with_memblocks(model, x, parallel, show_progress_bar, output_dev
                     xt = b(xt)
                     work_queue.appendleft(TWorkItem(xt, i+1))
         progress_bar.close()
-        x = torch.stack(out, 1)
+        x = torch.stack(out, 1) if frame_sink is None else frame_sink.finish()
     return x
 
 
@@ -207,9 +242,15 @@ class TAEHV(nn.Module):
         x = self.process_in(x).movedim(2, 1)  # [B, C, T, H, W] -> [B, T, C, H, W]
         if self.is_h3:
             single_frame = x.shape[1] == 1
+        device = comfy.model_management.intermediate_device()
+        sink = None
+        if self.is_h3 and not single_frame and not self.parallel and not torch.is_grad_enabled():
+            sink = _H3Frames(x.shape[1], self.t_upscale, self.frames_to_trim, device)
         x = apply_model_with_memblocks(self.decoder, x, self.parallel, self.show_progress_bar,
-                                        output_device=comfy.model_management.intermediate_device(),
-                                        patch_size=self.patch_size, decode=True)
+                                        output_device=device, patch_size=self.patch_size, decode=True,
+                                        frame_sink=sink)
+        if sink is not None:
+            return x.clamp_(0, 1).movedim(2, 1)
         if self.is_h3:
             x.clamp_(0, 1)
             if not single_frame:
