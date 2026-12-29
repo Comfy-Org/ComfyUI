@@ -744,9 +744,8 @@ class AudioMerge(IO.ComfyNode):
         elif merge_method == "mean":
             waveform = (waveform_1 + waveform_2) / 2
 
-        max_val = waveform.abs().max()
-        if max_val > 1.0:
-            waveform = waveform / max_val
+        peak = waveform.abs().amax(dim=(-2, -1), keepdim=True)
+        waveform = waveform / peak.clamp_min(1.0)
 
         return IO.NodeOutput({"waveform": waveform, "sample_rate": output_sample_rate})
 
