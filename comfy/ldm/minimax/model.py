@@ -420,6 +420,10 @@ class PackedLayout:
                 cond_t = cursor + FRAME_RESCALE * kf["resolved_frame_index"]
                 video_latent = kf.get("latent")
                 if video_latent is not None:
+                    h, w = video_latent.shape[-2:]
+                    # The target dimensions are already padded to the 2x2 patch grid.
+                    if ((h + 1) // 2 * 2, (w + 1) // 2 * 2) != (latent_h, latent_w):
+                        raise ValueError(f"MiniMax H3 keyframe latent spatial size {(h, w)} does not match the target grid {(latent_h, latent_w)}. Recreate the keyframe conditioning at the target resolution.")
                     vt = video_latent.shape[2]
                     n = vt * frame_rows
                     segments.append(("cond", n))
