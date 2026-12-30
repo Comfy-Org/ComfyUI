@@ -199,7 +199,8 @@ def _read_safetensors_header(
             header_data = f.read(length_of_header)
             if len(header_data) < length_of_header:
                 return None
-            return json.loads(header_data.decode("utf-8"))
+            parsed = json.loads(header_data.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else None
     except (OSError, json.JSONDecodeError, UnicodeDecodeError, struct.error):
         return None
 
