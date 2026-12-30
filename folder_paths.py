@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import mimetypes
 import logging
@@ -542,6 +543,21 @@ def get_save_image_path(filename_prefix: str, output_dir: str, image_width=0, im
         input = input.replace("%width%", str(image_width))
         input = input.replace("%height%", str(image_height))
         now = time.localtime()
+        # The frontend expands %date:...% at queue time, but a prefix that
+        # arrives over a link or through the API reaches here unexpanded,
+        # and the colon makes it an invalid path on Windows.
+        date_values = {
+            "yyyy": str(now.tm_year), "yy": str(now.tm_year)[-2:],
+            "MM": str(now.tm_mon).zfill(2), "M": str(now.tm_mon),
+            "dd": str(now.tm_mday).zfill(2), "d": str(now.tm_mday),
+            "hh": str(now.tm_hour).zfill(2), "h": str(now.tm_hour),
+            "mm": str(now.tm_min).zfill(2), "m": str(now.tm_min),
+            "ss": str(now.tm_sec).zfill(2), "s": str(now.tm_sec),
+        }
+        input = re.sub(r"%date:([^%]+)%",
+                       lambda m: re.sub(r"yyyy|yy|MM|M|dd|d|hh|h|mm|m|ss|s",
+                                        lambda t: date_values[t.group()], m.group(1)),
+                       input)
         input = input.replace("%year%", str(now.tm_year))
         input = input.replace("%month%", str(now.tm_mon).zfill(2))
         input = input.replace("%day%", str(now.tm_mday).zfill(2))
