@@ -264,13 +264,13 @@ def filter_files_content_types(files: list[str], content_types: List[Literal["im
 # determine base_dir rely on annotation if name is 'filename.ext [annotation]' format
 # otherwise use default_path as base_dir
 def annotated_filepath(name: str) -> tuple[str, str | None]:
-    if name.endswith("[output]"):
+    if name.endswith(" [output]"):
         base_dir = get_output_directory()
         name = name[:-9]
-    elif name.endswith("[input]"):
+    elif name.endswith(" [input]"):
         base_dir = get_input_directory()
         name = name[:-8]
-    elif name.endswith("[temp]"):
+    elif name.endswith(" [temp]"):
         base_dir = get_temp_directory()
         name = name[:-7]
     else:
