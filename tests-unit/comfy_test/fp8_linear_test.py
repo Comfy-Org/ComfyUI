@@ -3,7 +3,12 @@ import types
 import pytest
 import torch
 
-import comfy.ops as ops
+from comfy.cli_args import args
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
+import comfy.ops as ops  # noqa: E402
 
 
 @pytest.mark.parametrize("input_shape", [(2, 16), (2, 3, 16)])
