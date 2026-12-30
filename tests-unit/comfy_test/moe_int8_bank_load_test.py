@@ -4,7 +4,16 @@ import types
 import pytest
 import torch
 
-import comfy.ops as ops
+from comfy.cli_args import args
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
+import comfy.ops as ops  # noqa: E402
+
+
+def _comfy_quant(format_name):
+    return torch.tensor(list(json.dumps({"format": format_name}).encode("utf-8")), dtype=torch.uint8)
 
 
 class _FakeQuantizedTensor(torch.Tensor):
@@ -57,3 +66,49 @@ def test_moe_int8_bank_round_trip_keeps_2d_orig_shape(monkeypatch, num_experts, 
     assert round_trip._orig_shape == expected_shape
     assert tuple(fresh.weight.shape) == expected_shape
     assert tuple(round_trip.weight.shape) == expected_shape
+
+
+def test_moe_int8_per_expert_scale_keeps_3d_bank():
+    mpo = ops.mixed_precision_ops({}, torch.bfloat16, False, [])
+    num_experts, out_features, in_features = 2, 8, 4
+    experts = mpo.MoEExperts(num_experts, in_features, out_features, bias=False)
+    weight = ((torch.arange(num_experts * out_features * in_features) % 7) - 3).to(torch.int8)
+    weight = weight.view(num_experts, out_features, in_features)
+    scale = torch.tensor([0.5, 0.25], dtype=torch.float32)
+
+    experts.load_state_dict(
+        {"weight": weight, "weight_scale": scale, "comfy_quant": _comfy_quant("int8_tensorwise")},
+        strict=False,
+    )
+
+    assert experts._orig_shape == (num_experts, out_features, in_features)
+    assert tuple(experts.weight._qdata.shape) == (num_experts, out_features, in_features)
+    for i in range(num_experts):
+        dequantized = experts.expert_weight(i).dequantize()
+        expected = weight[i].to(torch.bfloat16) * scale[i].item()
+        assert torch.equal(dequantized, expected)
+
+
+def test_moe_grouped_int8_channel_scales_accept_2d_bank():
+    mpo = ops.mixed_precision_ops({}, torch.bfloat16, False, [])
+    num_experts, out_features, in_features, group_size = 2, 4, 256, 16
+    experts = mpo.MoEExperts(num_experts, in_features, out_features, bias=False)
+    weight = torch.randint(-8, 8, (num_experts, out_features, in_features // 2), dtype=torch.int8)
+    s_rel = torch.full((num_experts, out_features, in_features // group_size), 0.25, dtype=torch.float32)
+    s_channel = torch.full((num_experts, out_features), 0.5, dtype=torch.float32)
+
+    experts.load_state_dict(
+        {
+            "weight": weight,
+            "weight_s_rel": s_rel,
+            "weight_s_channel": s_channel,
+            "comfy_quant": _comfy_quant("asym_w4a8_int8"),
+        },
+        strict=False,
+    )
+
+    assert experts._orig_shape == (num_experts * out_features, in_features)
+    assert tuple(experts.weight._qdata.shape) == (num_experts * out_features, in_features // 2)
+    assert tuple(experts.weight._params.s_channel.shape) == (num_experts * out_features,)
+    for i in range(num_experts):
+        assert tuple(experts.expert_weight(i).dequantize().shape) == (out_features, in_features)
