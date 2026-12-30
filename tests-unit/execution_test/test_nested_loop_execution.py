@@ -1,16 +1,19 @@
 import contextvars
 import copy
+import gc
+import weakref
 
 import pytest
 
 import nodes
 
 import comfy_extras.nodes_loop as nodes_loop
+from comfy.model_management import InterruptProcessingException
 from comfy_api.latest import io
 from comfy_execution.graph_utils import GraphBuilder
 from comfy_execution.validation import validate_loops
 from comfy_execution.utils import current_prompt_id
-from execution import PromptExecutor
+from execution import CacheType, PromptExecutor
 
 
 class Constant:
@@ -772,6 +775,49 @@ def test_loop_rebuilds_lazy_branch_dependencies_each_iteration():
     execute_prompt(prompt, "lazy-branch-loop-test", ["close"])
     assert TrueBranch.calls == [0]
     assert FalseBranch.calls == [1]
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_expansion_releases_temporary_images(monkeypatch, interrupt):
+    images = []
+
+    class ExpandImage:
+        RETURN_TYPES = ("IMAGE",)
+        FUNCTION = "expand"
+
+        @classmethod
+        def INPUT_TYPES(cls):
+            return {"required": {"image": ("IMAGE",)}, "hidden": {"dynprompt": "DYNPROMPT", "unique_id": "UNIQUE_ID"}}
+
+        def expand(self, image, dynprompt, unique_id):
+            temporary = image.clone()
+            images.append(weakref.ref(temporary))
+            if interrupt:
+                dynprompt.override_node(unique_id, {"class_type": "TestExpandImage", "inputs": {"image": temporary}})
+                raise InterruptProcessingException()
+            graph = GraphBuilder()
+            invert = graph.node("ImageInvert", "invert", image=temporary)
+            return {"result": (invert.out(0),), "expand": graph.finalize()}
+
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestExpandImage", ExpandImage)
+    prompt = {
+        "source": {"class_type": "EmptyImage", "inputs": {"width": 2, "height": 2}},
+        "expand": {"class_type": "TestExpandImage", "inputs": {"image": ["source", 0]}},
+    }
+    executor = PromptExecutor(Server(), cache_type=CacheType.RAM_PRESSURE, cache_args={"ram": 0, "ram_inactive": 0})
+    run = executor.execute(prompt, "first", execute_outputs=["expand"])
+    assert run.success == (not interrupt)
+    gc.collect()
+    assert len(images) == 1
+    assert images[0]() is None
+
+    if not interrupt:
+        output = cached_output(executor, "first", "expand")
+        assert output is not None
+        run = executor.execute(prompt, "second", execute_outputs=["expand"])
+        assert run.success
+        assert cached_output(executor, "second", "expand") is output
+        assert len(images) == 1
 
 
 def test_loop_repeats_runtime_expanded_descendants():

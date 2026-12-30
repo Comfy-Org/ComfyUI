@@ -53,6 +53,11 @@ class DynamicPrompt:
         self.ephemeral_parents[node_id] = parent_id
         self.ephemeral_display[node_id] = display_id
 
+    def release_dynamic_nodes(self):
+        # Subcaches can outlive execution. Keep IDs for cache lookups, but drop tensor-valued inputs.
+        self.ephemeral_prompt.clear()
+        self.node_overrides.clear()
+
     def get_real_node_id(self, node_id):
         while node_id in self.ephemeral_parents:
             node_id = self.ephemeral_parents[node_id]

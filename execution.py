@@ -943,6 +943,7 @@ class PromptExecutor:
                 if comfy.model_management.DISABLE_SMART_MEMORY:
                     comfy.model_management.unload_all_models()
         finally:
+            dynamic_prompt.release_dynamic_nodes()
             self.runs.remove(run)
             for cache in self.caches.all:
                 cache.end_prompt()
