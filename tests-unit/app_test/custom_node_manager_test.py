@@ -145,3 +145,19 @@ async def test_build_translations_merges_multiple_extensions(
                 "shared": "Override",  # Second extension should override first
             }
         }
+
+
+@pytest.mark.parametrize("payload", ["[]", "null", "42", '"text"'])
+async def test_build_translations_ignores_non_object_json(
+    custom_node_manager, tmp_path, payload
+):
+    locales_dir = tmp_path / "custom_nodes" / "test-extension" / "locales" / "en"
+    locales_dir.mkdir(parents=True)
+
+    (locales_dir / "main.json").write_text(payload, encoding="utf-8")
+    (locales_dir / "nodeDefs.json").write_text(payload, encoding="utf-8")
+
+    with patch(
+        "folder_paths.get_folder_paths", return_value=[str(tmp_path / "custom_nodes")]
+    ):
+        assert custom_node_manager.build_translations() == {"en": {}}
