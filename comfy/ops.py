@@ -607,8 +607,11 @@ class disable_weight_init:
             else:
                 unexpected_keys.append(k)
 
-        if module.weight is None or getattr(module.weight, "is_meta", False):
-            module.weight = torch.nn.Parameter(torch.zeros(weight_shape), requires_grad=False)
+        weight_is_meta = getattr(module.weight, "is_meta", False)
+        weight_is_file_backed = weight_is_meta and hasattr(module.weight.untyped_storage(), "_comfy_tensor_file_slice")
+        if module.weight is None or (weight_is_meta and not weight_is_file_backed):
+            dtype = module.weight.dtype if module.weight is not None else None
+            module.weight = torch.nn.Parameter(torch.zeros(weight_shape, dtype=dtype), requires_grad=False)
             missing_keys.append(prefix + "weight")
 
         if bias_shape is not None and module.bias is None and getattr(module, "comfy_need_lazy_init_bias", False):
@@ -1769,7 +1772,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     self.register_parameter("bias", None)
 
                 # Populated by _load_from_state_dict:
-                self.weight = None
+                self.register_parameter("weight", None)
                 self.quant_format = None
                 self.layout_type = None
                 self._full_precision_mm = MixedPrecisionOps._full_precision_mm
