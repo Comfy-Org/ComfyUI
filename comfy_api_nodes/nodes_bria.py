@@ -487,7 +487,7 @@ class BriaEraser(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.0286}""",
+                expr="""{"type":"usd","usd":0.0572}""",
             ),
         )
 
@@ -642,7 +642,7 @@ class BriaExpandImage(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.0286}""",
+                expr="""{"type":"usd","usd":0.0572}""",
             ),
         )
 
@@ -759,7 +759,7 @@ class BriaIncreaseResolution(IO.ComfyNode):
             ],
             is_api_node=True,
             price_badge=IO.PriceBadge(
-                expr="""{"type":"usd","usd":0.0286}""",
+                expr="""{"type":"usd","usd":0.0572}""",
             ),
         )
 
