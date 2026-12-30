@@ -21,11 +21,17 @@ from app import product_tips
 from app.logger import setup_logger
 console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
-if args.base_directory and file_log_outputs:
-    try:
-        os.makedirs(os.path.abspath(args.base_directory), exist_ok=True)
-    except OSError:
-        pass  # folder_paths retries through its default directories and logs failures after setup.
+if file_log_outputs:
+    # File handlers open before folder_paths creates these default directories.
+    base = os.path.abspath(args.base_directory) if args.base_directory else os.path.dirname(os.path.realpath(__file__))
+    default_dirs = {base, os.path.join(base, "input"), os.path.join(base, "custom_nodes")}
+    for _, log_path in file_log_outputs:
+        parent = os.path.dirname(os.path.abspath(log_path))
+        if parent in default_dirs:
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError:
+                pass  # setup_logger reports the failed open and keeps other handlers working.
 
 setup_logger(log_level=console_log_level, file_outputs=file_log_outputs, use_stdout=args.log_stdout)
 
