@@ -3,6 +3,7 @@
 import pytest
 import os
 import tempfile
+import time
 from unittest.mock import patch
 from importlib import reload
 
@@ -110,6 +111,24 @@ def test_get_save_image_path(temp_dir):
         assert counter == 1
         assert subfolder == ""
         assert filename_prefix == "test"
+
+
+def test_get_save_image_path_date_format(temp_dir):
+    fixed = time.struct_time((2026, 12, 31, 1, 37, 10, 3, 365, 0))
+    with patch("folder_paths.time.localtime", return_value=fixed):
+        _, filename, _, subfolder, _ = folder_paths.get_save_image_path(
+            "%date:yyyy-MM-dd%/img_%date:hh-mm-ss%", temp_dir, 100, 100)
+        assert subfolder == "2026-12-31"
+        assert filename == "img_01-37-10"
+
+        _, filename, _, _, _ = folder_paths.get_save_image_path(
+            "%date:yy-M-d_h-m-s%", temp_dir, 100, 100)
+        assert filename == "26-12-31_1-37-10"
+
+        # No format / node-widget tokens are left for the frontend.
+        _, filename, _, _, _ = folder_paths.get_save_image_path(
+            "%date%_%KSampler.seed%", temp_dir, 100, 100)
+        assert filename == "%date%_%KSampler.seed%"
 
 
 def test_base_path_changes(set_base_dir):
