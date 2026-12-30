@@ -68,13 +68,15 @@ def test_moe_int8_bank_round_trip_keeps_2d_orig_shape(monkeypatch, num_experts, 
     assert tuple(round_trip.weight.shape) == expected_shape
 
 
-def test_moe_int8_per_expert_scale_keeps_3d_bank():
+@pytest.mark.parametrize("out_features", [8, 2])
+@pytest.mark.parametrize("scale_shape", [(2,), (2, 1)])
+def test_moe_int8_per_expert_scale_keeps_3d_bank(out_features, scale_shape):
     mpo = ops.mixed_precision_ops({}, torch.bfloat16, False, [])
-    num_experts, out_features, in_features = 2, 8, 4
+    num_experts, in_features = 2, 4
     experts = mpo.MoEExperts(num_experts, in_features, out_features, bias=False)
     weight = ((torch.arange(num_experts * out_features * in_features) % 7) - 3).to(torch.int8)
     weight = weight.view(num_experts, out_features, in_features)
-    scale = torch.tensor([0.5, 0.25], dtype=torch.float32)
+    scale = torch.tensor([0.5, 0.25], dtype=torch.float32).view(scale_shape)
 
     experts.load_state_dict(
         {"weight": weight, "weight_scale": scale, "comfy_quant": _comfy_quant("int8_tensorwise")},
@@ -87,6 +89,26 @@ def test_moe_int8_per_expert_scale_keeps_3d_bank():
         dequantized = experts.expert_weight(i).dequantize()
         expected = weight[i].to(torch.bfloat16) * scale[i].item()
         assert torch.equal(dequantized, expected)
+
+
+def test_moe_int8_per_expert_scale_after_shared_scale_restores_3d_orig_shape():
+    mpo = ops.mixed_precision_ops({}, torch.bfloat16, False, [])
+    num_experts, out_features, in_features = 2, 8, 4
+    experts = mpo.MoEExperts(num_experts, in_features, out_features, bias=False)
+    weight = torch.zeros((num_experts, out_features, in_features), dtype=torch.int8)
+
+    experts.load_state_dict(
+        {"weight": weight, "weight_scale": torch.tensor(0.5), "comfy_quant": _comfy_quant("int8_tensorwise")},
+        strict=False,
+    )
+    assert experts._orig_shape == (num_experts * out_features, in_features)
+
+    experts.load_state_dict(
+        {"weight": weight, "weight_scale": torch.ones((num_experts, 1)), "comfy_quant": _comfy_quant("int8_tensorwise")},
+        strict=False,
+    )
+    assert experts._orig_shape == (num_experts, out_features, in_features)
+    assert tuple(experts.weight._qdata.shape) == (num_experts, out_features, in_features)
 
 
 def test_moe_grouped_int8_channel_scales_accept_2d_bank():
