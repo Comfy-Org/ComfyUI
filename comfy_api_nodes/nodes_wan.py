@@ -2050,12 +2050,119 @@ class Wan3ImageToVideoApi(IO.ComfyNode):
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
 
-class HappyHorseTextToVideoApi(IO.ComfyNode):
+_HAPPYHORSE_PRICE_BADGE = IO.PriceBadge(
+    depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
+    expr="""
+    (
+      $res := $lookup(widgets, "model.resolution");
+      $dur := $lookup(widgets, "model.duration");
+      $ppsTable := { "720p": 0.2002, "1080p": 0.2574 };
+      $pps := $lookup($ppsTable, $res);
+      { "type": "usd", "usd": $pps * $dur }
+    )
+    """,
+)
+
+
+class HappyHorseTextToVideoApiV2(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="HappyHorseTextToVideoApiV2",
+            display_name="HappyHorse Text to Video",
+            category="partner/video/Wan",
+            description="Generates a video based on a text prompt using the HappyHorse model.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "happyhorse-1.1-t2v",
+                            [
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Prompt describing the elements and visual features. "
+                                    "Supports English and Chinese.",
+                                ),
+                                IO.Combo.Input("resolution", options=["720P", "1080P"]),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "9:21", "5:4", "4:5"],
+                                ),
+                                IO.Int.Input(
+                                    "duration",
+                                    default=5,
+                                    min=3,
+                                    max=15,
+                                    step=1,
+                                    display_mode=IO.NumberDisplay.number,
+                                ),
+                                IO.Int.Input(
+                                    "seed",
+                                    default=42,
+                                    min=0,
+                                    max=2147483647,
+                                    step=1,
+                                    display_mode=IO.NumberDisplay.number,
+                                    control_after_generate=True,
+                                    tooltip="Seed to use for generation.",
+                                ),
+                                IO.Boolean.Input(
+                                    "watermark",
+                                    default=False,
+                                    tooltip="Whether to add an AI-generated watermark to the result.",
+                                    advanced=True,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=_HAPPYHORSE_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        validate_string(model["prompt"], strip_whitespace=False, min_length=1)
+        response = await router_op(
+            cls,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
+            data=Wan27Text2VideoTaskCreationRequest(
+                model=model["model"],
+                input=Text2VideoInputField(
+                    prompt=model["prompt"],
+                    negative_prompt=None,
+                ),
+                parameters=Wan27Text2VideoParametersField(
+                    resolution=model["resolution"],
+                    ratio=model["ratio"],
+                    duration=model["duration"],
+                    seed=model["seed"],
+                    watermark=model["watermark"],
+                ),
+            ),
+        )
+        return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
+
+
+class HappyHorseTextToVideoApi(HappyHorseTextToVideoApiV2):
     @classmethod
     def define_schema(cls):
         return IO.Schema(
             node_id="HappyHorseTextToVideoApi",
-            display_name="HappyHorse Text to Video",
+            display_name="HappyHorse Text to Video (Legacy)",
             category="partner/video/Wan",
             description="Generates a video based on a text prompt using the HappyHorse model.",
             inputs=[
@@ -2156,6 +2263,7 @@ class HappyHorseTextToVideoApi(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
+            is_deprecated=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
                 expr="""
@@ -2173,41 +2281,117 @@ class HappyHorseTextToVideoApi(IO.ComfyNode):
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: dict,
-        seed: int,
-        watermark: bool,
-    ):
-        validate_string(model["prompt"], strip_whitespace=False, min_length=1)
+    async def execute(cls, model: dict, seed: int, watermark: bool):
+        return await super().execute({**model, "seed": seed, "watermark": watermark})
+
+
+class HappyHorseImageToVideoApiV2(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="HappyHorseImageToVideoApiV2",
+            display_name="HappyHorse Image to Video",
+            category="partner/video/Wan",
+            description="Generate a video from a first-frame image using the HappyHorse model.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "happyhorse-1.1-i2v",
+                            [
+                                IO.Image.Input(
+                                    "first_frame",
+                                    tooltip="First frame image. The output aspect ratio is derived from this image.",
+                                ),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Prompt describing the elements and visual features. "
+                                    "Supports English and Chinese.",
+                                ),
+                                IO.Combo.Input("resolution", options=["720P", "1080P"]),
+                                IO.Int.Input(
+                                    "duration",
+                                    default=5,
+                                    min=3,
+                                    max=15,
+                                    step=1,
+                                    display_mode=IO.NumberDisplay.number,
+                                ),
+                                IO.Int.Input(
+                                    "seed",
+                                    default=42,
+                                    min=0,
+                                    max=2147483647,
+                                    step=1,
+                                    display_mode=IO.NumberDisplay.number,
+                                    control_after_generate=True,
+                                    tooltip="Seed to use for generation.",
+                                ),
+                                IO.Boolean.Input(
+                                    "watermark",
+                                    default=False,
+                                    tooltip="Whether to add an AI-generated watermark to the result.",
+                                    advanced=True,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=_HAPPYHORSE_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        first_frame = model["first_frame"]
+        validate_image_dimensions(first_frame, min_width=300, min_height=300)
+        validate_image_aspect_ratio(first_frame, (1, 2.5), (2.5, 1), strict=False)
+        media = [
+            Wan27MediaItem(
+                type="first_frame",
+                url=await upload_image_to_comfyapi(cls, image=first_frame),
+            )
+        ]
         response = await router_op(
             cls,
             f"wan/{model['model']}",
             response_model=VideoTaskStatusResponse,
-            data=Wan27Text2VideoTaskCreationRequest(
+            data=Wan27ImageToVideoTaskCreationRequest(
                 model=model["model"],
-                input=Text2VideoInputField(
-                    prompt=model["prompt"],
+                input=Wan27ImageToVideoInputField(
+                    prompt=model["prompt"] or None,
                     negative_prompt=None,
+                    media=media,
                 ),
-                parameters=Wan27Text2VideoParametersField(
+                parameters=Wan27ImageToVideoParametersField(
                     resolution=model["resolution"],
-                    ratio=model["ratio"],
                     duration=model["duration"],
-                    seed=seed,
-                    watermark=watermark,
+                    seed=model["seed"],
+                    watermark=model["watermark"],
                 ),
             ),
         )
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
 
-class HappyHorseImageToVideoApi(IO.ComfyNode):
+class HappyHorseImageToVideoApi(HappyHorseImageToVideoApiV2):
     @classmethod
     def define_schema(cls):
         return IO.Schema(
             node_id="HappyHorseImageToVideoApi",
-            display_name="HappyHorse Image to Video",
+            display_name="HappyHorse Image to Video (Legacy)",
             category="partner/video/Wan",
             description="Generate a video from a first-frame image using the HappyHorse model.",
             inputs=[
@@ -2294,6 +2478,7 @@ class HappyHorseImageToVideoApi(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
+            is_deprecated=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
                 expr="""
@@ -2311,41 +2496,8 @@ class HappyHorseImageToVideoApi(IO.ComfyNode):
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: dict,
-        first_frame: Input.Image,
-        seed: int,
-        watermark: bool,
-    ):
-        validate_image_dimensions(first_frame, min_width=300, min_height=300)
-        validate_image_aspect_ratio(first_frame, (1, 2.5), (2.5, 1), strict=False)
-        media = [
-            Wan27MediaItem(
-                type="first_frame",
-                url=await upload_image_to_comfyapi(cls, image=first_frame),
-            )
-        ]
-        response = await router_op(
-            cls,
-            f"wan/{model['model']}",
-            response_model=VideoTaskStatusResponse,
-            data=Wan27ImageToVideoTaskCreationRequest(
-                model=model["model"],
-                input=Wan27ImageToVideoInputField(
-                    prompt=model["prompt"] or None,
-                    negative_prompt=None,
-                    media=media,
-                ),
-                parameters=Wan27ImageToVideoParametersField(
-                    resolution=model["resolution"],
-                    duration=model["duration"],
-                    seed=seed,
-                    watermark=watermark,
-                ),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
+    async def execute(cls, model: dict, first_frame: Input.Image, seed: int, watermark: bool):
+        return await super().execute({**model, "first_frame": first_frame, "seed": seed, "watermark": watermark})
 
 
 class HappyHorseVideoEditApi(IO.ComfyNode):
@@ -2478,12 +2630,130 @@ class HappyHorseVideoEditApi(IO.ComfyNode):
         return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
 
 
-class HappyHorseReferenceVideoApi(IO.ComfyNode):
+class HappyHorseReferenceVideoApiV2(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="HappyHorseReferenceVideoApiV2",
+            display_name="HappyHorse Reference to Video",
+            category="partner/video/Wan",
+            description="Generate a video featuring a person or object from reference materials with the HappyHorse "
+            "model. Supports single-character performances and multi-character interactions.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "happyhorse-1.1-r2v",
+                            [
+                                IO.Autogrow.Input(
+                                    "reference_images",
+                                    template=IO.Autogrow.TemplateNames(
+                                        IO.Image.Input("reference_image"),
+                                        names=[f"image{i}" for i in range(1, 10)],
+                                        min=1,
+                                    ),
+                                ),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Prompt describing the video. Refer to the reference images as [Image 1], "
+                                    "[Image 2], numbered in input order.",
+                                ),
+                                IO.Combo.Input("resolution", options=["720P", "1080P"]),
+                                IO.Combo.Input(
+                                    "ratio",
+                                    options=["16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "9:21", "5:4", "4:5"],
+                                ),
+                                IO.Int.Input(
+                                    "duration",
+                                    default=5,
+                                    min=3,
+                                    max=15,
+                                    step=1,
+                                    display_mode=IO.NumberDisplay.number,
+                                ),
+                                IO.Int.Input(
+                                    "seed",
+                                    default=42,
+                                    min=0,
+                                    max=2147483647,
+                                    step=1,
+                                    display_mode=IO.NumberDisplay.number,
+                                    control_after_generate=True,
+                                    tooltip="Seed to use for generation.",
+                                ),
+                                IO.Boolean.Input(
+                                    "watermark",
+                                    default=False,
+                                    tooltip="Whether to add an AI-generated watermark to the result.",
+                                    advanced=True,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=_HAPPYHORSE_PRICE_BADGE,
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        validate_string(model["prompt"], strip_whitespace=False, min_length=1)
+        reference_images = model.get("reference_images", {})
+        for key in reference_images:
+            validate_image_dimensions(reference_images[key], min_width=400, min_height=400)
+            validate_image_aspect_ratio(reference_images[key], (1, 2.5), (2.5, 1), strict=False)
+        media = []
+        for key in reference_images:
+            media.append(
+                Wan27MediaItem(
+                    type="reference_image",
+                    url=await upload_image_to_comfyapi(cls, image=reference_images[key]),
+                )
+            )
+        if not media:
+            raise ValueError("At least one reference image must be provided.")
+
+        response = await router_op(
+            cls,
+            f"wan/{model['model']}",
+            response_model=VideoTaskStatusResponse,
+            data=Wan27ReferenceVideoTaskCreationRequest(
+                model=model["model"],
+                input=Wan27ReferenceVideoInputField(
+                    prompt=model["prompt"],
+                    negative_prompt=None,
+                    media=media,
+                ),
+                parameters=Wan27ReferenceVideoParametersField(
+                    resolution=model["resolution"],
+                    ratio=model["ratio"],
+                    duration=model["duration"],
+                    watermark=model["watermark"],
+                    seed=model["seed"],
+                ),
+            ),
+        )
+        return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
+
+
+class HappyHorseReferenceVideoApi(HappyHorseReferenceVideoApiV2):
     @classmethod
     def define_schema(cls):
         return IO.Schema(
             node_id="HappyHorseReferenceVideoApi",
-            display_name="HappyHorse Reference to Video",
+            display_name="HappyHorse Reference to Video (Legacy)",
             category="partner/video/Wan",
             description="Generate a video featuring a person or object from reference materials with the HappyHorse "
             "model. Supports single-character performances and multi-character interactions.",
@@ -2621,6 +2891,7 @@ class HappyHorseReferenceVideoApi(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
+            is_deprecated=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
                 expr="""
@@ -2638,49 +2909,8 @@ class HappyHorseReferenceVideoApi(IO.ComfyNode):
         )
 
     @classmethod
-    async def execute(
-        cls,
-        model: dict,
-        seed: int,
-        watermark: bool,
-    ):
-        validate_string(model["prompt"], strip_whitespace=False, min_length=1)
-        reference_images = model.get("reference_images", {})
-        for key in reference_images:
-            validate_image_dimensions(reference_images[key], min_width=400, min_height=400)
-            validate_image_aspect_ratio(reference_images[key], (1, 2.5), (2.5, 1), strict=False)
-        media = []
-        for key in reference_images:
-            media.append(
-                Wan27MediaItem(
-                    type="reference_image",
-                    url=await upload_image_to_comfyapi(cls, image=reference_images[key]),
-                )
-            )
-        if not media:
-            raise ValueError("At least one reference image must be provided.")
-
-        response = await router_op(
-            cls,
-            f"wan/{model['model']}",
-            response_model=VideoTaskStatusResponse,
-            data=Wan27ReferenceVideoTaskCreationRequest(
-                model=model["model"],
-                input=Wan27ReferenceVideoInputField(
-                    prompt=model["prompt"],
-                    negative_prompt=None,
-                    media=media,
-                ),
-                parameters=Wan27ReferenceVideoParametersField(
-                    resolution=model["resolution"],
-                    ratio=model["ratio"],
-                    duration=model["duration"],
-                    watermark=watermark,
-                    seed=seed,
-                ),
-            ),
-        )
-        return IO.NodeOutput(await download_url_to_video_output(response.output.video_url))
+    async def execute(cls, model: dict, seed: int, watermark: bool):
+        return await super().execute({**model, "seed": seed, "watermark": watermark})
 
 
 HAPPYWAN_RESOLUTIONS = {
@@ -3271,9 +3501,12 @@ class WanApiExtension(ComfyExtension):
             Wan3ReferenceToVideoApi,
             Wan3ImageToVideoApi,
             HappyHorseTextToVideoApi,
+            HappyHorseTextToVideoApiV2,
             HappyHorseImageToVideoApi,
+            HappyHorseImageToVideoApiV2,
             HappyHorseVideoEditApi,
             HappyHorseReferenceVideoApi,
+            HappyHorseReferenceVideoApiV2,
             HappyWanReferenceToVideoApi,
             HappyWanImageToVideoApi,
             HappyWanVideoEditApi,
