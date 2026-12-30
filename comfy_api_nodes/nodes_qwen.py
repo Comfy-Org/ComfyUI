@@ -252,8 +252,9 @@ def _edit_35_model_option() -> IO.DynamicCombo.Option:
                 "mode",
                 options=["standard", "consistent", "transparent"],
                 default="standard",
-                tooltip="'consistent' tries to keep everything outside the requested edit unchanged, uses the first "
-                "image as the base and can't remove the background. 'transparent' returns images with an alpha channel.",
+                tooltip="'consistent' tries to keep everything outside the requested edit unchanged and can't remove "
+                "the background. With several images, the prompt decides which one is edited; with 'prompt_extend' "
+                "off, it is always the first. 'transparent' returns images with an alpha channel.",
             ),
         ],
     )
