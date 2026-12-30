@@ -757,6 +757,7 @@ class TencentModelTo3DUVNode(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
+            is_deprecated=True,
             price_badge=IO.PriceBadge(expr='{"type":"usd","usd":0.2}'),
         )
 
@@ -853,6 +854,7 @@ class Tencent3DTextureEditNode(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
+            is_deprecated=True,
             price_badge=IO.PriceBadge(
                 expr="""{"type":"usd","usd": 0.6}""",
             ),
