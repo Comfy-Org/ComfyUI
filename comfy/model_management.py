@@ -34,6 +34,7 @@ import comfy.system_memory
 import comfy.utils
 import comfy.quant_ops
 import comfy_aimdo.host_buffer
+import comfy_aimdo.model_vbar
 import comfy_aimdo.vram_buffer
 from comfy.internal_logging import detail
 
@@ -413,6 +414,28 @@ def is_amd():
             return True
     return False
 
+def cuda_version_warning():
+    if not is_nvidia():
+        return
+
+    device = get_torch_device()
+    cuda_version = torch.version.cuda
+    if device.type == "cuda" and int(cuda_version.split(".")[0]) < 13:
+        capability = torch.cuda.get_device_capability(device)
+        if capability >= (7, 5):
+            logging.warning(
+                "\n========================================================================\n"
+                "WARNING: PYTORCH CUDA VERSION BELOW 13.0\n"
+                "Your GPU has compute capability %s.%s (Turing or newer).\n"
+                "PyTorch is using CUDA %s.\n"
+                "Performance will be terrible with PyTorch CUDA versions below 13.0.\n"
+                "Please upgrade PyTorch to a CUDA 13.0 or newer build (cu130 or newer).\n"
+                "Update your NVIDIA driver if needed to use that build.\n"
+                "========================================================================",
+                *capability, cuda_version,
+                extra={'color': 'yellow'},
+            )
+
 def amd_min_version(device=None, min_rdna_version=0):
     if not is_amd():
         return False
@@ -507,7 +530,7 @@ try:
         if args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
             if aotriton_supported():  # AMD efficient attention implementation depends on aotriton.
                 if torch_version_numeric >= (2, 7):  # works on 2.6 but doesn't actually seem to improve much
-                    if any((a in arch) for a in ["gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1170", "gfx1171"]):  # TODO: more arches, TODO: gfx950
+                    if any((a in arch) for a in ["gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1170", "gfx1171"]):  # TODO: more arches, TODO: gfx950
                         ENABLE_PYTORCH_ATTENTION = True
                 if rocm_version >= (7, 0):
                     if any((a in arch) for a in ["gfx1200", "gfx1201"]):
@@ -608,6 +631,8 @@ except:
 
 current_loaded_models: list[LoadedModel] = []
 
+EPHEMERAL_MODELS = []
+
 DIRTY_MMAPS = set()
 
 PIN_PRESSURE_HYSTERESIS = 256 * 1024 * 1024
@@ -642,7 +667,7 @@ def models_for_pin_eviction(active, current_prompt=None):
             continue
         pin_state = model.model.dynamic_pins[model.load_device]
         if ((active is None or pin_state["active"] == active) and
-            (current_prompt is None or pin_state["current_prompt"] == current_prompt)):
+            (current_prompt is None or (pin_state["prompt_refs"] > 0) == current_prompt)):
             yield model
 
 def free_model_pins(size, subsets, current_prompt, active, registrations=False):
@@ -876,6 +901,10 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
         shift_model = current_loaded_models[i]
         if device is None or shift_model.device == device:
             if shift_model not in keep_loaded and not shift_model.is_dead():
+                model = shift_model.model
+                if for_dynamic and model.is_dynamic() and model.model.dynamic_pins[model.load_device]["active"]:
+                    memory_required -= model.loaded_size()
+                    continue
                 can_unload.append((-shift_model.model_offloaded_memory(), sys.getrefcount(shift_model.model), shift_model.model_memory(), i))
                 shift_model.currently_used = False
 
@@ -1053,6 +1082,14 @@ def archive_model_dtypes(model):
         for buf_name, buf in module.named_buffers(recurse=False):
             setattr(module, f"{buf_name}_comfy_model_dtype", buf.dtype)
 
+
+def register_ephemeral_model(state):
+    """Keep a model state loaded until the node ends, then release whatever was not flushed."""
+    EPHEMERAL_MODELS.append(state)
+
+def cleanup_ephemeral_models():
+    while EPHEMERAL_MODELS:
+        EPHEMERAL_MODELS.pop().release()
 
 def cleanup_models():
     to_delete = []
@@ -1372,6 +1409,7 @@ STREAM_CAST_BUFFERS = {}
 LARGEST_CASTED_WEIGHT = (None, 0)
 STREAM_AIMDO_CAST_BUFFERS = {}
 LARGEST_AIMDO_CASTED_WEIGHT = (None, 0)
+PENDING_VBAR_CASTS = {}
 CROSS_STEP_STATE = weakref.WeakSet()
 
 DEFAULT_AIMDO_CAST_BUFFER_RESERVATION_SIZE = 16 * 1024 ** 3
@@ -1419,6 +1457,58 @@ def get_aimdo_cast_buffer(offload_stream, device):
         STREAM_AIMDO_CAST_BUFFERS[offload_stream] = cast_buffer
     return cast_buffer
 
+def cleanup_cast_module(s):
+    prefetch = getattr(s, "_prefetch", None)
+    if prefetch is None:
+        return
+    try:
+        for param_key in ("weight", "bias"):
+            lowvram_fn = getattr(s, param_key + "_lowvram_function", None)
+            if lowvram_fn is not None:
+                lowvram_fn.clear_prepared()
+        if prefetch["signature"] is not None:
+            comfy_aimdo.model_vbar.vbar_unpin(s._v)
+    finally:
+        delattr(s, "_prefetch")
+
+def uncast_weights(offload_state):
+    if offload_state is None:
+        return
+    offload_stream, weight_a, bias_a = offload_state
+    allocation = None
+    if isinstance(weight_a, torch.device):
+        cast = PENDING_VBAR_CASTS.pop(bias_a, None)
+        if cast is None:
+            return
+        allocation, _ = cast
+        device = weight_a
+    elif offload_stream is None:
+        return
+    elif weight_a is not None:
+        device = weight_a.device
+    elif bias_a is not None:
+        device = bias_a.device
+    else:
+        return
+    with cuda_device_context(device) if allocation is not None else nullcontext():
+        try:
+            if offload_stream is not None:
+                offload_stream.wait_stream(current_stream(device))
+        finally:
+            if allocation is not None:
+                comfy_aimdo.model_vbar.vbar_unpin(allocation)
+
+def cleanup_vbar_casts():
+    first_error = None
+    for _, offload_state in list(PENDING_VBAR_CASTS.values()):
+        try:
+            uncast_weights(offload_state)
+        except Exception as e:
+            if first_error is None:
+                first_error = e
+    if first_error is not None:
+        raise first_error
+
 def reset_cast_buffers():
     global LARGEST_CASTED_WEIGHT
     global LARGEST_AIMDO_CASTED_WEIGHT
@@ -1451,7 +1541,6 @@ def reset_cast_buffers():
                         if not bucket:
                             del buckets[size]
 
-            pin_state["active"] = False
             model.partially_unload_ram(1e30, subsets=[ "patches", "patches-loaded", "patches-fast" ])
             for subset in ("patches", "patches-loaded", "patches-fast"):
                 pin_state[subset] = (comfy_aimdo.host_buffer.HostBuffer(0, 8 * 1024 * 1024, pinned_hostbuf_size(model.model_size())), [], [-1], [0], [0], {})
@@ -2098,6 +2187,12 @@ def supports_fp64(device=None):
 
     return True
 
+def slow_int8_compute(device=None):
+    if is_nvidia() and (device is None or torch.device(device).type == "cuda"):
+        # GB300 supports INT8, but its throughput is poor for matmul and attention.
+        return "GB300" in torch.cuda.get_device_name(device).upper()
+    return False
+
 def supports_int8_compute(device=None):
     if is_device_cpu(device):
         return False
@@ -2114,7 +2209,7 @@ def supports_int8_compute(device=None):
     if is_ixuca():
         return False
 
-    return True
+    return not slow_int8_compute(device)
 
 def extended_fp16_support():
     # TODO: check why some models work with fp16 on newer torch versions but not on older
@@ -2144,6 +2239,8 @@ def synchronize():
         torch.xpu.synchronize()
     elif is_ascend_npu():
         torch.npu.synchronize()
+    elif mps_mode():
+        torch.mps.synchronize()
     elif torch.cuda.is_available():
         torch.cuda.synchronize()
 

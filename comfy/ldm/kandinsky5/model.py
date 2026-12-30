@@ -3,6 +3,9 @@ from torch import nn
 import math
 
 import comfy.ldm.common_dit
+import comfy.model_management
+import comfy.ops
+import comfy.quant_ops
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
 from comfy.ldm.flux.math import apply_rope1
 from comfy.ldm.flux.layers import EmbedND
@@ -22,7 +25,9 @@ def attention(q, k, v, heads, transformer_options={}, preferred_attention=None):
     )
 
 def apply_scale_shift_norm(norm, x, scale, shift):
-    return torch.addcmul(shift, norm(x), scale + 1.0)
+    if comfy.model_management.in_training:
+        return torch.addcmul(shift, norm(x), scale + 1.0)
+    return comfy.quant_ops.ck.adaln(x, scale, shift, norm.eps)
 
 def apply_gate_sum(x, out, gate):
     return torch.addcmul(x, gate, out)
@@ -115,41 +120,24 @@ class SelfAttention(nn.Module):
         self.key_norm = operations.RMSNorm(head_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
 
         self.out_layer = operations.Linear(num_channels, num_channels, bias=True, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
-        self.num_chunks = 2
 
-    def _compute_qk(self, x, freqs, proj_fn, norm_fn):
+    def _compute_qk(self, x, freqs, proj_fn, norm):
         result = proj_fn(x).view(*x.shape[:-1], self.num_heads, -1)
-        return apply_rope1(norm_fn(result), freqs)
+        if comfy.model_management.in_training:
+            return apply_rope1(norm(result), freqs)
+        scale, _, offload_stream = comfy.ops.cast_bias_weight(norm, result, offloadable=True)
+        # the norms keep eps=None, for which F.rms_norm uses the float32 eps in half precision too
+        result = comfy.quant_ops.ck.rms_rope1(result, freqs, scale, torch.finfo(torch.float32).eps)
+        comfy.ops.uncast_bias_weight(norm, scale, None, offload_stream)
+        return result
 
-    def _forward(self, x, freqs, transformer_options={}):
+    def forward(self, x, freqs, transformer_options={}):
         q = self._compute_qk(x, freqs, self.to_query, self.query_norm)
         k = self._compute_qk(x, freqs, self.to_key, self.key_norm)
         v = self.to_value(x).view(*x.shape[:-1], self.num_heads, -1)
         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         out = attention(q, k, v, self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
         return self.out_layer(out)
-
-    def _forward_chunked(self, x, freqs, transformer_options={}):
-        def process_chunks(proj_fn, norm_fn):
-            x_chunks = torch.chunk(x, self.num_chunks, dim=1)
-            freqs_chunks = torch.chunk(freqs, self.num_chunks, dim=1)
-            chunks = []
-            for x_chunk, freqs_chunk in zip(x_chunks, freqs_chunks):
-                chunks.append(self._compute_qk(x_chunk, freqs_chunk, proj_fn, norm_fn))
-            return torch.cat(chunks, dim=1)
-
-        q = process_chunks(self.to_query, self.query_norm)
-        k = process_chunks(self.to_key, self.key_norm)
-        v = self.to_value(x).view(*x.shape[:-1], self.num_heads, -1)
-        q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
-        out = attention(q, k, v, self.num_heads, preferred_attention=self.comfy_attention, transformer_options=transformer_options)
-        return self.out_layer(out)
-
-    def forward(self, x, freqs, transformer_options={}):
-        if x.shape[1] > 8192:
-            return self._forward_chunked(x, freqs, transformer_options=transformer_options)
-        else:
-            return self._forward(x, freqs, transformer_options=transformer_options)
 
 
 class CrossAttention(SelfAttention):
@@ -245,34 +233,48 @@ class TransformerEncoderBlock(nn.Module):
 
 
 class TransformerDecoderBlock(nn.Module):
-    def __init__(self, model_dim, time_dim, ff_dim, head_dim, operation_settings=None):
+    def __init__(self, model_dim, time_dim, ff_dim, head_dim, num_baked=0, operation_settings=None):
         super().__init__()
-        self.visual_modulation = Modulation(time_dim, model_dim, 9, operation_settings=operation_settings)
+        self.baked = num_baked > 0
+        if self.baked:
+            # zero-text checkpoints ship the modulation and the constant cross attention output per baked timestep
+            self.visual_modulation_table = nn.Parameter(torch.empty(num_baked, 6 * model_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")))
+            self.xattn_bias_table = nn.Parameter(torch.empty(num_baked, model_dim, device=operation_settings.get("device"), dtype=operation_settings.get("dtype")))
+        else:
+            self.visual_modulation = Modulation(time_dim, model_dim, 9, operation_settings=operation_settings)
 
         operations = operation_settings.get("operations")
         self.self_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
         self.self_attention = SelfAttention(model_dim, head_dim, operation_settings=operation_settings)
 
-        self.cross_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
-        self.cross_attention = CrossAttention(model_dim, head_dim, operation_settings=operation_settings)
+        if not self.baked:
+            self.cross_attention_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
+            self.cross_attention = CrossAttention(model_dim, head_dim, operation_settings=operation_settings)
 
         self.feed_forward_norm = operations.LayerNorm(model_dim, elementwise_affine=False, device=operation_settings.get("device"), dtype=operation_settings.get("dtype"))
         self.feed_forward = FeedForward(model_dim, ff_dim, operation_settings=operation_settings)
 
     def forward(self, visual_embed, text_embed, time_embed, freqs, transformer_options={}):
-        self_attn_params, cross_attn_params, ff_params = torch.chunk(self.visual_modulation(time_embed), 3, dim=-1)
+        if self.baked:
+            # time_embed holds the interpolation weights over the baked timesteps
+            params = (time_embed @ comfy.ops.cast_to_input(self.visual_modulation_table, time_embed)).to(visual_embed.dtype).chunk(2, dim=-1)
+        else:
+            params = torch.chunk(self.visual_modulation(time_embed), 3, dim=-1)
         # self attention
-        shift, scale, gate = get_shift_scale_gate(self_attn_params)
+        shift, scale, gate = get_shift_scale_gate(params[0])
         visual_out = apply_scale_shift_norm(self.self_attention_norm, visual_embed, scale, shift)
         visual_out = self.self_attention(visual_out, freqs, transformer_options=transformer_options)
         visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
         # cross attention
-        shift, scale, gate = get_shift_scale_gate(cross_attn_params)
-        visual_out = apply_scale_shift_norm(self.cross_attention_norm, visual_embed, scale, shift)
-        visual_out = self.cross_attention(visual_out, text_embed, transformer_options=transformer_options)
-        visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
+        if self.baked:
+            visual_embed.add_((time_embed @ comfy.ops.cast_to_input(self.xattn_bias_table, time_embed)).unsqueeze(1))
+        else:
+            shift, scale, gate = get_shift_scale_gate(params[1])
+            visual_out = apply_scale_shift_norm(self.cross_attention_norm, visual_embed, scale, shift)
+            visual_out = self.cross_attention(visual_out, text_embed, transformer_options=transformer_options)
+            visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
         # feed forward
-        shift, scale, gate = get_shift_scale_gate(ff_params)
+        shift, scale, gate = get_shift_scale_gate(params[-1])
         visual_out = apply_scale_shift_norm(self.feed_forward_norm, visual_embed, scale, shift)
         visual_out = self.feed_forward(visual_out)
         visual_embed = apply_gate_sum(visual_embed, visual_out, gate)
@@ -284,7 +286,7 @@ class Kandinsky5(nn.Module):
         self,
         in_visual_dim=16, out_visual_dim=16, in_text_dim=3584, in_text_dim2=768, time_dim=512,
         model_dim=1792, ff_dim=7168, visual_embed_dim=132, patch_size=(1, 2, 2), num_text_blocks=2, num_visual_blocks=32,
-        axes_dims=(16, 24, 24), rope_scale_factor=(1.0, 2.0, 2.0),
+        axes_dims=(16, 24, 24), rope_scale_factor=(1.0, 2.0, 2.0), baked_timesteps=None,
         dtype=None, device=None, operations=None, **kwargs
     ):
         super().__init__()
@@ -298,17 +300,24 @@ class Kandinsky5(nn.Module):
         self.device = device
         operation_settings = {"operations": operations, "device": device, "dtype": dtype}
 
-        self.time_embeddings = TimeEmbeddings(model_dim, time_dim, operation_settings=operation_settings)
-        self.text_embeddings = TextEmbeddings(in_text_dim, model_dim, operation_settings=operation_settings)
-        self.pooled_text_embeddings = TextEmbeddings(in_text_dim2, time_dim, operation_settings=operation_settings)
+        self.baked_timesteps = baked_timesteps
+        num_baked = 0
+        if baked_timesteps is None:
+            self.time_embeddings = TimeEmbeddings(model_dim, time_dim, operation_settings=operation_settings)
+            self.text_embeddings = TextEmbeddings(in_text_dim, model_dim, operation_settings=operation_settings)
+            self.pooled_text_embeddings = TextEmbeddings(in_text_dim2, time_dim, operation_settings=operation_settings)
+        else:
+            num_baked = len(baked_timesteps)
+            self.time_embed_table = nn.Parameter(torch.empty(num_baked, time_dim, device=device, dtype=dtype))
         self.visual_embeddings = VisualEmbeddings(visual_embed_dim, model_dim, patch_size, operation_settings=operation_settings)
 
-        self.text_transformer_blocks = nn.ModuleList(
-            [TransformerEncoderBlock(model_dim, time_dim, ff_dim, head_dim, operation_settings=operation_settings) for _ in range(num_text_blocks)]
-        )
+        if baked_timesteps is None:
+            self.text_transformer_blocks = nn.ModuleList(
+                [TransformerEncoderBlock(model_dim, time_dim, ff_dim, head_dim, operation_settings=operation_settings) for _ in range(num_text_blocks)]
+            )
 
         self.visual_transformer_blocks = nn.ModuleList(
-            [TransformerDecoderBlock(model_dim, time_dim, ff_dim, head_dim, operation_settings=operation_settings) for _ in range(num_visual_blocks)]
+            [TransformerDecoderBlock(model_dim, time_dim, ff_dim, head_dim, num_baked=num_baked, operation_settings=operation_settings) for _ in range(num_visual_blocks)]
         )
 
         self.out_layer = OutLayer(model_dim, time_dim, out_visual_dim, patch_size, operation_settings=operation_settings)
@@ -367,13 +376,27 @@ class Kandinsky5(nn.Module):
         freqs = self.rope_embedder_3d(img_ids).movedim(1, 2)
         return freqs
 
+    def baked_timestep_weights(self, timestep):
+        # linear interpolation between the two baked timesteps around each requested one, clamped to the baked range
+        grid = torch.tensor(self.baked_timesteps, device=timestep.device)
+        t = (timestep.float() / 1000).clamp(self.baked_timesteps[0], self.baked_timesteps[-1])
+        hi = torch.searchsorted(grid, t).clamp(1, grid.shape[0] - 1)
+        lo = hi - 1
+        w = ((t - grid[lo]) / (grid[hi] - grid[lo])).unsqueeze(1)
+        weights = torch.zeros(t.shape[0], grid.shape[0], device=t.device)
+        return weights.scatter_(1, lo.unsqueeze(1), 1 - w).scatter_(1, hi.unsqueeze(1), w)
+
     def forward_orig(self, x, timestep, context, y, freqs, freqs_text, transformer_options={}, **kwargs):
         patches_replace = transformer_options.get("patches_replace", {})
-        context = self.text_embeddings(context)
-        time_embed = self.time_embeddings(timestep, x.dtype) + self.pooled_text_embeddings(y)
-
-        for block in self.text_transformer_blocks:
-            context = block(context, time_embed, freqs_text, transformer_options=transformer_options)
+        if self.baked_timesteps is not None:
+            block_time = self.baked_timestep_weights(timestep)
+            time_embed = (block_time @ comfy.ops.cast_to_input(self.time_embed_table, block_time)).to(x.dtype)
+        else:
+            context = self.text_embeddings(context)
+            time_embed = self.time_embeddings(timestep, x.dtype) + self.pooled_text_embeddings(y)
+            block_time = time_embed
+            for block in self.text_transformer_blocks:
+                context = block(context, time_embed, freqs_text, transformer_options=transformer_options)
 
         visual_embed = self.visual_embeddings(x)
         visual_shape = visual_embed.shape[:-1]
@@ -387,14 +410,14 @@ class Kandinsky5(nn.Module):
             if ("double_block", i) in blocks_replace:
                 def block_wrap(args):
                     return block(x=args["x"], context=args["context"], time_embed=args["time_embed"], freqs=args["freqs"], transformer_options=args.get("transformer_options"))
-                visual_embed = blocks_replace[("double_block", i)]({"x": visual_embed, "context": context, "time_embed": time_embed, "freqs": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})["x"]
+                visual_embed = blocks_replace[("double_block", i)]({"x": visual_embed, "context": context, "time_embed": block_time, "freqs": freqs, "transformer_options": transformer_options}, {"original_block": block_wrap})["x"]
             else:
-                visual_embed = block(visual_embed, context, time_embed, freqs=freqs, transformer_options=transformer_options)
+                visual_embed = block(visual_embed, context, block_time, freqs=freqs, transformer_options=transformer_options)
 
         visual_embed = visual_embed.reshape(*visual_shape, -1)
         return self.out_layer(visual_embed, time_embed)
 
-    def _forward(self, x, timestep, context, y, time_dim_replace=None, transformer_options={}, **kwargs):
+    def _forward(self, x, timestep, context=None, y=None, time_dim_replace=None, transformer_options={}, **kwargs):
         original_dims = x.ndim
         if original_dims == 4:
             x = x.unsqueeze(2)
@@ -406,14 +429,17 @@ class Kandinsky5(nn.Module):
             x[:, :time_dim_replace.shape[1], :time_dim_replace.shape[2]] = time_dim_replace
 
         freqs = self.rope_encode_3d(t_len, h, w, device=x.device, dtype=x.dtype, transformer_options=transformer_options)
-        freqs_text = self.rope_encode_1d(context.shape[1], device=x.device, dtype=x.dtype, transformer_options=transformer_options)
+        freqs_text = None
+        if self.baked_timesteps is None:
+            freqs_text = self.rope_encode_1d(context.shape[1], device=x.device, dtype=x.dtype, transformer_options=transformer_options)
 
         out = self.forward_orig(x, timestep, context, y, freqs, freqs_text, transformer_options=transformer_options, **kwargs)
+        out = out[:, :, :t_len, :h, :w]
         if original_dims == 4:
             out = out.squeeze(2)
         return out
 
-    def forward(self, x, timestep, context, y, time_dim_replace=None, transformer_options={}, **kwargs):
+    def forward(self, x, timestep, context=None, y=None, time_dim_replace=None, transformer_options={}, **kwargs):
         return comfy.patcher_extension.WrapperExecutor.new_class_executor(
             self._forward,
             self,

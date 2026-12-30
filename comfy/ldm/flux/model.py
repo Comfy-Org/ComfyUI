@@ -7,6 +7,7 @@ from torch import Tensor, nn
 from einops import rearrange, repeat
 import comfy.ldm.common_dit
 import comfy.patcher_extension
+from comfy.ldm.modules.torus import torus_layout
 
 from .layers import (
     DoubleStreamBlock,
@@ -411,7 +412,10 @@ class Flux(nn.Module):
             keep = token_keep["target"]
             img_full = img
             img, img_ids = img[:, keep], img_ids[:, keep]
+            # several views and their references in one sequence: keep the blocks' widest activations to a chunk
+            transformer_options["chunk_tokens"] = True
         img_tokens = img.shape[1]
+        grids = [0]  # target and same-size references, which wrap together
         timestep_zero_index = None
         if ref_latents is not None:
             ref_num_tokens = []
@@ -451,6 +455,8 @@ class Flux(nn.Module):
                 if view is not None:                          # placed over its view's tile (UltraTex)
                     view_index = index
                     h_offset, w_offset = view_grid[view][0] * h_tile, view_grid[view][1] * w_tile
+                if ref.shape[-2:] == x.shape[-2:] and h_offset == 0 and w_offset == 0:
+                    grids.append(img.shape[1])
                 kontext, kontext_ids = self.process_img(ref, index=index, h_offset=h_offset, w_offset=w_offset, transformer_options=transformer_options)
                 if ref_keep is not None:
                     kontext, kontext_ids = kontext[:, ref_keep], kontext_ids[:, ref_keep]
@@ -469,6 +475,12 @@ class Flux(nn.Module):
         if len(self.params.txt_ids_dims) > 0:
             for i in self.params.txt_ids_dims:
                 txt_ids[:, :, i] = torch.linspace(0, context.shape[1] - 1, steps=context.shape[1], device=x.device, dtype=torch.float32)
+
+        tiling = transformer_options.get("seamless_tiling")
+        if tiling and token_keep is None:
+            # no full grid to wrap once background tokens are dropped
+            txt_len = context.shape[1]
+            transformer_options = {**transformer_options, "torus": [torus_layout(txt_len + img.shape[1], [(txt_len + g, 1) for g in grids], [(0, txt_len)], (1, h_len, w_len), tiling, self.pe_embedder(img_ids[:1, :img_tokens])[0, 0])]}
 
         out = self.forward_orig(img, img_ids, context, txt_ids, timestep, y, guidance, control, timestep_zero_index=timestep_zero_index, transformer_options=transformer_options, attn_mask=kwargs.get("attention_mask", None))
         out = out[:, :img_tokens]

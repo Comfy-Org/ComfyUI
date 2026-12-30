@@ -71,6 +71,7 @@ class BriaRemoveBackgroundRequest(BaseModel):
         False, description="If true, returns 422 on visual output moderation failure."
     )
     seed: int = Field(...)
+    model: str = Field(...)
 
 
 class BriaGenFillRequest(BaseModel):
@@ -146,6 +147,14 @@ class BriaIncreaseResolutionRequest(BaseModel):
     visual_output_content_moderation: bool = Field(
         False, description="If true, returns 422 on visual output moderation failure."
     )
+
+
+class BriaUpscaleExactRequest(BaseModel):
+    image: str = Field(...)
+    upscale_factor: float = Field(...)
+    seed: int = Field(...)
+    visual_input_content_moderation: bool = Field(...)
+    visual_output_content_moderation: bool = Field(...)
 
 
 class BriaStatusResponse(BaseModel):

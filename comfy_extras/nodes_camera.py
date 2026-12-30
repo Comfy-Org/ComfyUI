@@ -4,7 +4,8 @@ import torch
 from typing_extensions import override
 
 import comfy.model_management
-from comfy_api.latest import ComfyExtension, IO
+from comfy_api.latest import ComfyExtension, IO, Types
+from comfy_extras.nodes_save_3d import get_mesh_batch_item
 
 
 def _quat_to_mat(q):
@@ -124,6 +125,17 @@ def _rotate_camera_info(camera_info, axis, angle_deg):
     return out
 
 
+def _mesh_frame_to_world(points, mesh):
+    """Points in the mesh's frame -> world. The frame's origin is the mesh's bounding-box centre and its unit the
+    diameter of the bounding sphere about that centre: one distance frames the mesh from every side of an orbit,
+    poles included, and it is how the UltraTex ComfyUI wrapper normalizes meshes. Non-finite vertices are ignored."""
+    vertices = get_mesh_batch_item(mesh, 0)[0].float()
+    vertices = vertices[torch.isfinite(vertices).all(-1)]
+    center = (vertices.amin(0) + vertices.amax(0)) * 0.5
+    size = max(2.0 * float((vertices - center).norm(dim=-1).amax()), 1e-6)
+    return [[c + size * x for c, x in zip(center.tolist(), point)] for point in points]
+
+
 def camera_list(camera_info):
     """A camera_info is one camera or, from Create Camera Orbit / Batch Cameras, a list of them."""
     return camera_info if isinstance(camera_info, list) else [camera_info]
@@ -139,7 +151,8 @@ class CreateCameraInfo(IO.ComfyNode):
             category="3d",
             description="Build a camera_info. "
                         "Mode 'orbit' aims with yaw/pitch/distance around the target; "
-                        "'look_at' places the camera at world position. Coordinates are the viewer's world space (right-handed,Y-up).",
+                        "'look_at' places the camera at world position. Coordinates are the viewer's world space (right-handed,Y-up), "
+                        "or with a mesh connected that mesh's frame, so the same settings frame any mesh.",
             inputs=[
                 IO.DynamicCombo.Input("mode", options=[
                     IO.DynamicCombo.Option("orbit", [
@@ -180,18 +193,25 @@ class CreateCameraInfo(IO.ComfyNode):
                 IO.Combo.Input("camera_type", options=["perspective", "orthographic"],
                                tooltip="Projection used by Render Splat and Render Mesh: perspective (foreshortening) or orthographic (parallel)."),
                 IO.CameraInfoState.Input("camera_info_state", optional=True),
+                IO.Mesh.Input("mesh", optional=True,
+                              tooltip="Frame this mesh: positions, target and distance count from its bounding-box centre in "
+                                      "units of its bounding-sphere diameter, so the same settings frame any mesh."),
             ],
             outputs=[IO.Load3DCamera.Output(display_name="camera_info")],
         )
 
     @classmethod
-    def execute(cls, mode, target_x, target_y, target_z, roll, fov, zoom=1.0, camera_type="perspective", camera_info_state=None) -> IO.NodeOutput:
+    def execute(cls, mode, target_x, target_y, target_z, roll, fov, zoom=1.0, camera_type="perspective", camera_info_state=None, mesh=None) -> IO.NodeOutput:
         dev = comfy.model_management.get_torch_device()
         kind = mode["mode"]
         if kind == "quaternion":  # explicit world position + camera rotation
             position = [mode["position_x"], mode["position_y"], mode["position_z"]]
             quat = [mode["quat_x"], mode["quat_y"], mode["quat_z"], mode["quat_w"]]
-            return IO.NodeOutput(_quat_camera_info(position, quat, fov, dev, zoom=zoom, camera_type=camera_type))
+            camera = _quat_camera_info(position, quat, fov, dev, zoom=zoom, camera_type=camera_type)
+            if mesh is not None:  # the target one unit ahead, which orbits pivot on, is in the mesh's units too
+                position, target = _mesh_frame_to_world([_xyz(camera["position"]), _xyz(camera["target"])], mesh)
+                camera = {**camera, "position": dict(zip("xyz", position)), "target": dict(zip("xyz", target))}
+            return IO.NodeOutput(camera)
         target = [target_x, target_y, target_z]  # orbit pivot / aim; move it to pan the whole camera
         if kind == "orbit":  # yaw/pitch/distance about the target (world Y-up)
             y, p = math.radians(mode["yaw"]), math.radians(mode["pitch"])
@@ -200,6 +220,8 @@ class CreateCameraInfo(IO.ComfyNode):
             position = [target_x + d * cp * sy, target_y + d * sp, target_z + d * cp * cy]
         else:  # look_at: explicit world-space camera position
             position = [mode["position_x"], mode["position_y"], mode["position_z"]]
+        if mesh is not None:
+            position, target = _mesh_frame_to_world([position, target], mesh)
         return IO.NodeOutput(_lookat_camera_info(position, target, fov, dev, zoom=zoom, camera_type=camera_type, roll=roll))
 
 
@@ -213,9 +235,12 @@ class CreateCameraOrbit(IO.ComfyNode):
             category="3d",
             description="Several cameras around the first camera's target: a turntable by default, tilted if wanted, plus "
                         "views straight down and up. Render Mesh renders one image per camera; Bake Texture From Views "
-                        "projects them back.",
+                        "projects them back. Connect a mesh instead of a camera to orbit a front camera that frames it.",
             inputs=[
-                IO.Load3DCamera.Input("camera_info", tooltip="First camera of the orbit. A camera list orbits every camera in it."),
+                IO.MultiType.Input(
+                    IO.Load3DCamera.Input("camera_info", tooltip="First camera of the orbit. A camera list orbits every camera in it. "
+                                                                 "A mesh starts from a front camera that frames it."),
+                    types=[IO.Mesh], display_name="camera_or_mesh"),
                 IO.Int.Input("count", default=4, min=1, max=64, tooltip="Cameras evenly spaced along the sweep."),
                 IO.Float.Input("yaw", default=360.0, min=-720.0, max=720.0, step=1.0,
                                tooltip="Total turn around the target, in Create Camera Info's yaw direction. Whole turns stop "
@@ -223,17 +248,32 @@ class CreateCameraOrbit(IO.ComfyNode):
                 IO.Float.Input("pitch", default=0.0, min=-720.0, max=720.0, step=1.0,
                                tooltip="Total tilt over the target, positive rising like Create Camera Info's pitch; past 90 "
                                        "the cameras pass over the top. Whole turns loop like yaw."),
-                IO.Combo.Input("poles", options=["none", "top", "bottom", "top and bottom"],
-                               tooltip="Views straight down and/or up at the target, added after the orbit. Their image top "
-                                       "points away from the first camera."),
+                IO.DynamicCombo.Input("poles", options=[IO.DynamicCombo.Option(o, []) for o in ("none", "top", "bottom", "top and bottom")] + [
+                    IO.DynamicCombo.Option("tilted top and bottom", [
+                        IO.Float.Input("tilt", default=45.0, min=-90.0, max=90.0, step=1.0,
+                                       tooltip="Degrees the pair leans from straight down and up: the top one toward the input "
+                                               "camera, the bottom one away from it."),
+                    ]),
+                ], tooltip="Views straight down and/or up at the target, added after the orbit. Their image top points away from "
+                           "the input camera."),
+                IO.Float.Input("start_yaw", default=0.0, min=-360.0, max=360.0, step=1.0, optional=True,
+                               tooltip="Turn from the input camera to the first camera of the orbit, in Create Camera Info's yaw direction."),
+                IO.Float.Input("start_pitch", default=0.0, min=-360.0, max=360.0, step=1.0, optional=True,
+                               tooltip="Tilt from the input camera to the first camera of the orbit, positive rising like Create Camera Info's pitch."),
             ],
             outputs=[IO.Load3DCamera.Output(display_name="camera_info")],
         )
 
     @classmethod
-    def execute(cls, camera_info, count, yaw, pitch, poles) -> IO.NodeOutput:
+    def execute(cls, camera_info, count, yaw, pitch, poles, start_yaw=0.0, start_pitch=0.0) -> IO.NodeOutput:
+        if isinstance(camera_info, Types.MESH):  # fov 35 front camera just fitting the mesh's bounding sphere, as UltraTex frames meshes
+            position, target = _mesh_frame_to_world([[0.0, 0.0, 0.5 / math.sin(math.radians(17.5))], [0.0, 0.0, 0.0]], camera_info)
+            camera_info = _lookat_camera_info(position, target, 35.0, comfy.model_management.get_torch_device())
         step = lambda angle: angle / count if angle % 360.0 == 0.0 else angle / max(count - 1, 1)
         yaw_step, pitch_step = step(yaw), step(pitch)
+        tilt = math.radians(poles.get("tilt", 0.0))  # only "tilted top and bottom" has one
+        c, s = math.cos(tilt), math.sin(tilt)
+        poles = poles["poles"]
         rig = []
         for base in camera_list(camera_info):
             pos, tgt = _xyz(base.get("position", {})), _xyz(base.get("target", {}))
@@ -247,18 +287,19 @@ class CreateCameraOrbit(IO.ComfyNode):
             if n == 0.0:
                 raise ValueError("Create Camera Orbit: the camera's position equals its target, so it has no view direction.")
             for i in range(count):
-                cam = _rotate_camera_info(base, (ax / n, ay / n, az / n), pitch_step * i)
-                rig.append(_rotate_camera_info(cam, (0.0, 1.0, 0.0), yaw_step * i))
+                cam = _rotate_camera_info(base, (ax / n, ay / n, az / n), start_pitch + pitch_step * i)
+                rig.append(_rotate_camera_info(cam, (0.0, 1.0, 0.0), start_yaw + yaw_step * i))
             dist = math.dist(pos, tgt)
-            back_x, back_z = tgt[0] - pos[0], tgt[2] - pos[2]  # horizontal, away from the first camera
+            back_x, back_z = tgt[0] - pos[0], tgt[2] - pos[2]  # horizontal, away from the input camera
             if back_x == 0.0 and back_z == 0.0:                # looking straight down or up: its up is the image top
                 back_x, back_z = ux, uz
             n = math.hypot(back_x, back_z)
+            bx, bz = back_x / n, back_z / n
             for sign, pole in ((1.0, "top"), (-1.0, "bottom")):
-                if poles in (pole, "top and bottom"):
+                if poles in (pole, "top and bottom", "tilted top and bottom"):
                     cam = {k: v for k, v in base.items() if k not in ("quaternion", "useCustomUp")}
-                    cam["position"] = {"x": tgt[0], "y": tgt[1] + sign * dist, "z": tgt[2]}
-                    cam["up"] = {"x": back_x / n, "y": 0.0, "z": back_z / n}
+                    cam["position"] = {"x": tgt[0] - sign * s * dist * bx, "y": tgt[1] + sign * c * dist, "z": tgt[2] - sign * s * dist * bz}
+                    cam["up"] = {"x": c * bx, "y": s, "z": c * bz}
                     rig.append(cam)
         return IO.NodeOutput(rig)
 

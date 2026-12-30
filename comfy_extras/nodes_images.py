@@ -186,7 +186,7 @@ def _crop_image_with_mask(item_image, item_mask, max_image_size=1024, pad_factor
 
     bg = torch.tensor(bg_rgb, dtype=cropped_img.dtype, device=cropped_img.device).view(1, 3, 1, 1)
     composite = (cropped_img * cropped_mask + bg * (1.0 - cropped_mask)).clamp(0, 1)
-    return composite, crop_bbox, scene_size
+    return composite, cropped_mask, crop_bbox, scene_size
 
 
 class ImageCropToMask(IO.ComfyNode):
@@ -211,7 +211,7 @@ class ImageCropToMask(IO.ComfyNode):
                 IO.Int.Input("grow_mask", default=0, min=-32, max=32, step=1, tooltip="Grow or shrink the mask by this many pixels before cropping."),
                 IO.Color.Input("background", default="#000000", tooltip="Background color behind the masked subject."),
             ],
-            outputs=[IO.Image.Output(display_name="images")],
+            outputs=[IO.Image.Output(display_name="images"), IO.Mask.Output(display_name="masks")],
         )
 
     @classmethod
@@ -227,20 +227,21 @@ class ImageCropToMask(IO.ComfyNode):
         if masks.shape[-2:] != images.shape[1:3]:
             masks = comfy.utils.common_upscale(masks.unsqueeze(1).float(), images.shape[2], images.shape[1], "bilinear", "disabled").squeeze(1)
 
-        out_images = []
+        out_images, out_masks = [], []
         for b in range(batch_size):
-            composite, _, _ = _crop_image_with_mask(
+            composite, cropped_mask, _, _ = _crop_image_with_mask(
                 images[b], masks[b], max_image_size=max(width, height), pad_factor=pad_factor,
                 mask_offset=grow_mask, bg_rgb=bg_rgb, aspect_ratio=width / height,
             )
             composite = comfy.utils.common_upscale(composite, width, height, "lanczos", "disabled")
             out_images.append(composite.movedim(-3, -1))
+            out_masks.append(comfy.utils.common_upscale(cropped_mask, width, height, "lanczos", "disabled").reshape(1, height, width).clamp(0, 1))
 
         result = torch.cat(out_images, dim=0).to(
             device=comfy.model_management.intermediate_device(),
             dtype=comfy.model_management.intermediate_dtype(),
         )
-        return IO.NodeOutput(result)
+        return IO.NodeOutput(result, torch.cat(out_masks, dim=0).to(comfy.model_management.intermediate_device()))
 
 
 class BoundingBox(IO.ComfyNode):
@@ -611,7 +612,7 @@ class ResizeAndPadImage(IO.ComfyNode):
                 IO.Int.Input("target_width", default=512, min=1, max=nodes.MAX_RESOLUTION, step=1),
                 IO.Int.Input("target_height", default=512, min=1, max=nodes.MAX_RESOLUTION, step=1),
                 IO.Combo.Input("padding_color", options=["white", "black"], advanced=True),
-                IO.Combo.Input("interpolation", options=["area", "bicubic", "nearest-exact", "bilinear", "lanczos"], advanced=True),
+                IO.Combo.Input("interpolation", options=["area", "bicubic", "nearest-exact", "bilinear", "lanczos", "ravu"], advanced=True),
             ],
             outputs=[IO.Image.Output()],
         )
@@ -868,12 +869,12 @@ class GetImageSize(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="GetImageSize",
-            search_aliases=["dimensions", "resolution", "image info"],
-            display_name="Get Image Size",
-            description="Returns the width, height, and batch size of the image.",
+            search_aliases=["dimensions", "resolution", "image info", "get mask size"],
+            display_name="Get Image/Mask Size",
+            description="Returns the width, height, and batch size of the image or mask.",
             category="image",
             inputs=[
-                IO.Image.Input("image"),
+                IO.MultiType.Input("image", [IO.Image, IO.Mask], display_name="image or mask"),
             ],
             outputs=[
                 IO.Int.Output(display_name="width"),
@@ -890,7 +891,7 @@ class GetImageSize(IO.ComfyNode):
         batch_size = image.shape[0]
 
         # Send progress text to display size on the node
-        if cls.hidden.unique_id:
+        if cls.hidden is not None and cls.hidden.unique_id:
             PromptServer.instance.send_progress_text(f"width: {width}, height: {height}\n batch size: {batch_size}", cls.hidden.unique_id)
 
         return IO.NodeOutput(width, height, batch_size)
@@ -972,16 +973,17 @@ class ImageRotate(IO.ComfyNode):
 class ImageFlip(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
+        template = IO.MatchType.Template("input_type", [IO.Image, IO.Mask])
         return IO.Schema(
             node_id="ImageFlip",
-            search_aliases=["mirror", "reflect"],
-            display_name="Flip Image",
+            search_aliases=["mirror", "reflect", "flip mask"],
+            display_name="Flip Image/Mask",
             category="image/transform",
             inputs=[
-                IO.Image.Input("image"),
+                IO.MatchType.Input("image", template=template, display_name="image or mask"),
                 IO.Combo.Input("flip_method", options=["x-axis: vertically", "y-axis: horizontally"]),
             ],
-            outputs=[IO.Image.Output()],
+            outputs=[IO.MatchType.Output(template=template, display_name="flipped")],
         )
 
     @classmethod
@@ -1008,7 +1010,7 @@ class ImageScaleToMaxDimension(IO.ComfyNode):
                 IO.Image.Input("image"),
                 IO.Combo.Input(
                     "upscale_method",
-                    options=["area", "lanczos", "bilinear", "nearest-exact", "bilinear", "bicubic"],
+                    options=["area", "lanczos", "bilinear", "nearest-exact", "bilinear", "bicubic", "ravu"],
                 ),
                 IO.Int.Input("largest_size", default=512, min=0, max=MAX_RESOLUTION, step=1),
             ],
@@ -2121,6 +2123,17 @@ class SaveImageAdvanced(IO.ComfyNode):
                         IO.DynamicCombo.Option("png", [
                             IO.Combo.Input("bit_depth", options=["8-bit", "16-bit"], default="8-bit", advanced=True),
                             IO.Combo.Input("input_color_space", options=["sRGB"], default="sRGB", advanced=True),
+                            IO.Combo.Input(
+                                "channels",
+                                options=["auto", "grayscale (1 channel)", "RGB (3 channels)", "RGBA (4 channels)"],
+                                default="auto",
+                                optional=True,
+                                tooltip=(
+                                    "Auto preserves the input channels. Grayscale converts RGB to brightness and discards alpha. "
+                                    "RGB saves color without alpha. RGBA preserves alpha, or adds fully opaque alpha if absent. "
+                                    "Applies to the saved PNG only."
+                                ),
+                            ),
                         ]),
                         IO.DynamicCombo.Option("exr", [
                             IO.Combo.Input("bit_depth", options=["32-bit float", "16-bit float"], default="16-bit float", advanced=True),
@@ -2240,7 +2253,20 @@ class SaveImageAdvanced(IO.ComfyNode):
 
         write_previews = file_format == "exr" and PromptServer.instance.asset_manager.enabled
         for batch_number, image in enumerate(images):
-            if file_format == "exr":
+            if file_format == "png":
+                channels = format.get("channels", "auto")
+                if image.ndim == 2:
+                    image = image.unsqueeze(-1)
+                if channels == "grayscale (1 channel)" and image.shape[-1] in (3, 4):
+                    image = 0.299 * image[..., :1] + 0.587 * image[..., 1:2] + 0.114 * image[..., 2:3]
+                elif channels in ("RGB (3 channels)", "RGBA (4 channels)"):
+                    if image.shape[-1] == 1:
+                        image = image.expand(-1, -1, 3)
+                    if channels == "RGB (3 channels)":
+                        image = image[..., :3]
+                    elif image.shape[-1] == 3:
+                        image = torch.cat((image, torch.ones_like(image[..., :1])), dim=-1)
+            elif file_format == "exr":
                 if image.ndim == 2:
                     image = image.unsqueeze(-1)  # before conversion, which reads a 4-wide last dim as RGBA
                 image = _to_scene_linear(image, colorspace)
