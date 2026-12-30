@@ -1591,6 +1591,23 @@ def test_save_to_transcode_skips_undecodable_audio():
                 os.unlink(path)
 
 
+@pytest.mark.parametrize("source", ["components", "file"])
+@pytest.mark.parametrize(
+    "kwargs,expected_window,expected_duration",
+    [
+        ({}, (0.0, 0.0), 0.1),
+        ({"duration": 0.05}, (0.0, 0.05), 0.05),
+        ({"start_time": 0.05}, (0.05, 0.0), 0.05),
+        ({"start_time": None, "duration": None}, (0.0, 0.0), 0.1),
+    ],
+)
+def test_as_trimmed_optional_bounds(simple_video_file, video_components, source, kwargs, expected_window, expected_duration):
+    video = VideoFromComponents(video_components) if source == "components" else VideoFromFile(simple_video_file)
+    trimmed = video.as_trimmed(**kwargs)
+    assert trimmed.get_active_trim_window() == expected_window
+    assert trimmed.get_duration() == pytest.approx(expected_duration, abs=EPSILON)
+
+
 def test_as_trimmed_strict_duration_gates_unavailable_length(simple_video_file):
     video = VideoFromFile(simple_video_file)
 
