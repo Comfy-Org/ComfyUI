@@ -1783,12 +1783,11 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
             def _load_from_state_dict(self, state_dict, prefix, *args):
                 layer_conf = state_dict.get(f"{prefix}comfy_quant", None)
                 quant_format = json.loads(layer_conf.numpy().tobytes()).get("format") if layer_conf is not None else None
-                scale = state_dict.get(f"{prefix}weight_scale", None)
-                if quant_format in _GROUPED_INT8_FORMATS or (quant_format == "int8_tensorwise" and scale is not None and scale.ndim == 3):
+                if quant_format in _GROUPED_INT8_FORMATS or quant_format == "int8_tensorwise":
                     # per-row scaled layouts are 2-D only: keep the bank as [E * out, in] and slice rows per expert
                     for name in ("weight", "weight_scale", "weight_s_rel", "weight_s_channel"):
                         t = state_dict.get(f"{prefix}{name}", None)
-                        if t is not None and t.ndim > 1 and t.shape[0] == self.num_experts:
+                        if t is not None and t.ndim == 3 and t.shape[0] == self.num_experts:
                             state_dict[f"{prefix}{name}"] = t.reshape(self.num_experts * t.shape[1], *t.shape[2:])
                     self._orig_shape = (self.num_experts * self.out_features, self.in_features)
                 _load_quantized_module(self, super()._load_from_state_dict, state_dict, prefix, *args, load_extra_params=False)
