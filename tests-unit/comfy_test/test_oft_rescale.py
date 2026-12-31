@@ -1,5 +1,8 @@
+from unittest.mock import patch
+
 import torch
 
+import comfy.model_management
 from comfy.weight_adapter.boft import BOFTAdapter
 from comfy.weight_adapter.oft import OFTAdapter
 
@@ -57,15 +60,24 @@ def test_boft_calculate_weight_casts_rescale_to_weight_dtype():
     rescale = torch.full((out_dim, 1), 1.1, dtype=torch.float32)
 
     adapter = BOFTAdapter(set(), (blocks, rescale, 0.0, None))
-    out = adapter.calculate_weight(
-        weight.clone(),
-        "test.weight",
-        1.0,
-        1.0,
-        None,
-        lambda x: x,
-        intermediate_dtype=torch.float32,
-    )
+    orig_cast = comfy.model_management.cast_to_device
+    cast_input_dtypes = []
 
+    def spy_cast(tensor, device, dtype, *args, **kwargs):
+        cast_input_dtypes.append(tensor.dtype)
+        return orig_cast(tensor, device, dtype, *args, **kwargs)
+
+    with patch.object(comfy.model_management, "cast_to_device", side_effect=spy_cast):
+        out = adapter.calculate_weight(
+            weight.clone(),
+            "test.weight",
+            1.0,
+            1.0,
+            None,
+            lambda x: x,
+            intermediate_dtype=torch.float32,
+        )
+
+    assert cast_input_dtypes[-1] == torch.bfloat16
     assert out.dtype == torch.bfloat16
     assert not torch.equal(out, weight)
