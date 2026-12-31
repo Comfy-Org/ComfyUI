@@ -21,7 +21,7 @@ from nodes import MAX_RESOLUTION
 from typing_extensions import override
 
 
-MAX_LAYERS = 50
+MAX_LAYERS = 128
 
 
 def document_items(doc) -> list[dict]:

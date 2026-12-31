@@ -2,23 +2,23 @@ from typing_extensions import override
 from comfy_api.latest import ComfyExtension, IO, Types, io
 from comfy.ldm.trellis2.vae import SparseTensor
 from comfy.ldm.trellis2.model import build_proj_transform_matrix, compute_stage_proj_feats
+from comfy.ldm.trellis2 import texture_guide
 
-from comfy_extras.nodes_mesh_postprocess import pack_variable_mesh_batch
+from comfy_extras.nodes_mesh_postprocess import pack_variable_mesh_batch, get_mesh_batch_item, _prepare_gpu_mesh_processing
 import comfy.latent_formats
 import comfy.model_management
 import comfy.utils
 import logging
 import math
 import torch
+import torch.nn.functional as F
 
 ShapeSubdivides = io.Custom("SHAPE_SUBDIVIDES")
 
-
-shape_slat_format = comfy.latent_formats.Trellis2ShapeSLAT()
 tex_slat_format = comfy.latent_formats.Trellis2TexSLAT()
 
-def shape_norm(shape_latent, coords):
-    feats = shape_slat_format.process_out(shape_latent)
+def shape_norm(vae, shape_latent, coords):
+    feats = vae.first_stage_model.latent_format.process_out(shape_latent)
     return SparseTensor(feats=feats, coords=coords)
 
 
@@ -156,7 +156,7 @@ class VaeDecodeShapeTrellis(IO.ComfyNode):
         samples = samples["samples"]
         if coord_counts is None:
             samples, coords = flatten_batched_sparse_latent(samples, coords, coord_counts)
-            samples = shape_norm(samples.to(device), coords.to(device))
+            samples = shape_norm(vae, samples.to(device), coords.to(device))
             mesh, subs = trellis_vae.decode_shape_slat(samples.to(vae.vae_dtype), resolution)
         else:
             split_items = split_batched_sparse_latent(samples, coords, coord_counts)
@@ -165,7 +165,7 @@ class VaeDecodeShapeTrellis(IO.ComfyNode):
             for feats_i, coords_i in split_items:
                 coords_i = coords_i.to(device).clone()
                 coords_i[:, 0] = 0
-                sample_i = shape_norm(feats_i.to(device), coords_i)
+                sample_i = shape_norm(vae, feats_i.to(device), coords_i)
                 mesh_i, subs_i = trellis_vae.decode_shape_slat(sample_i.to(vae.vae_dtype), resolution)
                 mesh.append(mesh_i[0])
                 subs_per_sample.append(subs_i)
@@ -369,7 +369,7 @@ class Trellis2UpsampleStage(IO.ComfyNode):
             feats, coords_512 = flatten_batched_sparse_latent(
                 shape_latent["samples"], shape_latent["coords"], coord_counts,
             )
-            slat = shape_norm(feats.to(device), coords_512.to(device))
+            slat = shape_norm(vae, feats.to(device), coords_512.to(device))
             sample_hr_coords = [shape_vae.upsample_shape(slat.to(vae.vae_dtype), upsample_times=4)]
         else:
             items = split_batched_sparse_latent(
@@ -379,7 +379,7 @@ class Trellis2UpsampleStage(IO.ComfyNode):
             for feats_i, coords_i in items:
                 coords_i = coords_i.to(device).clone()
                 coords_i[:, 0] = 0
-                slat_i = shape_norm(feats_i.to(device), coords_i)
+                slat_i = shape_norm(vae, feats_i.to(device), coords_i)
                 sample_hr_coords.append(shape_vae.upsample_shape(slat_i.to(vae.vae_dtype), upsample_times=4))
 
         hr_resolution = target_resolution
@@ -404,6 +404,7 @@ class Trellis2UpsampleStage(IO.ComfyNode):
             "trellis2_generation_mode": "shape_generation",
             "trellis2_coords": coords,
             "trellis2_coord_counts": counts,
+            "trellis2_coord_resolution": coord_resolution,
         }
         if proj_pack is not None:
             extras["trellis2_proj_feats"] = compute_stage_proj_feats(
@@ -430,12 +431,15 @@ def _dinov3_encode(model, image_bchw, image_size, want_patches=False):
     mean = torch.tensor(model.image_mean or [0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
     std = torch.tensor(model.image_std or [0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
     img_t = (img_t - mean) / std
-    tokens = model_internal(img_t, skip_norm_elementwise=True)[0]
     if not want_patches:
-        return tokens
+        return model_internal(img_t, skip_norm_elementwise=True)[0]
+    # SDForcer multi-layer features: layer-normed patch maps after blocks 6, 12 and 18, from the same pass
+    tokens, intermediates = model_internal(img_t, skip_norm_elementwise=True, intermediate_layers=(5, 11, 17))[:2]
     h_p = w_p = image_size // 16
     n_reg = tokens.shape[1] - 1 - h_p * w_p
-    return {"tokens": tokens[:, :1 + n_reg], "patches_2d": _dinov3_patches_to_2d(tokens, image_size)}
+    ml_maps = torch.cat([F.layer_norm(h[:, 1 + n_reg:], h.shape[-1:]) for h in intermediates], dim=-1)
+    return {"tokens": tokens[:, :1 + n_reg], "patches_2d": _dinov3_patches_to_2d(tokens, image_size),
+            "ml_maps": ml_maps.reshape(-1, h_p, w_p, ml_maps.shape[-1]).movedim(-1, 1).contiguous()}
 
 
 class Trellis2Conditioning(IO.ComfyNode):
@@ -548,6 +552,7 @@ class Trellis2ShapeStage(IO.ComfyNode):
             "trellis2_generation_mode": mode,
             "trellis2_coords": coords,
             "trellis2_coord_counts": counts,
+            "trellis2_coord_resolution": coord_resolution,
         }
         proj_pack = _proj_pack_from_conditioning(positive)
         if proj_pack is not None:
@@ -608,6 +613,7 @@ class Trellis2TextureStage(IO.ComfyNode):
             "trellis2_coord_counts": counts,
             "trellis2_shape_slat": shape_slat,
             "trellis2_model_frame": model_frame,
+            "trellis2_coord_resolution": coord_resolution,
         }
         if proj_pack is not None and coord_resolution is not None:
             extras["trellis2_proj_feats"] = compute_stage_proj_feats(
@@ -622,6 +628,209 @@ class Trellis2TextureStage(IO.ComfyNode):
         if coord_resolution is not None:
             out_latent["coord_resolution"] = coord_resolution
         return IO.NodeOutput(positive_out, negative_out, out_latent)
+
+
+class Trellis2TextureGuide(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="Trellis2TextureGuide",
+            display_name="Trellis2 Texture Guide",
+            category="model/conditioning/trellis",
+            description="Guides the SDForcer texture model with the materials of the Pixal3D conditioning image: the side "
+                        "of the mesh the image shows is kept close to them and the rest is generated. Sampling the output "
+                        "latent also pulls that side towards the image; sample the Trellis2 Texture Stage latent instead "
+                        "to skip that.",
+            inputs=[
+                IO.Conditioning.Input("positive"),
+                IO.Conditioning.Input("negative"),
+                IO.Latent.Input("latent", tooltip="Texture stage latent."),
+                IO.Mesh.Input("mesh", tooltip="Mesh decoded from the texture stage's shape latent."),
+                IO.Vae.Input("vae", tooltip="Trellis2 texture VAE with the encoder included."),
+                IO.Image.Input("albedo", tooltip="Base color of the conditioning image."),
+                IO.Image.Input("metallic"),
+                IO.Image.Input("roughness"),
+                IO.Mask.Input("mask", tooltip="Foreground of the conditioning image, cropped like it; only fully opaque pixels are trusted."),
+                IO.Int.Input("rays_per_pixel", default=1, min=1, max=4,
+                             tooltip="Rays traced per image pixel along each axis (2 = 2x2) to find the surface the image shows. Surface "
+                                     "voxels finer than the pixels (1536) are partly missed by one ray per pixel, which leaves a fine "
+                                     "grid pattern in the texture; 2 sees nearly all of them."),
+                IO.Int.Input("shell_voxels", default=0, min=0, max=16,
+                             tooltip="Also guide the surface voxels up to this many voxels behind the surface the image shows, the "
+                                     "whole surface layer the mesh reads its colors from (0 = only the voxels the rays enter first)."),
+            ],
+            outputs=[
+                IO.Conditioning.Output(display_name="positive"),
+                IO.Conditioning.Output(display_name="negative"),
+                IO.Latent.Output(),
+            ]
+        )
+
+    @classmethod
+    def execute(cls, positive, negative, latent, mesh, vae, albedo, metallic, roughness, mask, rays_per_pixel, shell_voxels):
+        device = comfy.model_management.get_torch_device()
+        intermediate = comfy.model_management.intermediate_device()
+        latent_res = int(latent["coord_resolution"])
+        res = latent_res * 16
+        trellis_vae = vae.first_stage_model
+        if trellis_vae.txt_enc is None:
+            raise ValueError("Trellis2 Texture Guide needs a texture VAE that includes the encoder.")
+        proj_pack = _proj_pack_from_conditioning(positive)
+        num_views = int(proj_pack.get("num_views", 1))
+        transforms = proj_pack["transform_matrix"][::num_views]
+        angles = proj_pack["camera_angle_x"][::num_views]
+        mesh_scale = proj_pack["mesh_scale"].reshape(-1)
+
+        size = texture_guide.IMAGE_RESOLUTION
+        maps = torch.cat([albedo[..., :3], metallic[..., :1], roughness[..., :1]], dim=-1).movedim(-1, 1)
+        if maps.shape[-2:] != (size, size):
+            maps = F.interpolate(maps, size=(size, size), mode="bilinear", align_corners=False)
+        alpha = mask.reshape(-1, 1, *mask.shape[-2:])
+        if alpha.shape[-2:] != (size, size):
+            alpha = comfy.utils.common_upscale(alpha, size, size, "lanczos", "disabled").reshape(-1, 1, size, size)
+        # alpha >= 254 / 255, eroded 5x5
+        trusted = -F.max_pool2d(-(alpha * 255 >= 253.5).float(), 5, 1, 2)[:, 0] > 0.5
+
+        latent_channels = tex_slat_format.latent_channels
+        token_items = split_batched_coords(latent["coords"], latent["coord_counts"])
+        guides, guided_coords, guided_pbr = [], [], []
+        for i, token_coords in enumerate(token_items):
+            c = i % transforms.shape[0]
+            camera = (transforms[c], angles[c], mesh_scale[c % mesh_scale.numel()])
+            vertices, faces, *_ = get_mesh_batch_item(mesh, i)
+            _prepare_gpu_mesh_processing(device, res ** 3 // 8 + 2 * 1024 ** 3)
+            voxels = texture_guide.surface_voxels(vertices.to(device), faces.to(device), res)
+            visible = texture_guide.visible_voxels(voxels, res, *camera, trusted[c % trusted.shape[0]].to(device), rays=rays_per_pixel, shell=shell_voxels)
+            if not visible.any():
+                # latent, seen fraction and boundary distance all zero
+                guides.append(torch.zeros(token_coords.shape[0], latent_channels + 2, device=intermediate))
+                continue
+            seen = voxels[visible]
+            pbr = texture_guide.sample_view(seen, res, *camera, maps[c % maps.shape[0]]).clamp(0, 1)
+            pbr = torch.cat([pbr, torch.ones_like(pbr[:, :1])], dim=-1)
+            vae.prepare_decode(latent["samples"].shape, memory_required=_sparse_vae_decode_memory(seen.shape[0], vae.vae_dtype))
+            z = trellis_vae.encode_tex(torch.cat([torch.zeros_like(seen[:, :1]), seen], dim=1).int(), pbr.to(vae.vae_dtype))
+            guides.append(texture_guide.guide_channels(tex_slat_format.process_in(z.feats.float()), z.coords[:, 1:], voxels, visible,
+                                                       token_coords[:, 1:].to(device), res, latent_res).to(intermediate))
+            guided_coords.append(torch.cat([torch.full_like(seen[:, :1], i), seen], dim=1).to(intermediate))
+            guided_pbr.append(pbr.to(intermediate))
+
+        # injection (SDForcer rho_lo 0.1, rho_hi 0.3, to the last step): the sampler blends the noised guide latent
+        # into a token with weight (rho - 0.1) / 0.2, clamped to [0, 1]
+        samples = torch.zeros_like(latent["samples"])
+        noise_mask = torch.ones_like(samples[:, :1])
+        for i, guide in enumerate(guides):
+            samples[i, :, :guide.shape[0], 0] = guide[:, :latent_channels].T
+            noise_mask[i, 0, :guide.shape[0], 0] = 1 - ((guide[:, latent_channels] - 0.1) / 0.2).clamp(0, 1)
+        extras = {"trellis2_texture_guide": torch.cat(guides)}
+        out_latent = {**latent, "samples": samples, "noise_mask": noise_mask}
+        # the guided voxels (batch index + coords) and their materials, for Trellis2 Texture Guide Re-encode
+        positive_extras = {**extras, "trellis2_texture_guide_voxels": (guided_coords, guided_pbr)}
+        return IO.NodeOutput(_conditioning_set_extras(positive, positive_extras), _conditioning_set_extras(negative, extras), out_latent)
+
+
+class Trellis2TextureGuideReencode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="Trellis2TextureGuideReencode",
+            display_name="Trellis2 Texture Guide Re-encode",
+            category="model/latent/trellis",
+            description="Writes the materials of the conditioning image onto the voxels the texture guide guides in a sampled "
+                        "texture and encodes the whole surface again, so the guided side is encoded with the rest of the "
+                        "surface around it.",
+            inputs=[
+                IO.Conditioning.Input("positive", tooltip="Positive conditioning from the Trellis2 Texture Guide (its guided voxels)."),
+                IO.Latent.Input("samples", tooltip="Sampled texture latent."),
+                ShapeSubdivides.Input("shape_subdivides"),
+                IO.Vae.Input("vae", tooltip="Trellis2 texture VAE with the encoder included."),
+                IO.Int.Input("reencode_rounds", default=1, min=1, max=16,
+                             tooltip="Encodes this many times: each extra round decodes the latent and moves the guided side's latent "
+                                     "by the difference between the encodings of the target and of that decode, which brings back part "
+                                     "of the detail one encode loses (eyes). About 1 s per extra round at 1536; 3 gets most of it."),
+            ],
+            outputs=[IO.Latent.Output()],
+        )
+
+    @classmethod
+    def execute(cls, positive, samples, shape_subdivides, vae, reencode_rounds):
+        device = comfy.model_management.get_torch_device()
+        trellis_vae = vae.first_stage_model
+        if trellis_vae.txt_enc is None:
+            raise ValueError("Trellis2 Texture Guide Re-encode needs a texture VAE that includes the encoder.")
+        guided_voxels = positive[0][1].get("trellis2_texture_guide_voxels")
+        if guided_voxels is None:
+            raise ValueError("Trellis2 Texture Guide Re-encode needs the positive conditioning from Trellis2 Texture Guide.")
+        guided_coords, guided_pbr = guided_voxels
+        res = int(samples["coord_resolution"]) * 16
+        token_items = split_batched_coords(samples["coords"], samples["coord_counts"])
+        key = lambda c: ((c[:, 0].long() * res + c[:, 1]) * res + c[:, 2]) * res + c[:, 3]
+
+        feats, coords = flatten_batched_sparse_latent(samples["samples"], samples["coords"], samples["coord_counts"])
+        feats, coords = feats.to(device), coords.to(device)
+        subs = [_move_sparse_tensor_uncached(sub, device) for sub in shape_subdivides]
+        vae.prepare_decode(samples["samples"].shape, memory_required=_sparse_vae_decode_memory(subs[-1].feats.shape[0], vae.vae_dtype))
+        decode = lambda f: trellis_vae.decode_tex_slat(SparseTensor(feats=tex_slat_format.process_out(f), coords=coords).to(vae.vae_dtype), subs)
+        voxel = decode(feats)
+        pbr = voxel.feats.float().clamp(0, 1)
+        voxel_keys, order = torch.sort(key(voxel.coords))
+        for seen, seen_pbr in zip(guided_coords, guided_pbr):
+            seen_keys = key(seen.to(device))
+            pos = torch.searchsorted(voxel_keys, seen_keys).clamp(max=voxel_keys.shape[0] - 1)
+            match = voxel_keys[pos] == seen_keys
+            pbr[order[pos[match]]] = seen_pbr.to(device)[match]
+        token_keys = key(coords)
+
+        def encode(pbr):
+            # normalized latent of each token row, and which rows have surface voxels
+            z = trellis_vae.encode_tex(voxel.coords.int(), pbr.to(vae.vae_dtype))
+            z_keys, z_order = torch.sort(key(z.coords))
+            pos = torch.searchsorted(z_keys, token_keys).clamp(max=z_keys.shape[0] - 1)
+            return tex_slat_format.process_in(z.feats[z_order[pos]].float()), z_keys[pos] == token_keys
+
+        target, has_voxels = encode(pbr)
+        feats = torch.where(has_voxels[:, None], target, feats)
+        if len(guided_coords) > 0:
+            guided_coords = torch.cat(guided_coords).to(device)
+            guided = has_voxels & torch.isin(token_keys, key(torch.cat([guided_coords[:, :1], guided_coords[:, 1:] // 16], dim=1)))
+            for _ in range(reencode_rounds - 1):
+                feats[guided] += target[guided] - encode(decode(feats).feats.float().clamp(0, 1))[0][guided]
+
+        out = samples["samples"].clone()
+        start = 0
+        for i, token_coords in enumerate(token_items):
+            out[i, :, :token_coords.shape[0], 0] = feats[start:start + token_coords.shape[0]].T.to(out)
+            start += token_coords.shape[0]
+        return IO.NodeOutput({**samples, "samples": out})
+
+
+class SupraTexMaterialDecode(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="SupraTexMaterialDecode",
+            display_name="SUPRA-Tex Material Decode",
+            category="model/conditioning/trellis",
+            description="Decodes the SUPRA-Tex material latent into the albedo and the metallic and roughness maps. Sample it "
+                        "with Qwen-Image-2.1 and the SUPRA-Tex material LoRA (1 step, cfg 1), conditioned with Text Encode "
+                        "Qwen Image 2.1 on the RGBA object image with targets 2 and the material prompt.",
+            inputs=[
+                IO.Latent.Input("samples"),
+                IO.Vae.Input("vae", tooltip="Qwen-Image-2.1 VAE."),
+            ],
+            outputs=[
+                IO.Image.Output(display_name="albedo"),
+                IO.Image.Output(display_name="metallic"),
+                IO.Image.Output(display_name="roughness"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, samples, vae):
+        latent = samples["samples"]
+        albedo = vae.decode(latent[:, :, 0])[..., :3]
+        mra = vae.decode(latent[:, :, 1])
+        return IO.NodeOutput(albedo, mra[..., 0:1].expand(-1, -1, -1, 3), mra[..., 1:2].expand(-1, -1, -1, 3))
 
 
 class EmptyTrellis2LatentStructure(IO.ComfyNode):
@@ -672,6 +881,7 @@ def _dino_encode_batch(clip_vision_model, image, out_device, *, want_patches=Fal
 
     cond_512_list, cond_1024_list = [], []
     patches_512_list, patches_1024_list = [], []
+    ml_512_list, ml_1024_list = [], []
     composite_list = []
     for b in range(batch_size):
         item = image[b].movedim(-1, -3).unsqueeze(0).contiguous().float().clamp(0, 1)
@@ -682,6 +892,8 @@ def _dino_encode_batch(clip_vision_model, image, out_device, *, want_patches=Fal
             cond_1024_list.append(c1024["tokens"].to(out_device))
             patches_512_list.append(c512["patches_2d"].to(out_device))
             patches_1024_list.append(c1024["patches_2d"].to(out_device))
+            ml_512_list.append(c512["ml_maps"].to(out_device))
+            ml_1024_list.append(c1024["ml_maps"].to(out_device))
             composite_list.append(item)
         else:
             cond_512_list.append(c512.to(out_device))
@@ -695,6 +907,8 @@ def _dino_encode_batch(clip_vision_model, image, out_device, *, want_patches=Fal
     if want_patches:
         out["patches_512"] = torch.cat(patches_512_list, dim=0)
         out["patches_1024"] = torch.cat(patches_1024_list, dim=0)
+        out["ml_512"] = torch.cat(ml_512_list, dim=0)
+        out["ml_1024"] = torch.cat(ml_1024_list, dim=0)
         out["composites"] = composite_list
     return out
 
@@ -736,9 +950,9 @@ def _build_pixal3d_conditioning(clip_vision_model, image, transform_matrix, came
     proj_pack = {
         "stages": {
             "ss":         {"feature_map": fm_512_dino,    "feature_map_hr": None,         "image_resolution": 512},
-            "shape_512":  {"feature_map": fm_512_dino,    "feature_map_hr": hr_shape_512, "image_resolution": 512},
-            "shape_1024": {"feature_map": fm_1024_dino,   "feature_map_hr": hr_shape_1024,"image_resolution": 1024},
-            "tex_1024":   {"feature_map": fm_1024_dino,   "feature_map_hr": hr_tex_1024,  "image_resolution": 1024},
+            "shape_512":  {"feature_map": fm_512_dino,    "feature_map_hr": hr_shape_512, "image_resolution": 512,  "ml_maps": cond["ml_512"]},
+            "shape_1024": {"feature_map": fm_1024_dino,   "feature_map_hr": hr_shape_1024,"image_resolution": 1024, "ml_maps": cond["ml_1024"]},
+            "tex_1024":   {"feature_map": fm_1024_dino,   "feature_map_hr": hr_tex_1024,  "image_resolution": 1024, "ml_maps": cond["ml_1024"]},
         },
         "transform_matrix": transform_matrix.to(out_device),
         "camera_angle_x": camera_angle_x.to(out_device),
@@ -882,6 +1096,9 @@ class Trellis2Extension(ComfyExtension):
             Trellis2ShapeStage,
             EmptyTrellis2LatentStructure,
             Trellis2TextureStage,
+            Trellis2TextureGuide,
+            Trellis2TextureGuideReencode,
+            SupraTexMaterialDecode,
             VaeDecodeTextureTrellis,
             VaeDecodeShapeTrellis,
             VaeDecodeStructureTrellis2,
