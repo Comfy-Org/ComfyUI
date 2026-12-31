@@ -77,6 +77,7 @@ def test_dynamic_lora_extract_does_not_double_patch_force_loaded_modules(monkeyp
     # comfy_patched_weights = True, calc_lora_model patched them a second time.
     turbo = _make_dynamic_patcher(monkeypatch, _ToyDiffusionModel(1.1, 1.2, 2.0))
     base = _make_dynamic_patcher(monkeypatch, _ToyDiffusionModel(1.0, 1.0, 1.5))
+    expected_small_diff = turbo.model.diffusion_model.small_lin.weight.detach() - base.model.diffusion_model.small_lin.weight.detach()
     diff = _subtract_patcher(monkeypatch, turbo, base)
 
     monkeypatch.setattr(
@@ -94,7 +95,7 @@ def test_dynamic_lora_extract_does_not_double_patch_force_loaded_modules(monkeyp
 
     std_sd = calc_lora_model(diff, 8, "diffusion_model.", "diffusion_model.", {}, LORAType.STANDARD, bias_diff=True)
     assert torch.allclose(std_sd["diffusion_model.norm.diff"].float(), torch.full((1024,), 0.1), atol=1e-3)
-    expected_small_up, expected_small_down = extract_lora(torch.full((32, 32), 0.2), 8)
+    expected_small_up, expected_small_down = extract_lora(expected_small_diff, 8)
     expected_big_up, expected_big_down = extract_lora(torch.full((256, 256), 0.5), 8)
     reconstructed_small = std_sd["diffusion_model.small_lin.lora_up.weight"].float() @ std_sd["diffusion_model.small_lin.lora_down.weight"].float()
     reconstructed_big = std_sd["diffusion_model.big_lin.lora_up.weight"].float() @ std_sd["diffusion_model.big_lin.lora_down.weight"].float()
