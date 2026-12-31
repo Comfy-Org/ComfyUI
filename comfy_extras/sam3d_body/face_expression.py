@@ -45,6 +45,7 @@ _AXIS_TO_ARKIT: Dict[int, List[Tuple[str, float]]] = {
     4:  [("cheekSquintLeft",     1.0)],
     5:  [("cheekSquintRight",    1.0)],
     8:  [("mouthShrugLower",     1.0)],
+    9:  [("mouthShrugUpper",     1.0)],
     10: [("mouthDimpleLeft",     1.0)],
     11: [("mouthDimpleRight",    1.0)],
     12: [("eyeBlinkLeft",        1.0)],
@@ -97,8 +98,8 @@ _AXIS_TO_ARKIT: Dict[int, List[Tuple[str, float]]] = {
     67: [("browOuterUpRight",    1.0)],
     68: [("eyeWideLeft",         1.0)],
     69: [("eyeWideRight",        1.0)],
-    70: [("mouthUpperUpLeft",    1.0), ("mouthShrugUpper", 1.0)],
-    71: [("mouthUpperUpRight",   1.0), ("mouthShrugUpper", 1.0)],
+    70: [("mouthUpperUpLeft",    1.0)],
+    71: [("mouthUpperUpRight",   1.0)],
 }
 
 
