@@ -1,12 +1,16 @@
 # MiniMax H3 video VAE: 3D causal CNN encoder + ViT3D decoder. The image VAEs pair the encoder with a single-frame ViT decoder.
 
 import math
+import mmap
+import sys
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 import comfy.model_management
+import comfy.model_prefetch
 import comfy.ops
 import comfy.quant_ops
 import comfy.rmsnorm
@@ -239,6 +243,87 @@ class EncoderFCN3D(nn.Module):
             if hasattr(self.down[i_level], "downsample"):
                 h = self.down[i_level].downsample(h)
         return self.conv_out(h, pre_norm=self.norm_out)
+
+
+class FrameWriter:
+    """Copies decoded frames into the output buffer while the next frames decode.
+
+    A copy from the GPU into a slice that is not contiguous goes through a temporary CPU tensor of the same
+    size, so every sample and channel is copied on its own. On CUDA the copy runs in a thread on a separate
+    stream. One copy is in flight at most, its source stays referenced until it is finished.
+    """
+
+    def __init__(self, output):
+        self.output = output
+        self._pool = None
+        self._stream = None
+        self._pending = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.wait()
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True)
+            self._pending = None
+
+    @staticmethod
+    def _copy(output, frames):
+        if frames.device == output.device or output.is_contiguous():
+            output.copy_(frames)
+            return
+        for b in range(frames.shape[0]):
+            for c in range(frames.shape[1]):
+                output[b, c].copy_(frames[b, c])
+
+    def _prepare_pages(self, output):
+        # Fault in only the destination of this write, before the CUDA driver handles
+        # pageable memory. Each touched element is overwritten by the channel copy.
+        step = mmap.PAGESIZE // output.element_size()
+        for sample in output:
+            for channel in sample:
+                if channel.is_contiguous() and channel.numel() >= step:
+                    flat = channel.view(-1)
+                    # Keep strided fills below the CPU parallelization threshold.
+                    for pages in flat[::step].split(16384):
+                        pages.zero_()
+                    flat[-1:].zero_()
+
+    def _copy_on_stream(self, output, frames, ready):
+        # inference mode and the current stream are per thread
+        with torch.inference_mode():
+            if sys.platform == "linux" and not output.is_pinned():
+                self._prepare_pages(output)
+            with torch.cuda.stream(self._stream):
+                self._stream.wait_event(ready)
+                self._copy(output, frames)
+
+    def _can_overlap(self, frames):
+        return (frames.device.type == "cuda" and self.output.device.type == "cpu" and not torch.is_grad_enabled()
+                and not comfy.model_prefetch.malloc_graph_enabled(frames.device)
+                and comfy.model_management.get_free_memory(frames.device) > 4 * frames.numel() * frames.element_size())
+
+    def wait(self):
+        if self._pending is not None:
+            self._pending[0].result()
+            self._pending = None
+
+    def write(self, start, frames):
+        """Write frames [B, C, T, H, W] to output[:, :, start:start + T]. The caller must not modify them afterwards."""
+        output = self.output[:, :, start:start + frames.shape[2]]
+        self.wait()
+        if not self._can_overlap(frames):
+            self._copy(output, frames)
+            return
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(1, thread_name_prefix="vae-output")
+            self._stream = torch.cuda.Stream(frames.device)
+        ready = torch.cuda.current_stream(frames.device).record_event()
+        self._pending = (self._pool.submit(self._copy_on_stream, output, frames, ready), frames)
 
 
 # ViT3D decoder
@@ -893,28 +978,33 @@ class MiniMaxH3VideoVAE(nn.Module):
             # the stock decoder's still path
             z = z.repeat(1, 1, self.decoder.block, 1, 1)
         for i in range(z.shape[0]):
-            for f0, part in self.decoder.iter_decode(self.post_quant_conv(z[i:i + 1])):
-                if still:
-                    output_buffer[i:i + 1].copy_(self._finalize_pixels(part[:, :, :1]))
-                    break
-                output_buffer[i:i + 1, :, f0:f0 + part.shape[2]].copy_(self._finalize_pixels(part))
+            with FrameWriter(output_buffer[i:i + 1]) as writer:
+                for f0, part in self.decoder.iter_decode(self.post_quant_conv(z[i:i + 1])):
+                    if still:
+                        writer.write(0, self._finalize_pixels(part[:, :, :1]))
+                        break
+                    writer.write(f0, self._finalize_pixels(part))
         return output_buffer
 
     def decode_temporal(self, z, output_buffer=None):
-        chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
-        split_count = int(self.token_drop > 0) + 1
-
         if output_buffer is None:
             # finalized chunks stream out of VRAM so the full video never sits on the GPU
             output_buffer = torch.empty(self.decode_output_shape(z.shape), dtype=torch.float32,
                                         device=comfy.model_management.intermediate_device())
+        with FrameWriter(output_buffer) as writer:
+            self._decode_temporal(z, writer)
+        return output_buffer
+
+    def _decode_temporal(self, z, writer):
+        chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
+        split_count = int(self.token_drop > 0) + 1
 
         pad_tokens, num_chunks = self._decode_temporal_chunks(z.shape[2])
         if pad_tokens > 0:
             pad_z = z[:, :, -1:, :, :].repeat(1, 1, pad_tokens, 1, 1)
             z = torch.cat([z, pad_z], dim=2)
 
-        dec = output_buffer
+        frames_out = writer.output.shape[2]
         dec_overlap = None
         write_pos = 0
 
@@ -924,11 +1014,9 @@ class MiniMaxH3VideoVAE(nn.Module):
             if part_frames <= 0:
                 return
             part = self._finalize_pixels(part)
-            copy_frames = min(part_frames, max(0, dec.shape[2] - write_pos))
+            copy_frames = min(part_frames, max(0, frames_out - write_pos))
             if copy_frames > 0:
-                dec[:, :, write_pos:write_pos + copy_frames, :, :].copy_(
-                    part[:, :, :copy_frames, :, :]
-                )
+                writer.write(write_pos, part[:, :, :copy_frames, :, :])
                 write_pos += copy_frames
 
         for i in range(num_chunks):
@@ -959,9 +1047,6 @@ class MiniMaxH3VideoVAE(nn.Module):
                 dec_overlap = None
 
             del clip_dec, clip_z, clip_dec_chunk
-
-        return dec
-
 
     def encode(self, x, device=None):
         # x: [B, 3, T, H, W] in [-1, 1] -> normalized latents [B, 24, T_lat, H/16, W/16]
