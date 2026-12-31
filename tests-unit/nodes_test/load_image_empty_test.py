@@ -53,6 +53,13 @@ class TestLoadImageWhitespaceOnlyFilename:
         assert LoadImage.VALIDATE_INPUTS(" ") is True
         assert LoadImage.IS_CHANGED(" ") != ""
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows strips trailing spaces from file names")
+    def test_whitespace_only_directory_is_not_a_selection(self, tmp_path, monkeypatch):
+        (tmp_path / " ").mkdir()
+        monkeypatch.setattr(folder_paths, "get_input_directory", lambda: str(tmp_path))
+        assert LoadImage.VALIDATE_INPUTS(" ") == _LOADIMAGE_NO_SELECTION_MSG
+        assert LoadImage.IS_CHANGED(" ") == ""
+
     def test_missing_whitespace_only_name_still_reports_no_selection(self, tmp_path, monkeypatch):
         monkeypatch.setattr(folder_paths, "get_input_directory", lambda: str(tmp_path))
         assert LoadImage.VALIDATE_INPUTS(" ") == _LOADIMAGE_NO_SELECTION_MSG

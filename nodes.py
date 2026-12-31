@@ -1757,7 +1757,11 @@ def _loadimage_is_empty_selection(image):
         return True
     if str(image).strip():
         return False
-    return not folder_paths.exists_annotated_filepath(image)
+    if not folder_paths.exists_annotated_filepath(image):
+        return True
+    # a whitespace-only name can also resolve to a directory (Windows strips the spaces and
+    # lands on the input folder; POSIX allows a subdirectory named " "): only a file counts
+    return not os.path.isfile(folder_paths.get_annotated_filepath(image))
 
 
 class LoadImage:
