@@ -171,3 +171,16 @@ class Hunyuan3DUVFiles(BaseModel):
 
 class Hunyuan3DUVResult(BaseModel):
     data: Hunyuan3DUVFiles = Field(...)
+
+
+class Hunyuan3DTextureUrl(BaseModel):
+    url: str = Field(...)
+
+
+class Hunyuan3DTextureRequest(BaseModel):
+    file_3d: Hunyuan3DTextureUrl = Field(...)
+    image: Hunyuan3DTextureUrl | None = Field(None)
+    multi_view_images: list[Hunyuan3D36ViewImage] | None = Field(None)
+    texture_resolution: str = Field(...)
+    enable_pbr: bool = Field(...)
+    bake_lighting: bool = Field(...)
