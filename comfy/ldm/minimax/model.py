@@ -37,6 +37,10 @@ VISUAL_COND_TIMESTEP = 0.999
 AUDIO_COND_TIMESTEP = 1.0
 # token count above which the DiTBlock MLP runs in two halves
 MLP_CHUNK_TOKENS = 8192
+# a modulation segment with at least this many rows gets its own fused MLP call, shorter ones share a call
+MLP_FUSE_MIN_ROWS = 1024
+# per-token modulation rows are split into uniform segments when they have at most this many
+MAX_MOD_RUNS = 64
 
 
 def time_shift_sigma(sigma, from_shift, to_shift):
@@ -218,8 +222,18 @@ class MLP(nn.Module):
         self.fc1 = operations.Linear(hidden, ffn * 2, bias=False, dtype=dtype, device=device)
         self.fc2 = operations.Linear(ffn, hidden, bias=False, dtype=dtype, device=device)
 
-    def forward(self, x):
-        return comfy.ops.linear_input_act(self.fc2, self.fc1(x), "swiglu")
+    def forward(self, x, residual=None, residual_scale=None):
+        # with a residual: residual + mlp(x) * residual_scale, fused into fc2 where the weight supports it
+        # linear_input_act can fuse adapters that bypass a quantized weight, it runs the forward for anything else that replaced it
+        bypassed = getattr(self.fc2, "comfy_force_forward", False) and isinstance(self.fc2.weight, comfy.quant_ops.QuantizedTensor)
+        if not bypassed and not _runs_own_forward(self.fc2):
+            h = comfy.ops.INPUT_ACT_EAGER["swiglu"](self.fc1(x))  # drop the gate/value pair before the hooked projection
+            out = self.fc2(h)
+            del h
+            return out if residual is None else torch.addcmul(residual, out, residual_scale)
+        return comfy.ops.linear_input_act(self.fc2, self.fc1(x), "swiglu", residual=residual, residual_scale=residual_scale)
+
+    forward._fuses_residual = forward
 
 
 class AdalnProj(nn.Module):
@@ -260,11 +274,99 @@ def _mod_row(vecs, row, dtype):
     return vecs[row].to(dtype)
 
 
+def _uniform_segments(segments):
+    """Replace per-token modulation rows by one segment per run of equal rows.
+
+    A temporal or spatial denoise mask usually has a few levels in long runs. A mod-row index broadcasts one
+    vector over the run, the per-token form gathers a [rows, hidden] tensor for every shift, scale and gate.
+    Reads the run boundaries on the host.
+    """
+    out = []
+    for a, b, row in segments:
+        if torch.is_tensor(row) and row.ndim == 1 and 0 < row.numel() == b - a:
+            stops = (row[1:] != row[:-1]).nonzero().flatten()
+            if stops.numel() < MAX_MOD_RUNS:
+                starts = [0] + (stops + 1).tolist()
+                values = row[starts].tolist()
+                out.extend((a + i, a + j, v) for i, j, v in zip(starts, starts[1:] + [b - a], values))
+                continue
+        out.append((a, b, row))
+    return out
+
+
+def _mlp_pieces(segments, max_rows):
+    """Split contiguous segments into (start, stop, mod_row, None) for long uniform runs and
+    (start, stop, None, segments relative to start) for everything between them."""
+    merged = []
+    for a, b, row in segments:
+        if merged and not torch.is_tensor(row) and not torch.is_tensor(merged[-1][2]) and merged[-1][1:] == (a, row):
+            merged[-1] = (merged[-1][0], b, row)
+        elif b > a:
+            merged.append((a, b, row))
+
+    pieces = []
+    mixed = []
+
+    def flush():
+        if mixed:
+            start = mixed[0][0]
+            pieces.append((start, mixed[-1][1], None, [(a - start, b - start, row) for a, b, row in mixed]))
+            mixed.clear()
+
+    for a, b, row in merged:
+        uniform = not torch.is_tensor(row) and b - a >= MLP_FUSE_MIN_ROWS
+        if uniform:
+            flush()
+            parts = -((a - b) // max_rows)
+            size = -((a - b) // parts)
+            pieces.extend((i, min(i + size, b), row, None) for i in range(a, b, size))
+            continue
+        start = a
+        while a < b:
+            stop = min(b, (mixed[0][0] if mixed else a) + max_rows)
+            mixed.append((a, stop, row[a - start:stop - start] if torch.is_tensor(row) else row))
+            if stop - mixed[0][0] == max_rows:
+                flush()
+            a = stop
+    flush()
+    return pieces
+
+
 def _mod_scale_shift(h, shift, scale, segments):
     # segments: [(start, stop, mod_row)] covering h contiguously.
     for a, b, row in segments:
-        h[a:b].mul_(1.0 + _mod_row(scale, row, h.dtype)).add_(_mod_row(shift, row, h.dtype))
+        part = h[a:b]
+        if comfy.model_management.in_training or torch.is_grad_enabled() and (part.requires_grad or shift.requires_grad or scale.requires_grad):
+            part.mul_(1.0 + _mod_row(scale, row, h.dtype)).add_(_mod_row(shift, row, h.dtype))
+        else:
+            torch.addcmul(_mod_row(shift, row, h.dtype), part, 1.0 + _mod_row(scale, row, h.dtype), out=part)
     return h
+
+
+def _runs_own_forward(module, *, split_rows=False):
+    # hooks and replaced forwards must see the module's own input and output
+    hooks = torch.nn.modules.module
+    return (not hooks._global_forward_hooks and not hooks._global_forward_pre_hooks
+            and not hooks._global_backward_hooks and not hooks._global_backward_pre_hooks
+            and module._compiled_call_impl is None and type(module).__call__ is nn.Module.__call__
+            and "forward" not in module.__dict__ and not module._forward_pre_hooks
+            # fc1 still runs through __call__. Only hooks that explicitly accept changes
+            # to row boundaries, call count and activation lifetime can run on pieces. A subclass
+            # may change that contract and has to declare it again.
+            and (not module._forward_hooks or (split_rows and not module._forward_hooks_with_kwargs
+                 and all(vars(type(h)).get("comfy_rowwise_forward_hook") is True for h in module._forward_hooks.values())))
+            and not module._backward_hooks and not module._backward_pre_hooks)
+
+
+def _modulated_rms_norm(norm, x, shift, scale):
+    # rmsnorm(x) * (1 + scale) + shift for one modulation row
+    if not _runs_own_forward(norm) or not hasattr(norm, "cast_weight"):
+        return torch.addcmul(shift.to(x.dtype), norm(x), 1.0 + scale.to(x.dtype))
+    with norm.cast_weight(x) as (weight, _):
+        if weight is not None:
+            # the kernel has no norm weight of its own: fold it into the scale
+            scale = weight.float() * (1.0 + scale.float()) - 1.0
+        return comfy.quant_ops.ck.rms_adaln(x, scale.to(x.dtype), shift.to(x.dtype), norm.eps)
 
 
 def _mod_gate(x, gate, other, segments):
@@ -323,6 +425,11 @@ class DiTBlock(nn.Module):
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
         h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
         x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
+        del h  # release the full attention input before allocating the MLP expansion
+        if (not comfy.model_management.in_training and _runs_own_forward(self.mlp)
+                and _runs_own_forward(self.norm2) and _runs_own_forward(self.mlp.fc1, split_rows=True) and _runs_own_forward(self.mlp.fc2)
+                and getattr(type(self.mlp).forward, "_fuses_residual", None) is type(self.mlp).forward):
+            return self._fused_mlp_residual(x, shift_mlp, scale_mlp, gate_mlp, mod_segments)
         h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
         if h.shape[0] <= MLP_CHUNK_TOKENS or comfy.model_management.in_training:
             return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
@@ -330,6 +437,21 @@ class DiTBlock(nn.Module):
         for hs in h.tensor_split(2):
             hs.copy_(self.mlp(hs))
         return _mod_gate(x, gate_mlp, h, mod_segments)
+
+    def _fused_mlp_residual(self, x, shift, scale, gate, mod_segments):
+        # Every step is row-wise, so the stream can be updated piece by piece. At most half of a long
+        # sequence is in flight, which bounds the [tokens, 2 * ffn] fc1 buffer.
+        rows = x.shape[0]
+        max_rows = rows if rows <= MLP_CHUNK_TOKENS else (rows + 1) // 2
+        for a, b, row, mixed in _mlp_pieces(mod_segments, max_rows):
+            part = x[a:b]
+            if mixed is None:
+                h = _modulated_rms_norm(self.norm2, part, shift[row], scale[row])
+                part.copy_(self.mlp(h, residual=part, residual_scale=gate[row].to(x.dtype)))
+                del h  # release the previous piece before normalizing the next one
+            else:
+                _mod_gate(part, gate, self.mlp(_mod_scale_shift(self.norm2(part), shift, scale, mixed)), mixed)
+        return x
 
 
 class FinalLayer(nn.Module):
@@ -678,20 +800,25 @@ class MiniMaxH3Model(nn.Module):
 
         patches_replace = transformer_options.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})
+        block_segments = _uniform_segments(mod_segments)
+        # reading run boundaries allocates by content, which a replayed allocation graph does not allow
+        split_replaced = not comfy.model_prefetch.malloc_graph_enabled(device)
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
         for i, block in enumerate(self.blocks):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, malloc_scope="block")
             transformer_options["block_index"] = i
             if ("double_block", i) in blocks_replace:
                 def block_wrap(args):
-                    return {"img": block(args["img"], args["t_emb"], args["mod_segments"], args["rope_freqs"],
+                    # replacements see and may edit the per-token rows, so split what they hand back
+                    segments = _uniform_segments(args["mod_segments"]) if split_replaced else args["mod_segments"]
+                    return {"img": block(args["img"], args["t_emb"], segments, args["rope_freqs"],
                                          transformer_options=args["transformer_options"], attention=args.get("attention"))}
                 h = blocks_replace[("double_block", i)](
                     {"img": h, "t_emb": t_emb, "mod_segments": mod_segments, "rope_freqs": rope_freqs,
                      "layout": layout, "transformer_options": transformer_options},
                     {"original_block": block_wrap})["img"]
             else:
-                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+                h = block(h, t_emb, block_segments, rope_freqs, transformer_options=transformer_options)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
         return h
 
