@@ -67,14 +67,14 @@ Then install PyTorch for your hardware using the relevant section below, install
 Nvidia users should install stable pytorch using this command:
 
 ```
-pip install torch torchvision torchaudio --extra-index-url https://download.pytorch.org/whl/cu130
+pip install torch torchvision torchaudio --extra-index-url https://download.pytorch.org/whl/cu135
 ```
 
 This is the command to install pytorch nightly instead which might have performance
 improvements:
 
 ```
-pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu132
+pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/cu135
 ```
 
 #### Troubleshooting
@@ -88,7 +88,7 @@ pip uninstall torch
 Then install it again with the stable command from above:
 
 ```
-pip install torch torchvision torchaudio --extra-index-url https://download.pytorch.org/whl/cu130
+pip install torch torchvision torchaudio --extra-index-url https://download.pytorch.org/whl/cu135
 ```
 
 ### AMD GPUs (Linux)
@@ -97,14 +97,14 @@ AMD users can install rocm and pytorch with pip if you don't have it already ins
 this is the command to install the stable version:
 
 ```
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/rocm7.2
+pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/rocm10.2
 ```
 
 This is the command to install the nightly with ROCm 7.2 which might have some
 performance improvements:
 
 ```
-pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/rocm7.2
+pip install --pre torch torchvision torchaudio --index-url https://download.pytorch.org/whl/nightly/rocm10.3
 ```
 
 ### AMD GPUs (Windows, ROCm 10.0)
