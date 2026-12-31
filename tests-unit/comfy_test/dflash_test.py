@@ -16,6 +16,7 @@ import comfy.ops
 import comfy.model_prefetch
 import comfy.model_state
 import comfy.sd
+import comfy.text_encoders.dflash as dflash
 import comfy.text_encoders.qwen35 as qwen35
 from comfy.text_encoders.dflash import DFlash, DynamicConv, CandidateSelector
 from comfy.text_encoders.qwen35 import VerifyTree, tree_spec
@@ -153,6 +154,11 @@ def test_external_draft_rejection_length_stop_and_no_mtp(monkeypatch, accepted):
     assert calls == []
 
 
+@pytest.fixture(scope="module")
+def greedy_tokens():
+    return {}
+
+
 @pytest.mark.parametrize("mode,slots,length,switches", [
     ("dflash auto", 16, 1152, [8]),
     ("dflash auto", 16, 1153, [8, 16, 8, 16]),
@@ -160,12 +166,16 @@ def test_external_draft_rejection_length_stop_and_no_mtp(monkeypatch, accepted):
     ("dflash16", 16, 1153, [16]),
     ("dflash auto", 8, 1153, [8]),
 ])
-def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode, slots, length, switches):
+def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode, slots, length, switches, greedy_tokens):
     monkeypatch.setattr(qwen35, "SPEC_ROWS", slots)
+    monkeypatch.setattr(dflash, "SPEC_ROWS", slots)
     target = _tiny_model(monkeypatch)
     target.mtp = None
     embeds = torch.randn(1, 5, 64)
-    expected = target.generate(embeds.clone(), max_length=length, stop_tokens=[], do_sample=False, mtp=False)
+    # _tiny_model seeds the weights and embeddings identically for each draft mode.
+    if (slots, length) not in greedy_tokens:
+        greedy_tokens[slots, length] = target.generate(embeds.clone(), max_length=length, stop_tokens=[], do_sample=False, mtp=False)
+    expected = greedy_tokens[slots, length]
     observed = []
     calls = 0
 
@@ -223,7 +233,7 @@ def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode,
 
 @pytest.mark.parametrize("image", [False, True])
 @pytest.mark.parametrize("sampled", [False, True])
-@pytest.mark.parametrize("mode", ["dflash8", "dflash16", "dflash auto"])
+@pytest.mark.parametrize("mode", [True, "dflash8", "dflash16", "dflash auto"])
 def test_real_drafter_with_native_target_and_multimodal_positions(monkeypatch, image, sampled, mode):
     def draw(weights, num_samples, generator=None):
         return ((weights.cumsum(-1) / weights.sum(-1, keepdim=True)) < 0.73).sum(-1, keepdim=True)
@@ -252,14 +262,25 @@ def test_real_drafter_with_native_target_and_multimodal_positions(monkeypatch, i
 
 @pytest.mark.parametrize("mode", [True, False, "2", "dflash8", "dflash16", "dflash auto"])
 @pytest.mark.parametrize("native_mtp", [False, True])
-def test_mode_routing_with_bundled_drafter(monkeypatch, mode, native_mtp):
+@pytest.mark.parametrize("bundled_dflash", [False, True])
+def test_mode_routing_with_bundled_drafter(monkeypatch, mode, native_mtp, bundled_dflash):
     target = _tiny_model(monkeypatch)
     if not native_mtp:
         target.mtp = None
-    target.dflash = object()
-    monkeypatch.setattr(target, "_generate_mtp", lambda *args, drafter=None, **kwargs: "dflash" if drafter is target.dflash else "mtp")
+    target.dflash = object() if bundled_dflash else None
+    monkeypatch.setattr(target, "_generate_mtp", lambda *args, **kwargs: "mtp")
+    monkeypatch.setattr(qwen35, "generate_dflash", lambda *args, **kwargs: args[5])
     monkeypatch.setattr(qwen35.BaseGenerate, "generate", lambda *args, **kwargs: "ordinary")
-    expected = "dflash" if mode in ("dflash8", "dflash16", "dflash auto") else "mtp" if mode and native_mtp else "ordinary"
+    if mode in dflash.DFLASH_MODES and not bundled_dflash:
+        with pytest.raises(ValueError, match="no DFlash drafter"):
+            target.generate(torch.zeros(1, 1, 64), mtp=mode)
+        return
+    if mode in dflash.DFLASH_MODES:
+        expected = mode
+    elif mode is True and not native_mtp and bundled_dflash:
+        expected = "dflash auto"
+    else:
+        expected = "mtp" if mode and native_mtp else "ordinary"
     assert target.generate(torch.zeros(1, 1, 64), mtp=mode) == expected
 
 
@@ -301,8 +322,12 @@ def test_dflash_saved_state_continuation(monkeypatch, tmp_path, mode):
 
 
 @pytest.mark.parametrize("mode", [False, True, "tree2s2", "dflash8", "dflash16", "dflash auto"])
-def test_loading_excludes_inactive_drafter(monkeypatch, mode):
+@pytest.mark.parametrize("native_mtp", [False, True])
+def test_loading_excludes_inactive_drafter(monkeypatch, mode, native_mtp):
     target = _tiny_model(monkeypatch)
+    mtp = target.mtp
+    if not native_mtp:
+        target.mtp = None
     cfg = config()
     cfg.hidden_size, cfg.vocab_size = 64, 97
     target.dflash = fill(DFlash(cfg, "cpu", torch.float32, comfy.ops.manual_cast))
@@ -311,10 +336,10 @@ def test_loading_excludes_inactive_drafter(monkeypatch, mode):
     patcher = comfy.model_patcher.ModelPatcher(target, torch.device("cpu"), torch.device("cpu"))
     loading = patcher._load_list(for_dynamic=True, default_device=torch.device("cpu"), modules=modules)
     loaded = {entry[-2] for entry in loading}
-    using_dflash = mode in ("dflash8", "dflash16", "dflash auto")
+    using_dflash = mode in dflash.DFLASH_MODES or mode is True and not native_mtp
     assert (target.dflash.fc in loaded) == using_dflash
     assert (target.dflash.layers[0].attention_conv.kernel_projection in loaded) == using_dflash
-    assert (target.mtp.fc in loaded) == bool(mode and not using_dflash)
+    assert (mtp.fc in loaded) == bool(native_mtp and mode and not using_dflash)
     assert target.model.embed_tokens in loaded
     assert target.model.lm_head in loaded
     units, last = target.get_dynamic_vram__units()

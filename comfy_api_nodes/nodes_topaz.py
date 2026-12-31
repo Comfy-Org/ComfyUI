@@ -5,7 +5,7 @@ from uuid import UUID
 import aiohttp
 from typing_extensions import override
 
-from comfy_api.latest import IO, ComfyExtension, Input
+from comfy_api.latest import IO, ComfyExtension, Input, InputImpl, Types
 from comfy_api_nodes.apis.topaz import (
     CreateVideoRequest,
     CreateVideoRequestSource,
@@ -37,6 +37,8 @@ from comfy_api_nodes.util import (
     sync_op,
     upload_images_to_comfyapi,
     validate_container_format_is_mp4,
+    validate_string,
+    validate_video_frame_count,
 )
 from comfy_api_nodes.util.client import PollingTimeoutError
 
@@ -49,6 +51,9 @@ UPSCALER_MODELS_MAP = {
 
 AST2_MAX_FRAMES = 9000
 AST2_MAX_FRAMES_WITH_PROMPT = 450
+AST2_MAX_FRAMES_V3 = 1500
+SL27_MAX_FRAMES_4K = 2000
+HYPERION_MAX_FRAMES = 9000
 
 IMAGE_MAX_UPSCALE_FACTOR = {"Bloom 2": 12, "Wonder 3.5": 6, "Wonder 4": 6}
 IMAGE_MAX_OUTPUT_PIXELS = 178_956_970
@@ -64,6 +69,7 @@ async def _poll_video(cls: type[IO.ComfyNode], request_id: str) -> VideoStatusRe
             status_extractor=lambda x: x.status,
             progress_extractor=lambda x: getattr(x, "progress", 0),
             poll_interval=10.0,
+            max_poll_attempts=1440,
         )
     except PollingTimeoutError as error:
         try:
@@ -74,6 +80,71 @@ async def _poll_video(cls: type[IO.ComfyNode], request_id: str) -> VideoStatusRe
             f"{error} Topaz may still complete this request and charge for it. "
             f"Contact support with request ID {safe_request_id} before starting another paid request."
         ) from error
+
+
+async def _run_video_job(
+    cls: type[IO.ComfyNode],
+    source_file: BytesIO,
+    source: Input.Video,
+    filters: list[VideoFrameInterpolationFilter | VideoEnhancementFilter],
+    output_resolution: Resolution,
+    output_frame_rate: float,
+) -> IO.NodeOutput:
+    width, height = source.get_dimensions()
+    initial_res = await sync_op(
+        cls,
+        ApiEndpoint(path="/proxy/topaz/video/", method="POST"),
+        response_model=CreateVideoResponse,
+        data=CreateVideoRequest(
+            source=CreateVideoRequestSource(
+                container="mp4",
+                size=get_fs_object_size(source_file),
+                duration=max(1, int(source.get_duration())),
+                frameCount=source.get_frame_count(),
+                frameRate=float(source.get_frame_rate()),
+                resolution=Resolution(width=width, height=height),
+            ),
+            filters=filters,
+            output=OutputInformationVideo(
+                resolution=output_resolution,
+                frameRate=output_frame_rate,
+                audioCodec="AAC",
+                audioTransfer="Copy",
+                dynamicCompressionLevel="High",
+                videoEncoder="H265",
+                videoProfile="Main10",
+            ),
+        ),
+        wait_label="Creating task",
+        final_label_on_success="Task created",
+    )
+    upload_res = await sync_op(
+        cls,
+        ApiEndpoint(path=f"/proxy/topaz/video/{initial_res.requestId}/accept", method="PATCH"),
+        response_model=VideoAcceptResponse,
+        wait_label="Preparing upload",
+        final_label_on_success="Upload started",
+    )
+    if len(upload_res.urls) > 1:
+        raise ValueError("The video file is too large for Topaz. Use a shorter or smaller video.")
+    source_file.seek(0)
+    async with aiohttp.ClientSession(
+        headers={"Content-Type": "video/mp4"}, timeout=aiohttp.ClientTimeout(total=1200), trust_env=True
+    ) as session:
+        async with session.put(upload_res.urls[0], data=source_file, raise_for_status=True) as res:
+            upload_etag = res.headers["Etag"]
+    await sync_op(
+        cls,
+        ApiEndpoint(path=f"/proxy/topaz/video/{initial_res.requestId}/complete-upload", method="PATCH"),
+        response_model=VideoCompleteUploadResponse,
+        data=VideoCompleteUploadRequest(
+            uploadResults=[VideoCompleteUploadRequestPart(partNum=1, eTag=upload_etag)],
+        ),
+        wait_label="Finalizing upload",
+        final_label_on_success="Upload completed",
+    )
+    final_response = await _poll_video(cls, initial_res.requestId)
+    return IO.NodeOutput(await download_url_to_video_output(final_response.download.url))
 
 
 class TopazImageEnhance(IO.ComfyNode):
@@ -865,7 +936,7 @@ class TopazVideoEnhanceV2(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="TopazVideoEnhanceV2",
-            display_name="Topaz Video Enhance",
+            display_name="Topaz Video Enhance (Legacy)",
             category="partner/video/Topaz",
             description="Breathe new life into video with powerful upscaling and recovery technology.",
             inputs=[
@@ -1002,6 +1073,7 @@ class TopazVideoEnhanceV2(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
+            is_deprecated=True,
             price_badge=IO.PriceBadge(
                 depends_on=IO.PriceBadgeDepends(widgets=[
                     "upscaler_model",
@@ -1013,23 +1085,20 @@ class TopazVideoEnhanceV2(IO.ComfyNode):
                   $model := $lookup(widgets, "upscaler_model");
                   $res := $lookup(widgets, "upscaler_model.upscaler_resolution");
                   $interp := $lookup(widgets, "interpolation_model");
-                  $is4k := $contains($res, "4k");
+                  $is4k := $res = "4k (2160p)";
                   $hasInterp := $interp != "disabled";
                   $rates := {
-                    "starlight (astra) fast":     {"hd": 0.43, "uhd": 0.85},
-                    "starlight precise 2.5":      {"hd": 0.70, "uhd": 1.54},
-                    "astra 2":                    {"hd": 1.72, "uhd": 2.85},
-                    "starlight (astra) creative": {"hd": 2.25, "uhd": 3.99}
+                    "starlight (astra) fast":     {"hd": 0.46, "uhd": 1.01},
+                    "starlight precise 2.5":      {"hd": 0.93, "uhd": 2.03},
+                    "astra 2":                    {"hd": 2.41, "uhd": 4.02},
+                    "starlight (astra) creative": {"hd": 3.14, "uhd": 5.61}
                   };
-                  $surcharge := $is4k ? 0.28 : 0.14;
                   $entry := $lookup($rates, $model);
                   $base := $is4k ? $entry.uhd : $entry.hd;
-                  $hi := $base + ($hasInterp ? $surcharge : 0);
+                  $surcharge := $hasInterp ? ($is4k ? 0.19 : 0.05) : 0;
                   $model = "disabled"
                     ? {"type":"text","text":"Interpolation only"}
-                    : ($hasInterp
-                        ? {"type":"text","text":"~" & $string($base) & "–" & $string($hi) & " credits/src frame"}
-                        : {"type":"text","text":"~" & $string($base) & " credits/src frame"})
+                    : {"type":"text","text":"~" & $string($base + $surcharge) & " credits/src frame"}
                 )
                 """,
             ),
@@ -1048,6 +1117,10 @@ class TopazVideoEnhanceV2(IO.ComfyNode):
         if upscaler_choice == "Disabled" and interpolation_choice == "Disabled":
             raise ValueError("There is nothing to do: both upscaling and interpolation are disabled.")
         validate_container_format_is_mp4(video)
+        if any(video.get_active_trim_window()) or video.get_active_crop_rect() is not None:
+            source_file = BytesIO()
+            video.save_to(source_file, format=Types.VideoContainer.MP4)
+            video = InputImpl.VideoFromFile(source_file)
         src_width, src_height = video.get_dimensions()
         src_frame_rate = int(video.get_frame_rate())
         duration_sec = video.get_duration()
@@ -1196,6 +1269,329 @@ class TopazVideoEnhanceV2(IO.ComfyNode):
         return IO.NodeOutput(await download_url_to_video_output(final_response.download.url))
 
 
+class TopazVideoEnhanceV3(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="TopazVideoEnhanceV3",
+            display_name="Topaz Video Enhance",
+            category="partner/video/Topaz",
+            description="Upscale video to FullHD or 4K and smooth its motion with frame interpolation.",
+            inputs=[
+                IO.Video.Input("video"),
+                IO.DynamicCombo.Input(
+                    "upscaler_model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "Starlight 2.7",
+                            [
+                                IO.Combo.Input(
+                                    "upscaler_resolution",
+                                    options=["FullHD (1080p)", "4K (2160p)"],
+                                    tooltip=f"4K is limited to {SL27_MAX_FRAMES_4K} input frames.",
+                                ),
+                                IO.Int.Input(
+                                    "sharpness",
+                                    default=5,
+                                    min=1,
+                                    max=5,
+                                    display_mode=IO.NumberDisplay.slider,
+                                    tooltip="Lower values give a softer look.",
+                                ),
+                            ],
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Starlight Fast 3",
+                            [IO.Combo.Input("upscaler_resolution", options=["FullHD (1080p)", "4K (2160p)"])],
+                        ),
+                        IO.DynamicCombo.Option(
+                            "Astra 2",
+                            [
+                                IO.Combo.Input(
+                                    "upscaler_resolution",
+                                    options=["FullHD (1080p)", "4K (2160p)"],
+                                    tooltip=f"Astra 2 is limited to {AST2_MAX_FRAMES_V3} input frames.",
+                                ),
+                                IO.Float.Input(
+                                    "creativity",
+                                    default=0.5,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.1,
+                                    display_mode=IO.NumberDisplay.slider,
+                                    tooltip="0 stays faithful to the source, 1 adds the most new detail.",
+                                ),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Optional. Describe what is in the video instead of giving instructions.",
+                                ),
+                                IO.Float.Input(
+                                    "sharp",
+                                    default=0.5,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.01,
+                                    display_mode=IO.NumberDisplay.slider,
+                                    tooltip="Sharpness of the source before upscaling: "
+                                    "0 blurs it, 0.5 leaves it unchanged, 1 sharpens it.",
+                                    advanced=True,
+                                ),
+                                IO.Float.Input(
+                                    "realism",
+                                    default=0.0,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.01,
+                                    display_mode=IO.NumberDisplay.slider,
+                                    tooltip="Pulls the result toward photographic realism. 0 uses the model default.",
+                                    advanced=True,
+                                ),
+                            ],
+                        ),
+                        IO.DynamicCombo.Option("Disabled", []),
+                    ],
+                ),
+                IO.DynamicCombo.Input(
+                    "interpolation_model",
+                    options=[
+                        IO.DynamicCombo.Option("Disabled", []),
+                        IO.DynamicCombo.Option(
+                            "apo-8",
+                            [
+                                IO.Int.Input(
+                                    "interpolation_frame_rate",
+                                    default=60,
+                                    min=15,
+                                    max=240,
+                                    display_mode=IO.NumberDisplay.number,
+                                    tooltip="Output frame rate.",
+                                ),
+                                IO.Int.Input(
+                                    "interpolation_slowmo",
+                                    default=1,
+                                    min=1,
+                                    max=16,
+                                    display_mode=IO.NumberDisplay.number,
+                                    tooltip="Slow-motion factor applied to the input video. "
+                                    "For example, 2 makes the output twice as slow and doubles the duration.",
+                                    advanced=True,
+                                ),
+                                IO.Boolean.Input(
+                                    "interpolation_duplicate",
+                                    default=False,
+                                    tooltip="Analyze the input for duplicate frames and remove them.",
+                                    advanced=True,
+                                ),
+                                IO.Float.Input(
+                                    "interpolation_duplicate_threshold",
+                                    default=0.01,
+                                    min=0.001,
+                                    max=0.1,
+                                    step=0.001,
+                                    display_mode=IO.NumberDisplay.number,
+                                    tooltip="Detection sensitivity for duplicate frames.",
+                                    advanced=True,
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(
+                    widgets=["upscaler_model", "upscaler_model.upscaler_resolution", "interpolation_model"],
+                ),
+                expr="""
+                (
+                  $is4k := $lookup(widgets, "upscaler_model.upscaler_resolution") = "4k (2160p)";
+                  $rates := {
+                    "starlight 2.7":    {"hd": 0.93, "uhd": 2.03},
+                    "starlight fast 3": {"hd": 0.93, "uhd": 2.03},
+                    "astra 2":          {"hd": 2.41, "uhd": 4.02}
+                  };
+                  $rate := $lookup($rates, widgets.upscaler_model);
+                  $base := $is4k ? $rate.uhd : $rate.hd;
+                  $interp := widgets.interpolation_model = "disabled" ? 0 : $is4k ? 0.19 : 0.05;
+                  widgets.upscaler_model = "disabled"
+                    ? {"type":"text","text":"Interpolation only"}
+                    : {"type":"text","text":"~" & $string($base + $interp) & " credits/src frame"}
+                )
+                """,
+            ),
+        )
+
+    @classmethod
+    async def execute(
+        cls,
+        video: Input.Video,
+        upscaler_model: dict,
+        interpolation_model: dict,
+    ) -> IO.NodeOutput:
+        upscaler = upscaler_model["upscaler_model"]
+        interpolation = interpolation_model["interpolation_model"]
+        if upscaler == "Disabled" and interpolation == "Disabled":
+            raise ValueError("There is nothing to do: both upscaling and interpolation are disabled.")
+        if upscaler in ("Starlight Fast 3", "Astra 2") and video.get_color_space() in ("HDR", "HDR PQ"):
+            raise ValueError(f"{upscaler} does not support HDR videos. Use Starlight 2.7 or connect an SDR video.")
+        source_file = BytesIO()
+        video.save_to(source_file, format=Types.VideoContainer.MP4)
+        source = InputImpl.VideoFromFile(source_file)
+        width, height = source.get_dimensions()
+        frame_rate = float(source.get_frame_rate())
+        filters = []
+        if upscaler != "Disabled":
+            is_4k = upscaler_model["upscaler_resolution"] == "4K (2160p)"
+            frame_count = source.get_frame_count()
+            if upscaler == "Starlight 2.7":
+                if is_4k and frame_count > SL27_MAX_FRAMES_4K:
+                    raise ValueError(
+                        f"Starlight 2.7 at 4K is limited to {SL27_MAX_FRAMES_4K} input frames; video has {frame_count}. "
+                        "Shorten the clip or choose FullHD (1080p)."
+                    )
+                filters.append(VideoEnhancementFilter(model="sl-2.7", sharpness=upscaler_model["sharpness"]))
+            elif upscaler == "Starlight Fast 3":
+                filters.append(VideoEnhancementFilter(model="slf-3"))
+            else:
+                prompt = upscaler_model["prompt"].strip()
+                validate_string(prompt, max_length=2000)
+                if frame_count > AST2_MAX_FRAMES_V3:
+                    raise ValueError(
+                        f"Astra 2 is limited to {AST2_MAX_FRAMES_V3} input frames; video has {frame_count}. "
+                        "Shorten the clip or use a Starlight model."
+                    )
+                filters.append(
+                    VideoEnhancementFilter(
+                        model="ast-2",
+                        creativity=upscaler_model["creativity"],
+                        prompt=prompt or None,
+                        sharp=upscaler_model["sharp"],
+                        realism=upscaler_model["realism"] or None,
+                    )
+                )
+            short_side, long_side = (2160, 3840) if is_4k else (1080, 1920)
+            scale = min(short_side / min(width, height), long_side / max(width, height))
+            width = round(width * scale / 2) * 2
+            height = round(height * scale / 2) * 2
+        if interpolation != "Disabled":
+            frame_rate = interpolation_model["interpolation_frame_rate"]
+            filters.append(
+                VideoFrameInterpolationFilter(
+                    model=interpolation,
+                    slowmo=interpolation_model["interpolation_slowmo"],
+                    fps=interpolation_model["interpolation_frame_rate"],
+                    duplicate=interpolation_model["interpolation_duplicate"],
+                    duplicate_threshold=interpolation_model["interpolation_duplicate_threshold"],
+                )
+            )
+        return await _run_video_job(
+            cls, source_file, source, filters, Resolution(width=width, height=height), frame_rate
+        )
+
+
+class TopazVideoHyperion(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="TopazVideoHyperion",
+            display_name="Topaz Hyperion Video HDR & Bit Depth",
+            category="partner/video/Topaz",
+            description="Convert SDR video to HDR, or 8-bit video to 10-bit, with Topaz Hyperion. "
+            "Resolution and frame rate stay the same.",
+            inputs=[
+                IO.Video.Input("video", tooltip=f"Up to {HYPERION_MAX_FRAMES} frames."),
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option("Hyperion 3 HDR", []),
+                        IO.DynamicCombo.Option(
+                            "Hyperion 3 Bit-Depth",
+                            [
+                                IO.Float.Input(
+                                    "banding_removal",
+                                    default=0.5,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.01,
+                                    display_mode=IO.NumberDisplay.slider,
+                                ),
+                                IO.Float.Input(
+                                    "noise_removal",
+                                    default=0.0,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.01,
+                                    display_mode=IO.NumberDisplay.slider,
+                                ),
+                                IO.Float.Input(
+                                    "compression_removal",
+                                    default=0.5,
+                                    min=0.0,
+                                    max=1.0,
+                                    step=0.01,
+                                    display_mode=IO.NumberDisplay.slider,
+                                ),
+                            ],
+                        ),
+                    ],
+                    tooltip="HDR: converts SDR video to 10-bit HDR (PQ, BT.2020). "
+                    "Bit-Depth: converts 8-bit video to 10-bit and keeps it SDR.",
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                expr="""{"type":"text","text":"~1.85 (1080p), ~4.05 (4K) credits/src frame"}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, video: Input.Video, model: dict) -> IO.NodeOutput:
+        if model["model"] == "Hyperion 3 HDR":
+            if video.get_color_space() in ("HDR", "HDR PQ"):
+                raise ValueError("This video is already HDR. Hyperion 3 HDR needs an SDR video.")
+            min_frames = 10
+            video_filter = VideoEnhancementFilter(model="hyp-3")
+        else:
+            min_frames = 1
+            video_filter = VideoEnhancementFilter(
+                model="hbd-1",
+                quant_strength=model["banding_removal"],
+                noise_strength=model["noise_removal"],
+                compression_strength=model["compression_removal"],
+            )
+        source_file = BytesIO()
+        video.save_to(source_file, format=Types.VideoContainer.MP4)
+        source = InputImpl.VideoFromFile(source_file)
+        validate_video_frame_count(source, min_frame_count=min_frames, max_frame_count=HYPERION_MAX_FRAMES)
+        width, height = source.get_dimensions()
+        return await _run_video_job(
+            cls,
+            source_file,
+            source,
+            [video_filter],
+            Resolution(width=width, height=height),
+            float(source.get_frame_rate()),
+        )
+
+
 class TopazExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1204,6 +1600,8 @@ class TopazExtension(ComfyExtension):
             TopazImageEnhanceV2,
             TopazVideoEnhance,
             TopazVideoEnhanceV2,
+            TopazVideoEnhanceV3,
+            TopazVideoHyperion,
         ]
 
 
