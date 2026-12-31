@@ -22,6 +22,8 @@ class QwenImageParametersField(BaseModel):
     prompt_extend: bool = Field(True)
     watermark: bool = Field(False)
     negative_prompt: str | None = Field(None)
+    consistent_edit: bool | None = Field(None)
+    force_rgba: bool | None = Field(None)
 
 
 class QwenImageGenerationRequest(BaseModel):

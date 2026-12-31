@@ -101,7 +101,6 @@ from server import PromptServer
 GEMINI_BASE_ENDPOINT = "/proxy/vertexai/gemini"
 GEMINI_FILE_URI_MAX_BYTES = 15 * 1024 * 1024
 GEMINI_INTERACTIONS_ENDPOINT = "/proxy/gemini-interactions"
-GEMINI_DECISIONS_ENDPOINT = "/proxy/gemini-decisions"
 GEMINI_MAX_INPUT_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
 GEMINI_URL_INPUT_BUDGET = 10
 GEMINI_MAX_INLINE_BYTES = 18 * 1024 * 1024
@@ -920,9 +919,9 @@ async def _run_gemini_text(
     if system_prompt:
         gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-    response = await sync_op(
+    response = await router_op(
         cls,
-        endpoint=ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/{model_id}", method="POST"),
+        f"vertexai/{model_id}",
         data=GeminiGenerateContentRequest(
             contents=[
                 GeminiContent(
@@ -2998,9 +2997,9 @@ class GeminiVideoOmniV2(IO.ComfyNode):
                 video_config=GeminiInteractionVideoConfig(task=task) if task != "auto" else None,
             )
 
-        interaction = await sync_op(
+        interaction = await router_op(
             cls,
-            ApiEndpoint(path=GEMINI_INTERACTIONS_ENDPOINT, method="POST"),
+            f"gemini-interactions/{model_id}",
             data=GeminiInteractionRequest(
                 model=model_id,
                 input=parts,
@@ -3008,7 +3007,6 @@ class GeminiVideoOmniV2(IO.ComfyNode):
                 response_format=response_format,
             ),
             response_model=GeminiInteraction,
-            asset_urls=True,
         )
         if interaction.status != "completed":
             model_message = get_text_from_interaction(interaction).strip()
@@ -3083,9 +3081,9 @@ async def _run_gemini_decision(
     question: GeminiDecisionNoulQuestion | GeminiDecisionChoiceQuestion | GeminiDecisionScoreQuestion,
     blocks: list[GeminiInteractionTextPart | GeminiInteractionMediaPart],
 ) -> GeminiDecisionAnswer:
-    response = await sync_op(
+    response = await router_op(
         cls,
-        ApiEndpoint(path=GEMINI_DECISIONS_ENDPOINT, method="POST"),
+        f"gemini-decisions/{model}",
         response_model=GeminiDecisionResponse,
         data=GeminiDecisionRequest(model=model, input=blocks, questions={"answer": question}),
     )
