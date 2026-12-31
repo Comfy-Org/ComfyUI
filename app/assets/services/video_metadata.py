@@ -41,8 +41,17 @@ def extract_video_metadata(
 
     try:
         with av.open(file_path) as container:
+            # Cover art (e.g. JPEG attached to an MP4/AAC file) is exposed as
+            # a video stream flagged as ``attached_pic``; skip it so the first
+            # real video stream is used.
             stream = next(
-                (s for s in container.streams if s.type == "video"), None
+                (
+                    s
+                    for s in container.streams
+                    if s.type == "video"
+                    and not (s.disposition & av.stream.Disposition.attached_pic)
+                ),
+                None,
             )
             if stream is None:
                 return None
