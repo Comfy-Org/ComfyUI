@@ -1,6 +1,7 @@
 import torch
 import comfy.model_management
 import comfy.utils
+from comfy.quant_ops import QuantizedTensor
 import folder_paths
 import os
 import logging
@@ -62,6 +63,8 @@ def calc_lora_model(model_diff, rank, prefix_model, prefix_lora, output_sd, lora
         op = comfy.utils.get_attr(model_diff.model, op_keys[0])
         if hasattr(op, "comfy_cast_weights") and not getattr(op, "comfy_patched_weights", False):
             weight_diff = model_diff.patch_weight_to_device(k, model_diff.load_device, return_weight=True)
+        elif op_keys[1] == "weight" and isinstance(getattr(op, "weight", None), QuantizedTensor):
+            weight_diff = op.weight.dequantize()
         else:
             weight_diff = sd[k]
 

@@ -102,6 +102,29 @@ def test_dynamic_lora_extract_does_not_double_patch_force_loaded_modules(monkeyp
     assert torch.allclose(reconstructed_big, expected_big_up.half().float() @ expected_big_down.half().float(), atol=1e-2)
 
 
+def test_dynamic_lora_extract_dequantizes_force_loaded_weight(monkeypatch):
+    layer = comfy.ops.mixed_precision_ops(compute_dtype=torch.float32).Linear(32, 32, bias=False, device="cpu")
+    layer.load_state_dict({
+        "weight": torch.ones((32, 32), dtype=torch.float8_e4m3fn),
+        "weight_scale": torch.tensor(1.1),
+        "comfy_quant": torch.tensor(list(b'{"format":"float8_e4m3fn"}'), dtype=torch.uint8),
+    })
+    model = nn.Module()
+    model.diffusion_model = nn.Sequential(layer)
+    diff = _make_dynamic_patcher(monkeypatch, model)
+    diff.add_patches({"diffusion_model.0.weight": ("diff", (torch.ones(32, 32),))}, -1.0)
+    diff.load(device_to=diff.load_device)
+    monkeypatch.setattr(comfy.model_management, "load_models_gpu", lambda models: None)
+
+    full = calc_lora_model(diff, 8, "diffusion_model.", "", {}, LORAType.FULL_DIFF)
+    torch.testing.assert_close(full["0.diff"], torch.full((32, 32), 0.1, dtype=torch.float16))
+
+    standard = calc_lora_model(diff, 8, "diffusion_model.", "", {}, LORAType.STANDARD)
+    up, down = extract_lora(layer.weight.dequantize(), 8)
+    torch.testing.assert_close(standard["0.lora_up.weight"], up.half())
+    torch.testing.assert_close(standard["0.lora_down.weight"], down.half())
+
+
 def test_dynamic_model_state_dict_for_saving_before_and_after_restore(monkeypatch):
     turbo = _make_dynamic_patcher(monkeypatch, _ToyDiffusionModel(1.1, 1.2, 2.0))
     base = _make_dynamic_patcher(monkeypatch, _ToyDiffusionModel(1.0, 1.0, 1.5))
