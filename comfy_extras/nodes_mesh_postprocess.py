@@ -488,7 +488,7 @@ def _torch_triangle_bvh(tri):
     """Linear BVH (Karras 2012) over triangle AABBs, pure torch, no external deps
     (the cuMesh approach, in torch). Internal nodes 0..T-2; leaves encoded LEAF+i,
     leaf i holds triangle order[i]. Returns dict(LEAF, left, right, nmin, nmax over
-    2T entries, order, T)."""
+    2T entries, order, T, height)."""
     dev = tri.device
     T = tri.shape[0]
     amin = tri.amin(1)
@@ -573,6 +573,7 @@ def _torch_triangle_bvh(tri):
     del amin, amax
     setm = torch.zeros(2 * T, dtype=torch.bool, device=dev)
     setm[LEAF:] = True
+    height = 1  # Each bottom-up pass adds one level above the leaves.
     for _ in range(128):
         need = ~setm[:T - 1]
         if not bool(need.any()):
@@ -584,7 +585,8 @@ def _torch_triangle_bvh(tri):
         nmin[ii] = torch.minimum(nmin[left[ii]], nmin[right[ii]])
         nmax[ii] = torch.maximum(nmax[left[ii]], nmax[right[ii]])
         setm[ii] = True
-    return dict(LEAF=LEAF, left=left, right=right, nmin=nmin, nmax=nmax, order=order, T=T)
+        height += 1
+    return dict(LEAF=LEAF, left=left, right=right, nmin=nmin, nmax=nmax, order=order, T=T, height=height)
 
 
 def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
@@ -603,9 +605,11 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
     left = bvh['left']
     right = bvh['right']
     order = bvh['order']
-    stack = torch.full((N, max_stack), -1, dtype=torch.int32, device=dev)
+    # DFS keeps at most one pending sibling per ancestor plus the current node.
+    height = bvh['height']
+    stack = torch.empty((min(height, max_stack), N), dtype=torch.int32, device=dev)
     sp = torch.ones(N, dtype=torch.long, device=dev)
-    stack[:, 0] = 0
+    stack[0] = 0
     best = torch.full((N,), 1e30, device=dev)
     bestp = Q.clone()
     bestf = torch.full((N,), -1, dtype=torch.long, device=dev)
@@ -619,7 +623,7 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
     while active.numel() > 0:
         a = active
         qa = Q[a]
-        node = stack[a, sp[a] - 1]
+        node = stack[sp[a] - 1, a]
         sp[a] = sp[a] - 1
         within = aabb_d2(node, qa) < best[a]
         isleaf = node >= LEAF
@@ -645,12 +649,13 @@ def _closest_points_on_mesh_bvh(Q, tri, bvh, max_stack=64, return_face=False):
             near = torch.where(dl <= dr, lc, rc)
             far = torch.where(dl <= dr, rc, lc)
             s0 = sp[gi]
-            stack[gi, s0.clamp(max=max_stack - 1)] = far
-            sp[gi] = (s0 + 1).clamp(max=max_stack)
-            s1 = sp[gi]
-            overflow += int((s1 >= max_stack).sum())
-            stack[gi, s1.clamp(max=max_stack - 1)] = near
-            sp[gi] = (s1 + 1).clamp(max=max_stack)
+            stack[s0, gi] = far
+            s1 = s0 + 1
+            if height > max_stack:
+                overflow += int((s1 >= max_stack).sum())
+                s1.clamp_(max=max_stack - 1)
+            stack[s1, gi] = near
+            sp[gi] = s1 + 1
         active = a[sp[a] > 0]
     if overflow:
         logging.warning(f"[back-project] BVH stack overflow on {overflow} pushes "
