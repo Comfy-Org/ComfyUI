@@ -445,6 +445,16 @@ class PromptServer():
 
             extensions = list(map(lambda f: "/" + os.path.relpath(f, self.web_root).replace("\\", "/"), files))
 
+            if request.headers.get("Accept") != "application/json; extensions=content-scoped-v1":
+                for name, directory in nodes.EXTENSION_WEB_DIRS.items():
+                    root = glob.escape(directory)
+                    prefix = "/extensions/" + urllib.parse.quote(name) + "/"
+                    extensions.extend(
+                        prefix + os.path.relpath(file, directory).replace("\\", "/")
+                        for file in glob.iglob(os.path.join(root, "**/*.js"), recursive=True)
+                    )
+                return web.json_response(extensions, headers={"Vary": "Accept"})
+
             for name in nodes.EXTENSION_WEB_DIRS:
                 try:
                     manifest = await asyncio.to_thread(
@@ -460,7 +470,7 @@ class PromptServer():
                     if relative.endswith(".js")
                 )
 
-            return web.json_response(extensions)
+            return web.json_response(extensions, headers={"Vary": "Accept"})
 
         def get_dir_by_type(dir_type):
             if dir_type is None:

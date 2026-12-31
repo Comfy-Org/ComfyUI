@@ -1,4 +1,5 @@
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from aiohttp import web
@@ -20,6 +21,39 @@ def write(root: Path, relative: str, body: str) -> None:
     target = root / relative
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(body)
+
+
+@pytest.mark.asyncio
+async def test_extension_manifest_defaults_to_legacy_paths(aiohttp_client, tmp_path, monkeypatch):
+    from comfy.cli_args import args
+
+    monkeypatch.setattr(args, "cpu", True)
+    import server
+
+    root = tmp_path / "pack"
+    write(root, "main.js", "import './nested/extra.js'")
+    write(root, "nested/extra.js", "export {}")
+    monkeypatch.setattr(server.nodes, "EXTENSION_WEB_DIRS", {"test pack": str(root)})
+    monkeypatch.setattr(args, "front_end_root", str(tmp_path))
+    prompt_server = server.PromptServer(None, MagicMock(enabled=False))
+    prompt_server.add_routes()
+    client = await aiohttp_client(prompt_server.app)
+
+    legacy = await client.get("/api/extensions")
+    assert legacy.status == 200
+    assert legacy.headers["Vary"] == "Accept"
+    assert set(await legacy.json()) == {
+        "/extensions/test%20pack/main.js",
+        "/extensions/test%20pack/nested/extra.js",
+    }
+
+    scoped = await client.get(
+        "/api/extensions", headers={"Accept": "application/json; extensions=content-scoped-v1"}
+    )
+    assert scoped.status == 200
+    assert scoped.headers["Vary"] == "Accept"
+    prefix = "/extensions/" + content_scoped_pack("test pack", extension_content_revision(root))
+    assert set(await scoped.json()) == {prefix + "/main.js", prefix + "/nested/extra.js"}
 
 
 def test_revision_is_deterministic_and_covers_the_whole_pack(tmp_path):
