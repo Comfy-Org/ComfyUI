@@ -341,6 +341,20 @@ class Trellis2ShapeSLAT(Trellis2SLAT):
         5.634698, 5.235274, 6.110351, 5.511298, 6.237273, 4.879207, 5.347008, 5.405691
     ])[None]
 
+class SDForcerShapeSLAT(Trellis2SLAT):
+    latents_mean = torch.tensor([
+        0.670577, 0.205280, -0.767603, -0.362902, 0.901043, 0.245605, 1.117375, -1.249344,
+        -0.190742, 1.932741, 0.101469, -1.922972, 0.512567, -1.609075, -1.632607, -0.517529,
+        0.311964, -2.102067, 1.138066, -0.114862, 3.467768, 1.079536, -1.033544, -1.205845,
+        0.155201, 1.962890, 1.817231, 0.168129, 0.135826, -3.031745, -2.989908, 1.002888
+    ])[None]
+    latents_std = torch.tensor([
+        4.293277, 3.640921, 3.804699, 3.666116, 4.022586, 3.090381, 4.082260, 4.229364,
+        3.854713, 4.333575, 3.424147, 3.968760, 3.833417, 4.055243, 4.354337, 3.404195,
+        3.186997, 3.584109, 4.666026, 4.429668, 3.393401, 4.237306, 4.047193, 4.186072,
+        3.986052, 4.177143, 4.626183, 4.080827, 5.023626, 3.535274, 3.711989, 4.296665
+    ])[None]
+
 class Trellis2TexSLAT(Trellis2SLAT):
     latents_mean = torch.tensor([
         3.501659, 2.212398, 2.226094, 0.251093, -0.026248, -0.687364, 0.439898, -0.928075,
@@ -1070,11 +1084,18 @@ class QwenImage21(LatentFormat):
             3.8747, 3.7608, 3.5735, 3.1490, 3.7662, 3.6746, 3.4563, 3.8161,
         ]).view(1, self.latent_channels, 1, 1)
 
+    def _stats(self, latent):
+        # per-channel stats broadcast over the trailing dims, also for a latent holding several target images
+        shape = (1, self.latent_channels) + (1,) * (latent.ndim - 2)
+        return self.latents_mean.view(shape).to(latent.device, latent.dtype), self.latents_std.view(shape).to(latent.device, latent.dtype)
+
     def process_in(self, latent):
-        return (latent - self.latents_mean.to(latent.device, latent.dtype)) / self.latents_std.to(latent.device, latent.dtype)
+        mean, std = self._stats(latent)
+        return (latent - mean) / std
 
     def process_out(self, latent):
-        return latent * self.latents_std.to(latent.device, latent.dtype) + self.latents_mean.to(latent.device, latent.dtype)
+        mean, std = self._stats(latent)
+        return latent * std + mean
 
 class HunyuanImage21Refiner(LatentFormat):
     latent_channels = 64
