@@ -1,5 +1,7 @@
 """Tests for LoadImage handling of an empty (unset) file selection."""
 
+import sys
+
 import pytest
 import torch
 
@@ -43,6 +45,7 @@ class TestLoadImageEmptySelection:
 class TestLoadImageWhitespaceOnlyFilename:
     """A whitespace-only name is legal on some filesystems: keep it when the file exists."""
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows strips trailing spaces from file names")
     def test_existing_whitespace_only_file_passes_validation(self, tmp_path, monkeypatch):
         blank = tmp_path / " "
         blank.write_bytes(b"not really an image")

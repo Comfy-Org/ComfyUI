@@ -1757,10 +1757,7 @@ def _loadimage_is_empty_selection(image):
         return True
     if str(image).strip():
         return False
-    try:
-        return not folder_paths.exists_annotated_filepath(image)
-    except Exception:
-        return True
+    return not folder_paths.exists_annotated_filepath(image)
 
 
 class LoadImage:
