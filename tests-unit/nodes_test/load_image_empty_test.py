@@ -14,6 +14,7 @@ _HAS_ACCELERATOR = (
 if not _HAS_ACCELERATOR:
     cli_args.cpu = True
 
+import folder_paths  # noqa: E402
 from nodes import LoadImage, _LOADIMAGE_NO_SELECTION_MSG  # noqa: E402
 
 EMPTY_SELECTIONS = ["", " ", "\t"]
@@ -37,3 +38,19 @@ class TestLoadImageEmptySelection:
     def test_validate_inputs_still_rejects_missing_file(self):
         result = LoadImage.VALIDATE_INPUTS("definitely_not_a_real_file.png")
         assert result.startswith("Invalid image file")
+
+
+class TestLoadImageWhitespaceOnlyFilename:
+    """A whitespace-only name is legal on some filesystems: keep it when the file exists."""
+
+    def test_existing_whitespace_only_file_passes_validation(self, tmp_path, monkeypatch):
+        blank = tmp_path / " "
+        blank.write_bytes(b"not really an image")
+        monkeypatch.setattr(folder_paths, "get_input_directory", lambda: str(tmp_path))
+        assert LoadImage.VALIDATE_INPUTS(" ") is True
+        assert LoadImage.IS_CHANGED(" ") != ""
+
+    def test_missing_whitespace_only_name_still_reports_no_selection(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(folder_paths, "get_input_directory", lambda: str(tmp_path))
+        assert LoadImage.VALIDATE_INPUTS(" ") == _LOADIMAGE_NO_SELECTION_MSG
+        assert LoadImage.IS_CHANGED(" ") == ""

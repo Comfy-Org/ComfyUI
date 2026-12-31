@@ -1747,6 +1747,22 @@ class PreviewImage(SaveImage):
 _LOADIMAGE_NO_SELECTION_MSG = "LoadImage: no image file selected. Choose a file or bypass the node."
 
 
+def _loadimage_is_empty_selection(image):
+    """True when the widget holds no usable selection.
+
+    A blank value names nothing unless a file with that exact (whitespace-only) name exists,
+    which is legal on some filesystems -- such a name keeps working.
+    """
+    if not image:
+        return True
+    if str(image).strip():
+        return False
+    try:
+        return not folder_paths.exists_annotated_filepath(image)
+    except Exception:
+        return True
+
+
 class LoadImage:
     @classmethod
     def INPUT_TYPES(s):
@@ -1766,7 +1782,7 @@ class LoadImage:
 
     def load_image(self, image):
         """Load an image file, rejecting an empty selection before any file access."""
-        if not image or not str(image).strip():
+        if _loadimage_is_empty_selection(image):
             raise ValueError(_LOADIMAGE_NO_SELECTION_MSG)
         image_path = folder_paths.get_annotated_filepath(image)
 
@@ -1814,7 +1830,7 @@ class LoadImage:
     @classmethod
     def IS_CHANGED(s, image):
         """Cache key is the file's SHA-256; an empty selection never hits the cache."""
-        if not image or not str(image).strip():
+        if _loadimage_is_empty_selection(image):
             return ""
         image_path = folder_paths.get_annotated_filepath(image)
         m = hashlib.sha256()
@@ -1825,7 +1841,7 @@ class LoadImage:
     @classmethod
     def VALIDATE_INPUTS(s, image):
         """Reject an empty selection and unresolvable files before execution."""
-        if not image or not str(image).strip():
+        if _loadimage_is_empty_selection(image):
             return _LOADIMAGE_NO_SELECTION_MSG
 
         if not folder_paths.exists_annotated_filepath(image):
