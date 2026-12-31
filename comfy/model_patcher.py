@@ -1005,7 +1005,7 @@ class ModelPatcher:
                     sort_criteria = (module_offload_mem >= 64 * 1024, -module_offload_mem)
                 else:
                     sort_criteria = (module_offload_mem,)
-                loading.append(sort_criteria + (module_mem, n, m, params))
+                loading.append(sort_criteria + (module_mem, n, m, tuple(params)))
         return loading
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False):
@@ -1096,8 +1096,8 @@ class ModelPatcher:
                     if m.comfy_patched_weights == True:
                         continue
 
-                for param, param_value in params.items():
-                    if hasattr(m, "comfy_cast_weights") and getattr(param_value, "is_meta", False):
+                for param in params:
+                    if hasattr(m, "comfy_cast_weights") and getattr(getattr(m, param, None), "is_meta", False):
                         comfy.ops.disable_weight_init._zero_init_parameter(m, param)
                     key = key_param_name_to_key(n, param)
                     self.unpin_weight(key)
