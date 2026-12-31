@@ -109,7 +109,7 @@ class BOFTAdapter(WeightAdapterBase):
                 )
 
             if rescale is not None:
-                inp = inp * rescale
+                inp = inp * rescale.to(device=inp.device, dtype=inp.dtype)
 
             lora_diff = inp - org
             lora_diff = comfy.model_management.cast_to_device(

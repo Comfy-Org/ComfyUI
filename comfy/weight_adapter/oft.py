@@ -232,9 +232,12 @@ class OFTAdapter(WeightAdapterBase):
             _, *shape = weight.shape
             lora_diff = torch.einsum(
                 "k n m, k n ... -> k m ...",
-                (r * strength) - strength * I_w,
+                r - I_w,
                 weight.view(block_num, block_size, *shape),
             ).view(-1, *shape)
+            if rescale is not None:
+                rescale_w = rescale.to(device=weight.device, dtype=weight.dtype)
+                lora_diff = rescale_w * lora_diff + (rescale_w - 1) * weight
             if dora_scale is not None:
                 weight = weight_decompose(
                     dora_scale,
