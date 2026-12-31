@@ -16,6 +16,9 @@ from comfy_api_nodes.apis.hunyuan3d import (
     Hunyuan3D36ViewImage,
     Hunyuan3DPolygenMeshRequest,
     Hunyuan3DPolygenMeshResult,
+    Hunyuan3DUVFile,
+    Hunyuan3DUVRequest,
+    Hunyuan3DUVResult,
     Hunyuan3DViewImage,
     InputGenerateType,
     ResultFile3D,
@@ -1179,6 +1182,95 @@ class TencentHunyuan3DPolygenMesh30Node(IO.ComfyNode):
         )
 
 
+class TencentHunyuan3DUV40Node(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="TencentHunyuan3DUV40Node",
+            display_name="Hy3D UV 4.0",
+            category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D", "uv unwrap", "unwrap", "uv map", "uv layout"],
+            description="Unwrap a 3D model into a new UV layout. "
+            "Textures, materials and rigging are not kept. "
+            "Input up to 30,000 triangles, fewer than 100 separate parts and 60 MB.",
+            inputs=[
+                IO.MultiType.Input(
+                    "model_3d",
+                    types=[IO.File3DGLB, IO.File3DOBJ, IO.File3DFBX, IO.File3DAny],
+                    tooltip="3D model in GLB, OBJ or FBX format.",
+                ),
+                IO.Boolean.Input(
+                    "auto_smoothing",
+                    default=False,
+                    tooltip="On: edges sharper than 30 degrees are shaded hard. "
+                    "Off: the whole model is shaded smooth.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+            ],
+            outputs=[
+                IO.File3DOBJ.Output(display_name="OBJ"),
+                IO.File3DFBX.Output(display_name="FBX"),
+                IO.Image.Output(display_name="uv_image"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(expr='{"type":"usd","usd":0.429}'),
+        )
+
+    SUPPORTED_FORMATS = {"glb", "obj", "fbx"}
+
+    @classmethod
+    async def execute(
+        cls,
+        model_3d: Types.File3D,
+        auto_smoothing: bool,
+        seed: int,
+    ) -> IO.NodeOutput:
+        _ = seed
+        if model_3d is None:
+            raise ValueError("model_3d is empty; choose a model file in the linked loader.")
+        file_format = model_3d.format.lower()
+        if file_format not in cls.SUPPORTED_FORMATS:
+            raise ValueError(
+                f"Unsupported file format: '{file_format}'. "
+                f"Supported formats: {', '.join(sorted(cls.SUPPORTED_FORMATS))}."
+            )
+        result = await router_op(
+            cls,
+            "tencent/hy-3d-uv-4.0",
+            response_model=Hunyuan3DUVResult,
+            data=Hunyuan3DUVRequest(
+                file=Hunyuan3DUVFile(
+                    type=file_format.upper(),
+                    url=await upload_3d_model_to_comfyapi(cls, model_3d, file_format),
+                ),
+                enable_auto_smoothing=auto_smoothing,
+            ),
+        )
+        files = result.data
+        if not (files.obj_url and files.fbx_url):
+            raise ValueError("Tencent did not return both model files.")
+        return IO.NodeOutput(
+            await download_url_to_file_3d(files.obj_url, "obj"),
+            await download_url_to_file_3d(files.fbx_url, "fbx"),
+            await download_url_to_image_tensor(files.uv_image_url) if files.uv_image_url else torch.zeros(1, 1, 1, 3),
+        )
+
+
 class TencentHunyuan3DExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1192,6 +1284,7 @@ class TencentHunyuan3DExtension(ComfyExtension):
             Tencent3DPartNode,
             TencentSmartTopologyNode,
             TencentHunyuan3DPolygenMesh30Node,
+            TencentHunyuan3DUV40Node,
         ]
 
 
