@@ -374,3 +374,74 @@ def test_bypassed_fc2_releases_gate_and_value_before_projection(monkeypatch):
     finally:
         hook.eject()
     assert len(expanded) == 1
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_projection_rows_do_not_grow_with_the_sequence(monkeypatch, fused, quantized):
+    block = make_block(quantized=quantized)
+    x, t_emb, segments = torch.randn(301, HIDDEN), torch.randn(2, T_DIM), segments_for("mixed", 301)
+    expected = reference(block, x, t_emb, segments, fake_attention)
+    monkeypatch.setattr(h3, "MLP_MAX_ROWS", 70)
+    rows = []
+    block.mlp.fc1.register_forward_hook(lambda m, inputs, out: rows.append(out.shape[0]))
+    if not fused:
+        block.mlp.register_forward_hook(lambda m, inputs, out: None)
+    actual = block(x.clone(), t_emb, segments, None, attention=fake_attention)
+    assert sum(rows) == 301 and max(rows) <= 70
+    assert (actual - expected).square().mean().sqrt() < 1e-3 * expected.square().mean().sqrt()
+
+
+@pytest.mark.parametrize("pdd_steps", [1, 4])
+@pytest.mark.parametrize("per_token", [False, True])
+def test_final_layer_rows_do_not_grow_with_the_sequence(monkeypatch, per_token, pdd_steps):
+    torch.manual_seed(0)
+    layer = h3.FinalLayer(HIDDEN, T_DIM, 96, 32, 1e-6, pdd_steps=pdd_steps, dtype=torch.bfloat16, device="cpu",
+                          operations=comfy.ops.manual_cast).requires_grad_(False).eval()
+    for p in layer.parameters():
+        p.copy_(torch.randn(p.shape) * 0.3)
+    x, t_emb = torch.randn(340, HIDDEN).bfloat16(), torch.randn(3, T_DIM).bfloat16()
+    row = torch.randint(0, 3, (301,), generator=torch.Generator().manual_seed(1)) if per_token else 2
+    grids = (h3.pdd_grid(pdd_steps, 12.0), h3.pdd_grid(pdd_steps, 4.0))
+
+    def run():
+        return layer(x, t_emb, (39, 340, row), (20, 39, 1), torch.tensor(1.0), torch.tensor([1.0, 0.5, 0.0]), grids)
+
+    expected = run()
+    monkeypatch.setattr(h3, "MLP_MAX_ROWS", 70)
+    rows = []
+    layer.norm.register_forward_hook(lambda m, inputs, out: rows.append(out.shape[0]))
+    actual = run()
+    assert sum(rows) == 320 and max(rows) <= 70
+    for a, b in zip(actual, expected):
+        torch.testing.assert_close(a, b, rtol=1e-5, atol=1e-5)
+
+
+def test_final_layer_training_keeps_one_piece(monkeypatch):
+    monkeypatch.setattr(h3, "MLP_MAX_ROWS", 16)
+    monkeypatch.setattr(comfy.model_management, "in_training", True)
+    layer = h3.FinalLayer(HIDDEN, T_DIM, 96, None, 1e-6, dtype=torch.float32, device="cpu", operations=comfy.ops.manual_cast)
+    for p in layer.parameters():
+        nn.init.normal_(p, std=0.1)
+    rows = []
+    layer.video_out.register_forward_hook(lambda m, inputs, out: rows.append(out.shape[0]))
+    out, = layer(torch.randn(80, HIDDEN), torch.randn(1, T_DIM), (10, 80, 0), None, None, None, (None,))
+    out.sum().backward()
+    assert rows == [70] and layer.video_out.weight.grad is not None
+
+
+@torch.inference_mode()
+def test_bypassed_fc2_keeps_the_row_bound(monkeypatch):
+    block = make_block(quantized=True)
+    monkeypatch.setattr(comfy.model_management, "get_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(h3, "MLP_MAX_ROWS", 70)
+    weights = (torch.randn(HIDDEN, 4) * 0.1, torch.randn(4, FFN) * 0.1, 4.0, None, None, None)
+    hook = BypassForwardHook(block.mlp.fc2, LoRAAdapter(set(), weights))
+    rows = []
+    block.mlp.fc1.register_forward_hook(lambda m, inputs, out: rows.append(out.shape[0]))
+    hook.inject()
+    try:
+        block(torch.randn(301, HIDDEN), torch.randn(2, T_DIM), segments_for("mixed", 301), None, attention=fake_attention)
+    finally:
+        hook.eject()
+    assert sum(rows) == 301 and max(rows) <= 70
