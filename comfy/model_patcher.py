@@ -55,9 +55,6 @@ class PromptModelTracker:
     def __init__(self):
         self.models = {}
 
-    def start(self):
-        self.end()
-
     def add(self, outputs):
         if isinstance(outputs, collections.abc.Mapping):
             outputs = outputs.values()
@@ -86,12 +83,13 @@ class PromptModelTracker:
                 if not isinstance(model, ModelPatcher) or not model.is_dynamic():
                     continue
                 key = (id(model.model), model.load_device)
-                self.models[key] = model
-                model.set_in_use_by_current_prompt(True)
+                if key not in self.models:
+                    model.acquire_prompt_ref()
+                    self.models[key] = model
 
     def end(self):
         for model in self.models.values():
-            model.set_in_use_by_current_prompt(False)
+            model.release_prompt_ref()
         self.models.clear()
 
 def set_model_options_patch_replace(model_options, patch, name, block_name, number, transformer_index=None):
@@ -971,9 +969,11 @@ class ModelPatcher:
         for key in list(self.pinned):
             self.unpin_weight(key)
 
-    def _load_list(self, for_dynamic=False, default_device=None):
+    def _load_list(self, for_dynamic=False, default_device=None, modules=None):
         loading = []
         for n, m in self.model.named_modules():
+            if modules is not None and m not in modules:
+                continue
             default = False
             params = { name: param for name, param in m.named_parameters(recurse=False) }
             for name, param in m.named_parameters(recurse=True):
@@ -1822,7 +1822,8 @@ class ModelPatcherDynamic(ModelPatcher):
                 "hostbufs_initialized": False,
                 "failed": False,
                 "active": False,
-                "current_prompt": False,
+                "prompt_refs": 0,
+                "load_modules": None,
             }
 
     def is_dynamic(self):
@@ -1848,8 +1849,13 @@ class ModelPatcherDynamic(ModelPatcher):
             for module, _ in pin_state[subset][1]:
                 comfy.pinned_memory.flush_pin(module, module._pins[subset])
 
-    def set_in_use_by_current_prompt(self, in_use):
-        self.model.dynamic_pins[self.load_device]["current_prompt"] = in_use
+    def acquire_prompt_ref(self):
+        self.model.dynamic_pins[self.load_device]["prompt_refs"] += 1
+
+    def release_prompt_ref(self):
+        pin_state = self.model.dynamic_pins[self.load_device]
+        assert pin_state["prompt_refs"] > 0
+        pin_state["prompt_refs"] -= 1
 
     def _vbar_get(self, create=False):
         if self.load_device == torch.device("cpu"):
@@ -1949,8 +1955,21 @@ class ModelPatcherDynamic(ModelPatcher):
         with self.use_ejected():
             self.unpatch_hooks()
 
-            vbar = self._vbar_get(create=True)
             pin_state = self.model.dynamic_pins[self.load_device]
+            get_modules = getattr(self.model, "get_dynamic_vram__modules", None)
+            modules = None if get_modules is None else frozenset(m for root in get_modules() for m in root.modules())
+            if modules != pin_state["load_modules"] and self._vbar_get() is not None:
+                comfy.model_management.synchronize()
+                comfy.model_prefetch.cleanup_prefetch_queues()
+                for m in self.model.modules():
+                    for name in ("_v", "_v_block", "_v_signature", "_v_weight", "_v_bias"):
+                        m.__dict__.pop(name, None)
+                    group = getattr(m, "_combined_linear", None)
+                    if group is not None:
+                        group._v = group._v_weight = None
+                self.model.dynamic_vbars.pop(self.load_device).close()
+            pin_state["load_modules"] = modules
+            vbar = self._vbar_get(create=True)
             if not pin_state["hostbufs_initialized"]:
                 hostbuf_size = comfy.model_management.pinned_hostbuf_size(self.model_size())
                 pin_state["weights"] = (comfy_aimdo.host_buffer.HostBuffer(0, 64 * 1024 * 1024, hostbuf_size), [], [-1], [0], [0], {})
@@ -1965,7 +1984,7 @@ class ModelPatcherDynamic(ModelPatcher):
             if vbar is not None:
                 vbar.prioritize()
 
-            loading = self._load_list(for_dynamic=True, default_device=device_to)
+            loading = self._load_list(for_dynamic=True, default_device=device_to, modules=modules)
             loading.sort()
 
             get_units = getattr(self.model, "get_dynamic_vram__units", None)
@@ -2100,6 +2119,8 @@ class ModelPatcherDynamic(ModelPatcher):
 
             for key, buf in self.model.named_buffers(recurse=True):
                 module, buf_name = comfy.utils.resolve_attr(self.model, key)
+                if modules is not None and module not in modules:
+                    continue
                 if key not in self.backup_buffers:
                     self.backup_buffers[key] = (module, buf)
                 model_dtype = getattr(module, buf_name + "_comfy_model_dtype", None)

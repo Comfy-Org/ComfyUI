@@ -8,6 +8,14 @@ if not torch.cuda.is_available():
 import nodes  # noqa: E402
 
 
+def test_invert_mask_inverts_all_four_columns():
+    mask = torch.rand(2, 3, 4)
+
+    result, = nodes.ImageInvert.execute(mask).result
+
+    assert torch.equal(result, 1.0 - mask)
+
+
 def test_invert_rgb_inverts_every_channel():
     image = torch.rand(1, 4, 4, 3)
 

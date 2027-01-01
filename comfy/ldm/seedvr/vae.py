@@ -503,7 +503,7 @@ def _frame_chunked(owner, run, source, chunk, memory_state, memory_cache, frame_
     outs = []
     try:
         pieces = list(source.pop().split(chunk, dim=2))
-        if memory_cache.offload and pieces[0].is_contiguous(memory_format=_CL):
+        if memory_cache.offload and pieces[0].is_cuda and pieces[0].is_contiguous(memory_format=_CL):
             # the rest waits in host memory, fetched a chunk ahead: resident, the whole input sat
             # under every chunk's peak (2.5 GiB for the decoder's tail at 1080p)
             pieces[0] = pieces[0].clone(memory_format=_CL)

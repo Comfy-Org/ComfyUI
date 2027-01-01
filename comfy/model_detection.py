@@ -139,6 +139,10 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
             if key in state_dict_keys:
                 unet_config["image_attn_mode_{}".format(name)] = "proj"
                 unet_config["proj_in_channels_{}".format(name)] = proj_in_channels
+        if any('{}{}.ml_adapter.weight'.format(key_prefix, sub) in state_dict_keys for sub in ("img2shape", "shape2txt")):  # SDForcer
+            unet_config["ml_in_channels"] = 3088
+            unet_config["visibility_channels"] = 2
+            unet_config["texture_guide_channels"] = 34
         return unet_config
 
     if '{}transformer.rotary_pos_emb.inv_freq'.format(key_prefix) in state_dict_keys: #stable audio dit
@@ -826,6 +830,10 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["guidance_embed"] = "{}guidance_in.in_layer.weight".format(key_prefix) in state_dict_keys
         return dit_config
 
+    if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys and f"{key_prefix}decoder.input_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
+        return {"image_model": "direct3d_v3", "depth": count_blocks(state_dict_keys, f"{key_prefix}blocks.{{}}."),
+                "decoder_channels": state_dict[f"{key_prefix}decoder.input_proj.weight"].shape[0]}
+
     if f"{key_prefix}t_embedder.mlp.2.weight" in state_dict_keys and f"{key_prefix}blocks.0.attn1.k_norm.weight" in state_dict_keys:  # Hunyuan 3D 2.1
         dit_config = {}
         dit_config["image_model"] = "hunyuan3d2_1"
@@ -1023,11 +1031,13 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
             dit_config["default_ref_method"] = "negative_index"
         return dit_config
 
-    if '{}embed_image_indicator.weight'.format(key_prefix) in state_dict_keys:  # Ideogram 4
+    if '{}embed_image_indicator.weight'.format(key_prefix) in state_dict_keys and '{}final_layer.linear.weight'.format(key_prefix) in state_dict_keys:  # Ideogram 4
         dit_config = {}
         dit_config["image_model"] = "ideogram4"
-        dit_config["in_channels"] = state_dict['{}input_proj.weight'.format(key_prefix)].shape[1]
+        dit_config["in_channels"] = state_dict['{}final_layer.linear.weight'.format(key_prefix)].shape[0]
         dit_config["num_layers"] = count_blocks(state_dict_keys, '{}layers.'.format(key_prefix) + '{}.')
+        if '{}ref_latent_proj.weight'.format(key_prefix) in state_dict_keys:  # Ideogram 4.6: reference tokens are 2x2 groups of latent tokens
+            dit_config["ref_in_channels"] = dit_config["in_channels"] * 4
         return dit_config
 
     if ('{}perceiver.latent_queries'.format(key_prefix) in state_dict_keys and '{}layers.0.attention.qkv.weight'.format(key_prefix) in state_dict_keys and '{}final_layer.linear.weight'.format(key_prefix) in state_dict_keys
@@ -1072,6 +1082,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         table_key = '{}adaln_t_table'.format(key_prefix)
         if table_key in state_dict_keys:  # adaln over a precomputed basis of the time-embedding curve, no time embedder
             dit_config["adaln_curve_grid"], dit_config["adaln_curve_dim"] = state_dict[table_key].shape
+        dit_config["gate_compress"] = '{}transformer_blocks.0.attn.to_gate_compress.weight'.format(key_prefix) in state_dict_keys  # VSA-trained
+        if metadata is not None and "config" in metadata:  # a PDD student declares its sigma grid (pdd_sigmas)
+            dit_config.update(json.loads(metadata["config"]).get("transformer", {}))
         return dit_config
 
     if '{}txtfusion.projector.weight'.format(key_prefix) in state_dict_keys:  # Krea 2 (K2)
@@ -1107,6 +1120,16 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
         return dit_config
 
+    kandinsky_imagesr_keys = ('visual_embeddings.in_layer.bias', 'visual_transformer_blocks.0.feed_forward.in_layer.weight', 'visual_transformer_blocks.0.visual_modulation_table')
+    if all('{}{}'.format(key_prefix, k) in state_dict_keys for k in kandinsky_imagesr_keys): # text-free Kandinsky 5 with baked modulation
+        dit_config = {}
+        dit_config["image_model"] = "kandinsky5"
+        dit_config["use_text"] = False
+        dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
+        dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        return dit_config
+
     if '{}encoder.lyric_encoder.layers.0.input_layernorm.weight'.format(key_prefix) in state_dict_keys:
         dit_config = {}
         dit_config["audio_model"] = "ace1.5"
@@ -1120,6 +1143,9 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["encoder_intermediate_size"] = state_dict['{}encoder.lyric_encoder.layers.0.mlp.gate_proj.weight'.format(key_prefix)].shape[0]
         dit_config["num_dit_layers"] = count_blocks(state_dict_keys, '{}decoder.layers.'.format(key_prefix) + '{}.')
         return dit_config
+
+    if '{}embeddings.hk_music_token_pair_proj.weight'.format(key_prefix) in state_dict_keys and '{}layers.23.refiner_key'.format(key_prefix) in state_dict_keys:
+        return {"audio_model": "ace_music_flash"}
 
     if '{}encoder.pan_blocks.1.cv4.conv.weight'.format(key_prefix) in state_dict_keys: # RT-DETR_v4
         dit_config = {}

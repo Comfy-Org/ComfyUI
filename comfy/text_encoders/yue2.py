@@ -3,7 +3,6 @@
 import logging
 
 import torch
-from tokenizers import Tokenizer
 
 import comfy.model_management
 import comfy.model_prefetch
@@ -11,6 +10,7 @@ import comfy.ops
 import comfy.utils
 from comfy.ldm.yue2.model import model_config
 from comfy.text_encoders.llama import FixedKV, Llama2_, rope_matrix
+from comfy.text_encoders.tokenizer import tokenizer_from_json
 
 
 EOD = 151643
@@ -70,13 +70,13 @@ class YuE2Tokenizer:
         data = tokenizer_data["yue2_tokenizer_json"]
         if torch.is_tensor(data):
             data = data.numpy().tobytes()
-        self.tokenizer_json = data
-        self.tokenizer = Tokenizer.from_str(data.decode("utf-8"))
+        self.tokenizer_json = data.encode("utf-8") if isinstance(data, str) else data
+        self.tokenizer = tokenizer_from_json(data)
 
     def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
         cot = kwargs.get("cot", "full")
         prompt = f"{INSTRUCTIONS[cot]}\n[Tags]\n{text}\n[Lyrics]\n{kwargs.get('lyrics', '')}\n"
-        return {
+        tokens = {
             "prefix": [EOD] + self.tokenizer.encode(prompt).ids + [ABC_START],
             "negative": [EOD] + self.tokenizer.encode(INSTRUCTIONS[cot]).ids,
             "abc_ids": self.tokenizer.encode(kwargs.get("abc", "")).ids,
@@ -90,6 +90,12 @@ class YuE2Tokenizer:
             "penalty_window": kwargs.get("penalty_window", 100),
             "cfg_scale": kwargs.get("cfg_scale", 1.01 if cot == "off" else 1.0),
         }
+        if "audio_codes" in kwargs:
+            codes = kwargs["audio_codes"]
+            if not all(isinstance(code, int) and 0 <= code < CODEC_SIZE for code in codes):
+                raise ValueError(f"YuE2 audio codes must be integers between 0 and {CODEC_SIZE - 1}.")
+            tokens["semantic"] = [CODEC_OFFSET + code for code in codes]
+        return tokens
 
     def state_dict(self):
         return {"yue2_tokenizer_json": torch.frombuffer(bytearray(self.tokenizer_json), dtype=torch.uint8)}
@@ -127,10 +133,18 @@ class YuE2TEModel(torch.nn.Module):
         return self.load_state_dict(state_dict, strict=False, assign=getattr(self, "can_assign_sd", False))
 
     def memory_estimation_function(self, tokens, device=None):
+        if not tokens:  # Loading for export without a prompt.
+            return 0
         config = self.config
         abc_length = 0 if tokens["cot"] == "off" else len(tokens["abc_ids"])
-        length = min(config.max_position_embeddings, len(tokens["prefix"]) + abc_length + tokens["max_tokens"] + 2)
-        branches = 1 if tokens["cfg_scale"] == 1.0 else 2
+        prefix_length = len(tokens["prefix"]) + abc_length + 2
+        if "semantic" in tokens:
+            _, end = chunk_ranges(len(tokens["semantic"]), prefix_length, config.max_position_embeddings)[0]
+            length = prefix_length + end + 1
+            branches = 1
+        else:
+            length = min(config.max_position_embeddings, prefix_length + tokens["max_tokens"])
+            branches = 1 if tokens["cfg_scale"] == 1.0 else 2
         dtype = torch.bfloat16 if comfy.model_management.should_use_bf16(device) else torch.float32
         cache = branches * 2 * config.num_hidden_layers * config.num_key_value_heads * config.head_dim * length
         prefill = branches * (length * length + length * (config.intermediate_size * 3 + config.hidden_size * 8))
@@ -254,16 +268,11 @@ class YuE2TEModel(torch.nn.Module):
         )
         return ids
 
-    def encode_token_weights(self, tokens):
-        device = self.execution_device
-        dtype = torch.bfloat16 if comfy.model_management.should_use_bf16(device) else torch.float32
-        prefix = tokens["prefix"]
-        abc_ids = tokens["abc_ids"]
+    def _music_tokens(self, tokens, prefix, dtype):
+        if "semantic" in tokens:
+            return tokens["semantic"], False
         cot = tokens["cot"]
-        if cot == "off":
-            abc_ids = []
-        prefix = prefix + abc_ids + [ABC_END, MUSIC_START]
-        negative = tokens["negative"] + ([MUSIC_START] if cot == "off" else [ABC_START] + abc_ids + [ABC_END, MUSIC_START])
+        negative = tokens["negative"] + ([MUSIC_START] if cot == "off" else [ABC_START] + tokens["abc_ids"] + [ABC_END, MUSIC_START])
         context = self.config.max_position_embeddings
         max_tokens = min(tokens["max_tokens"], context - max(len(prefix), len(negative)))
         # One acoustic frame needs two positions plus three boundary tokens.
@@ -271,13 +280,19 @@ class YuE2TEModel(torch.nn.Module):
             raise ValueError("YuE2 prompt leaves no room for music; shorten the style, lyrics, or ABC.")
         if max_tokens < tokens["max_tokens"]:
             logging.info("YuE2 music budget reduced to %d tokens (%.2f seconds) to fit the prompt.", max_tokens, max_tokens / FRAMES_PER_SECOND)
-        semantic, semantic_truncated = self._generate(
+        return self._generate(
             prefix, tokens["seed"], max_tokens, "semantic", dtype,
             negative=negative, cfg_scale=tokens["cfg_scale"], legacy_off=cot == "off",
             temperature=tokens["temperature"], top_p=tokens["top_p"], top_k=tokens["top_k"],
             repetition_penalty=tokens["repetition_penalty"], penalty_window=50,
             min_tokens=min(200, max_tokens),
         )
+
+    def encode_token_weights(self, tokens):
+        dtype = torch.bfloat16 if comfy.model_management.should_use_bf16(self.execution_device) else torch.float32
+        abc_ids = [] if tokens["cot"] == "off" else tokens["abc_ids"]
+        prefix = tokens["prefix"] + abc_ids + [ABC_END, MUSIC_START]
+        semantic, semantic_truncated = self._music_tokens(tokens, prefix, dtype)
         conditioning, chunks = self._acoustic_conditioning(prefix, semantic, dtype)
         return conditioning, None, {
             "yue2_chunks": chunks, "yue2_abc_ids": abc_ids, "yue2_frames": len(semantic),
