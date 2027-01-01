@@ -250,11 +250,10 @@ def filter_files_content_types(files: list[str], content_types: List[Literal["im
         extension = file.split('.')[-1]
         if extension not in extension_mimetypes_cache:
             mime_type, encoding = mimetypes.guess_type(file, strict=False)
-            if not mime_type:
+            if not mime_type or encoding is not None:
                 continue
             content_type = mime_type.split('/')[0]
-            if encoding is None:
-                extension_mimetypes_cache[extension] = content_type
+            extension_mimetypes_cache[extension] = content_type
         else:
             content_type = extension_mimetypes_cache[extension]
 
