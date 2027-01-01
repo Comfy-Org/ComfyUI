@@ -151,3 +151,23 @@ class Hunyuan3DPolygenMeshFiles(BaseModel):
 
 class Hunyuan3DPolygenMeshResult(BaseModel):
     data: list[Hunyuan3DPolygenMeshFiles] = Field(..., min_length=1)
+
+
+class Hunyuan3DUVFile(BaseModel):
+    type: str = Field(..., description="GLB, OBJ, or FBX")
+    url: str = Field(...)
+
+
+class Hunyuan3DUVRequest(BaseModel):
+    file: Hunyuan3DUVFile = Field(...)
+    enable_auto_smoothing: bool = Field(...)
+
+
+class Hunyuan3DUVFiles(BaseModel):
+    obj_url: str | None = Field(None)
+    fbx_url: str | None = Field(None)
+    uv_image_url: str | None = Field(None)
+
+
+class Hunyuan3DUVResult(BaseModel):
+    data: Hunyuan3DUVFiles = Field(...)
