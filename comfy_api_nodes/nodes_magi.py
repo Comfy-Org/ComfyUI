@@ -131,14 +131,14 @@ def _cut_trailing_audio(data: BytesIO) -> BytesIO:
     data.seek(0)
     with av.open(data) as container:
         stream = container.streams.video[0]
-        seconds = float(((stream.start_time or 0) + stream.duration) * stream.time_base)
-    video = InputImpl.VideoFromFile(data)
-    if video.get_duration() - seconds <= 0.1:
+        start = float((stream.start_time or 0) * stream.time_base)
+        seconds = float(stream.duration * stream.time_base)
+        end = ((container.start_time or 0) + container.duration) / av.time_base
+    if start <= 0.1 and end - start - seconds <= 0.1:
         return data
     result = BytesIO()
-    video.as_trimmed(start_time=0, duration=seconds).save_to(
-        result, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264
-    )
+    video = InputImpl.VideoFromFile(data).as_trimmed(start_time=start, duration=seconds, strict_duration=False)
+    video.save_to(result, format=Types.VideoContainer.MP4, codec=Types.VideoCodec.H264)
     return result
 
 
