@@ -138,13 +138,38 @@ def _udf_exact(query_points: torch.Tensor, tri_verts: torch.Tensor,
     return out_d, out_c, out_t
 
 
+class _DistanceTree:
+    """_udf_exact over fixed triangles. A comfy-kitchen BVH holds 96 B of VRAM per triangle, 2.7x the triangles, so
+    release() frees it while no queries come and the next query rebuilds it in milliseconds; a cKDTree is on the CPU
+    and stays."""
+
+    def __init__(self, tri_verts: torch.Tensor):
+        self.tri_verts = tri_verts
+        self._tree = None
+
+    def tree(self):
+        if self._tree is None:
+            self._tree = _build_udf_tree(self.tri_verts)
+        return self._tree
+
+    def __call__(self, points: torch.Tensor, k: int = 8):
+        if points.shape[0] == 0:  # nothing to query: no tree to rebuild
+            return points.new_empty(0), points.new_empty((0, 3)), torch.empty(0, dtype=torch.long, device=points.device)
+        return _udf_exact(points, self.tri_verts, k=k, tree=self.tree())
+
+    def release(self):
+        if not isinstance(self._tree, scipy.spatial.cKDTree):
+            self._tree = None
+
+
 def _build_narrow_band_voxels(tri_verts: torch.Tensor,
                               center: torch.Tensor, scale: float,
                               resolution: int, eps: float,
-                              progress_callback=None) -> torch.Tensor:
-    """Returns voxel coords (Nv, 3) in [0, resolution) whose centre is within half a cell diagonal + eps of the surface, and the distance tree."""
+                              progress_callback=None) -> Tuple[torch.Tensor, _DistanceTree]:
+    """Returns voxel coords (Nv, 3) in [0, resolution) whose centre is within half a cell diagonal + eps of the
+    surface, and its _DistanceTree."""
     device = tri_verts.device
-    tree = _build_udf_tree(tri_verts)
+    tree = _DistanceTree(tri_verts)
 
     base_resolution = resolution
     while base_resolution > 32 and base_resolution % 2 == 0:
@@ -163,7 +188,7 @@ def _build_narrow_band_voxels(tri_verts: torch.Tensor,
         throw_exception_if_processing_interrupted()
         cell_size = scale / current_res
         pts = ((coords.float() + 0.5) / current_res - 0.5) * scale + center
-        dists, _, _ = _udf_exact(pts, tri_verts, tree=tree)
+        dists, _, _ = tree(pts)
         keep = dists < 0.87 * cell_size + eps
         coords = coords[keep]
         if progress_callback is not None:
@@ -763,11 +788,13 @@ def _merge_sorted(keys: torch.Tensor, new_keys: torch.Tensor, *columns):
 
 
 def _close_band(vox_keys: torch.Tensor, corner_keys: torch.Tensor, corner_sdf: torch.Tensor,
-                field, resolution: int, scale: float, center: torch.Tensor):
+                field, resolution: int, scale: float, center: torch.Tensor, trees=()):
     """Add the missing voxels around every sign-changing grid edge, so each one emits a quad and the surface closes.
 
-    `vox_keys` are the band's sorted voxel keys and `field(points)` gives the SDF at new corners. Returns the grown,
-    still sorted (vox_keys, corner_keys, corner_sdf)."""
+    `vox_keys` are the band's sorted voxel keys and `field(points)` gives the SDF at new corners. `trees` are the
+    _DistanceTrees and _TetLocator the field queries: released for each scan of the band, whose lookups are the
+    remesh's peak, and rebuilt by the field when a scan finds voxels to add. Returns the grown, still sorted
+    (vox_keys, corner_keys, corner_sdf)."""
     device = vox_keys.device
     corner_offs = torch.tensor(_CUBE_CORNERS, dtype=torch.long, device=device)
     edges = torch.tensor(_CUBE_EDGES, dtype=torch.long, device=device)
@@ -775,6 +802,8 @@ def _close_band(vox_keys: torch.Tensor, corner_keys: torch.Tensor, corner_sdf: t
     around = torch.tensor(_EDGE_VOXELS, dtype=torch.long, device=device)
     corner_key_offs = _voxel_key(corner_offs, resolution)
     while True:
+        for tree in trees:
+            tree.release()
         new = []
         for s in range(0, vox_keys.numel(), _VOXEL_CHUNK):
             vk = vox_keys[s:s + _VOXEL_CHUNK]
@@ -785,6 +814,7 @@ def _close_band(vox_keys: torch.Tensor, corner_keys: torch.Tensor, corner_sdf: t
             need = torch.unique(_voxel_key(vox[((vox >= 0) & (vox < resolution)).all(1)], resolution))
             pos = torch.searchsorted(vox_keys, need).clamp(max=vox_keys.numel() - 1)
             new.append(need[vox_keys[pos] != need])
+            del vk, val, v, e, vox, need, pos  # before the next chunk's, and the field's rebuilt trees
         new = torch.unique(torch.cat(new))
         if new.numel() == 0:
             return vox_keys, corner_keys, corner_sdf
@@ -863,57 +893,72 @@ def _min_cut(nbr: torch.Tensor, cap: torch.Tensor, s_cap: torch.Tensor, t_cap: t
     return global_relabel() >= big
 
 
-def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, max_steps: int = 1024):
-    """Returns locate(points) -> containing tet per point (-1 outside the hull, or a walk not done in max_steps), by
-    stochastic visibility walks from the nearest triangulated vertex. The per-tet setup is done once here, the points
-    come in batches.
+class _TetLocator:
+    """locator(points) -> containing tet per point (-1 outside the hull, or a walk not done in max_steps), by stochastic
+    visibility walks from the nearest triangulated vertex; the points come in batches.
 
     Tests run in the float64 of `tet_pts`, on its device: in float32 the faces of near-flat hull tets enclose points far
-    outside them. The tet ids come back on the points' device."""
-    device = tet_pts.device
-    N = tets.shape[0]
-    tet_faces = torch.tensor(_TET_FACES, device=device)
-    # planes from sorted vertex ids, oriented by the better-conditioned tet, so both tets of a face agree on sides;
-    # built a chunk of tets at a time, since the gathered face vertices are several times the planes' size
-    n = torch.empty((N, 4, 3), dtype=tet_pts.dtype, device=device)
-    d = torch.empty((N, 4), dtype=tet_pts.dtype, device=device)
-    opp = torch.empty((N, 4), dtype=tet_pts.dtype, device=device)
-    for s in range(0, N, _VOXEL_CHUNK):
-        chunk = tets[s:s + _VOXEL_CHUNK]
-        fv = chunk[:, tet_faces].sort(-1).values
-        a = tet_pts[fv[..., 0]]
-        nc = torch.cross(tet_pts[fv[..., 1]] - a, tet_pts[fv[..., 2]] - a, dim=-1)
-        n[s:s + _VOXEL_CHUNK] = nc
-        d[s:s + _VOXEL_CHUNK] = (nc * a).sum(-1)
-        opp[s:s + _VOXEL_CHUNK] = (nc * tet_pts[chunk]).sum(-1) - d[s:s + _VOXEL_CHUNK]  # opposite vertex goes on the inner side
-        del chunk, fv, a, nc
-    for s in range(0, N, _VOXEL_CHUNK):
-        nb = nbr[s:s + _VOXEL_CHUNK]
-        j = nb.clamp(min=0)
-        rev = (nbr[j] == torch.arange(s, s + nb.shape[0], device=device)[:, None, None]).int().argmax(-1)
-        opp_j = opp[j, rev]
-        o = opp[s:s + _VOXEL_CHUNK]
-        side = torch.where((nb >= 0) & (opp_j.abs() > o.abs()), torch.where(opp_j > 0, -1.0, 1.0), torch.where(o >= 0, 1.0, -1.0))
-        n[s:s + _VOXEL_CHUNK] *= side[..., None]
-        d[s:s + _VOXEL_CHUNK] *= side
-        del nb, j, rev, opp_j, o, side
-    del opp
-    vert_tet = torch.full((tet_pts.shape[0],), -1, dtype=torch.long, device=device)
-    vert_tet[tets.reshape(-1)] = torch.arange(tets.shape[0], device=device).repeat_interleave(4)
-    used = torch.nonzero(vert_tet >= 0).squeeze(1)  # qhull leaves out near-duplicate points
-    # nearest triangulated vertex, as the closest of zero-area triangles
-    start = tet_pts[used].float()[:, None].expand(-1, 3, -1)
-    tree = _build_udf_tree(start)
-    gen = torch.Generator(device=device).manual_seed(0)
+    outside them. The tet ids come back on the points' device. The face planes, 128 B per tet, are built here;
+    release() drops the nearest-vertex tree and, on the GPU, the planes while no points come, and the next call rebuilds
+    them from a CPU copy of the tets."""
 
-    def locate(points):
+    def __init__(self, tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, max_steps: int = 1024):
+        device = tet_pts.device
+        self.tet_pts, self.nbr, self.max_steps = tet_pts, nbr, max_steps
+        self.tets = tets.int().cpu() if tet_pts.is_cuda else None  # only to rebuild released planes
+        self.vert_tet = torch.full((tet_pts.shape[0],), -1, dtype=torch.long, device=device)
+        self.vert_tet[tets.reshape(-1)] = torch.arange(tets.shape[0], device=device).repeat_interleave(4)
+        self.used = torch.nonzero(self.vert_tet >= 0).squeeze(1)  # qhull leaves out near-duplicate points
+        # nearest triangulated vertex, as the closest of zero-area triangles
+        self.start = _DistanceTree(tet_pts[self.used].float()[:, None].expand(-1, 3, -1))
+        self.gen = torch.Generator(device=device).manual_seed(0)
+        self.planes = self._build_planes(tets)
+
+    def _build_planes(self, tets):
+        tet_pts, nbr = self.tet_pts, self.nbr
+        device = tet_pts.device
+        N = tets.shape[0]
+        tet_faces = torch.tensor(_TET_FACES, device=device)
+        # planes from sorted vertex ids, oriented by the better-conditioned tet, so both tets of a face agree on sides;
+        # built a chunk of tets at a time, since the gathered face vertices are several times the planes' size
+        n = torch.empty((N, 4, 3), dtype=tet_pts.dtype, device=device)
+        d = torch.empty((N, 4), dtype=tet_pts.dtype, device=device)
+        opp = torch.empty((N, 4), dtype=tet_pts.dtype, device=device)
+        for s in range(0, N, _VOXEL_CHUNK):
+            chunk = tets[s:s + _VOXEL_CHUNK].long()
+            fv = chunk[:, tet_faces].sort(-1).values
+            a = tet_pts[fv[..., 0]]
+            nc = torch.cross(tet_pts[fv[..., 1]] - a, tet_pts[fv[..., 2]] - a, dim=-1)
+            n[s:s + _VOXEL_CHUNK] = nc
+            d[s:s + _VOXEL_CHUNK] = (nc * a).sum(-1)
+            opp[s:s + _VOXEL_CHUNK] = (nc * tet_pts[chunk]).sum(-1) - d[s:s + _VOXEL_CHUNK]  # opposite vertex goes on the inner side
+            del chunk, fv, a, nc
+        for s in range(0, N, _VOXEL_CHUNK):
+            nb = nbr[s:s + _VOXEL_CHUNK]
+            j = nb.clamp(min=0)
+            rev = (nbr[j] == torch.arange(s, s + nb.shape[0], device=device)[:, None, None]).int().argmax(-1)
+            opp_j = opp[j, rev]
+            o = opp[s:s + _VOXEL_CHUNK]
+            side = torch.where((nb >= 0) & (opp_j.abs() > o.abs()), torch.where(opp_j > 0, -1.0, 1.0), torch.where(o >= 0, 1.0, -1.0))
+            n[s:s + _VOXEL_CHUNK] *= side[..., None]
+            d[s:s + _VOXEL_CHUNK] *= side
+            del nb, j, rev, opp_j, o, side
+        return n, d
+
+    def __call__(self, points: torch.Tensor) -> torch.Tensor:
         out = torch.full((points.shape[0],), -1, dtype=torch.long, device=points.device)
+        if points.shape[0] == 0:  # nothing to locate: no planes to rebuild
+            return out
+        if self.planes is None:
+            self.planes = self._build_planes(self.tets.to(self.tet_pts.device))
+        n, d = self.planes
+        device = self.tet_pts.device
         for s in range(0, points.shape[0], _POINT_CHUNK):
-            q = points[s:s + _POINT_CHUNK].to(device).to(tet_pts.dtype)
-            cur = vert_tet[used[_udf_exact(q.float(), start, k=1, tree=tree)[2]]]
+            q = points[s:s + _POINT_CHUNK].to(device).to(self.tet_pts.dtype)
+            cur = self.vert_tet[self.used[self.start(q.float(), k=1)[2]]]
             found = torch.full((q.shape[0],), -1, dtype=torch.long, device=device)
             todo = torch.arange(q.shape[0], device=device)
-            for _ in range(max_steps):
+            for _ in range(self.max_steps):
                 if todo.numel() == 0:
                     break
                 t = cur[todo]
@@ -921,15 +966,18 @@ def _tet_locator(tet_pts: torch.Tensor, tets: torch.Tensor, nbr: torch.Tensor, m
                 inside = ~outside.any(1)
                 found[todo[inside]] = t[inside]
                 # leave through a random face the point is outside of: no cycles under rounding
-                k = torch.where(outside, torch.rand(outside.shape, device=device, generator=gen), -1.0).argmax(1)
-                step = nbr[t, k]
+                k = torch.where(outside, torch.rand(outside.shape, device=device, generator=self.gen), -1.0).argmax(1)
+                step = self.nbr[t, k]
                 moving = ~inside & (step >= 0)
                 cur[todo[moving]] = step[moving]
                 todo = todo[moving]
             out[s:s + q.shape[0]] = found
         return out
 
-    return locate
+    def release(self):
+        if self.tets is not None:
+            self.planes = None
+        self.start.release()
 
 
 def _solid_partition(shell_v: torch.Tensor, tri_verts: torch.Tensor, tree, eps: float, fill: float):
@@ -1082,7 +1130,7 @@ def remesh_narrow_band_dc(
     tri_verts_g, tri_src = _split_long_triangles(vertices[faces.long()], 4.0 * scale / resolution)
 
     # Step 1: narrow-band voxels
-    voxel_coords, _band_tree = _build_narrow_band_voxels(
+    voxel_coords, band_tree = _build_narrow_band_voxels(
         tri_verts_g, center, scale, resolution, eps,
         progress_callback=tick)
     if voxel_coords.numel() == 0:
@@ -1117,7 +1165,7 @@ def remesh_narrow_band_dc(
                         tri_verts_g[:, 2] - tri_verts_g[:, 0], dim=-1),
             p=2, dim=-1, eps=1e-12)
     cell_size = scale / resolution
-    udf, corner_closest, corner_tri = _udf_exact(corner_world, tri_verts_g, tree=_band_tree)
+    udf, corner_closest, corner_tri = band_tree(corner_world)
     corner_valid = corner_tri >= 0
     if use_sdf:
         sign = torch.ones_like(udf)
@@ -1138,13 +1186,14 @@ def remesh_narrow_band_dc(
         if shell_v.numel() == 0:
             return (vertices.new_empty((0, 3)), faces.new_empty((0, 3)),
                     None if colors is None else colors.new_empty((0, colors.shape[1])))
-        tet_pts, tets, nbr, solid, cut_tri = _solid_partition(shell_v, tri_verts_g, _band_tree, eps, fill)
-        locate = _tet_locator(tet_pts, tets, nbr)
-        del shell_v, tet_pts, tets, nbr
+        tet_pts, tets, nbr, solid, cut_tri = _solid_partition(shell_v, tri_verts_g, band_tree.tree(), eps, fill)
+        del shell_v
+        band_tree.release()  # the cut band and the locator run without it; the field rebuilds it
         tick()
         # where the solid closes an opening its boundary crosses open space: widen the band to it
         cut_tri = _split_long_triangles(cut_tri, 4.0 * cell_size)[0]
-        cut_coords, cut_tree = _build_narrow_band_voxels(cut_tri, center, scale, resolution, eps)
+        cut_coords, cut = _build_narrow_band_voxels(cut_tri, center, scale, resolution, eps)
+        cut.release()  # not queried until the field
         cut_keys = torch.unique(_voxel_key(cut_coords, resolution))
         del cut_coords
         pos = torch.searchsorted(vox_keys, cut_keys).clamp(max=vox_keys.numel() - 1)
@@ -1165,7 +1214,7 @@ def remesh_narrow_band_dc(
             # magnitude: offset distance near the input, distance to the cut across closed openings
             mag = (d - eps).abs()
             far = d >= 2 * eps
-            mag[far] = _udf_exact(points[far], cut_tri, tree=cut_tree)[0]
+            mag[far] = cut(points[far])[0]
             return torch.where(inside, -1.0, 1.0) * mag.clamp(min=1e-6 * cell_size)
 
         # the corners of the cut voxels join the band's; the field is evaluated a chunk at a time, distances included
@@ -1174,19 +1223,24 @@ def remesh_narrow_band_dc(
         pos = torch.searchsorted(unique_corner_keys, new).clamp(max=unique_corner_keys.numel() - 1)
         unique_corner_keys = _merge_sorted(unique_corner_keys, new[unique_corner_keys[pos] != new])[0]
         del pos, new
-        field = lambda p: solid_field(p, *_udf_exact(p, tri_verts_g, tree=_band_tree)[:2])
+        # the locator's planes are built only now, with no distance tree held, so the cut band above ran without them
+        locate = _TetLocator(tet_pts, tets, nbr)
+        del tet_pts, tets, nbr
+        field = lambda p: solid_field(p, *band_tree(p)[:2])
         sdf = torch.cat([field(corner_world_of(unique_corner_keys[s:s + _POINT_CHUNK]))
                          for s in range(0, unique_corner_keys.numel(), _POINT_CHUNK)])
-        vox_keys, unique_corner_keys, sdf = _close_band(vox_keys, unique_corner_keys, sdf, field, resolution, scale, center)
+        trees = (band_tree, locate, cut)
+        vox_keys, unique_corner_keys, sdf = _close_band(vox_keys, unique_corner_keys, sdf, field,
+                                                        resolution, scale, center, trees)
         # that surface is the input dilated by eps, which fills creases and gaps; erode it back to half a cell (a closing)
         erode = eps - 0.5 * cell_size
         if erode > 0:
             offset_v, offset_f = _dual_contour(vox_keys, sdf, unique_corner_keys, resolution, scale, center)
-            offset_tri = offset_v[offset_f]
-            offset_tree = _build_udf_tree(offset_tri)
+            offset = _DistanceTree(offset_v[offset_f])
+            del offset_v, offset_f
 
             def eroded(points, sign):
-                val = torch.where(sign < 0, -1.0, 1.0) * _udf_exact(points, offset_tri, tree=offset_tree)[0] + erode
+                val = torch.where(sign < 0, -1.0, 1.0) * offset(points)[0] + erode
                 return val.masked_fill(val == 0, 1e-6 * cell_size)  # a zero crosses for _close_band but not for _dual_contour
 
             # _close_band left every corner of every voxel in it
@@ -1194,9 +1248,9 @@ def remesh_narrow_band_dc(
                                     for s in range(0, unique_corner_keys.numel(), _POINT_CHUNK)])
             vox_keys, unique_corner_keys, sdf = _close_band(
                 vox_keys, unique_corner_keys, corner_sdf,
-                lambda p: eroded(p, solid_field(p, *_udf_exact(p, tri_verts_g, tree=_band_tree)[:2])), resolution, scale, center)
-            del offset_v, offset_f, offset_tri, offset_tree, corner_sdf
-        del locate, solid, cut_tri, cut_tree
+                lambda p: eroded(p, field(p)), resolution, scale, center, trees + (offset,))
+            del offset, corner_sdf
+        del locate, solid, cut_tri, cut, trees
         tick()
     tick()  # SDF done
 
@@ -1204,7 +1258,7 @@ def remesh_narrow_band_dc(
     if qef:
         tri_face_normals = tri_face_normals_all
         def _qef_query(pts):
-            d, closest, tri = _udf_exact(pts, tri_verts_g, tree=_band_tree)
+            d, closest, tri = band_tree(pts)
             if sign_mode == "solid":  # crossings on closed openings have no input plane to snap to
                 tri = torch.where(d < 2 * eps, tri, -1)
             return d, closest, tri
@@ -1239,7 +1293,7 @@ def remesh_narrow_band_dc(
     need_query = (project_back > 0 or colors is not None) and dual_verts.numel() > 0
     out_colors = None
     if need_query:
-        d, closest_pts, closest_tri = _udf_exact(dual_verts, tri_verts_g, tree=_band_tree)
+        d, closest_pts, closest_tri = band_tree(dual_verts)
 
         if project_back > 0:
             # only verts near the input, not lids over openings closed in solid mode

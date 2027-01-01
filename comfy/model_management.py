@@ -530,7 +530,7 @@ try:
         if args.use_split_cross_attention == False and args.use_quad_cross_attention == False:
             if aotriton_supported():  # AMD efficient attention implementation depends on aotriton.
                 if torch_version_numeric >= (2, 7):  # works on 2.6 but doesn't actually seem to improve much
-                    if any((a in arch) for a in ["gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1150", "gfx1151", "gfx1170", "gfx1171"]):  # TODO: more arches, TODO: gfx950
+                    if any((a in arch) for a in ["gfx90a", "gfx942", "gfx950", "gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151", "gfx1170", "gfx1171"]):  # TODO: more arches, TODO: gfx950
                         ENABLE_PYTORCH_ATTENTION = True
                 if rocm_version >= (7, 0):
                     if any((a in arch) for a in ["gfx1200", "gfx1201"]):
@@ -667,7 +667,7 @@ def models_for_pin_eviction(active, current_prompt=None):
             continue
         pin_state = model.model.dynamic_pins[model.load_device]
         if ((active is None or pin_state["active"] == active) and
-            (current_prompt is None or pin_state["current_prompt"] == current_prompt)):
+            (current_prompt is None or (pin_state["prompt_refs"] > 0) == current_prompt)):
             yield model
 
 def free_model_pins(size, subsets, current_prompt, active, registrations=False):

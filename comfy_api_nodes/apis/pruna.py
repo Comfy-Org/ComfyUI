@@ -45,8 +45,25 @@ class PrunaAvatarInput(BaseModel):
     seed: int = Field(...)
 
 
+class PrunaReplaceInput(BaseModel):
+    video: str = Field(...)
+    images: list[str] = Field(...)
+    instruction_prompt: str | None = Field(None)
+    resolution: str = Field(...)
+    save_audio: bool = Field(...)
+    seed: int = Field(...)
+
+
+class PrunaLipsyncInput(BaseModel):
+    video: str = Field(...)
+    audio: str = Field(...)
+    seed: int = Field(...)
+
+
 class PrunaPredictionRequest(BaseModel):
-    input: PrunaVideoInput | PrunaReferenceVideoInput | PrunaAvatarInput = Field(...)
+    input: PrunaVideoInput | PrunaReferenceVideoInput | PrunaAvatarInput | PrunaReplaceInput | PrunaLipsyncInput = Field(
+        ...
+    )
 
 
 class PrunaUpscaleInput(BaseModel):

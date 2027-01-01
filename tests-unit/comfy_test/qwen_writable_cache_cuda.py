@@ -43,7 +43,7 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
     model.model.lm_head.weight[:8].mul_(4)
     patcher = model_patcher.ModelPatcherDynamic(model, device, torch.device("cpu"))
     mm.load_models_gpu([patcher])
-    patcher.set_in_use_by_current_prompt(True)
+    patcher.acquire_prompt_ref()
     original_forward = model.model.forward
     outputs = []
     captured = set()
@@ -206,5 +206,6 @@ with torch.inference_mode(), tempfile.TemporaryDirectory() as tmp:
     mm.reset_cast_buffers()
     mm.cleanup_ephemeral_models()
     assert torch.all(output.cpu() == 1.25), "Writable teardown freed pages before pending work finished"
+    patcher.release_prompt_ref()
     mm.unload_model_and_clones(patcher)
 print("QWEN_WRITABLE_ALL_PASS", flush=True)  # noqa: T201
