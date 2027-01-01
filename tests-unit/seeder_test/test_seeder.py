@@ -914,3 +914,120 @@ def test_scan_failure_classifies_a_real_sqlite_expression_tree_error(
     assert failed["error_kind"] == "expression_tree_too_large"
     tagged = "\n".join(record.getMessage() for record in caplog.records if TAG in record.getMessage())
     assert secret_path not in tagged
+
+
+def test_shutdown_during_a_scan_does_not_start_a_pending_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scan started after shutdown cancelled the running scan would run on into teardown."""
+    instance = _AssetSeeder()
+    monkeypatch.setattr(seeder_module, "dependencies_available", lambda: True)
+    monkeypatch.setattr(instance, "_log_scan_config", lambda _roots: None)
+
+    in_fast_phase = threading.Event()
+    started_roots: list[tuple[str, ...]] = []
+
+    def blocking_fast_phase(roots: tuple[str, ...]) -> tuple[int, int, int]:
+        started_roots.append(tuple(roots))
+        if roots == ("models",):
+            in_fast_phase.set()
+            instance._cancel_event.wait(timeout=SCAN_JOIN_TIMEOUT)
+        return 0, 0, 0
+
+    monkeypatch.setattr(instance, "_run_fast_phase", blocking_fast_phase)
+
+    assert instance.start(roots=("models",), phase=ScanPhase.FAST) is True
+    assert in_fast_phase.wait(timeout=SCAN_JOIN_TIMEOUT)
+    # A prompt finishes while the startup scan is running and queues an output rescan.
+    assert instance.enqueue_scan(roots=("output",), phase=ScanPhase.FAST) is False
+
+    try:
+        assert instance.shutdown(timeout=SCAN_JOIN_TIMEOUT) is True
+        assert started_roots == [("models",)]
+        assert instance._state is State.IDLE
+        assert instance._pending_scan == {
+            "roots": ("output",),
+            "phase": ScanPhase.FAST,
+            "compute_hashes": False,
+        }
+    finally:
+        instance.wait(timeout=SCAN_JOIN_TIMEOUT)
+
+
+def test_cancel_during_a_scan_does_not_start_a_pending_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instance = _AssetSeeder()
+    monkeypatch.setattr(seeder_module, "dependencies_available", lambda: True)
+    monkeypatch.setattr(instance, "_log_scan_config", lambda _roots: None)
+
+    in_fast_phase = threading.Event()
+    started_roots: list[tuple[str, ...]] = []
+
+    def blocking_fast_phase(roots: tuple[str, ...]) -> tuple[int, int, int]:
+        started_roots.append(tuple(roots))
+        if roots == ("models",):
+            in_fast_phase.set()
+            instance._cancel_event.wait(timeout=SCAN_JOIN_TIMEOUT)
+        return 0, 0, 0
+
+    monkeypatch.setattr(instance, "_run_fast_phase", blocking_fast_phase)
+
+    assert instance.start(roots=("models",), phase=ScanPhase.FAST) is True
+    assert in_fast_phase.wait(timeout=SCAN_JOIN_TIMEOUT)
+    assert instance.enqueue_scan(roots=("output",), phase=ScanPhase.FAST) is False
+
+    try:
+        assert instance.cancel() is True
+        assert instance.wait(timeout=SCAN_JOIN_TIMEOUT) is True
+        assert started_roots == [("models",)]
+        assert instance._state is State.IDLE
+        assert instance._pending_scan == {
+            "roots": ("output",),
+            "phase": ScanPhase.FAST,
+            "compute_hashes": False,
+        }
+    finally:
+        instance.wait(timeout=SCAN_JOIN_TIMEOUT)
+
+
+def test_restart_during_a_scan_with_pending_scan_starts_requested_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    instance = _AssetSeeder()
+    monkeypatch.setattr(seeder_module, "dependencies_available", lambda: True)
+    monkeypatch.setattr(instance, "_log_scan_config", lambda _roots: None)
+
+    in_fast_phase = threading.Event()
+    allow_output_finish = threading.Event()
+    started_roots: list[tuple[str, ...]] = []
+
+    def fast_phase(roots: tuple[str, ...]) -> tuple[int, int, int]:
+        started_roots.append(tuple(roots))
+        if roots == ("models",):
+            in_fast_phase.set()
+            instance._cancel_event.wait(timeout=SCAN_JOIN_TIMEOUT)
+        elif roots == ("output",):
+            allow_output_finish.wait(timeout=SCAN_JOIN_TIMEOUT)
+        return 0, 0, 0
+
+    monkeypatch.setattr(instance, "_run_fast_phase", fast_phase)
+
+    assert instance.start(roots=("models",), phase=ScanPhase.FAST) is True
+    assert in_fast_phase.wait(timeout=SCAN_JOIN_TIMEOUT)
+    assert instance.enqueue_scan(roots=("output",), phase=ScanPhase.FAST) is False
+
+    try:
+        restarted = instance.restart(
+            roots=("input",), phase=ScanPhase.FAST, timeout=SCAN_JOIN_TIMEOUT
+        )
+        allow_output_finish.set()
+        assert restarted is True
+        # Wait for the restarted scan and the drained pending scan to finish.
+        assert instance.wait(timeout=SCAN_JOIN_TIMEOUT) is True
+        assert instance.wait(timeout=SCAN_JOIN_TIMEOUT) is True
+        assert started_roots == [("models",), ("input",), ("output",)]
+        assert instance._pending_scan is None
+    finally:
+        allow_output_finish.set()
+        instance.wait(timeout=SCAN_JOIN_TIMEOUT)
