@@ -204,10 +204,7 @@ def remove_glb_animations(glb: bytes) -> bytes:
     if glb[:4] != b"glTF" or glb[16:20] != b"JSON":
         return glb
     end = 20 + struct.unpack_from("<I", glb, 12)[0]
-    try:
-        gltf = json.loads(glb[20:end])
-    except ValueError:
-        return glb
+    gltf = json.loads(glb[20:end])
     if not gltf.pop("animations", None):
         return glb
     header = json.dumps(gltf, separators=(",", ":")).encode()
