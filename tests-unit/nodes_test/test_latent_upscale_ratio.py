@@ -10,6 +10,7 @@ import comfy.latent_formats
 import comfy.sample
 import latent_preview
 import nodes
+from comfy_extras.nodes_custom_sampler import SamplerCustom
 
 
 def _upscale(latent, width, height):
@@ -64,8 +65,6 @@ class _FakeInner:
 
 
 def test_sampler_custom_denoised_output_records_model_ratio(monkeypatch):
-    from comfy_extras.nodes_custom_sampler import SamplerCustom
-
     def prepare_callback(model, steps, x0_output):
         x0_output["x0"] = torch.zeros(1, 4, 128, 128)
 
