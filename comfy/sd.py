@@ -540,6 +540,7 @@ class VAE:
         self.upscale_index_formula = None
         self.extra_1d_channel = None
         self.crop_input = True
+        self.crop_input_frames = True
         self.handles_tiling = False
         self.format_encoded = None
 
@@ -989,6 +990,7 @@ class VAE:
                         self.upscale_index_formula = (8, 32, 32)
                         self.downscale_ratio = (lambda a: max(0, math.floor((a + 7) / 8)), 32, 32)
                         self.downscale_index_formula = (8, 32, 32)
+                        self.crop_input_frames = False  # the 32x spatial ratio would drop frames from 5D input
                         self.memory_used_decode = lambda shape, dtype: (1800 * (max(1, (shape[-3] ** 0.7 * 0.1)) * shape[-2] * shape[-1] * 32 * 32) * model_management.dtype_size(dtype))
                     else:
                         self.memory_used_decode = lambda shape, dtype: (1800 * (max(1, (shape[-3] ** 0.7 * 0.1)) * shape[-2] * shape[-1] * 16 * 16) * model_management.dtype_size(dtype))
@@ -1235,6 +1237,7 @@ class VAE:
         n.upscale_index_formula = self.upscale_index_formula
         n.extra_1d_channel = self.extra_1d_channel
         n.crop_input = self.crop_input
+        n.crop_input_frames = self.crop_input_frames
         n.handles_tiling = self.handles_tiling
         n.format_encoded = self.format_encoded
         n.audio_sample_rate = self.audio_sample_rate
@@ -1267,6 +1270,8 @@ class VAE:
 
             dims = pixels.shape[1:-1]
             for d in range(len(dims)):
+                if len(dims) == 3 and d == 0 and not self.crop_input_frames:
+                    continue
                 x = (dims[d] // downscale_ratio) * downscale_ratio
                 x_offset = (dims[d] % downscale_ratio) // 2
                 if x != dims[d]:

@@ -1,5 +1,10 @@
 import torch
 
+from comfy.cli_args import args
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
 import comfy.sd
 import comfy.taesd.taehv
 
@@ -21,3 +26,14 @@ def test_taeltx2_ratios_match_the_model():
         assert tiled.shape == full.shape
         encoded = vae.encode(torch.rand(17, 128, 128, 3))
         assert encoded.shape[2:] == (vae.downscale_ratio[0](17), 4, 4)
+
+
+def test_taeltx2_encode_keeps_every_frame_of_5d_input():
+    vae = comfy.sd.VAE(sd=_deterministic_state_dict(comfy.taesd.taehv.TAEHV(latent_channels=128)))
+    clip = torch.rand(17, 70, 64, 3)  # 70 is not a multiple of 32, so the height is still cropped
+    for v in (vae, vae.clone()):
+        with torch.inference_mode():
+            expected = v.encode(clip)
+            assert expected.shape[2:] == (3, 2, 2)
+            assert torch.equal(v.encode(clip.unsqueeze(0)), expected)
+            assert v.encode_tiled(clip.unsqueeze(0)).shape == expected.shape
