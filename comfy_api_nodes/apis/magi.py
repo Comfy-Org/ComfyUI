@@ -13,7 +13,7 @@ class Magi2TextToVideoRequest(BaseModel):
 class Magi2ImageToVideoRequest(BaseModel):
     image: str = Field(...)
     end_image: str | None = Field(None)
-    prompt: str = Field(...)
+    prompt: str | None = Field(None)
     duration: int = Field(...)
     aspect_ratio: str = Field(...)
     resolution: str = Field(...)
