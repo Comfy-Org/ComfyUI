@@ -1,6 +1,8 @@
+import json
 import torch
 from . import model_base
 from . import utils
+from .quant_ops import QUANT_ALGOS, QuantizedTensor, get_layout_class
 
 from . import sd1_clip
 from . import sdxl_clip
@@ -1604,6 +1606,119 @@ class WAN22_RelayVSR(WAN21_T2V):
         return out
 
 
+class WAN21_VOVR(WAN21_T2V):
+    unet_config = {
+        "image_model": "wan2.1",
+        "model_type": "vovr",
+    }
+
+    sampling_settings = {
+        "shift": 1.0,
+        "multiplier": 1.0,
+    }
+
+    latent_format = latent_formats.VOVR
+
+    def get_model(self, state_dict, prefix="", device=None):
+        return model_base.WAN21_VOVR(self, device=device)
+
+    def clip_target(self, state_dict={}):
+        return None
+
+    def process_unet_state_dict(self, state_dict):
+        lora_prefixes = sorted({
+            k[:-len(".lora_down.weight")] for k in state_dict if k.endswith(".lora_down.weight")
+        } | {
+            k[:-len(".lora_up.weight")] for k in state_dict if k.endswith(".lora_up.weight")
+        })
+        if not lora_prefixes:
+            return state_dict
+
+        quant_extra_suffixes = (
+            ".comfy_quant",
+            ".weight_scale",
+            ".weight_scale_2",
+            ".input_scale",
+            ".pre_quant_scale",
+            ".weight_s_rel",
+            ".weight_s_channel",
+            ".weight_codebook",
+        )
+        for prefix in lora_prefixes:
+            dk = prefix + ".lora_down.weight"
+            uk = prefix + ".lora_up.weight"
+            wk = prefix + ".weight"
+            if dk not in state_dict or uk not in state_dict or wk not in state_dict:
+                raise ValueError(f"Incomplete VOVR embedded LoRA weights for '{prefix}'.")
+            down = state_dict.pop(dk)
+            up = state_dict.pop(uk)
+            base = state_dict[wk]
+            expected_shape = (up.shape[0], down.shape[1])
+
+            cq_key = prefix + ".comfy_quant"
+            ws_key = prefix + ".weight_scale"
+            if cq_key in state_dict:
+                layer_conf = json.loads(bytes(state_dict.pop(cq_key).tolist()).decode("utf-8"))
+                qfmt = layer_conf.get("format")
+                if qfmt not in QUANT_ALGOS:
+                    raise ValueError(f"Unsupported quantization format '{qfmt}' while folding VOVR LoRA for '{prefix}'.")
+                qconfig = QUANT_ALGOS[qfmt]
+                layout_type = qconfig["comfy_tensor_layout"]
+                layout_cls = get_layout_class(layout_type)
+                if layout_cls is None:
+                    raise ValueError(f"Cannot fold VOVR embedded LoRA into quantized format '{qfmt}' without comfy_kitchen.")
+                params_conf = layer_conf.get("params", {}) if isinstance(layer_conf.get("params"), dict) else {}
+                scales = {}
+                if qfmt in ("float8_e4m3fn", "float8_e5m2"):
+                    s = state_dict.pop(ws_key, None)
+                    if s is None:
+                        raise ValueError(f"Missing {qfmt} weight_scale for '{prefix}'.")
+                    scales["scale"] = s
+                elif qfmt == "mxfp8":
+                    bs = state_dict.pop(ws_key, None)
+                    if bs is None:
+                        raise ValueError(f"Missing MXFP8 weight_scale for '{prefix}'.")
+                    scales["scale"] = bs.view(torch.float8_e8m0fnu) if bs.dtype == torch.uint8 else bs
+                elif qfmt == "nvfp4":
+                    bs = state_dict.pop(ws_key, None)
+                    ts = state_dict.pop(prefix + ".weight_scale_2", None)
+                    if bs is None or ts is None:
+                        raise ValueError(f"Missing NVFP4 scales for '{prefix}'.")
+                    scales["scale"] = ts
+                    scales["block_scale"] = bs.view(torch.float8_e4m3fn) if bs.dtype == torch.uint8 else bs
+                elif qfmt == "int8_tensorwise":
+                    s = state_dict.pop(ws_key, None)
+                    if s is None:
+                        raise ValueError(f"Missing INT8 weight_scale for '{prefix}'.")
+                    scales["scale"] = s
+                    if layer_conf.get("convrot", params_conf.get("convrot", False)):
+                        scales["convrot"] = True
+                        scales["convrot_groupsize"] = int(layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256)))
+                else:
+                    raise ValueError(f"Cannot fold VOVR embedded LoRA into quantized format '{qfmt}' for '{prefix}'.")
+                params = layout_cls.Params(**scales, orig_dtype=torch.bfloat16, orig_shape=expected_shape)
+                base_fp32 = QuantizedTensor(base.to(dtype=qconfig["storage_t"]), layout_type, params).dequantize().float()
+                pqs = state_dict.pop(prefix + ".pre_quant_scale", None)
+                if pqs is not None:
+                    base_fp32 = base_fp32 * pqs.float()
+                for sfx in quant_extra_suffixes:
+                    state_dict.pop(prefix + sfx, None)
+                state_dict[wk] = (base_fp32 + up.float() @ down.float()).to(torch.bfloat16)
+            elif ws_key in state_dict:
+                if tuple(base.shape) != expected_shape:
+                    raise ValueError(f"Cannot fold VOVR embedded LoRA into packed base weight '{wk}' {tuple(base.shape)} without comfy_quant metadata.")
+                scale = state_dict.pop(ws_key).float()
+                for sfx in quant_extra_suffixes:
+                    state_dict.pop(prefix + sfx, None)
+                state_dict[wk] = (base.float() * scale + up.float() @ down.float()).to(torch.bfloat16)
+            else:
+                if tuple(base.shape) != expected_shape:
+                    raise ValueError(f"VOVR base weight '{wk}' has shape {tuple(base.shape)}, expected {expected_shape} for LoRA folding.")
+                target_dtype = torch.bfloat16 if base.element_size() < 2 else base.dtype
+                state_dict[wk] = (base.float() + up.float() @ down.float()).to(target_dtype)
+        return state_dict
+
+
 class WAN22_WanDancer(WAN21_T2V):
     unet_config = {
         "image_model": "wan2.1",
@@ -2853,6 +2968,7 @@ models = [
     WAN21_SCAIL,
     WAN21_SCAIL2,
     WAN22_RelayVSR,
+    WAN21_VOVR,
     WAN22_WanDancer,
     Hunyuan3Dv2mini,
     Hunyuan3Dv2,
