@@ -200,6 +200,26 @@ def split_glb_into_parts(glb: bytes, part_info: bytes) -> BytesIO:
     )
 
 
+def remove_glb_animations(glb: bytes) -> bytes:
+    if glb[:4] != b"glTF" or glb[16:20] != b"JSON":
+        return glb
+    end = 20 + struct.unpack_from("<I", glb, 12)[0]
+    try:
+        gltf = json.loads(glb[20:end])
+    except ValueError:
+        return glb
+    if not gltf.pop("animations", None):
+        return glb
+    header = json.dumps(gltf, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 4)
+    return (
+        struct.pack("<4sII", b"glTF", 2, 20 + len(header) + len(glb) - end)
+        + struct.pack("<I4s", len(header), b"JSON")
+        + header
+        + glb[end:]
+    )
+
+
 class TencentTextToModelNode(IO.ComfyNode):
 
     @classmethod
@@ -1192,7 +1212,7 @@ class TencentHunyuan3DUV40Node(IO.ComfyNode):
             category="partner/3d/Tencent",
             search_aliases=["Hunyuan3D", "uv unwrap", "unwrap", "uv map", "uv layout"],
             description="Unwrap a 3D model into a new UV layout. "
-            "Textures, materials and rigging are not kept. "
+            "Textures, materials, vertex colors and rigging are not kept. "
             "Input up to 30,000 triangles, fewer than 100 separate parts and 60 MB.",
             inputs=[
                 IO.MultiType.Input(
@@ -1249,6 +1269,8 @@ class TencentHunyuan3DUV40Node(IO.ComfyNode):
                 f"Unsupported file format: '{file_format}'. "
                 f"Supported formats: {', '.join(sorted(cls.SUPPORTED_FORMATS))}."
             )
+        if file_format == "glb":
+            model_3d = Types.File3D(BytesIO(remove_glb_animations(model_3d.get_data().getvalue())), "glb")
         result = await router_op(
             cls,
             "tencent/hy-3d-uv-4.0",
