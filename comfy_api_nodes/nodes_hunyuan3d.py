@@ -1016,6 +1016,8 @@ class TencentHunyuan3DTexture36Node(IO.ComfyNode):
         _ = seed
         if model_3d is None:
             raise ValueError("model_3d is empty; choose a model file in the linked loader.")
+        if image is None:
+            raise ValueError("image is empty; the linked node did not return an image.")
         file_format = model_3d.format.lower()
         if file_format not in cls.SUPPORTED_FORMATS:
             raise ValueError(
