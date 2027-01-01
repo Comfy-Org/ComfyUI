@@ -63,6 +63,12 @@ def test_handles_no_extension():
     assert filter_files_content_types(files, ["image", "audio", "video"]) == []
 
 
+def test_compressed_files_do_not_share_a_content_type(patched_mimetype_cache):
+    files = ["photo.png.gz", "clip.wav.gz", "archive.tar.gz"]
+    assert filter_files_content_types(files, ["image"]) == ["photo.png.gz"]
+    assert filter_files_content_types(files, ["audio"]) == ["clip.wav.gz"]
+
+
 def test_handles_no_files():
     files = []
     assert filter_files_content_types(files, ["image", "audio", "video"]) == []
