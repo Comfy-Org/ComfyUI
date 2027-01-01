@@ -561,7 +561,7 @@ class _AssetSeeder:
             # queued for the next scan to start.
             with self._lock:
                 try:
-                    if self._cancel_event.is_set():
+                    if self._cancel_event.is_set() or self._shutting_down:
                         self._reset_to_idle()
                     else:
                         self._finish_and_start_pending()
@@ -869,7 +869,10 @@ class _AssetSeeder:
                         )
             finally:
                 with self._lock:
-                    self._finish_and_start_pending()
+                    if cancelled or self._cancel_event.is_set() or self._shutting_down:
+                        self._reset_to_idle()
+                    else:
+                        self._finish_and_start_pending()
 
     def _finish_and_start_pending(self) -> None:
         """Reset to IDLE, then start the scan queued while this run held the seeder,
