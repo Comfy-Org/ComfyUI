@@ -118,7 +118,7 @@ def add_graph_prefix(graph, outputs, prefix):
     for node_id, node_info in graph.items():
         # Make sure the added nodes have unique IDs
         new_node_id = prefix + node_id
-        new_node = { "class_type": node_info["class_type"], "inputs": {} }
+        new_node = { **node_info, "inputs": {} }
         for input_name, input_value in node_info.get("inputs", {}).items():
             if is_link(input_value):
                 new_node["inputs"][input_name] = [prefix + input_value[0], input_value[1]]
