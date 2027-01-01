@@ -926,21 +926,14 @@ def test_shutdown_during_a_scan_does_not_start_a_pending_scan(
 
     in_fast_phase = threading.Event()
     started_roots: list[tuple[str, ...]] = []
-    real_start = instance.start
-
-    def recording_start(roots=("models", "input", "output"), **kwargs) -> bool:
-        started = real_start(roots=roots, **kwargs)
-        if started:
-            started_roots.append(tuple(roots))
-        return started
 
     def blocking_fast_phase(roots: tuple[str, ...]) -> tuple[int, int, int]:
+        started_roots.append(tuple(roots))
         if roots == ("models",):
             in_fast_phase.set()
             instance._cancel_event.wait(timeout=SCAN_JOIN_TIMEOUT)
         return 0, 0, 0
 
-    monkeypatch.setattr(instance, "start", recording_start)
     monkeypatch.setattr(instance, "_run_fast_phase", blocking_fast_phase)
 
     assert instance.start(roots=("models",), phase=ScanPhase.FAST) is True
@@ -970,21 +963,14 @@ def test_cancel_during_a_scan_does_not_start_a_pending_scan(
 
     in_fast_phase = threading.Event()
     started_roots: list[tuple[str, ...]] = []
-    real_start = instance.start
-
-    def recording_start(roots=("models", "input", "output"), **kwargs) -> bool:
-        started = real_start(roots=roots, **kwargs)
-        if started:
-            started_roots.append(tuple(roots))
-        return started
 
     def blocking_fast_phase(roots: tuple[str, ...]) -> tuple[int, int, int]:
+        started_roots.append(tuple(roots))
         if roots == ("models",):
             in_fast_phase.set()
             instance._cancel_event.wait(timeout=SCAN_JOIN_TIMEOUT)
         return 0, 0, 0
 
-    monkeypatch.setattr(instance, "start", recording_start)
     monkeypatch.setattr(instance, "_run_fast_phase", blocking_fast_phase)
 
     assert instance.start(roots=("models",), phase=ScanPhase.FAST) is True
@@ -1015,15 +1001,9 @@ def test_restart_during_a_scan_with_pending_scan_starts_requested_scan(
     in_fast_phase = threading.Event()
     allow_output_finish = threading.Event()
     started_roots: list[tuple[str, ...]] = []
-    real_start = instance.start
-
-    def recording_start(roots=("models", "input", "output"), **kwargs) -> bool:
-        started = real_start(roots=roots, **kwargs)
-        if started:
-            started_roots.append(tuple(roots))
-        return started
 
     def fast_phase(roots: tuple[str, ...]) -> tuple[int, int, int]:
+        started_roots.append(tuple(roots))
         if roots == ("models",):
             in_fast_phase.set()
             instance._cancel_event.wait(timeout=SCAN_JOIN_TIMEOUT)
@@ -1031,7 +1011,6 @@ def test_restart_during_a_scan_with_pending_scan_starts_requested_scan(
             allow_output_finish.wait(timeout=SCAN_JOIN_TIMEOUT)
         return 0, 0, 0
 
-    monkeypatch.setattr(instance, "start", recording_start)
     monkeypatch.setattr(instance, "_run_fast_phase", fast_phase)
 
     assert instance.start(roots=("models",), phase=ScanPhase.FAST) is True
