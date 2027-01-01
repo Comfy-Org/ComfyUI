@@ -2,9 +2,14 @@ import gc
 
 import torch
 
-import comfy.model_management as mm
-import comfy.model_patcher
-import comfy.ops
+from comfy.cli_args import args
+
+if not torch.cuda.is_available():
+    args.cpu = True
+
+import comfy.model_management as mm  # noqa: E402
+import comfy.model_patcher  # noqa: E402
+import comfy.ops  # noqa: E402
 
 
 def test_reloading_a_loaded_clone_does_not_accumulate_loaded_model_objects(monkeypatch):
@@ -23,3 +28,5 @@ def test_reloading_a_loaded_clone_does_not_accumulate_loaded_model_objects(monke
         mm.load_models_gpu([clone])
     assert count() == before
     assert len(mm.current_loaded_models) == 1
+    assert mm.current_loaded_models[0].model is clone
+    assert mm.current_loaded_models[0].currently_used
