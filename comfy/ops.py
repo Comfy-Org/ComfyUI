@@ -84,11 +84,12 @@ try:
                             *SDPA_BACKEND_PRIORITY[2:],
                         ]
 
-            SDPA_CONTIGUOUS_KV_L2_SIZE = 0
+            SDPA_CONTIGUOUS_KV_L2_SIZES = {}
             if comfy.model_management.is_amd():
-                props = torch.cuda.get_device_properties(comfy.model_management.get_torch_device())
-                if props.gcnArchName.split(':')[0] == "gfx1151":  # aotriton gets a lot slower once one head of the strided k/v doesn't fit in L2
-                    SDPA_CONTIGUOUS_KV_L2_SIZE = props.L2_cache_size
+                for device in comfy.model_management.get_all_torch_devices():
+                    props = torch.cuda.get_device_properties(device)
+                    if props.gcnArchName.split(':')[0] in ("gfx1100", "gfx1151"):  # aotriton gets a lot slower once one head of the strided k/v doesn't fit in L2
+                        SDPA_CONTIGUOUS_KV_L2_SIZES[device] = props.L2_cache_size
 
             def scaled_dot_product_attention(q, k, v, *args, **kwargs):
                 if q.nelement() < 1024 * 128:  # arbitrary number, for small inputs cudnn attention seems slower
@@ -97,8 +98,10 @@ try:
                 if kwargs.get("enable_gqa", False) and attn_mask is not None and not comfy.model_management.is_nvidia():
                     k, v = repeat_kv_for_gqa(k, v, q.shape[-3], -3)
                     kwargs["enable_gqa"] = False
-                if SDPA_CONTIGUOUS_KV_L2_SIZE and sum(t.shape[-2] * t.shape[-1] for t in (k, v) if not t.is_contiguous()) * k.element_size() > SDPA_CONTIGUOUS_KV_L2_SIZE:
-                    k, v = k.contiguous(), v.contiguous()
+                if SDPA_CONTIGUOUS_KV_L2_SIZES:
+                    l2_size = SDPA_CONTIGUOUS_KV_L2_SIZES.get(q.device)
+                    if l2_size and sum(t.shape[-2] * t.shape[-1] for t in (k, v) if not t.is_contiguous()) * k.element_size() > l2_size:
+                        k, v = k.contiguous(), v.contiguous()
                 priority = SDPA_BACKEND_PRIORITY
                 if SDPA_PRIORITY_OVERRIDES:
                     priority = SDPA_PRIORITY_OVERRIDES.get(q.device, priority)
