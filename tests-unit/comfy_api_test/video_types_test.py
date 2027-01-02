@@ -825,7 +825,7 @@ def test_save_to_mp4_writes_metadata_before_media(video_components, tmp_path):
 
 def create_transcode_source(
     width=64, height=64, frames=30, fps=30, audio_streams=1, undecodable_audio=0, rotation=False,
-    container_format="mov", audio_codec="pcm_s16le",
+    container_format="mov", audio_codec="pcm_s16le", sample_rate=44100,
 ):
     """Create a temp video that save_to must transcode (mpeg4 video, so codec != h264).
 
@@ -841,8 +841,8 @@ def create_transcode_source(
         video_stream.pix_fmt = "yuv420p"
         audio = []
         for _ in range(audio_streams + undecodable_audio):
-            stream = container.add_stream(audio_codec, rate=44100)
-            stream.sample_rate = 44100
+            stream = container.add_stream(audio_codec, rate=sample_rate)
+            stream.sample_rate = sample_rate
             audio.append(stream)
 
         for i in range(frames):
@@ -854,12 +854,12 @@ def create_transcode_source(
         # write audio in 1024-sample frames, like real decoders produce, so the
         # per-frame skip/cap logic in the transcode path actually runs
         for stream in audio:
-            for offset in range(0, 44100 * frames // fps, 1024):
-                n = min(1024, 44100 * frames // fps - offset)
+            for offset in range(0, sample_rate * frames // fps, 1024):
+                n = min(1024, sample_rate * frames // fps - offset)
                 audio_frame = av.AudioFrame.from_ndarray(
                     torch.zeros(1, n, dtype=torch.int16).numpy(), format="s16", layout="mono"
                 )
-                audio_frame.sample_rate = 44100
+                audio_frame.sample_rate = sample_rate
                 audio_frame.pts = offset
                 container.mux(stream.encode(audio_frame))
         for stream in [video_stream, *audio]:
@@ -908,6 +908,38 @@ def transcode_and_probe(video):
             if audio_stream and audio_stream.duration else None,
             "audio_codecs": [s.codec_context.name for s in container.streams.audio],
         }
+
+
+@pytest.mark.parametrize("source_rate,output_rate", [(192000, 96000), (44056, 44100)])
+def test_save_components_resamples_audio_for_aac(source_rate, output_rate):
+    audio = AudioInput({"sample_rate": source_rate, "waveform": torch.ones(1, 2, source_rate) * 0.25})
+    components = VideoComponents(images=torch.zeros(8, 16, 16, 3), frame_rate=Fraction(8), audio=audio)
+    buffer = io.BytesIO()
+    VideoFromComponents(components).save_to(buffer, format=VideoContainer.MP4)
+    buffer.seek(0)
+    with av.open(buffer) as container:
+        stream = container.streams.audio[0]
+        assert stream.rate == output_rate
+        assert stream.layout.name == "stereo"
+        assert stream.duration * stream.time_base == 1
+        assert any(frame.to_ndarray().max() > 0.1 for frame in container.decode(stream))
+
+
+@pytest.mark.parametrize("concatenate", [False, True])
+def test_aac_rate_for_transcoded_and_concatenated_files(concatenate):
+    path = create_transcode_source(sample_rate=192000)
+    try:
+        source = VideoFromFile(path)
+        video = VideoFromList([source]) if concatenate else source
+        buffer = io.BytesIO()
+        video.save_to(buffer, format=VideoContainer.MP4, codec=VideoCodec.AUTO if concatenate else VideoCodec.H264)
+        buffer.seek(0)
+        with av.open(buffer) as container:
+            stream = container.streams.audio[0]
+            assert stream.rate == 96000
+            assert stream.duration * stream.time_base == 1
+    finally:
+        os.unlink(path)
 
 
 def test_save_to_transcode_streams_without_buffering_frames():
