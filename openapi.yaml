@@ -1173,12 +1173,12 @@ components:
                     description: Array of pending job items (ordered by creation time, oldest first)
                     items:
                         description: |
-                            Queue item tuple format: [job_number, prompt_id, workflow_json, output_node_ids, metadata]
+                            Queue item tuple format: [job_number, prompt_id, workflow_json, metadata, output_node_ids]
                             - [0] job_number (integer): Position in queue (1-based)
                             - [1] prompt_id (string): Job UUID
                             - [2] workflow_json (object): Full ComfyUI workflow
-                            - [3] output_node_ids (array): Node IDs to return results from
-                            - [4] metadata (object): Contains {create_time: <milliseconds>}
+                            - [3] metadata (object): Contains {create_time: <milliseconds>}
+                            - [4] output_node_ids (array): Node IDs to return results from
                         items: {}
                         maxItems: 5
                         minItems: 5
@@ -1188,12 +1188,12 @@ components:
                     description: Array of currently running job items
                     items:
                         description: |
-                            Queue item tuple format: [job_number, prompt_id, workflow_json, output_node_ids, metadata]
+                            Queue item tuple format: [job_number, prompt_id, workflow_json, metadata, output_node_ids]
                             - [0] job_number (integer): Position in queue (1-based)
                             - [1] prompt_id (string): Job UUID
                             - [2] workflow_json (object): Full ComfyUI workflow
-                            - [3] output_node_ids (array): Node IDs to return results from
-                            - [4] metadata (object): Contains {create_time: <milliseconds>}
+                            - [3] metadata (object): Contains {create_time: <milliseconds>}
+                            - [4] output_node_ids (array): Node IDs to return results from
                         items: {}
                         maxItems: 5
                         minItems: 5
