@@ -2209,6 +2209,11 @@ def supports_int8_compute(device=None):
     if is_ixuca():
         return False
 
+    # Native INT8 matmul is unsupported on older NVIDIA GPUs.
+    if is_nvidia() and (device is None or torch.device(device).type == "cuda"):
+        if torch.cuda.get_device_capability(device) < (6, 1):
+            return False
+
     return not slow_int8_compute(device)
 
 def extended_fp16_support():
