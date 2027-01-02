@@ -28,6 +28,7 @@ from comfy_api_nodes.util._helpers import (
     get_node_id,
     is_processing_interrupted,
     refresh_partner_token,
+    run_attribution_trace_config,
 )
 from comfy_api_nodes.util.common_exceptions import ProcessingInterrupted
 from server import PromptServer
@@ -271,7 +272,7 @@ async def _stream_sonilo_music(
     title: str | None = None
 
     timeout = aiohttp.ClientTimeout(total=1200.0, sock_read=300.0)
-    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=True, trace_configs=[run_attribution_trace_config]) as session:
         PromptServer.instance.send_progress_text("Status: Queued", node_id)
         async with session.post(url, data=form, headers=headers) as resp:
             if resp.status >= 400:

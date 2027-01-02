@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlparse
 import aiohttp
 import torch
 from aiohttp.client_exceptions import ClientError, ContentTypeError
+from yarl import URL
 
 from comfy_api.latest import IO as COMFY_IO
 from comfy_api.latest import InputImpl, Types
@@ -21,6 +22,7 @@ from ._helpers import (
     get_comfy_api_headers,
     is_processing_interrupted,
     refresh_partner_token,
+    run_attribution_trace_config,
     sleep_with_interrupt,
     to_aiohttp_url,
 )
@@ -75,6 +77,14 @@ async def download_url_to_bytesio(
         except asyncio.CancelledError:
             raise ProcessingInterrupted("Task cancelled") from None
         headers = get_comfy_api_headers(cls)
+        # A path like "/https://host/x" resolves to another origin.
+        try:
+            same_origin = URL(url).origin() == URL(default_base_url()).origin()
+        except ValueError:
+            same_origin = False
+        if not same_origin:
+            headers.pop("Comfy-Platform-Job-Id", None)
+            headers.pop("Comfy-Deployment-Id", None)
 
     while True:
         attempt += 1
@@ -97,7 +107,7 @@ async def download_url_to_bytesio(
             with contextlib.suppress(Exception):
                 request_logger.log_request_response(operation_id=op_id, request_method="GET", request_url=url)
 
-            session = aiohttp.ClientSession(timeout=timeout_cfg, trust_env=True)
+            session = aiohttp.ClientSession(timeout=timeout_cfg, trust_env=True, trace_configs=[run_attribution_trace_config])
             stop_evt = asyncio.Event()
 
             async def _monitor():
