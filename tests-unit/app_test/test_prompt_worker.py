@@ -189,3 +189,61 @@ def test_final_executing_event_has_workflow_metadata(monkeypatch):
     with pytest.raises(LoopEscape):
         main.prompt_worker(queue, server, AssetManager())
     assert server.workflow_metadata == {}
+
+
+class FlagQueue(Queue):
+    """Receives the flags while the first prompt runs, like a POST /free during a batch."""
+
+    def __init__(self, flags, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.pending_flags = dict(flags)
+        self.flags = {}
+
+    def task_done(self, *args, **kwargs) -> None:
+        super().task_done(*args, **kwargs)
+        self.flags, self.pending_flags = self.pending_flags, {}
+
+    def get_flags(self):
+        flags, self.flags = self.flags, {}
+        return flags
+
+
+def test_prompt_worker_unloads_models_between_prompts_while_queued(monkeypatch) -> None:
+    unloaded: list[bool] = []
+    unloaded_during_prompt: list[bool] = []
+
+    class RecordingExecutor(Executor):
+        async def execute_async(self, *args, **kwargs) -> Run:
+            unloaded_during_prompt.append(bool(unloaded))
+            return Run()
+
+    monkeypatch.setattr(main.execution, "PromptExecutor", RecordingExecutor)
+    monkeypatch.setattr(main.time, "perf_counter", lambda: 1.0)
+    monkeypatch.setattr(main.comfy.model_management, "unload_all_models", lambda: unloaded.append(True))
+    seen: list[bool] = []
+    queue = FlagQueue({"unload_models": True}, queued_after_first=1, on_second_get=lambda: seen.append(bool(unloaded)))
+
+    with pytest.raises(LoopEscape, match="^prompt worker requested a second item$"):
+        main.prompt_worker(queue, Server(), AssetManager())
+
+    # Nothing was unloaded before or during the first prompt; the flag that arrived while it
+    # ran is handled before the next queued prompt starts.
+    assert unloaded_during_prompt == [False]
+    assert seen == [True]
+
+
+def test_prompt_worker_collects_garbage_between_prompts_while_queued(monkeypatch) -> None:
+    monkeypatch.setattr(main.execution, "PromptExecutor", Executor)
+    # Past the 10 s GC interval, so the finished prompt triggers a collection.
+    monkeypatch.setattr(main.time, "perf_counter", lambda: 100.0)
+    collections: list[bool] = []
+    monkeypatch.setattr(main.gc, "collect", lambda *args: collections.append(True))
+    asset_manager = AssetManager()
+    seen: list[tuple[bool, bool]] = []
+    queue = Queue(queued_after_first=1, on_second_get=lambda: seen.append((bool(collections), asset_manager.paused)))
+
+    with pytest.raises(LoopEscape, match="^prompt worker requested a second item$"):
+        main.prompt_worker(queue, Server(), asset_manager)
+
+    # Collected before the next prompt, while the asset scan stays paused for the queued prompts.
+    assert seen == [(True, True)]
