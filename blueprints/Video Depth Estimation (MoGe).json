@@ -356,7 +356,8 @@
               0,
               4,
               true,
-              true
+              true,
+              3
             ]
           },
           {
@@ -668,7 +669,7 @@
           },
           {
             "id": 40,
-            "type": "ResizeImagesByLongerEdge",
+            "type": "ImageScaleToMaxDimension",
             "pos": [
               -4650,
               5210
@@ -682,46 +683,41 @@
             "mode": 0,
             "inputs": [
               {
-                "localized_name": "images",
-                "name": "images",
+                "localized_name": "image",
+                "name": "image",
                 "type": "IMAGE",
                 "link": 93
-              },
-              {
-                "localized_name": "longer_edge",
-                "name": "longer_edge",
-                "type": "INT",
-                "widget": {
-                  "name": "longer_edge"
-                },
-                "link": null
               }
             ],
             "outputs": [
               {
-                "localized_name": "images",
-                "name": "images",
+                "name": "IMAGE",
                 "type": "IMAGE",
                 "links": [
                   54
-                ]
+                ],
+                "localized_name": "IMAGE"
               }
             ],
             "properties": {
-              "Node name for S&R": "ResizeImagesByLongerEdge",
+              "Node name for S&R": "ImageScaleToMaxDimension",
+              "cnr_id": "comfy-core",
               "enableTabs": false,
               "tabWidth": 65,
               "tabXOffset": 10,
               "hasSecondTab": false,
               "secondTabText": "Send Back",
               "secondTabOffset": 80,
-              "secondTabWidth": 65,
-              "cnr_id": "comfy-core",
-              "ver": "0.21.1"
+              "secondTabWidth": 65
             },
             "widgets_values": [
+              "lanczos",
               2048
-            ]
+            ],
+            "widgets_values_named": {
+              "upscale_method": "lanczos",
+              "largest_size": 2048
+            }
           },
           {
             "id": 42,

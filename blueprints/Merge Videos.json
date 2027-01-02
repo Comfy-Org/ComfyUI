@@ -1,7 +1,7 @@
 {
   "revision": 0,
-  "last_node_id": 26,
-  "last_link_id": 0,
+  "last_node_id": 37,
+  "last_link_id": 9004,
   "nodes": [
     {
       "id": 26,
@@ -119,8 +119,8 @@
         "version": 1,
         "state": {
           "lastGroupId": 2,
-          "lastNodeId": 34,
-          "lastLinkId": 75,
+          "lastNodeId": 37,
+          "lastLinkId": 9004,
           "lastRerouteId": 0
         },
         "revision": 0,
@@ -582,7 +582,7 @@
           },
           {
             "id": 9,
-            "type": "AudioMerge",
+            "type": "AudioConcat",
             "pos": [
               -990,
               890
@@ -599,20 +599,20 @@
                 "localized_name": "audio1",
                 "name": "audio1",
                 "type": "AUDIO",
-                "link": 9
+                "link": 9004
               },
               {
                 "localized_name": "audio2",
                 "name": "audio2",
                 "type": "AUDIO",
-                "link": 10
+                "link": 9
               },
               {
-                "localized_name": "merge_method",
-                "name": "merge_method",
+                "localized_name": "direction",
+                "name": "direction",
                 "type": "COMBO",
                 "widget": {
-                  "name": "merge_method"
+                  "name": "direction"
                 },
                 "link": null
               }
@@ -628,7 +628,7 @@
               }
             ],
             "properties": {
-              "Node name for S&R": "AudioMerge",
+              "Node name for S&R": "AudioConcat",
               "cnr_id": "comfy-core",
               "ver": "0.21.1",
               "enableTabs": false,
@@ -640,7 +640,7 @@
               "secondTabWidth": 65
             },
             "widgets_values": [
-              "add"
+              "after"
             ]
           },
           {
@@ -811,7 +811,8 @@
                 "name": "fps",
                 "type": "FLOAT",
                 "links": [
-                  15
+                  15,
+                  9001
                 ]
               }
             ],
@@ -871,7 +872,9 @@
                 "localized_name": "batch_size",
                 "name": "batch_size",
                 "type": "INT",
-                "links": null
+                "links": [
+                  9000
+                ]
               }
             ],
             "properties": {
@@ -999,6 +1002,181 @@
               "secondTabOffset": 80,
               "secondTabWidth": 65
             }
+          },
+          {
+            "id": 35,
+            "type": "ComfyMathExpression",
+            "pos": [
+              -1620,
+              890
+            ],
+            "size": [
+              270,
+              150
+            ],
+            "flags": {},
+            "order": 12,
+            "mode": 0,
+            "inputs": [
+              {
+                "label": "a",
+                "localized_name": "values.a",
+                "name": "values.a",
+                "type": "FLOAT,INT",
+                "link": 9000
+              },
+              {
+                "label": "b",
+                "localized_name": "values.b",
+                "name": "values.b",
+                "shape": 7,
+                "type": "FLOAT,INT",
+                "link": 9001
+              },
+              {
+                "label": "c",
+                "localized_name": "values.c",
+                "name": "values.c",
+                "shape": 7,
+                "type": "FLOAT,INT",
+                "link": null
+              },
+              {
+                "localized_name": "expression",
+                "name": "expression",
+                "type": "STRING",
+                "widget": {
+                  "name": "expression"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "FLOAT",
+                "name": "FLOAT",
+                "type": "FLOAT",
+                "links": [
+                  9002
+                ]
+              },
+              {
+                "localized_name": "INT",
+                "name": "INT",
+                "type": "INT",
+                "links": null
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "ComfyMathExpression",
+              "cnr_id": "comfy-core",
+              "ver": "0.21.1"
+            },
+            "widgets_values": [
+              "a / b"
+            ]
+          },
+          {
+            "id": 36,
+            "type": "EmptyAudio",
+            "pos": [
+              -1620,
+              1090
+            ],
+            "size": [
+              270,
+              110
+            ],
+            "flags": {},
+            "order": 13,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "duration",
+                "name": "duration",
+                "type": "FLOAT",
+                "widget": {
+                  "name": "duration"
+                },
+                "link": 9002
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "AUDIO",
+                "name": "AUDIO",
+                "type": "AUDIO",
+                "links": [
+                  9003
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "EmptyAudio",
+              "cnr_id": "comfy-core",
+              "ver": "0.21.1"
+            },
+            "widgets_values": [
+              60,
+              44100,
+              1
+            ]
+          },
+          {
+            "id": 37,
+            "type": "AudioMerge",
+            "pos": [
+              -1300,
+              890
+            ],
+            "size": [
+              270,
+              110
+            ],
+            "flags": {},
+            "order": 14,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "audio1",
+                "name": "audio1",
+                "type": "AUDIO",
+                "link": 9003
+              },
+              {
+                "localized_name": "audio2",
+                "name": "audio2",
+                "type": "AUDIO",
+                "link": 10
+              },
+              {
+                "localized_name": "merge_method",
+                "name": "merge_method",
+                "type": "COMBO",
+                "widget": {
+                  "name": "merge_method"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "AUDIO",
+                "name": "AUDIO",
+                "type": "AUDIO",
+                "links": [
+                  9004
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "AudioMerge",
+              "cnr_id": "comfy-core",
+              "ver": "0.21.1"
+            },
+            "widgets_values": [
+              "add"
+            ]
           }
         ],
         "groups": [
@@ -1006,9 +1184,9 @@
             "id": 1,
             "title": "Audio",
             "bounding": [
-              -1000,
+              -1650,
               820,
-              915,
+              1565,
               496
             ],
             "color": "#3f789e",
@@ -1045,14 +1223,14 @@
             "origin_id": 2,
             "origin_slot": 1,
             "target_id": 9,
-            "target_slot": 0,
+            "target_slot": 1,
             "type": "AUDIO"
           },
           {
             "id": 10,
             "origin_id": 1,
             "origin_slot": 1,
-            "target_id": 9,
+            "target_id": 37,
             "target_slot": 1,
             "type": "AUDIO"
           },
@@ -1207,6 +1385,46 @@
             "target_id": 27,
             "target_slot": 1,
             "type": "IMAGE"
+          },
+          {
+            "id": 9000,
+            "origin_id": 7,
+            "origin_slot": 2,
+            "target_id": 35,
+            "target_slot": 0,
+            "type": "INT"
+          },
+          {
+            "id": 9001,
+            "origin_id": 1,
+            "origin_slot": 2,
+            "target_id": 35,
+            "target_slot": 1,
+            "type": "FLOAT"
+          },
+          {
+            "id": 9002,
+            "origin_id": 35,
+            "origin_slot": 0,
+            "target_id": 36,
+            "target_slot": 0,
+            "type": "FLOAT"
+          },
+          {
+            "id": 9003,
+            "origin_id": 36,
+            "origin_slot": 0,
+            "target_id": 37,
+            "target_slot": 0,
+            "type": "AUDIO"
+          },
+          {
+            "id": 9004,
+            "origin_id": 37,
+            "origin_slot": 0,
+            "target_id": 9,
+            "target_slot": 0,
+            "type": "AUDIO"
           }
         ],
         "extra": {},

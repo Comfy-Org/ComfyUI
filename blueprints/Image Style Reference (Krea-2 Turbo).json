@@ -830,7 +830,7 @@
           },
           {
             "id": 83,
-            "type": "TextGenerate",
+            "type": "TextGenerateV2",
             "pos": [
               60,
               650
@@ -850,152 +850,82 @@
                 "link": 18
               },
               {
-                "localized_name": "image",
-                "name": "image",
-                "shape": 7,
-                "type": "IMAGE",
-                "link": null
-              },
-              {
-                "localized_name": "video",
-                "name": "video",
-                "shape": 7,
-                "type": "IMAGE",
-                "link": null
-              },
-              {
-                "localized_name": "audio",
-                "name": "audio",
-                "shape": 7,
-                "type": "AUDIO",
-                "link": null
-              },
-              {
                 "localized_name": "prompt",
                 "name": "prompt",
                 "type": "STRING",
+                "link": 19,
                 "widget": {
                   "name": "prompt"
-                },
-                "link": 19
+                }
               },
               {
                 "localized_name": "max_length",
                 "name": "max_length",
                 "type": "INT",
+                "link": 144,
                 "widget": {
                   "name": "max_length"
-                },
-                "link": 144
+                }
               },
               {
-                "localized_name": "Sampling Mode",
-                "name": "sampling_mode",
-                "type": "COMFY_DYNAMICCOMBO_V3",
-                "widget": {
-                  "name": "sampling_mode"
-                },
+                "localized_name": "images.image1",
+                "name": "images.image1",
+                "type": "IMAGE",
                 "link": null
               },
               {
-                "localized_name": "temperature",
-                "name": "sampling_mode.temperature",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.temperature"
-                },
+                "localized_name": "videos.video1",
+                "name": "videos.video1",
+                "type": "IMAGE",
                 "link": null
               },
               {
-                "localized_name": "top_k",
-                "name": "sampling_mode.top_k",
-                "type": "INT",
-                "widget": {
-                  "name": "sampling_mode.top_k"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "top_p",
-                "name": "sampling_mode.top_p",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.top_p"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "min_p",
-                "name": "sampling_mode.min_p",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.min_p"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "repetition_penalty",
-                "name": "sampling_mode.repetition_penalty",
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.repetition_penalty"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "seed",
-                "name": "sampling_mode.seed",
-                "type": "INT",
-                "widget": {
-                  "name": "sampling_mode.seed"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "presence_penalty",
-                "name": "sampling_mode.presence_penalty",
-                "shape": 7,
-                "type": "FLOAT",
-                "widget": {
-                  "name": "sampling_mode.presence_penalty"
-                },
+                "localized_name": "audios.audio1",
+                "name": "audios.audio1",
+                "type": "AUDIO",
                 "link": null
               },
               {
                 "localized_name": "thinking",
                 "name": "thinking",
-                "shape": 7,
                 "type": "BOOLEAN",
+                "link": 143,
                 "widget": {
                   "name": "thinking"
-                },
-                "link": 143
+                }
               },
               {
-                "localized_name": "use_default_template",
-                "name": "use_default_template",
-                "shape": 7,
-                "type": "BOOLEAN",
-                "widget": {
-                  "name": "use_default_template"
-                },
+                "localized_name": "system_prompt",
+                "name": "system_prompt",
+                "type": "STRING",
                 "link": null
               }
             ],
             "outputs": [
               {
-                "localized_name": "generated_text",
                 "name": "generated_text",
                 "type": "STRING",
                 "links": [
                   33
                 ]
+              },
+              {
+                "name": "thinking",
+                "type": "STRING",
+                "links": null
               }
             ],
             "properties": {
-              "Node name for S&R": "TextGenerate",
+              "Node name for S&R": "TextGenerateV2",
               "cnr_id": "comfy-core",
-              "ver": "0.25.0"
+              "ver": "0.18.1",
+              "enableTabs": false,
+              "tabWidth": 65,
+              "tabXOffset": 10,
+              "hasSecondTab": false,
+              "secondTabText": "Send Back",
+              "secondTabOffset": 80,
+              "secondTabWidth": 65
             },
             "widgets_values": [
               "",
@@ -1009,7 +939,8 @@
               0,
               0,
               false,
-              true
+              true,
+              "auto"
             ],
             "widgets_values_named": {
               "prompt": "",
@@ -1020,10 +951,11 @@
               "sampling_mode.top_p": 0.95,
               "sampling_mode.min_p": 0.05,
               "sampling_mode.repetition_penalty": 1.05,
-              "sampling_mode.seed": 0,
               "sampling_mode.presence_penalty": 0,
+              "sampling_mode.seed": 0,
               "thinking": false,
-              "use_default_template": true
+              "use_default_template": true,
+              "mtp": "auto"
             }
           },
           {
@@ -2112,7 +2044,7 @@
             "origin_id": 84,
             "origin_slot": 0,
             "target_id": 83,
-            "target_slot": 4,
+            "target_slot": 1,
             "type": "STRING"
           },
           {
@@ -2352,7 +2284,7 @@
             "origin_id": -10,
             "origin_slot": 5,
             "target_id": 83,
-            "target_slot": 14,
+            "target_slot": 6,
             "type": "BOOLEAN"
           },
           {
@@ -2360,7 +2292,7 @@
             "origin_id": -10,
             "origin_slot": 6,
             "target_id": 83,
-            "target_slot": 5,
+            "target_slot": 2,
             "type": "INT"
           },
           {

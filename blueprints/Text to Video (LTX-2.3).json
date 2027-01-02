@@ -1006,7 +1006,7 @@
           },
           {
             "id": 288,
-            "type": "ResizeImagesByLongerEdge",
+            "type": "ImageScaleToMaxDimension",
             "pos": [
               2120,
               5040
@@ -1022,40 +1022,25 @@
             "mode": 0,
             "inputs": [
               {
-                "localized_name": "images",
-                "name": "images",
+                "localized_name": "image",
+                "name": "image",
                 "type": "IMAGE",
                 "link": 523
-              },
-              {
-                "localized_name": "longer_edge",
-                "name": "longer_edge",
-                "type": "INT",
-                "widget": {
-                  "name": "longer_edge"
-                },
-                "link": null
               }
             ],
             "outputs": [
               {
-                "localized_name": "images",
-                "name": "images",
+                "name": "IMAGE",
                 "type": "IMAGE",
                 "links": [
                   505
-                ]
+                ],
+                "localized_name": "IMAGE"
               }
             ],
             "properties": {
-              "ue_properties": {
-                "widget_ue_connectable": {},
-                "version": "7.7",
-                "input_ue_unconnectable": {}
-              },
+              "Node name for S&R": "ImageScaleToMaxDimension",
               "cnr_id": "comfy-core",
-              "ver": "0.5.1",
-              "Node name for S&R": "ResizeImagesByLongerEdge",
               "enableTabs": false,
               "tabWidth": 65,
               "tabXOffset": 10,
@@ -1065,8 +1050,13 @@
               "secondTabWidth": 65
             },
             "widgets_values": [
-              1536
-            ]
+              "lanczos",
+              2048
+            ],
+            "widgets_values_named": {
+              "upscale_method": "lanczos",
+              "largest_size": 2048
+            }
           },
           {
             "id": 289,
@@ -3365,38 +3355,19 @@
           },
           {
             "id": 322,
-            "type": "LoadImage",
+            "type": "EmptyImage",
             "pos": [
               1150,
               4940
             ],
             "size": [
-              400,
-              480
+              330,
+              330
             ],
             "flags": {},
             "order": 7,
             "mode": 0,
-            "inputs": [
-              {
-                "localized_name": "image",
-                "name": "image",
-                "type": "COMBO",
-                "widget": {
-                  "name": "image"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "choose file to upload",
-                "name": "upload",
-                "type": "IMAGEUPLOAD",
-                "widget": {
-                  "name": "upload"
-                },
-                "link": null
-              }
-            ],
+            "inputs": [],
             "outputs": [
               {
                 "localized_name": "IMAGE",
@@ -3405,23 +3376,12 @@
                 "links": [
                   626
                 ]
-              },
-              {
-                "localized_name": "MASK",
-                "name": "MASK",
-                "type": "MASK",
-                "links": null
               }
             ],
             "properties": {
-              "ue_properties": {
-                "widget_ue_connectable": {},
-                "version": "7.7",
-                "input_ue_unconnectable": {}
-              },
+              "Node name for S&R": "EmptyImage",
               "cnr_id": "comfy-core",
-              "ver": "0.16.3",
-              "Node name for S&R": "LoadImage",
+              "ver": "0.22.0",
               "enableTabs": false,
               "tabWidth": 65,
               "tabXOffset": 10,
@@ -3431,9 +3391,17 @@
               "secondTabWidth": 65
             },
             "widgets_values": [
-              "example.png",
-              "image"
-            ]
+              512,
+              512,
+              1,
+              0
+            ],
+            "widgets_values_named": {
+              "width": 512,
+              "height": 512,
+              "batch_size": 1,
+              "color": 0
+            }
           },
           {
             "id": 323,

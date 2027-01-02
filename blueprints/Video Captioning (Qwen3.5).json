@@ -1,0 +1,505 @@
+{
+  "revision": 0,
+  "last_node_id": 233,
+  "last_link_id": 26,
+  "nodes": [
+    {
+      "id": 233,
+      "type": "dcf32045-0ee4-4efc-9aca-9f26f3a157be",
+      "pos": [
+        0,
+        1140
+      ],
+      "size": [
+        420,
+        265
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "prompt",
+          "type": "STRING",
+          "link": null,
+          "widget": {
+            "name": "prompt"
+          }
+        },
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": null
+        },
+        {
+          "name": "clip_name",
+          "type": "COMBO",
+          "link": null,
+          "widget": {
+            "name": "clip_name"
+          },
+          "label": "text_encoder"
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "STRING",
+          "name": "STRING",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "proxyWidgets": [
+          [
+            "-1",
+            "prompt"
+          ],
+          [
+            "-1",
+            "clip_name"
+          ]
+        ],
+        "cnr_id": "comfy-core",
+        "ver": "0.13.0"
+      },
+      "widgets_values": [
+        "Describe this video.",
+        "qwen3.5_2b_bf16.safetensors"
+      ]
+    }
+  ],
+  "links": [],
+  "version": 0.4,
+  "definitions": {
+    "subgraphs": [
+      {
+        "id": "dcf32045-0ee4-4efc-9aca-9f26f3a157be",
+        "version": 1,
+        "state": {
+          "lastGroupId": 0,
+          "lastNodeId": 5,
+          "lastLinkId": 26,
+          "lastRerouteId": 0
+        },
+        "revision": 0,
+        "config": {},
+        "name": "Video Captioning (Qwen3.5)",
+        "inputNode": {
+          "id": -10,
+          "bounding": [
+            -300,
+            80,
+            160,
+            110
+          ]
+        },
+        "outputNode": {
+          "id": -20,
+          "bounding": [
+            1090,
+            80,
+            140,
+            60
+          ]
+        },
+        "inputs": [
+          {
+            "id": "d8cbd7eb-636a-4d7b-8ff6-b22f1755e26c",
+            "name": "prompt",
+            "type": "STRING",
+            "linkIds": [
+              22
+            ],
+            "pos": [
+              -160,
+              100
+            ]
+          },
+          {
+            "id": "f7363f60-a106-4e06-90af-df5f53355b98",
+            "name": "video",
+            "type": "VIDEO",
+            "linkIds": [
+              25
+            ],
+            "pos": [
+              -160,
+              120
+            ]
+          },
+          {
+            "id": "74fa32f7-7275-5f21-8f2a-339be2d8c203",
+            "name": "clip_name",
+            "type": "COMBO",
+            "label": "text_encoder",
+            "linkIds": [
+              20
+            ],
+            "pos": [
+              -160,
+              140
+            ]
+          }
+        ],
+        "outputs": [
+          {
+            "id": "e12c6e80-5210-4328-a581-bc8924c53070",
+            "name": "STRING",
+            "type": "STRING",
+            "linkIds": [
+              24
+            ],
+            "localized_name": "STRING",
+            "pos": [
+              1110,
+              100
+            ]
+          }
+        ],
+        "widgets": [],
+        "nodes": [
+          {
+            "id": 2,
+            "type": "CLIPLoader",
+            "pos": [
+              0,
+              0
+            ],
+            "size": [
+              410,
+              120
+            ],
+            "flags": {},
+            "order": 0,
+            "mode": 0,
+            "showAdvanced": false,
+            "inputs": [
+              {
+                "localized_name": "clip_name",
+                "name": "clip_name",
+                "type": "COMBO",
+                "widget": {
+                  "name": "clip_name"
+                },
+                "link": 20
+              },
+              {
+                "localized_name": "type",
+                "name": "type",
+                "type": "COMBO",
+                "widget": {
+                  "name": "type"
+                },
+                "link": null
+              },
+              {
+                "localized_name": "device",
+                "name": "device",
+                "shape": 7,
+                "type": "COMBO",
+                "widget": {
+                  "name": "device"
+                },
+                "link": null
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "CLIP",
+                "name": "CLIP",
+                "type": "CLIP",
+                "links": [
+                  21
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "CLIPLoader",
+              "cnr_id": "comfy-core",
+              "ver": "0.18.1",
+              "models": [
+                {
+                  "name": "qwen3.5_2b_bf16.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/Qwen3.5/resolve/main/text_encoders/qwen3.5_2b_bf16.safetensors",
+                  "directory": "text_encoders"
+                }
+              ],
+              "enableTabs": false,
+              "tabWidth": 65,
+              "tabXOffset": 10,
+              "hasSecondTab": false,
+              "secondTabText": "Send Back",
+              "secondTabOffset": 80,
+              "secondTabWidth": 65
+            },
+            "widgets_values": [
+              "qwen3.5_2b_bf16.safetensors",
+              "stable_diffusion",
+              "default"
+            ]
+          },
+          {
+            "id": 4,
+            "type": "PrimitiveStringMultiline",
+            "pos": [
+              0,
+              235
+            ],
+            "size": [
+              410,
+              190
+            ],
+            "flags": {},
+            "order": 1,
+            "mode": 0,
+            "inputs": [],
+            "outputs": [
+              {
+                "name": "STRING",
+                "type": "STRING",
+                "links": [
+                  23
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "PrimitiveStringMultiline",
+              "cnr_id": "comfy-core"
+            },
+            "widgets_values": [
+              "Describe the supplied video in chronological order, including subjects, motion, changes in the scene and camera movement. Do not invent sounds or off-screen details. Answer in the user’s language. Return only the caption."
+            ]
+          },
+          {
+            "id": 5,
+            "type": "GetVideoComponents",
+            "pos": [
+              0,
+              545
+            ],
+            "size": [
+              370,
+              110
+            ],
+            "flags": {},
+            "order": 2,
+            "mode": 0,
+            "inputs": [
+              {
+                "name": "video",
+                "type": "VIDEO",
+                "link": 25
+              }
+            ],
+            "outputs": [
+              {
+                "name": "images",
+                "type": "IMAGE",
+                "links": [
+                  26
+                ]
+              },
+              {
+                "name": "audio",
+                "type": "AUDIO",
+                "links": []
+              },
+              {
+                "name": "fps",
+                "type": "FLOAT",
+                "links": []
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "GetVideoComponents",
+              "cnr_id": "comfy-core"
+            },
+            "widgets_values": []
+          },
+          {
+            "id": 3,
+            "type": "TextGenerateV2",
+            "pos": [
+              540,
+              0
+            ],
+            "size": [
+              430,
+              520
+            ],
+            "flags": {},
+            "order": 3,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "clip",
+                "name": "clip",
+                "type": "CLIP",
+                "link": 21
+              },
+              {
+                "localized_name": "prompt",
+                "name": "prompt",
+                "type": "STRING",
+                "link": 22,
+                "widget": {
+                  "name": "prompt"
+                }
+              },
+              {
+                "localized_name": "images.image1",
+                "name": "images.image1",
+                "type": "IMAGE",
+                "link": null
+              },
+              {
+                "localized_name": "videos.video1",
+                "name": "videos.video1",
+                "type": "IMAGE",
+                "link": 26
+              },
+              {
+                "localized_name": "audios.audio1",
+                "name": "audios.audio1",
+                "type": "AUDIO",
+                "link": null
+              },
+              {
+                "localized_name": "system_prompt",
+                "name": "system_prompt",
+                "type": "STRING",
+                "link": 23
+              }
+            ],
+            "outputs": [
+              {
+                "name": "generated_text",
+                "type": "STRING",
+                "links": [
+                  24
+                ]
+              },
+              {
+                "name": "thinking",
+                "type": "STRING",
+                "links": null
+              },
+              {
+                "name": "model_state",
+                "type": "MODEL_STATE",
+                "links": []
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "TextGenerateV2",
+              "cnr_id": "comfy-core",
+              "ver": "0.18.1",
+              "enableTabs": false,
+              "tabWidth": 65,
+              "tabXOffset": 10,
+              "hasSecondTab": false,
+              "secondTabText": "Send Back",
+              "secondTabOffset": 80,
+              "secondTabWidth": 65
+            },
+            "widgets_values": [
+              "Describe this video.",
+              384,
+              "on",
+              0.4,
+              64,
+              0.95,
+              0.05,
+              1.05,
+              0,
+              0,
+              false,
+              true,
+              "auto"
+            ],
+            "widgets_values_named": {
+              "prompt": "Describe this video.",
+              "max_length": 384,
+              "sampling_mode": "on",
+              "sampling_mode.temperature": 0.4,
+              "sampling_mode.top_k": 64,
+              "sampling_mode.top_p": 0.95,
+              "sampling_mode.min_p": 0.05,
+              "sampling_mode.repetition_penalty": 1.05,
+              "sampling_mode.presence_penalty": 0,
+              "sampling_mode.seed": 0,
+              "thinking": false,
+              "use_default_template": true,
+              "mtp": "auto"
+            }
+          }
+        ],
+        "groups": [],
+        "links": [
+          {
+            "id": 21,
+            "origin_id": 2,
+            "origin_slot": 0,
+            "target_id": 3,
+            "target_slot": 0,
+            "type": "CLIP"
+          },
+          {
+            "id": 23,
+            "origin_id": 4,
+            "origin_slot": 0,
+            "target_id": 3,
+            "target_slot": 5,
+            "type": "STRING"
+          },
+          {
+            "id": 24,
+            "origin_id": 3,
+            "origin_slot": 0,
+            "target_id": -20,
+            "target_slot": 0,
+            "type": "STRING"
+          },
+          {
+            "id": 26,
+            "origin_id": 5,
+            "origin_slot": 0,
+            "target_id": 3,
+            "target_slot": 3,
+            "type": "IMAGE"
+          },
+          {
+            "id": 22,
+            "origin_id": -10,
+            "origin_slot": 0,
+            "target_id": 3,
+            "target_slot": 1,
+            "type": "STRING"
+          },
+          {
+            "id": 25,
+            "origin_id": -10,
+            "origin_slot": 1,
+            "target_id": 5,
+            "target_slot": 0,
+            "type": "VIDEO"
+          },
+          {
+            "id": 20,
+            "origin_id": -10,
+            "origin_slot": 2,
+            "target_id": 2,
+            "target_slot": 0,
+            "type": "COMBO"
+          }
+        ],
+        "extra": {
+          "workflowRendererVersion": "LG"
+        },
+        "category": "Video Tools",
+        "description": "Describe visible action over time using local Qwen3.5 2B and decoded video frames. Audio is not analyzed."
+      }
+    ]
+  }
+}
