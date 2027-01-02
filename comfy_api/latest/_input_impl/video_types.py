@@ -436,7 +436,9 @@ class _FrameOrientationReader:
         for tag, value in struct.iter_unpack("<H6xH2x", data[start:start + 12 * count]):
             if tag == 274:
                 return _rotation_quadrant(frame), value in (2, 4, 5, 7)
-        return 0, False
+        # FFmpeg < 8.1 (e.g. PyAV built against a system FFmpeg 8.0) never writes Orientation;
+        # keep the rotation from the display matrix rather than dropping it.
+        return _rotation_quadrant(frame), False
 
 
 def conformed_output_slot(start, end, last_slot):
