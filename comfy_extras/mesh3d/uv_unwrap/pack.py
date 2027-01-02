@@ -609,6 +609,9 @@ def _pack_bitmap_torch(uvs_cat, uv_offsets, chart_3d_areas, chart_uv_areas, face
     if n == 0:
         return [], 1, 1
     device = comfy.model_management.get_torch_device()
+    # The torch packer also scatters large face/pixel arrays (MPS issue #16017).
+    if comfy.model_management.is_device_mps(device):
+        device = torch.device("cpu")
     ang = torch.linspace(0.0, math.pi / 2.0, 37, device=device)[:-1]
     cos_a, sin_a = ang.cos(), ang.sin()
 
