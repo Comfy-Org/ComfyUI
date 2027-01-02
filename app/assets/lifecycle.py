@@ -99,6 +99,18 @@ def cleanup_temp_filesystem() -> bool:
         return False
 
 
+def remove_partial_previews() -> None:
+    directory = folder_paths.get_previews_directory()
+    if not os.path.isdir(directory):
+        return
+    for entry in os.scandir(directory):
+        if entry.name.endswith(".tmp"):
+            try:
+                os.remove(entry.path)
+            except OSError as exc:
+                logging.warning("Failed to remove partial preview %s: %s", entry.path, exc)
+
+
 def start_asset_seeder() -> bool:
     from app.assets.seeder import asset_seeder
 
@@ -113,6 +125,7 @@ def start_asset_seeder() -> bool:
 
 
 def run_asset_startup() -> None:
+    remove_partial_previews()
     try:
         with create_session() as session:
             wipe_temp_db_rows(session)

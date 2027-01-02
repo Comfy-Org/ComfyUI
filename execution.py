@@ -595,7 +595,9 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
             asset_previews = take_asset_previews(output_ui)
             output_ui = enrich_output_with_media_metadata(output_ui)
             meta = _node_meta(dynprompt, unique_id)
-            enriched_output_ui = register_executed_outputs(output_ui, prompt_id, asset_manager, asset_previews)
+            enriched_output_ui = register_executed_outputs(
+                output_ui, prompt_id, asset_manager, asset_previews, comfy.model_management.processing_interrupted
+            )
             ui_outputs[unique_id] = {"meta": meta, "output": enriched_output_ui}
             cache_ui_value = {"meta": meta, "output": output_ui}
             if server.client_id is not None:
