@@ -95,6 +95,7 @@ import comfy.model_management
 import comfy.utils
 import comfy.patcher_extension
 import comfy.conds
+import comfy.file_weights
 import comfy.ops
 from enum import Enum
 from . import utils
@@ -392,7 +393,9 @@ class BaseModel(torch.nn.Module):
                 to_load[k[len(unet_prefix):]] = sd.pop(k)
 
         to_load = self.model_config.process_unet_state_dict(to_load)
+        sources = {} if assign else {k: v for k, v in to_load.items() if comfy.file_weights.is_file_backed(v)}
         m, u = self.diffusion_model.load_state_dict(to_load, strict=False, assign=assign)
+        comfy.file_weights.remember_state_dict(self.diffusion_model, sources)
         if len(m) > 0:
             logging.warning("unet missing: {}".format(m))
 

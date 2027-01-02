@@ -25,6 +25,7 @@ import comfy.model_management
 from comfy.cli_args import args, PerformanceFeature
 import comfy.float
 import json
+import comfy.file_weights
 import comfy.memory_management
 import comfy.pinned_memory
 import comfy.rmsnorm
@@ -1395,6 +1396,9 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
         module.weight = None
         return
     manually_loaded_keys = [f"{prefix}weight"]
+    if comfy.file_weights.is_file_backed(weight):
+        # ModelPatcher.load() copies the weight to the load device and keeps track of its file
+        device = weight.device
 
     def pop_scale(name, dtype=None):
         key = f"{prefix}{name}"

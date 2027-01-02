@@ -25,11 +25,12 @@ import math
 import time
 import uuid
 import weakref
-from typing import Callable, Optional
+from typing import Callable, NamedTuple, Optional
 
 import torch
 import tqdm
 
+import comfy.file_weights
 import comfy.float
 import comfy.hooks
 import comfy.lora
@@ -214,6 +215,11 @@ def low_vram_patch_estimate_vram(model, key):
         model_dtype = weight.dtype
 
     return weight.numel() * model_dtype.itemsize * LOWVRAM_PATCH_ESTIMATE_MATH_FACTOR
+
+class WeightBackup(NamedTuple):
+    weight: torch.Tensor
+    inplace_update: bool
+    source: Optional[torch.Tensor] = None  # file-backed equivalent of a weight that is kept on the load device
 
 def get_key_weight(model, key):
     set_func = None
@@ -921,6 +927,48 @@ class ModelPatcher:
                         sd.pop(k)
             return sd
 
+    def _has_room_for_backup(self, weight, device):
+        if comfy.model_management.is_device_cpu(device):
+            return False
+        required = comfy.model_management.minimum_inference_memory() + 2 * comfy.file_weights.stored(weight).nbytes
+        return comfy.model_management.get_free_memory(device) > required
+
+    def _backup_weight(self, key, weight, inplace_update, device_to=None):
+        if not inplace_update:
+            source = weight if comfy.file_weights.is_file_backed(weight) else None
+            if source is None:
+                module, name = comfy.utils.resolve_attr(self.model, key)
+                source = comfy.file_weights.source(module, name) if isinstance(module, torch.nn.Module) else None
+            if source is not None:
+                # The checkpoint file already holds the unpatched weight. A copy on the load device only saves
+                # reading it again when the patches change, release_weight_backups() drops it.
+                if device_to is not None and device_to == self.offload_device and self._has_room_for_backup(weight, device_to):
+                    return WeightBackup(comfy.model_management.cast_to_device(weight, device_to, None), False, source)
+                return WeightBackup(source, False)
+        return WeightBackup(weight.to(device=self.offload_device, copy=inplace_update), inplace_update)
+
+    def _restore_backup(self, key, backup):
+        if comfy.file_weights.is_file_backed(backup.weight):
+            if not comfy.file_weights.is_intact(backup.weight):
+                raise RuntimeError("The checkpoint of {} was modified while the model was in use, load the model again.".format(self.model.__class__.__name__))
+            comfy.utils.set_attr(self.model, key, comfy.file_weights.parameter(backup.weight))
+        else:
+            comfy.utils.set_attr_param(self.model, key, backup.weight)
+            if getattr(backup, "source", None) is not None and comfy.file_weights.is_intact(backup.source):
+                module, name = comfy.utils.resolve_attr(self.model, key)
+                comfy.file_weights.remember(module, name, backup.source)
+
+    def release_weight_backups(self, memory_to_free=1e32):
+        """Drop copies of unpatched weights that can be read from the checkpoint file again. Returns the freed size."""
+        freed = 0
+        for key, backup in self.backup.items():
+            if freed >= memory_to_free:
+                break
+            if getattr(backup, "source", None) is not None and comfy.file_weights.is_intact(backup.source):
+                self.backup[key] = WeightBackup(backup.source, False)
+                freed += comfy.file_weights.stored(backup.weight).nbytes
+        return freed
+
     def patch_weight_to_device(self, key, device_to=None, inplace_update=False, return_weight=False, force_cast=False):
         weight, set_func, convert_func = get_key_weight(self.model, key)
         if key not in self.patches and not force_cast:
@@ -929,7 +977,10 @@ class ModelPatcher:
         inplace_update = self.weight_inplace_update or inplace_update
 
         if key not in self.backup and not return_weight:
-            self.backup[key] = collections.namedtuple('Dimension', ['weight', 'inplace_update'])(weight.to(device=self.offload_device, copy=inplace_update), inplace_update)
+            backup = self._backup_weight(key, weight, inplace_update, device_to)
+            self.backup[key] = backup
+            if backup.source is not None:
+                weight = backup.weight  # already on the device
 
         temp_dtype = comfy.model_management.lora_compute_dtype(device_to) if key in self.patches else None
         if device_to is not None:
@@ -1088,28 +1139,38 @@ class ModelPatcher:
                 mem_counter += move_weight_functions(m, device_to)
 
             load_completely.sort(reverse=True)
-            for x in load_completely:
-                n = x[1]
-                m = x[2]
-                params = x[3]
-                if hasattr(m, "comfy_patched_weights"):
-                    if m.comfy_patched_weights == True:
-                        continue
+            to_patch = [x for x in load_completely if getattr(x[2], "comfy_patched_weights", False) != True]
+            reads = []
+            if not comfy.model_management.is_device_cpu(device_to):
+                named = lambda modules: [(key_param_name_to_key(x[1], name), param) for x in modules for name, param in x[3].items()]
+                # the first loop below copies the patched weights, the second one all others
+                reads += [param for key, param in named(to_patch) if key in self.patches]
+                reads += [param for key, param in named(load_completely) if key not in self.patches]
 
-                for param, param_value in params.items():
-                    if hasattr(m, "comfy_cast_weights") and getattr(param_value, "is_meta", False):
-                        comfy.ops.disable_weight_init._zero_init_parameter(m, param)
-                    key = key_param_name_to_key(n, param)
-                    self.unpin_weight(key)
-                    self.patch_weight_to_device(key, device_to=device_to)
-                if comfy.model_management.is_device_cuda(device_to):
-                    torch.cuda.synchronize()
+            with comfy.file_weights.Readahead(reads) as readahead:
+                for x in to_patch:
+                    n = x[1]
+                    m = x[2]
+                    params = x[3]
 
-                logging.debug("lowvram: loaded module regularly {} {}".format(n, m))
-                m.comfy_patched_weights = True
+                    for param, param_value in params.items():
+                        if hasattr(m, "comfy_cast_weights") and getattr(param_value, "is_meta", False):
+                            comfy.ops.disable_weight_init._zero_init_parameter(m, param)
+                        key = key_param_name_to_key(n, param)
+                        self.unpin_weight(key)
+                        if key in self.patches:
+                            readahead.wait(param_value)
+                        self.patch_weight_to_device(key, device_to=device_to)
+                    if comfy.model_management.is_device_cuda(device_to):
+                        torch.cuda.synchronize()
 
-            for x in load_completely:
-                x[2].to(device_to)
+                    logging.debug("lowvram: loaded module regularly {} {}".format(n, m))
+                    m.comfy_patched_weights = True
+
+                for x in load_completely:
+                    for param in x[2].parameters(recurse=False):
+                        readahead.wait(param)
+                    comfy.file_weights.move_module(x[2], device_to)
 
             for x in offloaded:
                 n = x[1]
@@ -1176,13 +1237,16 @@ class ModelPatcher:
                 if bk.inplace_update:
                     comfy.utils.copy_to_param(self.model, k, bk.weight)
                 else:
-                    comfy.utils.set_attr_param(self.model, k, bk.weight)
+                    self._restore_backup(k, bk)
 
             self.model.current_weight_patches_uuid = None
             self.backup.clear()
 
             if device_to is not None:
-                self.model.to(device_to)
+                if comfy.model_management.is_device_cpu(device_to):
+                    self._restore_file_weights(self.model.modules())
+                # file-backed weights stay where they are, the next load copies them
+                comfy.file_weights.move_unbacked(self.model, device_to)
                 self.model.device = device_to
             self.model.model_loaded_weight_memory = 0
             self.model.model_offload_buffer_memory = 0
@@ -1197,11 +1261,22 @@ class ModelPatcher:
 
         self.object_patches_backup.clear()
 
+    def _restore_file_weights(self, modules):
+        modules = [m for m in modules if getattr(m, "_comfy_file_weights", None)]
+        if not modules:
+            return
+        # Copying to the CPU used to wait for the device, dropping a weight must do the same.
+        comfy.model_management.synchronize()
+        for m in modules:
+            comfy.file_weights.restore(m)
+
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         with self.use_ejected():
             hooks_unpatched = False
             memory_freed = 0
             patch_counter = 0
+            if any(getattr(m, "_comfy_file_weights", None) for m in self.model.modules()):
+                comfy.model_management.synchronize()
             unload_list = self._load_list()
             unload_list.sort()
 
@@ -1235,14 +1310,15 @@ class ModelPatcher:
                             if bk.inplace_update:
                                 comfy.utils.copy_to_param(self.model, key, bk.weight)
                             else:
-                                comfy.utils.set_attr_param(self.model, key, bk.weight)
+                                self._restore_backup(key, bk)
                             self.backup.pop(key)
 
                     weight_key = "{}.weight".format(n)
                     bias_key = "{}.bias".format(n)
                     if move_weight:
                         cast_weight = self.force_cast_weights
-                        m.to(device_to)
+                        comfy.file_weights.restore(m)
+                        comfy.file_weights.move_unbacked(m, device_to)
                         module_mem += move_weight_functions(m, device_to)
                         if lowvram_possible:
                             if weight_key in self.patches:
@@ -1325,6 +1401,10 @@ class ModelPatcher:
         self.eject_model()
         self.model_patches_to(self.offload_device)
         if unpatch_all:
+            if not self.is_dynamic():
+                self.release_weight_backups()
+                # also when the offload device is the load device, where nothing else frees the memory
+                self._restore_file_weights(self.model.modules())
             self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
         for callback in self.get_all_callbacks(CallbacksMP.ON_DETACH):
             callback(self, unpatch_all)
@@ -2102,7 +2182,7 @@ class ModelPatcherDynamic(ModelPatcher):
                         key = key_param_name_to_key(n, param)
                         weight, _, _ = get_key_weight(self.model, key)
                         if key not in self.backup:
-                            self.backup[key] = collections.namedtuple('Dimension', ['weight', 'inplace_update'])(weight, False)
+                            self.backup[key] = WeightBackup(weight, False)
                         model_dtype = getattr(m, param + "_comfy_model_dtype", None)
                         casted_weight = weight.to(dtype=model_dtype, device=device_to)
                         comfy.utils.set_attr_param(self.model, key, casted_weight)
