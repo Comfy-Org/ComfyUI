@@ -69,6 +69,22 @@ class DynamicPrompt:
     def all_node_ids(self):
         return set(self.original_prompt.keys()).union(set(self.ephemeral_prompt.keys()))
 
+    def get_linked_outputs(self, node_id):
+        # None for a node of an expansion: the expansion can return its outputs as its own, which is not a link in any input.
+        if node_id in self.ephemeral_prompt:
+            return None
+        linked = set()
+        # Not get_node: an override can drop a link during the run that the cache key already counts.
+        for node in (*self.original_prompt.values(), *self.ephemeral_prompt.values()):
+            for value in node.get("inputs", {}).values():
+                if is_link(value) and value[0] == node_id:
+                    linked.add(value[1])
+        return linked
+
+    def is_output_linked(self, node_id, index):
+        linked = self.get_linked_outputs(node_id)
+        return linked is None or index in linked
+
     def get_original_prompt(self):
         return self.original_prompt
 
