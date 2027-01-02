@@ -824,9 +824,12 @@ class LTXVScheduler(io.ComfyNode):
             non_zero_mask = sigmas != 0
             non_zero_sigmas = sigmas[non_zero_mask]
             one_minus_z = 1.0 - non_zero_sigmas
-            scale_factor = one_minus_z[-1] / (1.0 - terminal)
-            stretched = 1.0 - (one_minus_z / scale_factor)
-            sigmas[non_zero_mask] = stretched
+            # With a single non-zero sigma (steps=1) the last sigma is also sigma_max, so
+            # stretching would either divide by zero (NaN) or pull sigma_max down to terminal.
+            if non_zero_sigmas.numel() >= 2 and one_minus_z[-1] > 1e-6:
+                scale_factor = one_minus_z[-1] / (1.0 - terminal)
+                stretched = 1.0 - (one_minus_z / scale_factor)
+                sigmas[non_zero_mask] = stretched
 
         return io.NodeOutput(sigmas)
 
