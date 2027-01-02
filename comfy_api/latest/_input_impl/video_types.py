@@ -255,6 +255,13 @@ def last_decodable_audio_stream(container: InputContainer):
     return stream
 
 
+def check_video_decoder(container: InputContainer, stream):
+    """A demuxer can recognise a format FFmpeg has no decoder for (SVG via svg_pipe), leaving the stream
+    without a codec context. Decoding it segfaults PyAV < 19, so raise before touching it."""
+    if stream is not None and stream.codec_context is None:
+        raise ValueError("Unsupported image or video format: no decoder is available for this file. SVG files can't be loaded.")
+
+
 def probe_audio_params(container: InputContainer, audio_stream, max_packets: int = 200):
     """Containers probed only up to a window (mpegts) leave audio codec parameters unset when
     audio starts beyond it; learn them by decoding ahead. The caller must seek back afterwards.
@@ -528,6 +535,7 @@ class VideoFromFile(VideoInput):
             for stream in container.streams:
                 if stream.type == 'video':
                     assert isinstance(stream, av.VideoStream)
+                    check_video_decoder(container, stream)
                     if self.__crop is None:
                         return stream.width, stream.height
 
@@ -545,6 +553,7 @@ class VideoFromFile(VideoInput):
             for stream in container.streams:
                 if stream.type == 'video':
                     assert isinstance(stream, av.VideoStream)
+                    check_video_decoder(container, stream)
                     width, height = stream.width, stream.height
                     try:
                         frame = next(container.decode(stream), None)
@@ -560,6 +569,7 @@ class VideoFromFile(VideoInput):
             self.__file.seek(0)  # Reset the BytesIO object to the beginning
         with av.open(self.__file, mode="r") as container:
             video_stream = container.streams.video[0] if len(container.streams.video) > 0 else None
+            check_video_decoder(container, video_stream)
             return video_stream_bit_depth(video_stream)
 
     def get_color_space(self) -> str:
@@ -567,6 +577,7 @@ class VideoFromFile(VideoInput):
             self.__file.seek(0)
         with av.open(self.__file, mode="r") as container:
             video_stream = container.streams.video[0] if len(container.streams.video) > 0 else None
+            check_video_decoder(container, video_stream)
             return video_stream_color_space(video_stream) or "sRGB"
 
     def get_chroma_subsampling(self) -> str | None:
@@ -574,6 +585,7 @@ class VideoFromFile(VideoInput):
             self.__file.seek(0)
         with av.open(self.__file, mode="r") as container:
             video_stream = container.streams.video[0] if len(container.streams.video) > 0 else None
+            check_video_decoder(container, video_stream)
             return video_stream_chroma_subsampling(video_stream)
 
     def get_duration(self) -> float:
@@ -608,6 +620,7 @@ class VideoFromFile(VideoInput):
 
             # Last resort: decode frames to count them
             if video_stream and video_stream.average_rate:
+                check_video_decoder(container, video_stream)
                 frame_count = 0
                 container.seek(0)
                 frame_iterator = (
@@ -925,6 +938,7 @@ class VideoFromFile(VideoInput):
         with av.open(self.__file, mode='r') as container:
             container_format = container.format.name
             video_stream = container.streams.video[0] if len(container.streams.video) > 0 else None
+            check_video_decoder(container, video_stream)
             video_encoding = video_stream.codec.canonical_name if video_stream is not None else None
             source_bit_depth = video_stream_bit_depth(video_stream)
             source_color_space = video_stream_color_space(video_stream)
@@ -1360,7 +1374,9 @@ class VideoFromFile(VideoInput):
 
     def _get_first_video_stream(self, container: InputContainer):
         if len(container.streams.video):
-            return container.streams.video[0]
+            video_stream = container.streams.video[0]
+            check_video_decoder(container, video_stream)
+            return video_stream
         raise ValueError(f"No video stream found in file '{self.__file}'")
 
     def as_trimmed(
