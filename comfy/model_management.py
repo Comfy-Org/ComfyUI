@@ -484,9 +484,11 @@ try:
     if is_amd():
         arch = torch.cuda.get_device_properties(get_torch_device()).gcnArchName.split(':')[0]
         if not (any((a in arch) for a in AMD_RDNA2_AND_OLDER_ARCH)):
-            if os.getenv(AMD_ENABLE_MIOPEN_ENV) != '1':
-                torch.backends.cudnn.enabled = False  # Seems to improve things a lot on AMD
-                logging.info("Set: torch.backends.cudnn.enabled = False for better AMD performance.")
+            if os.getenv(AMD_ENABLE_MIOPEN_ENV) == '0':
+                torch.backends.cudnn.enabled = False
+            elif 'MIOPEN_FIND_MODE' not in os.environ:
+                # The default find mode benchmarks every new conv shape, a stall of seconds at each new resolution
+                os.environ['MIOPEN_FIND_MODE'] = 'FAST'
 
         try:
             rocm_version = tuple(map(int, str(torch.version.hip).split(".")[:2]))
