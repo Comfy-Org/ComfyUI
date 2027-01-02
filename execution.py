@@ -99,7 +99,7 @@ class IsChangedCache:
             is_changed = await _async_map_node_over_list(self.prompt_id, node_id, class_def, input_data_all, is_changed_name, v3_data=v3_data)
             is_changed = await resolve_map_node_over_list_results(is_changed)
             node["is_changed"] = [None if isinstance(x, ExecutionBlocker) else x for x in is_changed]
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             logging.warning("WARNING: {}".format(e))
             node["is_changed"] = float("NaN")
         finally:
@@ -649,7 +649,7 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
         }
 
         return (ExecutionResult.FAILURE, error_details, iex)
-    except Exception as ex:
+    except (Exception, asyncio.CancelledError) as ex:
         typ, _, tb = sys.exc_info()
         exception_type = full_type_name(typ)
         input_data_formatted = {}
