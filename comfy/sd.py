@@ -36,6 +36,7 @@ import yaml
 import math
 import os
 
+import comfy.file_weights
 import comfy.utils
 import comfy.checkpoint_convert
 import comfy.ops
@@ -1212,9 +1213,12 @@ class VAE:
         self.patcher = mp(self.first_stage_model, load_device=self.device, offload_device=offload_device, fast_disk=fast_disk)
         self.first_stage_model.current_patcher = self.patcher
 
-        m, u = self.first_stage_model.load_state_dict(sd, strict=False, assign=self.patcher.is_dynamic())
+        # weights that view the checkpoint file are read when they are moved to the load device, copying them
+        # into the parameters would read the whole file into RAM first
+        assign = self.patcher.is_dynamic() or any(comfy.file_weights.is_file_backed(v) for v in sd.values())
+        m, u = self.first_stage_model.load_state_dict(sd, strict=False, assign=assign)
         if not self.patcher.is_dynamic():
-            # Lazy parameters only exist after loading the state dict.
+            # Lazy parameters only exist after loading the state dict, assigned ones have the dtype of the file.
             self.first_stage_model.to(self.vae_dtype)
         if len(m) > 0:
             logging.warning("Missing VAE keys {}".format(m))

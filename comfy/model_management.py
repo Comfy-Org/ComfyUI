@@ -889,6 +889,19 @@ def extra_reserved_memory():
 def minimum_inference_memory():
     return (1024 * 1024 * 1024) * 0.8 + extra_reserved_memory()
 
+def release_weight_backups(memory_required, device, models=None):
+    """Drop weight copies that only make the next patch change faster, before a model has to be unloaded."""
+    if device is None:
+        return
+    if models is None:
+        models = [m.model for m in current_loaded_models if m.device == device and not m.is_dead()]
+    for model in models:
+        if any(getattr(backup, "source", None) is not None for backup in getattr(model, "backup", {}).values()):
+            memory_to_free = memory_required - get_free_memory(device)
+            if memory_to_free > 0:
+                freed = model.release_weight_backups(memory_to_free)
+                logging.debug("Released %.1f MB of weight backups of %s", freed / (1024 ** 2), model.model.__class__.__name__)
+
 def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins_required=0, ram_required=0):
     cleanup_models_gc()
     if not for_dynamic:
@@ -896,6 +909,8 @@ def free_memory(memory_required, device, keep_loaded=[], for_dynamic=False, pins
     unloaded_model = []
     can_unload = []
     unloaded_models = []
+    if not DISABLE_SMART_MEMORY:
+        release_weight_backups(memory_required, device)
 
     for i in range(len(current_loaded_models) -1, -1, -1):
         shift_model = current_loaded_models[i]
@@ -1001,6 +1016,8 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
 
     for device in total_memory_required:
         if device != torch.device("cpu"):
+            # these models are not in current_loaded_models while they are loaded
+            release_weight_backups(total_memory_required[device] * 1.1 + extra_mem, device, [m.model for m in models_to_load if m.device == device])
             free_memory(total_memory_required[device] * 1.1 + extra_mem,
                         device,
                         for_dynamic=free_for_dynamic,
@@ -1039,6 +1056,10 @@ def load_models_gpu(models, memory_required=0, force_patch_weights=False, minimu
         ram_used = model.loaded_ram_size() if model.is_dynamic() else loaded_model.model_memory() - vram_used
         detail("Model loaded: patcher=%s model=%s ram_mb=%.1f vram_mb=%.1f", model.__class__.__name__, model.model.__class__.__name__, ram_used / (1024 ** 2), vram_used / (1024 ** 2))
         current_loaded_models.insert(0, loaded_model)
+
+    for device in total_memory_required:
+        # patching may have added backups, which the requests above could not account for
+        release_weight_backups(extra_mem, device)
     return
 
 def load_model_gpu(model):
