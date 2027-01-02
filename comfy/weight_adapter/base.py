@@ -75,6 +75,16 @@ class WeightAdapterBase:
     # do NOT take org_weight as a parameter. All necessary information (out_channels,
     # in_channels, conv params, etc.) is provided via attributes set by BypassForwardHook.
 
+    # position of the DoRA magnitudes in self.weights
+    dora_scale_index: Optional[int] = None
+
+    def supports_bypass(self) -> bool:
+        """Whether bypass mode computes the same function as calculate_weight().
+
+        DoRA normalizes the patched weight, which needs the weight itself.
+        """
+        return self.dora_scale_index is None or self.weights[self.dora_scale_index] is None
+
     def h(self, x: torch.Tensor, base_out: torch.Tensor) -> torch.Tensor:
         """
         Additive bypass component: h(x, base_out)

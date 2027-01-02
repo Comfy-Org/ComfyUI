@@ -16,13 +16,15 @@ This is useful for:
 """
 
 import logging
-from typing import Optional, Union
+from typing import NamedTuple, Optional, Union
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 import comfy.model_management
 from .base import WeightAdapterBase, WeightAdapterTrainBase
+from .lora import LoRAAdapter
 from comfy.patcher_extension import PatcherInjection
 
 # Type alias for adapters that support bypass mode
@@ -104,6 +106,63 @@ def get_module_type_info(module: nn.Module) -> dict:
     return info
 
 
+def _is_linear(module: nn.Module) -> bool:
+    # In-place accumulation requires a fresh output. Custom linears can return an alias.
+    forward = getattr(type(module), "forward", None)
+    return (forward is nn.Linear.forward or
+            (getattr(forward, "__module__", None) == "comfy.ops"
+             and hasattr(module, "in_features") and hasattr(module, "out_features")))
+
+
+class LowRank(NamedTuple):
+    """The additive term scale * up @ down @ x of a linear layer."""
+    down: torch.Tensor
+    up: torch.Tensor
+    scale: float
+
+    def add_(self, out: torch.Tensor, x: torch.Tensor, out_scale: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """out += out_scale * scale * up @ down @ x, without a temporary of the size of out."""
+        up = self.up if out_scale is None else self.up * out_scale.to(self.up.dtype).unsqueeze(-1)
+        hidden = F.linear(x, self.down.to(x.dtype))
+        out.view(-1, out.shape[-1]).addmm_(hidden.view(-1, hidden.shape[-1]).to(out.dtype), up.t().to(out.dtype), alpha=self.scale)
+        return out
+
+
+def _low_rank_chain(module: nn.Module, forward) -> Optional[list[LowRank]]:
+    """The adapters that forward adds to the module's own forward, None if it does anything else."""
+    terms = []
+    while isinstance(getattr(forward, "__self__", None), BypassForwardHook):
+        hook = forward.__self__
+        term = hook.low_rank()
+        if term is None or hook.original_forward is None:
+            return None
+        terms.append(term)
+        forward = hook.original_forward
+    if getattr(forward, "__self__", None) is not module or getattr(forward, "__func__", None) is not type(module).forward:
+        return None
+    return terms[::-1]
+
+
+def low_rank_terms(module: nn.Module) -> Optional[list[LowRank]]:
+    """The bypassed adapters of a linear layer whose forward can be replaced by an equivalent operation.
+
+    None if the layer has to be run through its forward: something else than bypassed plain LoRAs is involved.
+    """
+    hooks = torch.nn.modules.module
+    if (not torch.is_inference_mode_enabled() or type(module).__call__ is not nn.Module.__call__
+            or module._compiled_call_impl is not None
+            or hooks._global_forward_hooks or hooks._global_forward_pre_hooks
+            or hooks._global_backward_hooks or hooks._global_backward_pre_hooks
+            or module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks):
+        return None
+    hook = getattr(module.forward, "__self__", None)
+    while isinstance(hook, BypassForwardHook) and hook.original_force_forward:
+        hook = getattr(hook.original_forward, "__self__", None)
+        if not isinstance(hook, BypassForwardHook):
+            return None  # the flag was set before the first adapter
+    return _low_rank_chain(module, module.forward) or None
+
+
 class BypassForwardHook:
     """
     Hook that wraps a layer's forward to apply adapter in bypass mode.
@@ -156,6 +215,14 @@ class BypassForwardHook:
             where weights may not be in a usable format. All necessary shape
             information is provided via adapter attributes set during inject().
         """
+        # The output of the layer's own forward is not shared with anything, it can take the LoRA in place
+        low_rank = self.low_rank() if torch.is_inference_mode_enabled() and type(x) is torch.Tensor else None
+        if low_rank is not None and _low_rank_chain(self.module, self.original_forward) is not None:
+            base_out = self.original_forward(x, *args, **kwargs)
+            if type(base_out) is torch.Tensor and base_out.dtype == x.dtype and base_out.is_contiguous():
+                return low_rank.add_(base_out, x)
+            return base_out + self.adapter.h(x, base_out)
+
         # Check if adapter has custom bypass_forward (e.g., GLoRA)
         adapter_bypass = getattr(self.adapter, "bypass_forward", None)
         if adapter_bypass is not None:
@@ -198,6 +265,7 @@ class BypassForwardHook:
 
         self._move_adapter_weights_to_device(device, dtype)
 
+        self.replaced_forward = self.module.__dict__.get("forward")
         self.original_forward = self.module.forward
         self.original_force_forward = getattr(self.module, "comfy_force_forward", False)
         self.module.comfy_force_forward = True
@@ -205,6 +273,19 @@ class BypassForwardHook:
         logging.debug(
             f"[BypassHook] Injected bypass forward for {type(self.module).__name__} (adapter={type(self.adapter).__name__})"
         )
+
+    def low_rank(self) -> Optional[LowRank]:
+        """The current term if the adapter is a plain LoRA of a linear layer."""
+        adapter = self.adapter
+        if (type(adapter) is not LoRAAdapter or not _is_linear(self.module) or not adapter.supports_bypass()
+                or any(name in adapter.__dict__ for name in ("h", "g", "bypass_forward"))):
+            return None
+        up, down, alpha, mid = adapter.weights[:4]
+        if (mid is not None or up.dim() != 2 or down.dim() != 2 or not down.shape[0]
+                or isinstance(adapter.multiplier, torch.Tensor)
+                or (isinstance(alpha, torch.Tensor) and (alpha.ndim != 0 or alpha.device.type != "cpu"))):
+            return None
+        return LowRank(down, up, float(adapter.multiplier) * (float(alpha) / down.shape[0] if alpha is not None else 1.0))
 
     def _move_adapter_weights_to_device(self, device, dtype=None):
         """Move adapter weights to specified device to avoid per-forward transfers.
@@ -232,7 +313,8 @@ class BypassForwardHook:
         if isinstance(weights, (list, tuple)):
             new_weights = []
             for w in weights:
-                if isinstance(w, torch.Tensor):
+                # a scalar alpha stays as it is: rounding it changes the strength, low_rank() reads it on the host
+                if isinstance(w, torch.Tensor) and w.ndim > 0:
                     if dtype is not None:
                         new_weights.append(w.to(device=device, dtype=dtype))
                     else:
@@ -256,9 +338,13 @@ class BypassForwardHook:
             logging.debug(f"[BypassHook] Not injected for {type(self.module).__name__}")
             return  # Not injected
 
-        self.module.forward = self.original_forward
+        if self.replaced_forward is not None:
+            self.module.forward = self.replaced_forward
+        else:
+            self.module.__dict__.pop("forward", None)
         self.module.comfy_force_forward = self.original_force_forward
         self.original_forward = None
+        self.replaced_forward = None
         logging.debug(
             f"[BypassHook] Ejected bypass forward for {type(self.module).__name__}"
         )
@@ -392,7 +478,7 @@ class BypassInjectionManager:
             logging.debug(
                 f"[BypassManager] eject_all called, ejecting {len(self.hooks)} hooks"
             )
-            for hook in self.hooks:
+            for hook in reversed(self.hooks):
                 hook.eject()
 
         return [PatcherInjection(inject=inject_all, eject=eject_all)]

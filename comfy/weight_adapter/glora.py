@@ -9,6 +9,7 @@ from .base import WeightAdapterBase, weight_decompose
 
 class GLoRAAdapter(WeightAdapterBase):
     name = "glora"
+    dora_scale_index = 5
 
     def __init__(self, loaded_keys, weights):
         self.loaded_keys = loaded_keys
