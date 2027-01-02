@@ -1150,8 +1150,8 @@ class ShuffleDatasetNode(ImageProcessingNode):
 
     @classmethod
     def _group_process(cls, images, seed):
-        np.random.seed(seed % (2**32 - 1))
-        indices = np.random.permutation(len(images))
+        rng = np.random.RandomState(seed % (2**32 - 1))
+        indices = rng.permutation(len(images))
         return [images[i] for i in indices]
 
 
@@ -1194,8 +1194,8 @@ class ShuffleImageTextDatasetNode(io.ComfyNode):
     @classmethod
     def execute(cls, images, texts, seed):
         seed = seed[0]  # Extract scalar
-        np.random.seed(seed % (2**32 - 1))
-        indices = np.random.permutation(len(images))
+        rng = np.random.RandomState(seed % (2**32 - 1))
+        indices = rng.permutation(len(images))
         shuffled_images = [images[i] for i in indices]
         shuffled_texts = [texts[i] for i in indices]
         return io.NodeOutput(shuffled_images, shuffled_texts)
@@ -1402,8 +1402,8 @@ class ShuffleVideoDatasetNode(io.ComfyNode):
     @classmethod
     def execute(cls, videos, seed):
         seed = seed[0] if isinstance(seed, list) else seed
-        np.random.seed(seed % (2**32 - 1))
-        indices = np.random.permutation(len(videos))
+        rng = np.random.RandomState(seed % (2**32 - 1))
+        indices = rng.permutation(len(videos))
         return io.NodeOutput([videos[i] for i in indices])
 
 
@@ -1448,8 +1448,8 @@ class ShuffleVideoTextDatasetNode(io.ComfyNode):
     @classmethod
     def execute(cls, videos, texts, seed):
         seed = seed[0] if isinstance(seed, list) else seed
-        np.random.seed(seed % (2**32 - 1))
-        indices = np.random.permutation(len(videos))
+        rng = np.random.RandomState(seed % (2**32 - 1))
+        indices = rng.permutation(len(videos))
         return io.NodeOutput(
             [videos[i] for i in indices],
             [texts[i] for i in indices],
