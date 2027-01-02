@@ -134,8 +134,9 @@ def _extract_job_metadata(extra_data: dict) -> tuple[Optional[int], Optional[str
         tuple: (create_time, workflow_id)
     """
     create_time = extra_data.get('create_time')
-    extra_pnginfo = extra_data.get('extra_pnginfo', {})
-    workflow_id = extra_pnginfo.get('workflow', {}).get('id')
+    extra_pnginfo = extra_data.get('extra_pnginfo')
+    workflow = extra_pnginfo.get('workflow') if isinstance(extra_pnginfo, dict) else None
+    workflow_id = workflow.get('id') if isinstance(workflow, dict) else None
     return create_time, workflow_id
 
 
