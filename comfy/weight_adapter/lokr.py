@@ -338,8 +338,8 @@ class LoKrAdapter(WeightAdapterBase):
                 w2, weight.device, intermediate_dtype
             )
 
-        if len(w2.shape) == 4:
-            w1 = w1.unsqueeze(2).unsqueeze(2)
+        for _ in range(w2.dim() - w1.dim()):
+            w1 = w1.unsqueeze(-1)
         if v[2] is not None and dim is not None:
             alpha = v[2] / dim
         else:
