@@ -227,13 +227,14 @@ def _extract_safetensors_metadata(
     if trained_words and isinstance(trained_words, str):
         try:
             tag_freq = json.loads(trained_words)
-            # Extract unique tags from all datasets
-            all_tags: set[str] = set()
-            for dataset_tags in tag_freq.values():
-                if isinstance(dataset_tags, dict):
-                    all_tags.update(dataset_tags.keys())
-            if all_tags:
-                meta.trained_words = sorted(all_tags)[:100]
+            if isinstance(tag_freq, dict):
+                # Extract unique tags from all datasets
+                all_tags: set[str] = set()
+                for dataset_tags in tag_freq.values():
+                    if isinstance(dataset_tags, dict):
+                        all_tags.update(dataset_tags.keys())
+                if all_tags:
+                    meta.trained_words = sorted(all_tags)[:100]
         except json.JSONDecodeError:
             pass
 
