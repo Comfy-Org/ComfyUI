@@ -225,7 +225,7 @@ class OFTAdapter(WeightAdapterBase):
                 if q_norm > alpha:
                     normed_q = q * alpha / q_norm
             # use float() to prevent unsupported type in .inverse()
-            r = (I + normed_q) @ (I - normed_q).float().inverse()
+            r = (I + normed_q).float() @ (I - normed_q).float().inverse()
             r = r.to(weight)
             # Create I in weight's dtype for the einsum
             I_w = torch.eye(block_size, device=weight.device, dtype=weight.dtype)
