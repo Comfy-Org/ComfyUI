@@ -2817,13 +2817,13 @@ def _kling4_omni_aspect_ratio(tooltip: str) -> IO.Combo.Input:
     )
 
 
-def _kling4_reference_images() -> IO.Autogrow.Input:
+def _kling4_reference_images(min_images: int, max_images: int) -> IO.Autogrow.Input:
     return IO.Autogrow.Input(
         "reference_images",
         template=IO.Autogrow.TemplateNames(
             IO.Image.Input("reference_image"),
-            names=[f"image_{i}" for i in range(1, 11)],
-            min=0,
+            names=[f"image_{i}" for i in range(1, max_images + 1)],
+            min=min_images,
         ),
     )
 
@@ -2938,7 +2938,7 @@ def _kling4_text_to_video_inputs(resolutions: list[str], max_duration: int) -> l
 
 def _kling4_reference_to_video_inputs(resolutions: list[str], max_duration: int, frames: list[str]) -> list[IO.Input]:
     return [
-        _kling4_reference_images(),
+        _kling4_reference_images(0, 10),
         _kling4_reference_videos([f"video_{i}" for i in range(1, 6)], max_duration),
         *[
             IO.Image.Input(
@@ -2970,7 +2970,7 @@ def _kling4_edit_inputs(resolutions: list[str], max_seconds: int) -> list[IO.Inp
             tooltip=f"The video to edit, 3-{max_seconds} seconds. The output keeps its length.",
         ),
         _kling4_reference_videos([f"video_{i}" for i in range(2, 6)], max_seconds),
-        _kling4_reference_images(),
+        _kling4_reference_images(0, 10),
         IO.String.Input(
             "prompt",
             multiline=True,
@@ -3355,7 +3355,7 @@ class Kling4ImageNode(IO.ComfyNode):
             description="Generate or edit images from a text prompt and up to 10 reference images, "
             "as one image or a series of related images.",
             inputs=[
-                _kling4_reference_images(),
+                _kling4_reference_images(0, 10),
                 IO.String.Input(
                     "prompt",
                     multiline=True,
@@ -3677,9 +3677,8 @@ class Kling45ImageToVideoNode(IO.ComfyNode):
             node_id="Kling45ImageToVideoNode",
             display_name="Kling 4.5 Image to Video",
             category="partner/video/Kling",
-            description="Generate a video with audio that starts on a first frame, ends on a last frame, or both, "
-            "3 to 45 seconds long. The video takes the aspect ratio of the first frame, "
-            "or of the last frame when it is the only one.",
+            description="Generate a video with audio that starts on a first frame and optionally ends on a last frame, "
+            "3 to 45 seconds long. The video takes the aspect ratio of the first frame.",
             inputs=[
                 IO.DynamicCombo.Input(
                     "model",
@@ -3687,14 +3686,13 @@ class Kling45ImageToVideoNode(IO.ComfyNode):
                         IO.DynamicCombo.Option(
                             "kling-4.5-preview",
                             [
-                                IO.Image.Input("first_frame", optional=True),
+                                IO.Image.Input("first_frame"),
                                 IO.Image.Input("last_frame", optional=True),
                                 IO.String.Input(
                                     "prompt",
                                     multiline=True,
                                     default="",
-                                    tooltip="Required when only last_frame is connected. Refer to the connected frames in order "
-                                    "as @Image1 and @Image2; a last_frame connected alone is @Image1.",
+                                    tooltip="Optional. Refer to first_frame as @Image1 and last_frame as @Image2.",
                                 ),
                                 _kling45_resolution(),
                                 _kling4_duration(45),
@@ -3720,15 +3718,9 @@ class Kling45ImageToVideoNode(IO.ComfyNode):
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        frames = []
-        if model["first_frame"] is not None:
-            frames.append(("first_frame", model["first_frame"][0]))
+        frames = [("first_frame", model["first_frame"][0])]
         if model["last_frame"] is not None:
             frames.append(("last_frame", model["last_frame"][0]))
-        if not frames:
-            raise ValueError("Connect first_frame, last_frame or both.")
-        if model["first_frame"] is None and not model["prompt"].strip():
-            raise ValueError("Add a prompt when only last_frame is connected.")
         _validate_kling4_images([image for _, image in frames])
         prompt = _kling4_prompt(model["prompt"], len(frames), 0)
         _kling45_validate_draft_output(cls, model["resolution"])
@@ -3747,6 +3739,79 @@ class Kling45ImageToVideoNode(IO.ComfyNode):
             Kling4ContentsRequest(
                 contents=contents,
                 settings=Kling4Settings(resolution=model["resolution"], duration=model["duration"]),
+            ),
+        )
+        return IO.NodeOutput(video, draft_id)
+
+
+class Kling45ReferenceToVideoNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Kling45ReferenceToVideoNode",
+            display_name="Kling 4.5 Reference to Video",
+            category="partner/video/Kling",
+            description="Generate a video with audio from up to 9 reference images, 3 to 45 seconds long. "
+            "The video opens with a short grid of the reference images; Trim Video can cut it off.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "kling-4.5-preview",
+                            [
+                                _kling4_reference_images(1, 9),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Refer to the reference images as @Image1, @Image2, ... "
+                                    "and say what to take from each.",
+                                ),
+                                _kling45_resolution(),
+                                _kling4_omni_aspect_ratio("adaptive follows the prompt, otherwise 16:9."),
+                                _kling4_duration(45),
+                                _kling4_seed(),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                _kling45_draft_id_output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+                IO.Hidden.dynprompt,
+            ],
+            is_api_node=True,
+            price_badge=_kling45_price_badge(),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict) -> IO.NodeOutput:
+        images = [image for batch in model["reference_images"].values() if batch is not None for image in batch]
+        if len(images) > 9:
+            raise ValueError(f"Kling 4.5 accepts at most 9 reference images, got {len(images)}.")
+        _validate_kling4_images(images)
+        prompt = _kling4_prompt(model["prompt"], len(images), 0)
+        validate_string(prompt, min_length=1)
+        _kling45_validate_draft_output(cls, model["resolution"])
+        contents = [Kling4Content(type="prompt", text=prompt), *await _kling4_media_contents(cls, images, [])]
+        video, draft_id = await _run_kling45(
+            cls,
+            model["model"],
+            Kling4ContentsRequest(
+                contents=contents,
+                settings=Kling4Settings(
+                    resolution=model["resolution"],
+                    aspect_ratio=model["aspect_ratio"],
+                    duration=model["duration"],
+                ),
             ),
         )
         return IO.NodeOutput(video, draft_id)
@@ -3772,8 +3837,8 @@ class Kling45DraftToFinalNode(IO.ComfyNode):
                                 IO.String.Input(
                                     "draft_id",
                                     default="",
-                                    tooltip="The draft_id output of a Kling 4.5 Text to Video or Image to Video "
-                                    "run at 480p, or a pasted draft ID. Set that node's seed control to fixed, "
+                                    tooltip="The draft_id output of a Kling 4.5 Text to Video, Image to Video or "
+                                    "Reference to Video run at 480p, or a pasted draft ID. Set that node's seed control to fixed, "
                                     "otherwise the next run generates a new draft instead of reusing the one you "
                                     "reviewed. A draft can be finalized for 14 days.",
                                 ),
@@ -3842,6 +3907,7 @@ class KlingExtension(ComfyExtension):
             Kling4LongImageNode,
             Kling45TextToVideoNode,
             Kling45ImageToVideoNode,
+            Kling45ReferenceToVideoNode,
             Kling45DraftToFinalNode,
         ]
 
