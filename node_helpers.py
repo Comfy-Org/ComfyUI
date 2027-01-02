@@ -52,6 +52,13 @@ def conditioning_set_values_with_timestep_range(conditioning, values={}, start_p
             c.extend(conditioning_set_values([t], {"start_percent": intersect_end + EPS, "end_percent": cond_end}))
     return c
 
+def require_jxl() -> None:
+    try:
+        import pillow_jxl  # noqa: F401
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("Install a working pillow-jxl-plugin in the ComfyUI environment to load or save JPEG XL images.") from exc
+
+
 def pillow(fn, arg):
     prev_value = None
     try:
