@@ -1,4 +1,5 @@
 import threading
+import os
 import torch
 from torch import nn
 from functools import partial
@@ -539,7 +540,15 @@ class Decoder(nn.Module):
         sample = sample_ref[0]
         sample_ref[0] = None
         if idx >= len(self.up_blocks):
-            sample = self.conv_norm_out(sample)
+            if (
+                sample.device.type == "xpu"
+                and os.environ.get("LTX25_IRIS_CPU_UNPACK") == "1"
+                and isinstance(self.conv_norm_out, PixelNorm)
+            ):
+                # PyTorch 2.15.0+xpu on Iris Xe had i915 fence timeouts at this final normalization boundary.
+                sample = self.conv_norm_out(sample.to("cpu")).to(sample.device)
+            else:
+                sample = self.conv_norm_out(sample)
             if timestep_shift_scale is not None:
                 shift, scale = timestep_shift_scale
                 sample = sample * (1 + scale) + shift
