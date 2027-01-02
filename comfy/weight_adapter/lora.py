@@ -306,16 +306,9 @@ class LoRAAdapter(WeightAdapterBase):
         # v[0]=up, v[1]=down, v[2]=alpha, v[3]=mid, v[4]=dora_scale, v[5]=reshape
         up = v[0]
         down = v[1]
-        alpha = v[2]
         mid = v[3]
 
-        # Compute scale = alpha / rank
-        rank = down.shape[0]
-        if alpha is not None:
-            scale = alpha / rank
-        else:
-            scale = 1.0
-        scale = scale * getattr(self, "multiplier", 1.0)
+        scale = self._bypass_scale()
 
         # Cast dtype
         up = up.to(dtype=x.dtype)
@@ -366,3 +359,78 @@ class LoRAAdapter(WeightAdapterBase):
             out = op(hidden, up)
 
         return out * scale
+
+    def _bypass_scale(self):
+        """scale = alpha / rank * multiplier"""
+        alpha = self.weights[2]
+        scale = 1.0 if alpha is None else alpha / self.weights[1].shape[0]
+        return scale * getattr(self, "multiplier", 1.0)
+
+    def bypass_forward(self, org_forward, x, *args, **kwargs):
+        """
+        Bypass forward that adds the LoRA delta into the base output in place.
+
+        The generic g(f(x) + h(x)) holds three output-sized tensors at once on
+        a linear layer: f(x), up(down(x)) and its scaled copy, then f(x) and
+        the scaled copy alongside their sum. For a wide layer over a long
+        sequence each one is gigabytes. For inference on a linear layer, one
+        addmm_ into f(x) needs none of them. Everything else takes the generic
+        path.
+        """
+        base_out = org_forward(x, *args, **kwargs)
+        scale = self._bypass_scale()
+        if not self._can_add_into(base_out, x, scale, (x, *args, *kwargs.values())):
+            return self.g(base_out + self.h(x, base_out))
+
+        up, down, _, mid = self.weights[:4]
+        hidden = F.linear(x, down.to(dtype=x.dtype))
+        if mid is not None:
+            hidden = F.linear(hidden, mid.to(dtype=x.dtype))
+        base_out.view(-1, base_out.shape[-1]).addmm_(
+            hidden.reshape(-1, hidden.shape[-1]),
+            up.to(dtype=x.dtype).t(),
+            alpha=scale,
+        )
+        return self.g(base_out)
+
+    def _can_add_into(self, base_out, x, scale, inputs) -> bool:
+        """
+        Whether base_out may be overwritten with the LoRA delta added.
+
+        A linear layer's forward returns a new tensor, so writing into it is
+        safe; a forward that hands back one of its inputs, or a view of one,
+        is caught by the storage check. torch.compile, autograd, conv layers,
+        an h() replaced on the class, a subclass or the instance, tensor
+        subclasses, an output that needs grad, is non-contiguous, differs in
+        dtype or leading shape from x, and a tensor scale all keep the
+        out-of-place arithmetic.
+        """
+        if torch.compiler.is_compiling() or torch.is_grad_enabled():
+            return False
+        up, down = self.weights[0], self.weights[1]
+        if not (
+            not getattr(self, "is_conv", False)
+            and getattr(self.h, "__func__", None) is _NATIVE_LORA_H
+            and type(base_out) is torch.Tensor
+            and type(x) is torch.Tensor
+            and not base_out.requires_grad
+            and base_out.dtype == x.dtype
+            and base_out.is_contiguous()
+            and base_out.shape[:-1] == x.shape[:-1]
+            and up.dim() == 2
+            and down.dim() == 2
+            and base_out.shape[-1] == up.shape[0]
+            and isinstance(scale, (int, float))
+        ):
+            return False
+        storage = base_out.untyped_storage().data_ptr()
+        for tensor in inputs:
+            if isinstance(tensor, torch.Tensor):
+                if type(tensor) is not torch.Tensor or tensor.untyped_storage().data_ptr() == storage:
+                    return False
+        return True
+
+
+# The h() the in-place bypass path computes. Captured once, so that replacing
+# LoRAAdapter.h on the class also sends bypass_forward down the generic path.
+_NATIVE_LORA_H = LoRAAdapter.h
