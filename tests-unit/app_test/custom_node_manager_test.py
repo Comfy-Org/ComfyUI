@@ -49,6 +49,25 @@ async def test_get_workflow_templates(aiohttp_client, app, tmp_path):
         assert workflows_dict["ComfyUI-TestExtension1"][0] == "workflow1"
 
 
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "cp1252"])
+async def test_locale_file_encoding(aiohttp_client, app, tmp_path, encoding):
+    client = await aiohttp_client(app)
+    locales = tmp_path / "test-extension" / "locales" / "fr"
+    locales.mkdir(parents=True)
+    (locales / "main.json").write_text('{"title": "Café"}', encoding=encoding)
+    (locales / "commands.json").write_text('{"run": "Exécuter"}', encoding="utf-8")
+
+    with patch("folder_paths.get_folder_paths", return_value=[str(tmp_path)]):
+        response = await client.get("/i18n")
+        assert response.status == 200
+        translations = await response.json()
+
+    expected = {"commands": {"run": "Exécuter"}}
+    if encoding == "utf-8-sig":
+        expected["title"] = "Café"
+    assert translations == {"fr": expected}
+
+
 async def test_build_translations_empty_when_no_locales(custom_node_manager, tmp_path):
     custom_nodes_dir = tmp_path / "custom_nodes"
     custom_nodes_dir.mkdir(parents=True)
