@@ -607,8 +607,11 @@ class disable_weight_init:
             else:
                 unexpected_keys.append(k)
 
-        if module.weight is None:
-            module.weight = torch.nn.Parameter(torch.zeros(weight_shape), requires_grad=False)
+        weight_is_meta = getattr(module.weight, "is_meta", False)
+        weight_is_file_backed = weight_is_meta and hasattr(module.weight.untyped_storage(), "_comfy_tensor_file_slice")
+        if module.weight is None or (weight_is_meta and not weight_is_file_backed):
+            dtype = module.weight.dtype if module.weight is not None else None
+            module.weight = torch.nn.Parameter(torch.zeros(weight_shape, dtype=dtype), requires_grad=False)
             missing_keys.append(prefix + "weight")
 
         if bias_shape is not None and module.bias is None and getattr(module, "comfy_need_lazy_init_bias", False):
@@ -1389,131 +1392,133 @@ def _load_quantized_module(module, super_load, state_dict, prefix, local_metadat
     disabled_formats = module._disabled_formats
     layer_name = prefix.rstrip('.')
 
+    manually_loaded_keys = []
     weight = state_dict.pop(f"{prefix}weight", None)
     if weight is None:
         logging.warning(f"Missing weight for layer {layer_name}")
-        module.weight = None
-        return
-    manually_loaded_keys = [f"{prefix}weight"]
-
-    def pop_scale(name, dtype=None):
-        key = f"{prefix}{name}"
-        v = state_dict.pop(key, None)
-        if v is not None:
-            v = v.to(device=device)
-            if dtype is not None:
-                v = v.view(dtype=dtype)
-            manually_loaded_keys.append(key)
-        return v
-
-    layer_conf = state_dict.pop(f"{prefix}comfy_quant", None)
-    if layer_conf is not None:
-        layer_conf = json.loads(layer_conf.numpy().tobytes())
-
-    if layer_conf is None:
-        module.weight = torch.nn.Parameter(weight.to(device=device, dtype=compute_dtype), requires_grad=False)
+        module.register_parameter("weight", None)
+        missing_keys.append(f"{prefix}weight")
     else:
-        module.quant_format = layer_conf.get("format", None)
-        module._full_precision_mm_config = layer_conf.get("full_precision_matrix_mult", False)
-        if not module._full_precision_mm:
-            module._full_precision_mm = module._full_precision_mm_config
-        if module.quant_format in disabled_formats:
-            module._full_precision_mm = True
-        if module.quant_format is None:
-            raise ValueError(f"Unknown quantization format for layer {layer_name}")
+        manually_loaded_keys.append(f"{prefix}weight")
 
-        qconfig = QUANT_ALGOS[module.quant_format]
-        module.layout_type = qconfig["comfy_tensor_layout"]
-        layout_cls = get_layout_class(module.layout_type)
+        def pop_scale(name, dtype=None):
+            key = f"{prefix}{name}"
+            v = state_dict.pop(key, None)
+            if v is not None:
+                v = v.to(device=device)
+                if dtype is not None:
+                    v = v.view(dtype=dtype)
+                manually_loaded_keys.append(key)
+            return v
 
-        # Per-format scales; fp8 dtype views handle both legacy uint8-on-disk and native fp8.
-        if module.quant_format in ("float8_e4m3fn", "float8_e5m2"):
-            scales = {"scale": pop_scale("weight_scale")}
-        elif module.quant_format == "mxfp8":
-            bs = pop_scale("weight_scale", torch.float8_e8m0fnu)
-            if bs is None:
-                raise ValueError(f"Missing MXFP8 block scales for layer {layer_name}")
-            scales = {"scale": bs}
-        elif module.quant_format == "nvfp4":
-            ts = pop_scale("weight_scale_2")
-            bs = pop_scale("weight_scale", torch.float8_e4m3fn)
-            if ts is None or bs is None:
-                raise ValueError(f"Missing NVFP4 scales for layer {layer_name}")
-            scales = {"scale": ts, "block_scale": bs}
-        elif module.quant_format == "int8_tensorwise":
-            scale = pop_scale("weight_scale")
-            if scale is None:
-                raise ValueError(f"Missing INT8 weight scale for layer {layer_name}")
-            scales = {"scale": scale}
-            params_conf = layer_conf.get("params", {})
-            if not isinstance(params_conf, dict):
-                params_conf = {}
-            if layer_conf.get("convrot", params_conf.get("convrot", False)):
-                scales["convrot"] = True
-                scales["convrot_groupsize"] = int(
-                    layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
-                )
-        elif module.quant_format == "convrot_w4a4":
-            scale = pop_scale("weight_scale")
-            if scale is None:
-                raise ValueError(f"Missing ConvRot W4A4 weight scale for layer {layer_name}")
-            params_conf = layer_conf.get("params", {})
-            if not isinstance(params_conf, dict):
-                params_conf = {}
-            scales = {
-                "scale": scale,
-                "convrot_groupsize": int(
-                    layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
-                ),
-                "quant_group_size": 64,
-                "linear_dtype": layer_conf.get("linear_dtype", params_conf.get("linear_dtype", "int4")),
-            }
-        elif module.quant_format in _GROUPED_INT8_FORMATS:
-            # asym_w4a8_int8: int4 weight (packed int8 [N,K/2]) + optional Lloyd-Max codebook;
-            # w6a8_int8: uniform int6 weight (packed int8 [N,3K/4]). Both carry an fp8 per-group
-            # scale (weight_s_rel) and an fp32 per-channel scale (weight_s_channel).
-            bits = _GROUPED_INT8_FORMATS[module.quant_format]
-            if weight.shape[1] * 8 != module._orig_shape[1] * bits:
-                raise ValueError(
-                    f"{module.quant_format} layer {layer_name}: packed weight width {weight.shape[1]} "
-                    f"does not match K={module._orig_shape[1]} at {bits} bits"
-                )
-            scale = pop_scale("weight_s_rel")
-            if scale is None:
-                raise ValueError(f"Missing {module.quant_format} group scale (weight_s_rel) for layer {layer_name}")
-            if scale.dtype == torch.uint8:
-                scale = scale.view(torch.float8_e4m3fn)
-            params_conf = layer_conf.get("params", {})
-            if not isinstance(params_conf, dict):
-                params_conf = {}
-            scales = {
-                "scale": scale,
-                "s_channel": pop_scale("weight_s_channel"),
-                "codebook": pop_scale("weight_codebook"),
-                "group_size": int(layer_conf.get("group_size", params_conf.get("group_size", 16))),
-                "convrot_groupsize": int(
-                    layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
-                ),
-            }
+        layer_conf = state_dict.pop(f"{prefix}comfy_quant", None)
+        if layer_conf is not None:
+            layer_conf = json.loads(layer_conf.numpy().tobytes())
+
+        if layer_conf is None:
+            module.weight = torch.nn.Parameter(weight.to(device=device, dtype=compute_dtype), requires_grad=False)
         else:
-            raise ValueError(f"Unsupported quantization format: {module.quant_format}")
+            module.quant_format = layer_conf.get("format", None)
+            module._full_precision_mm_config = layer_conf.get("full_precision_matrix_mult", False)
+            if not module._full_precision_mm:
+                module._full_precision_mm = module._full_precision_mm_config
+            if module.quant_format in disabled_formats:
+                module._full_precision_mm = True
+            if module.quant_format is None:
+                raise ValueError(f"Unknown quantization format for layer {layer_name}")
 
-        params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
-        module.weight = torch.nn.Parameter(
-            QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
-            requires_grad=False,
-        )
+            qconfig = QUANT_ALGOS[module.quant_format]
+            module.layout_type = qconfig["comfy_tensor_layout"]
+            layout_cls = get_layout_class(module.layout_type)
 
-        if load_extra_params:
-            for param_name in qconfig["parameters"]:
-                if param_name in {"weight_scale", "weight_scale_2"}:
-                    continue
-                param_key = f"{prefix}{param_name}"
-                _v = state_dict.pop(param_key, None)
-                if _v is None:
-                    continue
-                module.register_parameter(param_name, torch.nn.Parameter(_v.to(device=device), requires_grad=False))
-                manually_loaded_keys.append(param_key)
+            # Per-format scales; fp8 dtype views handle both legacy uint8-on-disk and native fp8.
+            if module.quant_format in ("float8_e4m3fn", "float8_e5m2"):
+                scales = {"scale": pop_scale("weight_scale")}
+            elif module.quant_format == "mxfp8":
+                bs = pop_scale("weight_scale", torch.float8_e8m0fnu)
+                if bs is None:
+                    raise ValueError(f"Missing MXFP8 block scales for layer {layer_name}")
+                scales = {"scale": bs}
+            elif module.quant_format == "nvfp4":
+                ts = pop_scale("weight_scale_2")
+                bs = pop_scale("weight_scale", torch.float8_e4m3fn)
+                if ts is None or bs is None:
+                    raise ValueError(f"Missing NVFP4 scales for layer {layer_name}")
+                scales = {"scale": ts, "block_scale": bs}
+            elif module.quant_format == "int8_tensorwise":
+                scale = pop_scale("weight_scale")
+                if scale is None:
+                    raise ValueError(f"Missing INT8 weight scale for layer {layer_name}")
+                scales = {"scale": scale}
+                params_conf = layer_conf.get("params", {})
+                if not isinstance(params_conf, dict):
+                    params_conf = {}
+                if layer_conf.get("convrot", params_conf.get("convrot", False)):
+                    scales["convrot"] = True
+                    scales["convrot_groupsize"] = int(
+                        layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
+                    )
+            elif module.quant_format == "convrot_w4a4":
+                scale = pop_scale("weight_scale")
+                if scale is None:
+                    raise ValueError(f"Missing ConvRot W4A4 weight scale for layer {layer_name}")
+                params_conf = layer_conf.get("params", {})
+                if not isinstance(params_conf, dict):
+                    params_conf = {}
+                scales = {
+                    "scale": scale,
+                    "convrot_groupsize": int(
+                        layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
+                    ),
+                    "quant_group_size": 64,
+                    "linear_dtype": layer_conf.get("linear_dtype", params_conf.get("linear_dtype", "int4")),
+                }
+            elif module.quant_format in _GROUPED_INT8_FORMATS:
+                # asym_w4a8_int8: int4 weight (packed int8 [N,K/2]) + optional Lloyd-Max codebook;
+                # w6a8_int8: uniform int6 weight (packed int8 [N,3K/4]). Both carry an fp8 per-group
+                # scale (weight_s_rel) and an fp32 per-channel scale (weight_s_channel).
+                bits = _GROUPED_INT8_FORMATS[module.quant_format]
+                if weight.shape[1] * 8 != module._orig_shape[1] * bits:
+                    raise ValueError(
+                        f"{module.quant_format} layer {layer_name}: packed weight width {weight.shape[1]} "
+                        f"does not match K={module._orig_shape[1]} at {bits} bits"
+                    )
+                scale = pop_scale("weight_s_rel")
+                if scale is None:
+                    raise ValueError(f"Missing {module.quant_format} group scale (weight_s_rel) for layer {layer_name}")
+                if scale.dtype == torch.uint8:
+                    scale = scale.view(torch.float8_e4m3fn)
+                params_conf = layer_conf.get("params", {})
+                if not isinstance(params_conf, dict):
+                    params_conf = {}
+                scales = {
+                    "scale": scale,
+                    "s_channel": pop_scale("weight_s_channel"),
+                    "codebook": pop_scale("weight_codebook"),
+                    "group_size": int(layer_conf.get("group_size", params_conf.get("group_size", 16))),
+                    "convrot_groupsize": int(
+                        layer_conf.get("convrot_groupsize", params_conf.get("convrot_groupsize", 256))
+                    ),
+                }
+            else:
+                raise ValueError(f"Unsupported quantization format: {module.quant_format}")
+
+            params = layout_cls.Params(**scales, orig_dtype=compute_dtype, orig_shape=module._orig_shape)
+            module.weight = torch.nn.Parameter(
+                QuantizedTensor(weight.to(device=device, dtype=qconfig["storage_t"]), module.layout_type, params),
+                requires_grad=False,
+            )
+
+            if load_extra_params:
+                for param_name in qconfig["parameters"]:
+                    if param_name in {"weight_scale", "weight_scale_2"}:
+                        continue
+                    param_key = f"{prefix}{param_name}"
+                    _v = state_dict.pop(param_key, None)
+                    if _v is None:
+                        continue
+                    module.register_parameter(param_name, torch.nn.Parameter(_v.to(device=device), requires_grad=False))
+                    manually_loaded_keys.append(param_key)
 
     super_load(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs)
     for key in manually_loaded_keys:
@@ -1767,7 +1772,7 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                     self.register_parameter("bias", None)
 
                 # Populated by _load_from_state_dict:
-                self.weight = None
+                self.register_parameter("weight", None)
                 self.quant_format = None
                 self.layout_type = None
                 self._full_precision_mm = MixedPrecisionOps._full_precision_mm
