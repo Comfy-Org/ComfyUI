@@ -72,7 +72,7 @@ class LokrDiff(WeightAdapterTrainBase):
                     self.lokr_t2,
                     self.lokr_w2_b,
                     self.lokr_w2_a,
-                )
+                ).contiguous()
             else:
                 w2 = self.lokr_w2_a @ self.lokr_w2_b
             return w2 * (self.alpha / self.rankb)
@@ -332,7 +332,7 @@ class LoKrAdapter(WeightAdapterBase):
                     comfy.model_management.cast_to_device(
                         w2_a, weight.device, intermediate_dtype
                     ),
-                )
+                ).contiguous()
         else:
             w2 = comfy.model_management.cast_to_device(
                 w2, weight.device, intermediate_dtype
