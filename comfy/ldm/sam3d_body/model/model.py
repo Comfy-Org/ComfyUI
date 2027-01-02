@@ -994,7 +994,7 @@ class SAM3DBody(nn.Module):
             "body",
             image_embeddings,
             keypoints=keypoint_prompt,
-            prev_estimate=prev_estimate,
+            prev_estimate=prev_estimate.to(image_embeddings.dtype),
             condition_info=condition_info,
             batch=batch,
         )
