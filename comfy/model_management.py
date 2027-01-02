@@ -142,6 +142,13 @@ except:
 
 if args.cpu:
     cpu_state = CPUState.CPU
+elif cpu_state == CPUState.GPU and not (xpu_available or npu_available
+                                        or mlu_available or ixuca_available
+                                        or torch.cuda.is_available()):
+    logging.warning("No usable accelerator found (this PyTorch reports no CUDA "
+                    "or ROCm device), falling back to the CPU. Generation will "
+                    "be very slow.")
+    cpu_state = CPUState.CPU
 
 def is_intel_xpu():
     global cpu_state
