@@ -1575,7 +1575,10 @@ class SetLatentNoiseMask:
 
     def set_mask(self, samples, mask):
         s = samples.copy()
-        s["noise_mask"] = mask.reshape((-1, 1, mask.shape[-2], mask.shape[-1]))
+        mask = mask.reshape((-1, 1, mask.shape[-2], mask.shape[-1]))
+        if samples["samples"].ndim == 3:
+            mask = mask.squeeze(2)  # A single row spans time on [B, C, T] latents.
+        s["noise_mask"] = mask
         return (s,)
 
 def common_ksampler(model, seed, steps, cfg, sampler_name, scheduler, positive, negative, latent, denoise=1.0, disable_noise=False, start_step=None, last_step=None, force_full_denoise=False):
