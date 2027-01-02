@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -39,6 +40,44 @@ def _make_mp4(
     path: Path, width: int = 64, height: int = 48, frames: int = 12, fps: int = 8
 ) -> Path:
     return _make_video(path, width=width, height=height, frames=frames, fps=fps)
+
+
+def _open_streams(monkeypatch, streams):
+    """Make ``av.open`` yield a container whose ``streams`` are ``streams``."""
+    av = pytest.importorskip("av")
+
+    class _Container:
+        def __init__(self):
+            self.streams = streams
+            self.duration = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+    monkeypatch.setattr(av, "open", lambda *args, **kwargs: _Container())
+    return av
+
+
+def _video_stream(
+    *,
+    width: int = 64,
+    height: int = 48,
+    disposition=0,
+    frames: int | None = 12,
+    rate: float = 8.0,
+):
+    return SimpleNamespace(
+        type="video",
+        disposition=disposition,
+        codec_context=SimpleNamespace(width=width, height=height),
+        average_rate=rate,
+        duration=None,
+        time_base=None,
+        frames=frames,
+    )
 
 
 class TestExtractVideoMetadata:
@@ -97,6 +136,42 @@ class TestExtractVideoMetadata:
         assert result is not None
         assert result["duration"] == pytest.approx(12 / 8, abs=0.2)
         assert "frame_count" not in result
+
+    def test_returns_none_for_audio_only_with_cover_art(self, monkeypatch):
+        av = pytest.importorskip("av")
+        audio = SimpleNamespace(type="audio", disposition=av.stream.Disposition.default)
+        cover = _video_stream(
+            disposition=av.stream.Disposition.attached_pic,
+            frames=None,
+            rate=0.0,
+        )
+        _open_streams(monkeypatch, [audio, cover])
+
+        result = extract_video_metadata("audio_with_cover.mp4", mime_type="video/mp4")
+
+        assert result is None
+
+    def test_skips_cover_art_before_real_video_stream(self, monkeypatch):
+        av = pytest.importorskip("av")
+        audio = SimpleNamespace(type="audio", disposition=av.stream.Disposition.default)
+        cover = _video_stream(
+            width=64,
+            height=48,
+            disposition=av.stream.Disposition.attached_pic,
+            frames=None,
+            rate=0.0,
+        )
+        video = _video_stream(width=160, height=96, frames=12, rate=8.0)
+        _open_streams(monkeypatch, [audio, cover, video])
+
+        result = extract_video_metadata("cover_then_video.mp4", mime_type="video/mp4")
+
+        assert result is not None
+        assert result["kind"] == "video"
+        assert result["width"] == 160
+        assert result["height"] == 96
+        assert result["frame_count"] == 12
+        assert result["fps"] == pytest.approx(8.0)
 
 
 class TestExtractMediaMetadata:
