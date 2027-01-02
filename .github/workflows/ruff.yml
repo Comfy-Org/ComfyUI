@@ -2,6 +2,9 @@ name: Python Linting
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   ruff:
     name: Run Ruff
@@ -10,6 +13,8 @@ jobs:
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
     - name: Set up Python
       uses: actions/setup-python@v2
@@ -29,6 +34,8 @@ jobs:
     steps:
     - name: Checkout repository
       uses: actions/checkout@v4
+      with:
+        persist-credentials: false
 
     - name: Set up Python
       uses: actions/setup-python@v4

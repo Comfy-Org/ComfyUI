@@ -5,6 +5,8 @@ on:
     tags:
       - 'v*'
 
+permissions: {}
+
 jobs:
   dispatch-cloud:
     runs-on: ubuntu-latest
