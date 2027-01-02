@@ -1,5 +1,5 @@
 from comfy_api.latest import io
-from comfy_execution.graph_utils import GraphBuilder, is_link
+from comfy_execution.graph_utils import ExecutionBlocker, GraphBuilder, is_link
 from server import PromptServer
 
 
@@ -226,7 +226,8 @@ class StartLoop(io.ComfyNode):
             if name in ("output_value", "next_iteration_value") or name.startswith("termination"):
                 del close_inputs[name]
         execution_list.add_node(close_id)
-        execution_list.add_external_block(close_id)
+        result_id = next(node_id for node_id, node in graph.items() if node["class_type"] == "LoopResult")
+        execution_list.add_external_block(close_id, releaser_id=result_id)
         execution_list.inhibit_nodes(body)
         dynprompt.override_node(close_id, {"class_type": close["class_type"], "inputs": close_inputs})
         PromptServer.instance.send_progress_text(f"Iteration 0 / {len(values)}", unique_id)
@@ -395,6 +396,9 @@ class EndLoop(io.ComfyNode):
     @classmethod
     def execute(cls, accumulate, **kwargs):
         outputs = cls.hidden.execution_list.get_external_block_result(cls.hidden.unique_id)
+        if outputs is None:
+            # The loop result was never released because the loop body was blocked.
+            return io.NodeOutput(ExecutionBlocker(None))
         return io.NodeOutput([value for output in outputs for value in output])
 
 
