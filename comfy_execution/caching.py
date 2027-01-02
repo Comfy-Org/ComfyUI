@@ -646,6 +646,7 @@ class RAMPressureCache(LRUCache):
             #break OOM score ties on the last touch timestamp (pure LRU)
             bisect.insort(clean_list, (oom_score, self.timestamps[key], key, ram_usage))
 
+        cache_entry = None  # don't keep the last scanned entry alive during eviction
         freed = 0
         while virtual_memory_available() < target and clean_list:
             _, _, key, ram_usage = clean_list.pop()
