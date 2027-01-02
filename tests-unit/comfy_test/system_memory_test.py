@@ -226,3 +226,53 @@ def test_well_known_roots_are_not_consulted_when_proc_lists_a_cgroup(cgroup):
     (cgroup.v2_root / "a").mkdir()
     v1(cgroup.v1_root, limit=8 * GIB, usage=GIB, inactive_file=0)
     assert_host_values()
+
+
+def test_cgroup_memory_stats_use_one_scope_for_all_counters(cgroup):
+    cgroup.proc("0::/pod/worker\n")
+    pod = cgroup.v2_root / "pod"
+    worker = pod / "worker"
+    v2(worker, limit=64 * GIB, current=4 * GIB, inactive_file=0)
+    v2(pod, limit=32 * GIB, current=31 * GIB, inactive_file=8 * GIB)
+    write(worker / "memory.peak", f"{5 * GIB}\n")
+    write(worker / "memory.events", "oom_kill 0\n")
+    write(pod / "memory.peak", f"{32 * GIB}\n")
+    write(pod / "memory.events", "high 2\nmax 7\noom 3\noom_kill 1\n")
+    assert system_memory.cgroup_memory_stats() == {
+        "limit": 32 * GIB,
+        "current": 31 * GIB,
+        "peak": 32 * GIB,
+        "events": {"high": 2, "max": 7, "oom": 3, "oom_kill": 1},
+    }
+    assert system_memory.virtual_memory_available() == 9 * GIB
+    write(pod / "memory.events", "oom_kill 2\n")
+    assert system_memory.cgroup_memory_stats()["events"] == {"oom_kill": 2}
+
+
+def test_cgroup_memory_stats_omit_unavailable_optional_fields(cgroup):
+    cgroup.proc("0::/\n")
+    v2(cgroup.v2_root, limit=32 * GIB, current=8 * GIB)
+    write(cgroup.v2_root / "memory.events", "oom 0\nmax broken\noom_kill -1\nunknown 1\n")
+    assert system_memory.cgroup_memory_stats() == {
+        "limit": 32 * GIB, "current": 8 * GIB, "events": {"oom": 0},
+    }
+
+
+@pytest.mark.parametrize("limit,current", [("max", 1), (32 * GIB, None), (32 * GIB, -1)])
+def test_cgroup_memory_stats_require_finite_limit_and_usage(cgroup, limit, current):
+    cgroup.proc("0::/\n")
+    v2(cgroup.v2_root, limit=limit, current=current)
+    assert system_memory.cgroup_memory_stats() is None
+
+
+def test_cgroup_memory_stats_omit_v1(cgroup):
+    cgroup.proc("4:memory:/worker\n")
+    v1(cgroup.v1_root / "worker", limit=32 * GIB, usage=8 * GIB)
+    assert system_memory.cgroup_memory_stats() is None
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_cgroup_memory_stats_do_not_probe_non_linux(cgroup, monkeypatch, platform):
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(system_memory, "_cgroup_directories", lambda: pytest.fail("unexpected cgroup probe"))
+    assert system_memory.cgroup_memory_stats() is None
