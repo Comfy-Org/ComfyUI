@@ -344,10 +344,6 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
         b, _, dim_head = query.shape
         dim_head //= heads
 
-    if "scale" in kwargs:
-        # Pre-scale query to match requested scale (cancels internal 1/sqrt(dim_head))
-        query = query * (kwargs["scale"] * dim_head ** 0.5)
-
     if skip_reshape:
         if kwargs.get("enable_gqa", False):
             key, value = comfy.ops.repeat_kv_for_gqa(key, value, query.shape[-3], -3)
@@ -403,6 +399,7 @@ def attention_sub_quad(query, key, value, heads, mask=None, attn_precision=None,
         use_checkpoint=False,
         upcast_attention=upcast_attention,
         mask=mask,
+        scale=kwargs.get("scale"),
     )
 
     hidden_states = hidden_states.to(dtype)

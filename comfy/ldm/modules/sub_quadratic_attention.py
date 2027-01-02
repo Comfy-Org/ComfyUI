@@ -195,6 +195,7 @@ def efficient_dot_product_attention(
     use_checkpoint=True,
     upcast_attention=False,
     mask = None,
+    scale: Optional[float] = None,
 ):
     """Computes efficient dot-product attention given query, transposed key, and value.
       This is efficient version of attention presented in
@@ -210,12 +211,14 @@ def efficient_dot_product_attention(
         kv_chunk_size: Optional[int]: key/value chunks size. if None: defaults to sqrt(key_tokens)
         kv_chunk_size_min: Optional[int]: key/value minimum chunk size. only considered when kv_chunk_size is None. changes `sqrt(key_tokens)` into `max(sqrt(key_tokens), kv_chunk_size_min)`, to ensure our chunk sizes don't get too small (smaller chunks = more chunks = less concurrent work done).
         use_checkpoint: bool: whether to use checkpointing (recommended True for training, False for inference)
+        scale: optional attention score scale, defaults to 1/sqrt(channels_per_head).
       Returns:
         Output of shape `[batch * num_heads, query_tokens, channels_per_head]`.
       """
     batch_x_heads, q_tokens, q_channels_per_head = query.shape
     _, _, k_tokens = key_t.shape
-    scale = q_channels_per_head ** -0.5
+    if scale is None:
+        scale = q_channels_per_head ** -0.5
 
     kv_chunk_size = min(kv_chunk_size or int(math.sqrt(k_tokens)), k_tokens)
     if kv_chunk_size_min is not None:
