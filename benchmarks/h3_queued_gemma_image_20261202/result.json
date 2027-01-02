@@ -1,0 +1,57 @@
+{
+  "ok": true,
+  "base": "http://100.85.179.0:8188",
+  "prompt_id": "ca0cf4b9-b465-4eb2-b758-0d38743d5991",
+  "evidence": [
+    {
+      "check": "health",
+      "status": 200,
+      "body": "{\"ok\": true, \"service\": \"phone-studio\"}"
+    },
+    {
+      "check": "node_registered",
+      "status": 200,
+      "body": "{\"H3QueuedImagePromptWriter\": {\"input\": {\"required\": {\"brief\": [\"STRING\", {\"multiline\": true}], \"writing_style\": [[\"faithful\", \"enriched\"]], \"preset\": [[\"none\", \"pov\", \"sheet\", \"iphone_flash\"]], \"sheet\": [\"BOOLEAN\", {\"default\": true}], \"aut"
+    },
+    {
+      "check": "studio_js",
+      "status": 200,
+      "has_gemma4_engine": true,
+      "has_queue_checkbox_label": true,
+      "no_old_immediate_checkbox": true,
+      "has_attach_queued_image": true,
+      "has_iphone_flash": true
+    },
+    {
+      "check": "prepare_before",
+      "status": 200,
+      "body": "{\"ok\": true}"
+    },
+    {
+      "check": "queue",
+      "status": 200,
+      "body": "{\"prompt_id\": \"ca0cf4b9-b465-4eb2-b758-0d38743d5991\", \"number\": 0, \"node_errors\": {}}"
+    },
+    {
+      "check": "job",
+      "status": "completed",
+      "error": null,
+      "outputs": [
+        "91",
+        "9"
+      ]
+    },
+    {
+      "check": "writer_text",
+      "prompt": "A woman wearing a white shirt raises her right hand slightly by a window. The background is a bright living room.",
+      "len": 113
+    },
+    {
+      "check": "saved_images",
+      "files": [
+        "H3Image_00003_.png"
+      ]
+    }
+  ],
+  "writer_text": "A woman wearing a white shirt raises her right hand slightly by a window. The background is a bright living room."
+}

@@ -1,0 +1,45 @@
+{
+  "ok": true,
+  "base": "http://100.85.179.0:8188",
+  "evidence": [
+    {
+      "check": "health",
+      "status": 200,
+      "body": "{\"ok\": true, \"service\": \"phone-studio\"}"
+    },
+    {
+      "check": "prepare_idle",
+      "status": 200,
+      "body": "{\"ok\": true}"
+    },
+    {
+      "check": "queue_h3",
+      "status": 200,
+      "body": "{\"prompt_id\": \"22929643-f6d4-4fe3-bfc7-1ec20582e682\", \"number\": 0, \"node_errors\": {}}"
+    },
+    {
+      "check": "queue_busy",
+      "busy": true,
+      "prompt_id": "22929643-f6d4-4fe3-bfc7-1ec20582e682"
+    },
+    {
+      "check": "prepare_busy",
+      "status": 409,
+      "body": "{\"error\": \"PC\\uac00 \\uc0dd\\uc131 \\uc911\\uc785\\ub2c8\\ub2e4. \\ub300\\uae30\\uc5f4\\uc774 \\ub05d\\ub09c \\ub4a4 \\ub2e4\\uc2dc \\uc2dc\\ub3c4\\ud558\\uc138\\uc694.\", \"code\": \"COMFYUI_BUSY\"}"
+    },
+    {
+      "check": "write_while_busy",
+      "status": 200,
+      "body": "{\"positive_prompt\": \"A woman wearing a white shirt raises her right hand by a window.\", \"writing_style\": \"faithful\", \"n_gpu_layers\": 0}"
+    },
+    {
+      "check": "studio_js",
+      "status": 200,
+      "has_comfyQueueBusy": true,
+      "preserves_offline_message": true,
+      "parses_body_code": true
+    }
+  ],
+  "prompt": "A woman wearing a white shirt raises her right hand by a window.",
+  "n_gpu_layers": 0
+}

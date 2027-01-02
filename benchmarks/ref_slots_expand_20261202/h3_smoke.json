@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "prompt_id": "65913230-4d1c-4603-87c7-3d6e405b846c",
+  "status": "success",
+  "images": [
+    {
+      "filename": "H3Image_00007_.png",
+      "subfolder": "FrameStudio",
+      "type": "output",
+      "metadata": {
+        "kind": "image",
+        "width": 768,
+        "height": 1280
+      }
+    }
+  ],
+  "elapsed_note": "Prompt executed in 00:15:25 (CPU TE dominate)"
+}

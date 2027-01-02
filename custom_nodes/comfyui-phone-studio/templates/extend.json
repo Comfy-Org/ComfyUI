@@ -1,0 +1,2119 @@
+{
+  "name": "MiniMax H3 - SeedVR2 마지막 5프레임 복원 + 행동 이어가기",
+  "sha256": "3d6b1c2e249a8d6d4927552a54423ab9980c4fd54f088c57f3dfb5adcda8360d",
+  "graph": {
+    "1": {
+      "class_type": "LoadVideo",
+      "inputs": {
+        "file": "SUPIR_test_Handshake_00001_.mp4"
+      }
+    },
+    "2": {
+      "class_type": "PrimitiveStringMultiline",
+      "inputs": {
+        "value": "상대가 천천히 고개를 들어 나를 바라보고 미소 짓는다. 한 번의 연속 촬영."
+      }
+    },
+    "3": {
+      "class_type": "QwenEndFrameTranslate",
+      "inputs": {
+        "translation_model": "Hy-MT2 · Q8_0",
+        "keep_constraints": "",
+        "avoid_constraints": "",
+        "manual_translation": "",
+        "gemma_local_fallback": false,
+        "edit_request": [
+          "2",
+          0
+        ]
+      }
+    },
+    "4": {
+      "class_type": "VideoFrameSample",
+      "inputs": {
+        "num_frames": 5,
+        "strategy": "tail",
+        "seed": 0,
+        "video": [
+          "1",
+          0
+        ]
+      }
+    },
+    "5": {
+      "class_type": "GetVideoComponents",
+      "inputs": {
+        "video": [
+          "4",
+          0
+        ]
+      }
+    },
+    "6": {
+      "class_type": "SeedVR2LoadDiTModel",
+      "inputs": {
+        "model": "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+        "device": "cuda:0",
+        "blocks_to_swap": 16,
+        "swap_io_components": false,
+        "offload_device": "cpu",
+        "cache_model": false,
+        "attention_mode": "sdpa"
+      }
+    },
+    "7": {
+      "class_type": "SeedVR2LoadVAEModel",
+      "inputs": {
+        "model": "ema_vae_fp16.safetensors",
+        "device": "cuda:0",
+        "encode_tiled": true,
+        "encode_tile_size": 1024,
+        "encode_tile_overlap": 128,
+        "decode_tiled": true,
+        "decode_tile_size": 1024,
+        "decode_tile_overlap": 128,
+        "tile_debug": "false",
+        "offload_device": "cpu",
+        "cache_model": false
+      }
+    },
+    "8": {
+      "class_type": "SeedVR2VideoUpscaler",
+      "inputs": {
+        "seed": 42,
+        "resolution": [
+          "9",
+          0
+        ],
+        "max_resolution": 0,
+        "batch_size": 5,
+        "uniform_batch_size": false,
+        "color_correction": "lab",
+        "temporal_overlap": 0,
+        "prepend_frames": 0,
+        "input_noise_scale": 0.05,
+        "latent_noise_scale": 0,
+        "offload_device": "cpu",
+        "enable_debug": false,
+        "image": [
+          "72",
+          0
+        ],
+        "dit": [
+          "6",
+          0
+        ],
+        "vae": [
+          "7",
+          0
+        ]
+      }
+    },
+    "9": {
+      "class_type": "MathExpression|pysssss",
+      "inputs": {
+        "expression": "min(a, b) * 2",
+        "a": [
+          "15",
+          0
+        ],
+        "b": [
+          "15",
+          1
+        ]
+      }
+    },
+    "12": {
+      "class_type": "ImageFromBatch",
+      "inputs": {
+        "batch_index": -1,
+        "length": 1,
+        "image": [
+          "8",
+          0
+        ]
+      }
+    },
+    "13": {
+      "class_type": "ImageScale",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "width": [
+          "15",
+          0
+        ],
+        "height": [
+          "15",
+          1
+        ],
+        "crop": "disabled",
+        "image": [
+          "12",
+          0
+        ]
+      }
+    },
+    "14": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "filename_prefix": "DirectVideo/H3_Continuation/frames/first_frame",
+        "images": [
+          "42",
+          0
+        ]
+      }
+    },
+    "15": {
+      "class_type": "GetImageSize",
+      "inputs": {
+        "image": [
+          "5",
+          0
+        ]
+      }
+    },
+    "16": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_32b_heretic_minimax_h3_nvfp4.safetensors",
+        "type": "minimax",
+        "device": "default"
+      }
+    },
+    "17": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_video_vae_fp16.safetensors"
+      }
+    },
+    "18": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    "19": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "20": {
+      "class_type": "H3ContinuationConditioning",
+      "inputs": {
+        "prompt": [
+          "3",
+          0
+        ],
+        "width": [
+          "15",
+          0
+        ],
+        "height": [
+          "15",
+          1
+        ],
+        "length": 124,
+        "background": "배경 참조 없음",
+        "clip": [
+          "16",
+          0
+        ],
+        "vae": [
+          "17",
+          0
+        ],
+        "first_frame": [
+          "42",
+          0
+        ],
+        "sheet": [
+          "41",
+          0
+        ],
+        "second_sheet": [
+          "141",
+          0
+        ]
+      }
+    },
+    "21": {
+      "class_type": "MiniMaxH3TurboLoRA",
+      "inputs": {
+        "lora_name": "H3\\minimax_h3_turbo_v4_step600_ema_pruned_comfyui.safetensors",
+        "strength": 1,
+        "low_vram": false,
+        "model": [
+          "55",
+          0
+        ]
+      }
+    },
+    "22": {
+      "class_type": "PrimitiveInt",
+      "inputs": {
+        "value": 0
+      }
+    },
+    "23": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "22",
+          0
+        ],
+        "value0": [
+          "21",
+          0
+        ],
+        "value1": [
+          "55",
+          0
+        ]
+      }
+    },
+    "24": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "H3\\MMH3-MPOV.safetensors",
+        "strength_model": 0,
+        "model": [
+          "23",
+          0
+        ]
+      }
+    },
+    "25": {
+      "class_type": "BasicScheduler",
+      "inputs": {
+        "scheduler": "simple",
+        "steps": 8,
+        "denoise": 1,
+        "model": [
+          "53",
+          0
+        ]
+      }
+    },
+    "26": {
+      "class_type": "BasicScheduler",
+      "inputs": {
+        "scheduler": "simple",
+        "steps": 20,
+        "denoise": 1,
+        "model": [
+          "53",
+          0
+        ]
+      }
+    },
+    "27": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "22",
+          0
+        ],
+        "value0": [
+          "25",
+          0
+        ],
+        "value1": [
+          "26",
+          0
+        ]
+      }
+    },
+    "28": {
+      "class_type": "MiniMaxH3TurboSampler",
+      "inputs": {}
+    },
+    "29": {
+      "class_type": "KSamplerSelect",
+      "inputs": {
+        "sampler_name": "res_multistep"
+      }
+    },
+    "30": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "22",
+          0
+        ],
+        "value0": [
+          "28",
+          0
+        ],
+        "value1": [
+          "29",
+          0
+        ]
+      }
+    },
+    "31": {
+      "class_type": "BasicGuider",
+      "inputs": {
+        "model": [
+          "53",
+          0
+        ],
+        "conditioning": [
+          "20",
+          0
+        ]
+      }
+    },
+    "32": {
+      "class_type": "RandomNoise",
+      "inputs": {
+        "noise_seed": 42
+      }
+    },
+    "33": {
+      "class_type": "H3OffloadSampler",
+      "inputs": {
+        "noise": [
+          "32",
+          0
+        ],
+        "guider": [
+          "31",
+          0
+        ],
+        "sampler": [
+          "30",
+          0
+        ],
+        "sigmas": [
+          "27",
+          0
+        ],
+        "latent_image": [
+          "20",
+          1
+        ],
+        "clip": [
+          "16",
+          0
+        ],
+        "vae": [
+          "17",
+          0
+        ]
+      }
+    },
+    "34": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "33",
+          0
+        ],
+        "vae": [
+          "17",
+          0
+        ]
+      }
+    },
+    "35": {
+      "class_type": "VAEDecodeAudio",
+      "inputs": {
+        "samples": [
+          "33",
+          0
+        ],
+        "vae": [
+          "18",
+          0
+        ]
+      }
+    },
+    "36": {
+      "class_type": "CreateVideo",
+      "inputs": {
+        "fps": 24,
+        "bit_depth": 8,
+        "color_space": "sRGB",
+        "chroma_subsampling": "auto",
+        "codec": "auto",
+        "images": [
+          "34",
+          0
+        ],
+        "audio": [
+          "35",
+          0
+        ]
+      }
+    },
+    "37": {
+      "class_type": "H3ContinuationSaveVideo",
+      "inputs": {
+        "filename_prefix": "DirectVideo/H3_Continuation/new/clip",
+        "format": "mp4",
+        "format.codec": "auto",
+        "codec": "auto",
+        "video": [
+          "36",
+          0
+        ],
+        "sheet_file": [
+          "41",
+          1
+        ],
+        "second_file": [
+          "141",
+          1
+        ],
+        "person": [
+          "57",
+          0
+        ]
+      }
+    },
+    "38": {
+      "class_type": "ConcatenateVideo",
+      "inputs": {
+        "codec": "auto",
+        "videos.video0": [
+          "1",
+          0
+        ],
+        "videos.video1": [
+          "37",
+          0
+        ]
+      }
+    },
+    "39": {
+      "class_type": "H3ContinuationSaveVideo",
+      "inputs": {
+        "filename_prefix": "DirectVideo/H3_Continuation/joined/sequence",
+        "format": "mp4",
+        "format.codec": "auto",
+        "codec": "auto",
+        "video": [
+          "38",
+          0
+        ],
+        "sheet_file": [
+          "41",
+          1
+        ],
+        "second_file": [
+          "141",
+          1
+        ],
+        "person": [
+          "57",
+          0
+        ]
+      }
+    },
+    "41": {
+      "class_type": "H3ContinuationSheet",
+      "inputs": {
+        "without_sheet": false,
+        "sheet": "자동 · 영상에 연결된 시트 또는 새로 생성",
+        "person": [
+          "57",
+          0
+        ],
+        "quality": "20스텝",
+        "video": [
+          "1",
+          0
+        ],
+        "restored": [
+          "8",
+          0
+        ],
+        "portrait": [
+          "71",
+          0
+        ],
+        "subject": [
+          "56",
+          1
+        ],
+        "portrait_detail": [
+          "78",
+          0
+        ],
+        "front": [
+          "84",
+          0
+        ],
+        "back": [
+          "94",
+          0
+        ],
+        "front_detail": [
+          "88",
+          0
+        ],
+        "back_detail": [
+          "98",
+          0
+        ],
+        "sheet_method": [
+          "101",
+          0
+        ]
+      }
+    },
+    "42": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "48",
+          0
+        ],
+        "value0": [
+          "43",
+          0
+        ],
+        "value1": [
+          "13",
+          0
+        ],
+        "value2": [
+          "47",
+          0
+        ]
+      }
+    },
+    "43": {
+      "class_type": "H3SheetFaceDetail",
+      "inputs": {
+        "영상 인물 번호": [
+          "57",
+          0
+        ],
+        "시트 얼굴 번호": 0,
+        "눈썹 결": 0.9,
+        "피부톤": 0.35,
+        "last_frame": [
+          "13",
+          0
+        ],
+        "character_sheet": [
+          "41",
+          0
+        ],
+        "second_sheet": [
+          "141",
+          0
+        ],
+        "selection_frame": [
+          "5",
+          0
+        ]
+      }
+    },
+    "44": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "H3_Handshake_aligned_sheet_detail.png"
+      }
+    },
+    "45": {
+      "class_type": "ImageScale",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "width": [
+          "15",
+          0
+        ],
+        "height": [
+          "15",
+          1
+        ],
+        "crop": "center",
+        "image": [
+          "44",
+          0
+        ]
+      }
+    },
+    "46": {
+      "class_type": "SeedVR2VideoUpscaler",
+      "inputs": {
+        "seed": 42,
+        "resolution": [
+          "9",
+          0
+        ],
+        "max_resolution": 0,
+        "batch_size": 1,
+        "uniform_batch_size": false,
+        "color_correction": "lab",
+        "temporal_overlap": 0,
+        "prepend_frames": 0,
+        "input_noise_scale": 0.05,
+        "latent_noise_scale": 0,
+        "offload_device": "cpu",
+        "enable_debug": false,
+        "image": [
+          "73",
+          0
+        ],
+        "dit": [
+          "6",
+          0
+        ],
+        "vae": [
+          "7",
+          0
+        ]
+      }
+    },
+    "47": {
+      "class_type": "ImageScale",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "width": [
+          "15",
+          0
+        ],
+        "height": [
+          "15",
+          1
+        ],
+        "crop": "disabled",
+        "image": [
+          "46",
+          0
+        ]
+      }
+    },
+    "48": {
+      "class_type": "PrimitiveInt",
+      "inputs": {
+        "value": 1
+      }
+    },
+    "51": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "AfterMidnight_ref2va_h3_sexytime_rank64-v1.2.safetensors",
+        "strength_model": 0,
+        "model": [
+          "24",
+          0
+        ]
+      }
+    },
+    "52": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "MysticXXX_MMH3-V2.safetensors",
+        "strength_model": 0,
+        "model": [
+          "51",
+          0
+        ]
+      }
+    },
+    "53": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "H3\\h3-realism-people-t2v-i2v-r2v.safetensors",
+        "strength_model": 0,
+        "model": [
+          "52",
+          0
+        ]
+      }
+    },
+    "54": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "55": {
+      "class_type": "easy anythingIndexSwitch",
+      "inputs": {
+        "index": [
+          "20",
+          2
+        ],
+        "value0": [
+          "19",
+          0
+        ],
+        "value1": [
+          "54",
+          0
+        ]
+      }
+    },
+    "56": {
+      "class_type": "H3SheetPortraitPlan",
+      "inputs": {
+        "person": [
+          "57",
+          0
+        ],
+        "prompt": "Create a new photorealistic studio identity portrait of the exact person in the reference. Straight-on eye-level headshot, natural open eyes, relaxed mouth, even soft light and a plain pale gray background. Include the whole head, hairline, chin and a little of the shirt collar. Preserve facial proportions, eye shape and spacing, nose, lips, complexion, hairstyle and age. Center the midpoint between the eyes and the bridge of the nose on the vertical centerline of this square portrait. Face straight forward with balanced space on both sides of the head. Show natural skin texture. One person, no text.",
+        "restored": [
+          "204",
+          0
+        ],
+        "selection": [
+          "202",
+          1
+        ]
+      }
+    },
+    "57": {
+      "class_type": "H3ContinuationPerson",
+      "inputs": {
+        "value": "자동",
+        "video": [
+          "1",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "영상 인물 선택"
+      }
+    },
+    "60": {
+      "class_type": "DirectImageDiffusionLoader",
+      "inputs": {
+        "unet_name": "fp8_ultra.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    "61": {
+      "class_type": "CLIPLoader",
+      "inputs": {
+        "clip_name": "qwen3vl_4b_int8_convrot.safetensors",
+        "type": "krea2",
+        "device": "default"
+      }
+    },
+    "62": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "qwen_image_vae.safetensors"
+      }
+    },
+    "63": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "Krea2-realism-V1.safetensors",
+        "strength_model": 0,
+        "model": [
+          "60",
+          0
+        ]
+      }
+    },
+    "64": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "ultra_real_krea2_v2.safetensors",
+        "strength_model": 0,
+        "model": [
+          "63",
+          0
+        ]
+      }
+    },
+    "65": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "krea2filterbypass3.safetensors",
+        "strength_model": 0,
+        "model": [
+          "64",
+          0
+        ]
+      }
+    },
+    "66": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "lora_name": "Duet_Art_Pose_Krea2_V1.safetensors",
+        "strength_model": 0,
+        "model": [
+          "65",
+          0
+        ]
+      }
+    },
+    "67": {
+      "class_type": "StoryImageConditioning",
+      "inputs": {
+        "family": "Krea 2 Turbo",
+        "plan": [
+          "56",
+          0
+        ],
+        "model": [
+          "66",
+          0
+        ],
+        "clip": [
+          "61",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "68": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 1,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "67",
+          1
+        ]
+      }
+    },
+    "69": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 0.6,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "67",
+          2
+        ]
+      }
+    },
+    "70": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 3029,
+        "steps": 20,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": [
+          "67",
+          4
+        ],
+        "model": [
+          "67",
+          0
+        ],
+        "positive": [
+          "68",
+          0
+        ],
+        "negative": [
+          "69",
+          0
+        ],
+        "latent_image": [
+          "67",
+          3
+        ]
+      }
+    },
+    "71": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "70",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "72": {
+      "class_type": "H3SeedVRInput",
+      "inputs": {
+        "image": [
+          "5",
+          0
+        ]
+      }
+    },
+    "73": {
+      "class_type": "H3SeedVRInput",
+      "inputs": {
+        "image": [
+          "45",
+          0
+        ]
+      }
+    },
+    "74": {
+      "class_type": "H3SheetBodyPlans",
+      "inputs": {
+        "subject": [
+          "56",
+          1
+        ],
+        "sheet_method": [
+          "101",
+          0
+        ]
+      }
+    },
+    "75": {
+      "class_type": "ImageScaleBy",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "scale_by": 1.5,
+        "image": [
+          "71",
+          0
+        ]
+      }
+    },
+    "76": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "75",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "77": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 3029,
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 0.15,
+        "model": [
+          "67",
+          0
+        ],
+        "positive": [
+          "68",
+          0
+        ],
+        "negative": [
+          "69",
+          0
+        ],
+        "latent_image": [
+          "76",
+          0
+        ]
+      }
+    },
+    "78": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "77",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "80": {
+      "class_type": "StoryImageConditioning",
+      "inputs": {
+        "family": "Krea 2 Turbo",
+        "plan": [
+          "74",
+          0
+        ],
+        "model": [
+          "66",
+          0
+        ],
+        "clip": [
+          "61",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · Krea 2 Turbo 참조 인코딩"
+      }
+    },
+    "81": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 1,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "80",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · Conditioning Krea2 Rebalance · 긍정"
+      }
+    },
+    "82": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 0.6,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "80",
+          2
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · Conditioning Krea2 Rebalance · 부정"
+      }
+    },
+    "83": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 42,
+        "steps": 20,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": [
+          "80",
+          4
+        ],
+        "model": [
+          "80",
+          0
+        ],
+        "positive": [
+          "81",
+          0
+        ],
+        "negative": [
+          "82",
+          0
+        ],
+        "latent_image": [
+          "80",
+          3
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · Krea 2 · 1차 생성 · 20스텝"
+      }
+    },
+    "84": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "83",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · Krea 2 Turbo 디코딩"
+      }
+    },
+    "85": {
+      "class_type": "ImageScaleBy",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "scale_by": 1.5,
+        "image": [
+          "84",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · Lanczos 1.5배"
+      }
+    },
+    "86": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "85",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · 확대 이미지 인코딩"
+      }
+    },
+    "87": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 42,
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 0.15,
+        "model": [
+          "80",
+          0
+        ],
+        "positive": [
+          "81",
+          0
+        ],
+        "negative": [
+          "82",
+          0
+        ],
+        "latent_image": [
+          "86",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · 2차 12스텝"
+      }
+    },
+    "88": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "87",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "한 장 시트 또는 전신 정면 · 2차 디코딩"
+      }
+    },
+    "90": {
+      "class_type": "StoryImageConditioning",
+      "inputs": {
+        "family": "Krea 2 Turbo",
+        "plan": [
+          "74",
+          1
+        ],
+        "model": [
+          "66",
+          0
+        ],
+        "clip": [
+          "61",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "91": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 1,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "90",
+          1
+        ]
+      }
+    },
+    "92": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 0.6,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "90",
+          2
+        ]
+      }
+    },
+    "93": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 43,
+        "steps": 20,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": [
+          "90",
+          4
+        ],
+        "model": [
+          "90",
+          0
+        ],
+        "positive": [
+          "91",
+          0
+        ],
+        "negative": [
+          "92",
+          0
+        ],
+        "latent_image": [
+          "90",
+          3
+        ]
+      }
+    },
+    "94": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "93",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "95": {
+      "class_type": "ImageScaleBy",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "scale_by": 1.5,
+        "image": [
+          "94",
+          0
+        ]
+      }
+    },
+    "96": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "95",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "97": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 43,
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 0.15,
+        "model": [
+          "90",
+          0
+        ],
+        "positive": [
+          "91",
+          0
+        ],
+        "negative": [
+          "92",
+          0
+        ],
+        "latent_image": [
+          "96",
+          0
+        ]
+      }
+    },
+    "98": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "97",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      }
+    },
+    "141": {
+      "class_type": "H3ContinuationSheet",
+      "inputs": {
+        "without_sheet": false,
+        "sheet": "자동 · 영상에 연결된 시트 또는 새로 생성",
+        "person": [
+          "57",
+          1
+        ],
+        "quality": "20스텝",
+        "video": [
+          "1",
+          0
+        ],
+        "restored": [
+          "8",
+          0
+        ],
+        "portrait": [
+          "171",
+          0
+        ],
+        "subject": [
+          "156",
+          1
+        ],
+        "portrait_detail": [
+          "178",
+          0
+        ],
+        "front": [
+          "184",
+          0
+        ],
+        "back": [
+          "194",
+          0
+        ],
+        "front_detail": [
+          "188",
+          0
+        ],
+        "back_detail": [
+          "198",
+          0
+        ],
+        "primary_options": [
+          "41",
+          2
+        ],
+        "sheet_method": [
+          "101",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 캐릭터 시트 · 영상별 자동 / 직접 선택 / 없이 생성"
+      }
+    },
+    "156": {
+      "class_type": "H3SheetPortraitPlan",
+      "inputs": {
+        "person": [
+          "57",
+          1
+        ],
+        "prompt": "Create a new photorealistic studio identity portrait of the exact person in the reference. Straight-on eye-level headshot, natural open eyes, relaxed mouth, even soft light and a plain pale gray background. Include the whole head, hairline, chin and a little of the shirt collar. Preserve facial proportions, eye shape and spacing, nose, lips, complexion, hairstyle and age. Center the midpoint between the eyes and the bridge of the nose on the vertical centerline of this square portrait. Face straight forward with balanced space on both sides of the head. Show natural skin texture. One person, no text.",
+        "restored": [
+          "207",
+          0
+        ],
+        "selection": [
+          "205",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · Krea 2 얼굴 · 참조와 촬영 지시"
+      }
+    },
+    "167": {
+      "class_type": "StoryImageConditioning",
+      "inputs": {
+        "family": "Krea 2 Turbo",
+        "plan": [
+          "156",
+          0
+        ],
+        "model": [
+          "66",
+          0
+        ],
+        "clip": [
+          "61",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · Krea 2 Turbo 참조 인코딩"
+      }
+    },
+    "168": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 1,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "167",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · Conditioning Krea2 Rebalance · 긍정"
+      }
+    },
+    "169": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 0.6,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "167",
+          2
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · Conditioning Krea2 Rebalance · 부정"
+      }
+    },
+    "170": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 3029,
+        "steps": 20,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": [
+          "167",
+          4
+        ],
+        "model": [
+          "167",
+          0
+        ],
+        "positive": [
+          "168",
+          0
+        ],
+        "negative": [
+          "169",
+          0
+        ],
+        "latent_image": [
+          "167",
+          3
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · Krea 2 · 1차 생성 · 20스텝"
+      }
+    },
+    "171": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "170",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · Krea 2 Turbo 디코딩"
+      }
+    },
+    "174": {
+      "class_type": "H3SheetBodyPlans",
+      "inputs": {
+        "subject": [
+          "156",
+          1
+        ],
+        "sheet_method": [
+          "101",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 앞·뒤 참조 및 중앙 정렬"
+      }
+    },
+    "175": {
+      "class_type": "ImageScaleBy",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "scale_by": 1.5,
+        "image": [
+          "171",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · Lanczos 1.5배"
+      }
+    },
+    "176": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "175",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · 확대 이미지 인코딩"
+      }
+    },
+    "177": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 3029,
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 0.15,
+        "model": [
+          "167",
+          0
+        ],
+        "positive": [
+          "168",
+          0
+        ],
+        "negative": [
+          "169",
+          0
+        ],
+        "latent_image": [
+          "176",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · 2차 12스텝"
+      }
+    },
+    "178": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "177",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 얼굴 · 2차 디코딩"
+      }
+    },
+    "180": {
+      "class_type": "StoryImageConditioning",
+      "inputs": {
+        "family": "Krea 2 Turbo",
+        "plan": [
+          "174",
+          0
+        ],
+        "model": [
+          "66",
+          0
+        ],
+        "clip": [
+          "61",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · Krea 2 Turbo 참조 인코딩"
+      }
+    },
+    "181": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 1,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "180",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · Conditioning Krea2 Rebalance · 긍정"
+      }
+    },
+    "182": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 0.6,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "180",
+          2
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · Conditioning Krea2 Rebalance · 부정"
+      }
+    },
+    "183": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 42,
+        "steps": 20,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": [
+          "180",
+          4
+        ],
+        "model": [
+          "180",
+          0
+        ],
+        "positive": [
+          "181",
+          0
+        ],
+        "negative": [
+          "182",
+          0
+        ],
+        "latent_image": [
+          "180",
+          3
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · Krea 2 · 1차 생성 · 20스텝"
+      }
+    },
+    "184": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "183",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · Krea 2 Turbo 디코딩"
+      }
+    },
+    "185": {
+      "class_type": "ImageScaleBy",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "scale_by": 1.5,
+        "image": [
+          "184",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · Lanczos 1.5배"
+      }
+    },
+    "186": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "185",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · 확대 이미지 인코딩"
+      }
+    },
+    "187": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 42,
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 0.15,
+        "model": [
+          "180",
+          0
+        ],
+        "positive": [
+          "181",
+          0
+        ],
+        "negative": [
+          "182",
+          0
+        ],
+        "latent_image": [
+          "186",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · 2차 12스텝"
+      }
+    },
+    "188": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "187",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 한 장 시트 또는 전신 정면 · 2차 디코딩"
+      }
+    },
+    "190": {
+      "class_type": "StoryImageConditioning",
+      "inputs": {
+        "family": "Krea 2 Turbo",
+        "plan": [
+          "174",
+          1
+        ],
+        "model": [
+          "66",
+          0
+        ],
+        "clip": [
+          "61",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · Krea 2 Turbo 참조 인코딩"
+      }
+    },
+    "191": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 1,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "190",
+          1
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · Conditioning Krea2 Rebalance · 긍정"
+      }
+    },
+    "192": {
+      "class_type": "ConditioningKrea2Rebalance",
+      "inputs": {
+        "multiplier": 0.6,
+        "per_layer_weights": "1.0,1.0,1.0,1.0,1.0,1.0,1.0,2.5,5.0,1.1,4.0,1.0",
+        "conditioning": [
+          "190",
+          2
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · Conditioning Krea2 Rebalance · 부정"
+      }
+    },
+    "193": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 43,
+        "steps": 20,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": [
+          "190",
+          4
+        ],
+        "model": [
+          "190",
+          0
+        ],
+        "positive": [
+          "191",
+          0
+        ],
+        "negative": [
+          "192",
+          0
+        ],
+        "latent_image": [
+          "190",
+          3
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · Krea 2 · 1차 생성 · 20스텝"
+      }
+    },
+    "194": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "193",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · Krea 2 Turbo 디코딩"
+      }
+    },
+    "195": {
+      "class_type": "ImageScaleBy",
+      "inputs": {
+        "upscale_method": "lanczos",
+        "scale_by": 1.5,
+        "image": [
+          "194",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · Lanczos 1.5배"
+      }
+    },
+    "196": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "195",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · 확대 이미지 인코딩"
+      }
+    },
+    "197": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 43,
+        "steps": 12,
+        "cfg": 1,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 0.15,
+        "model": [
+          "190",
+          0
+        ],
+        "positive": [
+          "191",
+          0
+        ],
+        "negative": [
+          "192",
+          0
+        ],
+        "latent_image": [
+          "196",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · 2차 12스텝"
+      }
+    },
+    "198": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "197",
+          0
+        ],
+        "vae": [
+          "62",
+          0
+        ]
+      },
+      "_meta": {
+        "title": "인물 B · 전신 후면 · 2차 디코딩"
+      }
+    },
+    "101": {
+      "class_type": "H3ContinuationSheetMethod",
+      "inputs": {
+        "method": "한 장으로 생성"
+      },
+      "_meta": {
+        "title": "캐릭터 시트 생성 방식"
+      }
+    },
+    "201": {
+      "class_type": "H3VideoSheetSamples",
+      "inputs": {
+        "video": [
+          "1",
+          0
+        ]
+      }
+    },
+    "202": {
+      "class_type": "H3VideoSheetPerson",
+      "inputs": {
+        "samples": [
+          "201",
+          0
+        ],
+        "person": [
+          "57",
+          0
+        ]
+      }
+    },
+    "203": {
+      "class_type": "H3SeedVRInput",
+      "inputs": {
+        "image": [
+          "202",
+          0
+        ]
+      }
+    },
+    "204": {
+      "class_type": "SeedVR2VideoUpscaler",
+      "inputs": {
+        "seed": 42,
+        "resolution": [
+          "9",
+          0
+        ],
+        "max_resolution": 0,
+        "batch_size": 1,
+        "uniform_batch_size": false,
+        "color_correction": "lab",
+        "temporal_overlap": 0,
+        "prepend_frames": 0,
+        "input_noise_scale": 0.05,
+        "latent_noise_scale": 0,
+        "offload_device": "cpu",
+        "enable_debug": false,
+        "image": [
+          "203",
+          0
+        ],
+        "dit": [
+          "6",
+          0
+        ],
+        "vae": [
+          "7",
+          0
+        ]
+      }
+    },
+    "205": {
+      "class_type": "H3VideoSheetPerson",
+      "inputs": {
+        "samples": [
+          "201",
+          0
+        ],
+        "person": [
+          "57",
+          1
+        ]
+      }
+    },
+    "206": {
+      "class_type": "H3SeedVRInput",
+      "inputs": {
+        "image": [
+          "205",
+          0
+        ]
+      }
+    },
+    "207": {
+      "class_type": "SeedVR2VideoUpscaler",
+      "inputs": {
+        "seed": 42,
+        "resolution": [
+          "9",
+          0
+        ],
+        "max_resolution": 0,
+        "batch_size": 1,
+        "uniform_batch_size": false,
+        "color_correction": "lab",
+        "temporal_overlap": 0,
+        "prepend_frames": 0,
+        "input_noise_scale": 0.05,
+        "latent_noise_scale": 0,
+        "offload_device": "cpu",
+        "enable_debug": false,
+        "image": [
+          "206",
+          0
+        ],
+        "dit": [
+          "6",
+          0
+        ],
+        "vae": [
+          "7",
+          0
+        ]
+      }
+    }
+  }
+}
