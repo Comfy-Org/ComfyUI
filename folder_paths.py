@@ -553,6 +553,11 @@ def get_save_image_path(filename_prefix: str, output_dir: str, image_width=0, im
     if "%" in filename_prefix:
         filename_prefix = compute_vars(filename_prefix, image_width, image_height)
 
+    if os.name == "nt":
+        # NTFS reads "name:stream" as a hidden stream of the file "name", so the saved file would not show up in the folder.
+        drive, path = os.path.splitdrive(filename_prefix)
+        filename_prefix = drive + path.replace(":", "_")
+
     subfolder = os.path.dirname(os.path.normpath(filename_prefix))
     filename = os.path.basename(os.path.normpath(filename_prefix))
 
