@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,6 +13,7 @@ if not torch.cuda.is_available():
 import execution
 import nodes
 from comfy_api.latest import io
+from comfy_extras.nodes_images import SaveImageAdvanced
 
 
 pytestmark = pytest.mark.asyncio
@@ -215,3 +217,31 @@ async def test_dynamic_lazy_inputs_execute_only_when_requested(monkeypatch, kind
     if kind == "combo":
         expected["rows"] = "on"
     assert run.history_result["outputs"]["consumer"]["rows"] == [expected]
+
+
+async def test_jxl_prompt_is_rejected_before_execution_without_plugin(monkeypatch):
+    monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "SaveImageAdvanced", SaveImageAdvanced)
+    monkeypatch.setitem(sys.modules, "pillow_jxl", None)
+    prompt = {
+        "source": {
+            "class_type": "EmptyImage",
+            "inputs": {"width": 64, "height": 64, "batch_size": 1, "color": 0},
+        },
+        "output": {
+            "class_type": "SaveImageAdvanced",
+            "inputs": {
+                "images": ["source", 0],
+                "filename_prefix": "test",
+                "format": "jxl",
+                "format.effort": 7,
+            },
+        },
+    }
+    valid, _, outputs, errors = await execution.validate_prompt("jxl-admission", prompt, None)
+
+    assert not valid
+    assert not outputs
+    assert any(
+        error["type"] == "custom_validation_failed" and "pillow-jxl-plugin" in error["details"]
+        for error in errors["output"]["errors"]
+    )
