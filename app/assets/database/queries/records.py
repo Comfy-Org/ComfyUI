@@ -37,6 +37,8 @@ class RecordPageSpec(NamedTuple):
     any_tags: tuple[str, ...] = ()
     none_tags: tuple[str, ...] = ()
     name_contains: str | None = None
+    media_types: tuple[str, ...] = ()
+    created_after: datetime | None = None  # naive UTC, as created_at is stored
     limit: int = 20
     offset: int = 0
     sort: RecordSortField = "created_at"
@@ -230,6 +232,10 @@ def list_records_page(
         filters.append(
             Asset.name.ilike(f"%{escaped_name}%", escape=escape_character)
         )
+    if spec.media_types:
+        filters.append(Asset.system_metadata["kind"].as_string().in_(spec.media_types))
+    if spec.created_after is not None:
+        filters.append(Asset.created_at >= spec.created_after)
 
     sort_columns = {
         "name": Asset.name,
