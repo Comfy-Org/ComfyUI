@@ -1,13 +1,51 @@
 def is_link(obj):
-    if not isinstance(obj, list):
+    if type(obj) is not list:
         return False
     if len(obj) != 2:
         return False
-    if not isinstance(obj[0], str):
+    if type(obj[0]) is not str:
         return False
-    if not isinstance(obj[1], int) and not isinstance(obj[1], float):
+    if type(obj[1]) is not int:
+        return False
+    if obj[1] < 0:
         return False
     return True
+
+
+def is_malformed_link(obj):
+    """Return True for a link-shaped list that is_link rejects.
+
+    These values ([node_id, slot] with a negative, bool or float slot, or with
+    list/str subclasses) used to be followed as links.
+    """
+    return (
+        isinstance(obj, list)
+        and len(obj) == 2
+        and isinstance(obj[0], str)
+        and isinstance(obj[1], (int, float))
+        and not is_link(obj)
+    )
+
+
+def validate_expanded_graph_links(output_data):
+    """Reject link-shaped values in node expansions that would no longer be followed as links."""
+    for new_graph, node_outputs in output_data:
+        if new_graph is None:
+            continue
+        for node_id, node_info in new_graph.items():
+            for input_name, value in node_info.get("inputs", {}).items():
+                if is_malformed_link(value):
+                    raise ValueError(
+                        f"Expanded node {node_id} input '{input_name}' has an invalid link {value!r}: "
+                        "a link must be a plain [node_id, slot_index] list with a str node id and a non-negative int slot index"
+                    )
+        for output_index, value in enumerate(node_outputs):
+            if is_malformed_link(value):
+                raise ValueError(
+                    f"Expanded output {output_index} has an invalid link {value!r}: "
+                    "a link must be a plain [node_id, slot_index] list with a str node id and a non-negative int slot index"
+                )
+
 
 # The GraphBuilder is just a utility class that outputs graphs in the form expected by the ComfyUI back-end
 class GraphBuilder:

@@ -40,7 +40,7 @@ from comfy_execution.graph import (
     ExecutionList,
     get_input_info,
 )
-from comfy_execution.graph_utils import GraphBuilder, is_link
+from comfy_execution.graph_utils import GraphBuilder, is_link, validate_expanded_graph_links
 from comfy_execution.validation import LoopValidationError, validate_loops, validate_node_input
 from comfy_execution.progress import get_progress_state, reset_progress_state, activate_progress_state, clear_progress_state, add_progress_handler, WebUIProgressHandler
 from comfy_execution.utils import CurrentNodeContext, current_prompt_id
@@ -605,6 +605,7 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
             new_node_ids = []
             new_output_ids = []
             new_output_links = []
+            validate_expanded_graph_links(output_data)
             for i in range(len(output_data)):
                 new_graph, node_outputs = output_data[i]
                 if new_graph is None:
@@ -1039,10 +1040,10 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
         val = inputs[x]
         info = (input_type, extra_info)
         if isinstance(val, list):
-            if len(val) != 2:
+            if not is_link(val):
                 error = {
                     "type": "bad_linked_input",
-                    "message": "Bad linked input, must be a length-2 list of [node_id, slot_index]",
+                    "message": "Bad linked input, must be a plain length-2 list of [node_id, non-negative integer_slot_index]",
                     "details": f"{x}",
                     "extra_info": {
                         "input_name": x,

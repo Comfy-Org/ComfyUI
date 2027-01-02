@@ -1,10 +1,10 @@
 import asyncio
 import bisect
-import itertools
 import logging
 import time
+import numpy
 import torch
-from typing import Sequence, Mapping, Dict
+from typing import Mapping, Dict
 from comfy.model_patcher import is_model_patcher_output
 from comfy.system_memory import virtual_memory_available
 from comfy_execution.graph import DynamicPrompt
@@ -50,21 +50,330 @@ class CacheKeySet(ABC):
         return self.subcache_keys.get(node_id, None)
 
 class Unhashable:
+    """Identity sentinel for values that cannot be represented safely in cache keys."""
+
     def __init__(self):
+        # cache_provider._contains_self_unequal() follows .value so external
+        # providers skip fail-closed keys before attempting serialization.
         self.value = float("NaN")
 
-def to_hashable(obj):
-    # So that we don't infinitely recurse since frozenset and tuples
-    # are Sequences.
-    if isinstance(obj, (int, float, str, bool, bytes, type(None))):
-        return obj
-    elif isinstance(obj, Mapping):
-        return frozenset([(to_hashable(k), to_hashable(v)) for k, v in sorted(obj.items())])
-    elif isinstance(obj, Sequence):
-        return frozenset(zip(itertools.count(), [to_hashable(i) for i in obj]))
-    else:
-        # TODO - Support other objects like tensors?
+
+class _SignatureTuple(tuple):
+    """Signature fragment that hashes its contents once.
+
+    Equal to, and hashed like, a plain tuple with the same items, so external
+    cache providers serialize it exactly as a tuple.
+    """
+
+    def __new__(cls, items):
+        signature = super().__new__(cls, items)
+        signature._hash = tuple.__hash__(signature)
+        return signature
+
+    def __hash__(self):
+        return self._hash
+
+    def __eq__(self, other):
+        if type(other) is _SignatureTuple and self._hash != other._hash:
+            return False
+        return tuple.__eq__(self, other)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __reduce__(self):
+        return (_SignatureTuple, (tuple(self),))
+
+
+_PRIMITIVE_SIGNATURE_TYPES = (int, float, str, bool, bytes, type(None))
+# Exact NumPy scalar types whose item() is an exact bool, int or float.
+_NUMPY_SCALAR_SIGNATURE_TYPES = frozenset(numpy.dtype(code).type for code in "?bhilqBHILQefd")
+_NUMPY_SCALAR_ITEM_TYPES = (bool, int, float)
+_CONTAINER_SIGNATURE_TYPES = (dict, list, tuple, set, frozenset)
+_MAX_SIGNATURE_DEPTH = 32
+_MAX_SIGNATURE_CONTAINER_VISITS = 10_000
+_MAX_IS_CHANGED_CONTAINER_VISITS = 64
+_MAX_IS_CHANGED_DEPTH = 8
+_FAILED_SIGNATURE = object()
+
+
+def _normalize_primitive(obj):
+    """Return (type, exact built-in value) for a supported primitive, else None."""
+    obj_type = type(obj)
+    if obj_type in _PRIMITIVE_SIGNATURE_TYPES:
+        return obj_type, obj
+    if obj_type in _NUMPY_SCALAR_SIGNATURE_TYPES:
+        value = obj.item()
+        if type(value) in _NUMPY_SCALAR_ITEM_TYPES:
+            return obj_type, value
+    return None
+
+
+def _primitive_signature_value(obj, obj_type=None):
+    """Return a canonical primitive value that preserves the exact Python type."""
+    if obj_type is None:
+        obj_type = type(obj)
+    return ("primitive", obj_type.__module__, obj_type.__qualname__, obj)
+
+
+def _primitive_signature_sort_key(obj, obj_type=None):
+    """Return a deterministic ordering key for a primitive signature value."""
+    if obj_type is None:
+        obj_type = type(obj)
+    value_type = type(obj)
+    if value_type is str or value_type is bytes or value_type is int:
+        return ("primitive", obj_type.__module__, obj_type.__qualname__, obj)
+    return ("primitive", obj_type.__module__, obj_type.__qualname__, repr(obj))
+
+
+def _canonicalize_signature_impl(
+    obj,
+    depth=0,
+    max_depth=_MAX_SIGNATURE_DEPTH,
+    active=None,
+    memo=None,
+    budget=None,
+):
+    """Canonicalize plain built-ins into a deterministic, hashable representation.
+
+    Returns (value, sort_key, logical_size, height) or _FAILED_SIGNATURE.
+    A repeated reference reuses its memoized result but is charged its full
+    logical size and height, so the expanded representation that hashing,
+    comparison and provider serialization walk stays within the limits.
+    """
+    if depth >= max_depth:
+        return _FAILED_SIGNATURE
+
+    primitive = _normalize_primitive(obj)
+    if primitive is not None:
+        obj_type, value = primitive
+        return (
+            _primitive_signature_value(value, obj_type),
+            _primitive_signature_sort_key(value, obj_type),
+            1,
+            0,
+        )
+
+    obj_type = type(obj)
+    if obj_type not in _CONTAINER_SIGNATURE_TYPES:
+        return _FAILED_SIGNATURE
+
+    if active is None:
+        active = set()
+    if memo is None:
+        memo = {}
+    if budget is None:
+        budget = {"remaining": _MAX_SIGNATURE_CONTAINER_VISITS}
+
+    obj_id = id(obj)
+    if obj_id in memo:
+        result = memo[obj_id]
+        budget["remaining"] -= result[2]
+        if budget["remaining"] < 0 or depth + result[3] >= max_depth:
+            return _FAILED_SIGNATURE
+        return result
+    if obj_id in active:
+        return _FAILED_SIGNATURE
+
+    budget["remaining"] -= 1
+    if budget["remaining"] < 0:
+        return _FAILED_SIGNATURE
+
+    active.add(obj_id)
+    try:
+        if obj_type is dict:
+            try:
+                items = list(obj.items())
+            except RuntimeError:
+                return _FAILED_SIGNATURE
+
+            ordered_items = []
+            for key, value in items:
+                key_primitive = _normalize_primitive(key)
+                if key_primitive is None:
+                    return _FAILED_SIGNATURE
+                key_type, key_value = key_primitive
+                ordered_items.append(
+                    (
+                        _primitive_signature_sort_key(key_value, key_type),
+                        _primitive_signature_value(key_value, key_type),
+                        value,
+                    )
+                )
+
+            ordered_items.sort(key=lambda item: item[0])
+            for index in range(1, len(ordered_items)):
+                if ordered_items[index - 1][0] == ordered_items[index][0]:
+                    return _FAILED_SIGNATURE
+
+            canonical_items = []
+            canonical_sort_items = []
+            size = 1
+            height = 0
+            for key_sort, key_value, value in ordered_items:
+                value_result = _canonicalize_signature_impl(
+                    value,
+                    depth + 1,
+                    max_depth,
+                    active,
+                    memo,
+                    budget,
+                )
+                if value_result is _FAILED_SIGNATURE:
+                    return _FAILED_SIGNATURE
+                value_value, value_sort, value_size, value_height = value_result
+                canonical_items.append((key_value, value_value))
+                canonical_sort_items.append((key_sort, value_sort))
+                size += 1 + value_size
+                height = max(height, 1 + value_height)
+
+            result = (
+                ("dict", tuple(canonical_items)),
+                ("dict", tuple(canonical_sort_items)),
+                size,
+                height,
+            )
+        else:
+            try:
+                items = list(obj)
+            except RuntimeError:
+                return _FAILED_SIGNATURE
+
+            child_results = []
+            size = 1
+            height = 0
+            for item in items:
+                child_result = _canonicalize_signature_impl(
+                    item,
+                    depth + 1,
+                    max_depth,
+                    active,
+                    memo,
+                    budget,
+                )
+                if child_result is _FAILED_SIGNATURE:
+                    return _FAILED_SIGNATURE
+                child_results.append(child_result)
+                size += child_result[2]
+                height = max(height, 1 + child_result[3])
+
+            if obj_type is list or obj_type is tuple:
+                container_tag = "list" if obj_type is list else "tuple"
+                result = (
+                    (container_tag, tuple(child[0] for child in child_results)),
+                    (container_tag, tuple(child[1] for child in child_results)),
+                    size,
+                    height,
+                )
+            else:
+                ordered_children = sorted(
+                    ((child[1], child[0]) for child in child_results),
+                    key=lambda item: item[0],
+                )
+                for index in range(1, len(ordered_children)):
+                    if ordered_children[index - 1][0] == ordered_children[index][0]:
+                        return _FAILED_SIGNATURE
+
+                container_tag = "set" if obj_type is set else "frozenset"
+                result = (
+                    (container_tag, tuple(value for _, value in ordered_children)),
+                    (container_tag, tuple(sort_key for sort_key, _ in ordered_children)),
+                    size,
+                    height,
+                )
+    finally:
+        active.discard(obj_id)
+
+    memo[obj_id] = result
+    return result
+
+
+def to_hashable(
+    obj,
+    max_nodes=_MAX_SIGNATURE_CONTAINER_VISITS,
+    max_depth=_MAX_SIGNATURE_DEPTH,
+):
+    """Convert plain built-ins to a stable cache-key representation or fail closed."""
+    try:
+        result = _canonicalize_signature_impl(
+            obj,
+            max_depth=max_depth,
+            budget={"remaining": max_nodes},
+        )
+    except (RuntimeError, ValueError):
         return Unhashable()
+
+    if result is _FAILED_SIGNATURE:
+        return Unhashable()
+    return result[0]
+
+
+def _shallow_is_changed_signature(value):
+    """Canonicalize structured `is_changed` values with a deliberately small budget."""
+    primitive = _normalize_primitive(value)
+    if primitive is not None:
+        value_type, primitive_value = primitive
+        return _primitive_signature_value(primitive_value, value_type)
+    value_type = type(value)
+    if value_type not in _CONTAINER_SIGNATURE_TYPES:
+        return Unhashable()
+
+    canonical = to_hashable(
+        value,
+        max_nodes=_MAX_IS_CHANGED_CONTAINER_VISITS,
+        max_depth=_MAX_IS_CHANGED_DEPTH,
+    )
+    if type(canonical) is Unhashable:
+        return canonical
+
+    if value_type is list or value_type is tuple:
+        container_tag = "is_changed_list" if value_type is list else "is_changed_tuple"
+        return (container_tag, canonical[1])
+
+    return canonical
+
+def _snapshot_input_items(inputs):
+    """Capture a deterministic, canonical snapshot of a node input mapping."""
+    try:
+        input_items = list(inputs.items())
+    except RuntimeError:
+        return None
+
+    if any(type(key) is not str for key, _ in input_items):
+        return None
+    input_items.sort(key=lambda item: item[0])
+
+    snapshot = []
+    for key, input_value in input_items:
+        if is_link(input_value):
+            snapshot.append((key, ("link", input_value[0], input_value[1])))
+            continue
+
+        value_signature = to_hashable(input_value)
+        if type(value_signature) is Unhashable:
+            return None
+        snapshot.append((key, ("value", value_signature)))
+
+    return tuple(snapshot)
+
+
+def _snapshot_links(input_items):
+    return [input_snapshot[1] for _, input_snapshot in input_items if input_snapshot[0] == "link"]
+
+
+class _NodeSignatureParts:
+    """Per-node signature fragments shared by every key that includes the node."""
+
+    __slots__ = ("prefix", "entries", "link_ids")
+
+    def __init__(self, prefix, entries, link_ids):
+        self.prefix = prefix
+        self.entries = entries
+        self.link_ids = link_ids
+
 
 class CacheKeySetID(CacheKeySet):
     def __init__(self, dynprompt, node_ids, is_changed_cache):
@@ -91,42 +400,139 @@ class CacheKeySetInputSignature(CacheKeySet):
         return False
 
     async def add_keys(self, node_ids):
-        for node_id in node_ids:
-            if node_id in self.keys:
-                continue
-            if not self.dynprompt.has_node(node_id):
-                continue
+        pending = [
+            node_id
+            for node_id in dict.fromkeys(node_ids)
+            if node_id not in self.keys and self.dynprompt.has_node(node_id)
+        ]
+        if not pending:
+            return
+
+        signatures = await self._get_node_signatures(self.dynprompt, pending)
+        for node_id in pending:
             node = self.dynprompt.get_node(node_id)
-            self.keys[node_id] = await self.get_node_signature(self.dynprompt, node_id)
+            self.keys[node_id] = signatures[node_id]
             self.subcache_keys[node_id] = (node_id, node["class_type"])
 
     async def get_node_signature(self, dynprompt, node_id):
-        signature = []
-        ancestors, order_mapping = self.get_ordered_ancestry(dynprompt, node_id)
-        signature.append(await self.get_immediate_node_signature(dynprompt, node_id, order_mapping))
-        for ancestor_id in ancestors:
-            signature.append(await self.get_immediate_node_signature(dynprompt, ancestor_id, order_mapping))
-        return to_hashable(signature)
+        signatures = await self._get_node_signatures(dynprompt, [node_id])
+        return signatures[node_id]
 
     async def get_immediate_node_signature(self, dynprompt, node_id, ancestor_order_mapping):
         if not dynprompt.has_node(node_id):
-            # This node doesn't exist -- we can't cache it.
             return [float("NaN")]
-        node = dynprompt.get_node(node_id)
-        class_type = node["class_type"]
+        node_parts = await self._collect_node_signature_parts(dynprompt, [node_id], follow_links=False)
+        signature = self._build_immediate_signature(node_parts.get(node_id), ancestor_order_mapping)
+        if type(signature) is Unhashable:
+            return [float("NaN")]
+        return list(signature)
+
+    async def _get_node_signatures(self, dynprompt, node_ids):
+        """Build the signatures of several nodes, canonicalizing each node's inputs once."""
+        node_parts = await self._collect_node_signature_parts(dynprompt, node_ids, follow_links=True)
+        signatures = {}
+        for node_id in node_ids:
+            ancestors = []
+            order_mapping = {}
+            self._walk_ordered_ancestry(
+                lambda current_id: self._get_part_links(node_parts, current_id),
+                node_id,
+                ancestors,
+                order_mapping,
+            )
+            signature = []
+            for signature_node_id in [node_id] + ancestors:
+                immediate = self._build_immediate_signature(
+                    node_parts.get(signature_node_id),
+                    order_mapping,
+                )
+                if type(immediate) is Unhashable:
+                    signature = immediate
+                    break
+                signature.append(immediate)
+            if type(signature) is not Unhashable:
+                signature = _SignatureTuple(signature)
+            signatures[node_id] = signature
+        return signatures
+
+    async def _collect_node_signature_parts(self, dynprompt, node_ids, follow_links):
+        """Collect per-node signature fragments from inputs that stay unchanged across every await.
+
+        Each node's inputs are snapshotted before its `is_changed` value is awaited and
+        compared again once all awaits have finished. A node whose inputs changed, or whose
+        inputs or `is_changed` value cannot be represented, maps to None and fails closed.
+        """
+        snapshots = {}
+        is_changed_signatures = {}
+        pending = list(reversed(node_ids))
+        while pending:
+            node_id = pending.pop()
+            if node_id in snapshots or not dynprompt.has_node(node_id):
+                continue
+            input_items = _snapshot_input_items(dynprompt.get_node(node_id)["inputs"])
+            snapshots[node_id] = input_items
+            is_changed_signatures[node_id] = _shallow_is_changed_signature(
+                await self.is_changed_cache.get(node_id)
+            )
+            if follow_links and input_items is not None:
+                pending.extend(reversed(_snapshot_links(input_items)))
+
+        node_parts = {}
+        for node_id, input_items in snapshots.items():
+            node_parts[node_id] = None
+            if input_items is None or not dynprompt.has_node(node_id):
+                continue
+            node = dynprompt.get_node(node_id)
+            if _snapshot_input_items(node["inputs"]) != input_items:
+                continue
+            is_changed_signature = is_changed_signatures[node_id]
+            if type(is_changed_signature) is Unhashable:
+                continue
+            node_parts[node_id] = self._build_node_signature_parts(
+                node_id,
+                node["class_type"],
+                is_changed_signature,
+                input_items,
+            )
+        return node_parts
+
+    def _build_node_signature_parts(self, node_id, class_type, is_changed_signature, input_items):
         class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
-        signature = [class_type, await self.is_changed_cache.get(node_id)]
+        prefix = [class_type, _SignatureTuple(is_changed_signature)]
         if self.include_node_id_in_input() or (hasattr(class_def, "NOT_IDEMPOTENT") and class_def.NOT_IDEMPOTENT) or include_unique_id_in_input(class_type):
-            signature.append(node_id)
-        inputs = node["inputs"]
-        for key in sorted(inputs.keys()):
-            if is_link(inputs[key]):
-                (ancestor_id, ancestor_socket) = inputs[key]
-                ancestor_index = ancestor_order_mapping[ancestor_id]
-                signature.append((key,("ANCESTOR", ancestor_index, ancestor_socket)))
+            prefix.append(node_id)
+
+        entries = []
+        for key, input_snapshot in input_items:
+            if input_snapshot[0] == "link":
+                _, ancestor_id, ancestor_socket = input_snapshot
+                entries.append((key, ancestor_id, ancestor_socket))
             else:
-                signature.append((key, inputs[key]))
-        return signature
+                entries.append(_SignatureTuple((key, _SignatureTuple(input_snapshot[1]))))
+        return _NodeSignatureParts(tuple(prefix), tuple(entries), _snapshot_links(input_items))
+
+    @staticmethod
+    def _get_part_links(node_parts, node_id):
+        parts = node_parts.get(node_id)
+        if parts is None:
+            return None
+        return parts.link_ids
+
+    @staticmethod
+    def _build_immediate_signature(parts, ancestor_order_mapping):
+        if parts is None:
+            return Unhashable()
+        signature = list(parts.prefix)
+        for entry in parts.entries:
+            if type(entry) is _SignatureTuple:
+                signature.append(entry)
+                continue
+            key, ancestor_id, ancestor_socket = entry
+            ancestor_index = ancestor_order_mapping.get(ancestor_id)
+            if ancestor_index is None:
+                return Unhashable()
+            signature.append((key, ("ANCESTOR", ancestor_index, ancestor_socket)))
+        return _SignatureTuple(signature)
 
     # This function returns a list of all ancestors of the given node. The order of the list is
     # deterministic based on which specific inputs the ancestor is connected by.
@@ -137,17 +543,25 @@ class CacheKeySetInputSignature(CacheKeySet):
         return ancestors, order_mapping
 
     def get_ordered_ancestry_internal(self, dynprompt, node_id, ancestors, order_mapping):
-        if not dynprompt.has_node(node_id):
+        def live_links(current_id):
+            if not dynprompt.has_node(current_id):
+                return None
+            inputs = dynprompt.get_node(current_id)["inputs"]
+            return [inputs[key][0] for key in sorted(inputs.keys()) if is_link(inputs[key])]
+
+        self._walk_ordered_ancestry(live_links, node_id, ancestors, order_mapping)
+
+    @staticmethod
+    def _walk_ordered_ancestry(get_links, node_id, ancestors, order_mapping):
+        link_ids = get_links(node_id)
+        if link_ids is None:
             return
-        inputs = dynprompt.get_node(node_id)["inputs"]
-        input_keys = sorted(inputs.keys())
-        for key in input_keys:
-            if is_link(inputs[key]):
-                ancestor_id = inputs[key][0]
-                if ancestor_id not in order_mapping:
-                    ancestors.append(ancestor_id)
-                    order_mapping[ancestor_id] = len(ancestors) - 1
-                    self.get_ordered_ancestry_internal(dynprompt, ancestor_id, ancestors, order_mapping)
+        for ancestor_id in link_ids:
+            if ancestor_id in order_mapping:
+                continue
+            ancestors.append(ancestor_id)
+            order_mapping[ancestor_id] = len(ancestors) - 1
+            CacheKeySetInputSignature._walk_ordered_ancestry(get_links, ancestor_id, ancestors, order_mapping)
 
 class BasicCache:
     def __init__(self, key_class, enable_providers=False):
