@@ -186,7 +186,19 @@ def create_cors_middleware(allowed_origin: str):
     return cors_middleware
 
 
+_loopback_cache = {}
+
+
 def is_loopback(host):
+    cached = _loopback_cache.get(host)
+    if cached is not None:
+        return cached
+    result = _is_loopback_orig(host)
+    _loopback_cache[host] = result
+    return result
+
+
+def _is_loopback_orig(host):
     if host is None:
         return False
     try:
