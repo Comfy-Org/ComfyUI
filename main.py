@@ -14,7 +14,6 @@ import os
 import importlib.util
 import shutil
 import importlib.metadata
-import folder_paths
 import time
 from comfy.cli_args import enables_dynamic_vram
 from app import governance
@@ -22,8 +21,21 @@ from app import product_tips
 from app.logger import setup_logger
 console_log_level = get_console_log_level(args.verbose)
 file_log_outputs = get_file_log_outputs(args.verbose)
+if file_log_outputs:
+    # File handlers open before folder_paths creates these default directories.
+    base = os.path.abspath(args.base_directory) if args.base_directory else os.path.dirname(os.path.realpath(__file__))
+    default_dirs = {base, os.path.join(base, "input"), os.path.join(base, "custom_nodes")}
+    for _, log_path in file_log_outputs:
+        parent = os.path.dirname(os.path.abspath(log_path))
+        if parent in default_dirs:
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError:
+                pass  # setup_logger reports the failed open and keeps other handlers working.
+
 setup_logger(log_level=console_log_level, file_outputs=file_log_outputs, use_stdout=args.log_stdout)
 
+import folder_paths
 from app.database.db import dependencies_available, get_database_url, get_db_path, init_db, lock_holder_db_path, missing_dependencies
 from app.assets.event_log import error_kind
 from utils.install_util import get_missing_requirements_message
