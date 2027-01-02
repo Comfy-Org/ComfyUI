@@ -23,10 +23,16 @@ def safe_load_json_file(file_path: str) -> dict:
 
     try:
         with open(file_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
     except json.JSONDecodeError:
         logging.error(f"Error loading {file_path}")
         return {}
+
+    if not isinstance(data, dict):
+        logging.error(f"Expected JSON object in {file_path}, got {type(data).__name__}")
+        return {}
+
+    return data
 
 
 class CustomNodeManager:
