@@ -89,6 +89,30 @@ def test_recursive_search(temp_dir):
     assert set(files) == {"file1.txt", os.path.join("subdir", "file2.txt")}
     assert len(dirs) == 2  # temp_dir and subdir
 
+
+def test_recursive_search_relative_model_paths(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    nested = tmp_path / "models" / "group" / "subgroup"
+    nested.mkdir(parents=True)
+    (nested / ".git").mkdir()
+    (nested / ".git" / "ignored").touch()
+    for directory in (tmp_path / "models", nested):
+        for name in ("first.pt", "second.pt"):
+            (directory / name).touch()
+
+    files, dirs = folder_paths.recursive_search("models", excluded_dir_names=[".git"])
+
+    assert sorted(files) == sorted([
+        "first.pt", "second.pt",
+        os.path.join("group", "subgroup", "first.pt"),
+        os.path.join("group", "subgroup", "second.pt"),
+    ])
+    assert dirs == {
+        path: os.path.getmtime(path)
+        for path in ("models", os.path.join("models", "group"), str(nested.relative_to(tmp_path)))
+    }
+
+
 def test_filter_files_extensions():
     files = ["file1.txt", "file2.jpg", "file3.png", "file4.txt"]
     assert folder_paths.filter_files_extensions(files, [".txt"]) == ["file1.txt", "file4.txt"]
