@@ -3,6 +3,7 @@ from typing import Type, Literal
 import nodes
 import asyncio
 import inspect
+from graphlib import CycleError, TopologicalSorter
 from comfy_execution.graph_utils import is_link, ExecutionBlocker
 from comfy.comfy_types.node_typing import ComfyNodeABC, InputTypeDict, InputTypeOptions
 from comfy_api.internal import _ComfyNodeInternal
@@ -62,9 +63,16 @@ class DynamicPrompt:
         return self.ephemeral_parents.get(node_id, None)
 
     def get_display_node_id(self, node_id):
-        while node_id in self.ephemeral_display:
-            node_id = self.ephemeral_display[node_id]
-        return node_id
+        if node_id not in self.ephemeral_display:
+            return node_id
+        display_node_id = node_id
+        seen = set()
+        while display_node_id in self.ephemeral_display:
+            if display_node_id in seen:
+                return self.get_real_node_id(node_id)
+            seen.add(display_node_id)
+            display_node_id = self.ephemeral_display[display_node_id]
+        return display_node_id
 
     def all_node_ids(self):
         return set(self.original_prompt.keys()).union(set(self.ephemeral_prompt.keys()))
@@ -305,17 +313,21 @@ class ExecutionList(TopologicalSort):
             available = self.get_ready_nodes()
         if len(available) == 0:
             cycled_nodes = self.get_nodes_in_cycle()
-            # Because cycles composed entirely of static nodes are caught during initial validation,
-            # we will 'blame' the first node in the cycle that is not a static node.
-            blamed_node = cycled_nodes[0]
+            blamed_node = None
+            cycle_labels = []
             for node_id in cycled_nodes:
+                class_type = self.dynprompt.get_node(node_id)["class_type"]
                 display_node_id = self.dynprompt.get_display_node_id(node_id)
+                label = f"{node_id} ({class_type})"
                 if display_node_id != node_id:
-                    blamed_node = display_node_id
-                    break
-            ex = DependencyCycleError("Dependency cycle detected")
+                    if blamed_node is None:
+                        blamed_node = display_node_id
+                    label += f" [display node: {display_node_id}]"
+                cycle_labels.append(label)
+            cycle_path = " -> ".join(cycle_labels + cycle_labels[:1])
+            ex = DependencyCycleError(f"Dependency cycle detected (output -> dependent): {cycle_path}")
             error_details = {
-                "node_id": blamed_node,
+                "node_id": blamed_node if blamed_node is not None else cycled_nodes[0],
                 "exception_message": str(ex),
                 "exception_type": "graph.DependencyCycleError",
                 "traceback": [],
@@ -381,20 +393,14 @@ class ExecutionList(TopologicalSort):
         self.staged_node_id = None
 
     def get_nodes_in_cycle(self):
-        # We'll dissolve the graph in reverse topological order to leave only the nodes in the cycle.
-        # We're skipping some of the performance optimizations from the original TopologicalSort to keep
-        # the code simple (and because having a cycle in the first place is a catastrophic error)
-        blocked_by = { node_id: {} for node_id in self.pendingNodes }
-        for from_node_id in self.blocking:
-            for to_node_id in self.blocking[from_node_id]:
-                if True in self.blocking[from_node_id][to_node_id].values():
-                    blocked_by[to_node_id][from_node_id] = True
-        to_remove = [node_id for node_id in blocked_by if len(blocked_by[node_id]) == 0]
-        while len(to_remove) > 0:
-            for node_id in to_remove:
-                for to_node_id in blocked_by:
-                    if node_id in blocked_by[to_node_id]:
-                        del blocked_by[to_node_id][node_id]
-                del blocked_by[node_id]
-            to_remove = [node_id for node_id in blocked_by if len(blocked_by[node_id]) == 0]
-        return list(blocked_by.keys())
+        blocked_by = {node_id: [] for node_id in self.pendingNodes}
+        for from_node_id, blocked_nodes in self.blocking.items():
+            for to_node_id, sockets in blocked_nodes.items():
+                if True in sockets.values():
+                    blocked_by[to_node_id].append(from_node_id)
+        try:
+            TopologicalSorter(blocked_by).prepare()
+        except CycleError as ex:
+            # graphlib repeats the first node at the end of the cycle.
+            return ex.args[1][:-1]
+        return []

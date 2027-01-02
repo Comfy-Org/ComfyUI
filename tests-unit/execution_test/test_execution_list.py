@@ -2,7 +2,8 @@ import asyncio
 
 import pytest
 
-from comfy_execution.graph import DynamicPrompt, ExecutionList
+from comfy_execution.caching import NullCache
+from comfy_execution.graph import DependencyCycleError, DynamicPrompt, ExecutionList
 
 
 def test_dynamic_prompt_can_override_ephemeral_node_without_mutating_it():
@@ -14,6 +15,32 @@ def test_dynamic_prompt_can_override_ephemeral_node_without_mutating_it():
 
     assert prompt.get_node("child")["inputs"] == {"value": 3}
     assert prompt.ephemeral_prompt["child"]["inputs"] == {"value": 2}
+
+
+@pytest.mark.parametrize("display_b, display_c", [("generator", "generator"), ("b", "generator"), ("c", "b")])
+def test_runtime_cycle_reports_only_cycle_members(display_b, display_c):
+    prompt = DynamicPrompt({node_id: {"class_type": "ImageInvert", "inputs": {}} for node_id in ("generator", "consumer")})
+    for node_id, predecessor, display_id in (
+        ("a", "c", "generator"),
+        ("b", "a", display_b),
+        ("c", "b", display_c),
+        ("tail", "c", "consumer"),
+    ):
+        prompt.add_ephemeral_node(node_id, {"class_type": "ImageInvert", "inputs": {"image": [predecessor, 0]}}, "generator", display_id)
+    graph = ExecutionList(prompt, NullCache())
+    graph.add_node("tail")
+
+    node_id, details, error = asyncio.run(graph.stage_node_execution())
+
+    assert node_id is None
+    assert isinstance(error, DependencyCycleError)
+    assert details["node_id"] == "generator"
+    assert details["exception_type"] == "graph.DependencyCycleError"
+    cycle = details["exception_message"].partition(": ")[2].split(" -> ")
+    assert len(cycle) == 4
+    assert cycle[0] == cycle[-1]
+    a, b, c = (f"{node_id} (ImageInvert) [display node: generator]" for node_id in ("a", "b", "c"))
+    assert set(zip(cycle, cycle[1:])) == {(a, b), (b, c), (c, a)}
 
 
 def execution_list():
