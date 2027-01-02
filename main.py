@@ -287,8 +287,10 @@ def dynamic_vram_supported():
     if comfy.model_management.is_nvidia():
         return True
     if comfy.model_management.is_amd():
-        if comfy.model_management.rocm_version >= (7, 14):
+        if comfy.model_management.rocm_version >= (7, 14 if comfy.model_management.WINDOWS else 16):  # HIP 7.16 is ROCm 10.1
             return True
+        if comfy.model_management.rocm_version >= (7, 14):
+            logging.warning("DynamicVRAM can corrupt model weights on Linux with ROCm 7.14 and 10.0. DynamicVRAM support requires a Pytorch build with ROCm 10.1 or later. Falling back to legacy ModelPatcher.")
     return False
 
 
