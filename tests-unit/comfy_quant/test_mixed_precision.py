@@ -40,6 +40,37 @@ class SimpleModel(torch.nn.Module):
 
 class TestMixedPrecisionOps(unittest.TestCase):
 
+    def test_embedding_host_rows_preserve_model_dtype(self):
+        embed = ops.manual_cast.Embedding(128, 8, device="cpu")
+        embed.weight = torch.nn.Parameter(torch.arange(1024).reshape(128, 8).float() / 7)
+        embed.weight._model_dtype = torch.bfloat16
+        ids = torch.tensor([[3, 127, 3]])
+        expected = torch.nn.functional.embedding(ids, embed.weight.bfloat16())
+        self.assertEqual(embed.host_rows(ids).dtype, torch.bfloat16)
+        self.assertTrue(torch.equal(embed.host_rows(ids, out_dtype=torch.float32), expected.float()))
+        with self.assertRaises(IndexError):
+            embed.host_rows(torch.tensor([-1]))
+
+    def test_int8_embedding_host_rows(self):
+        ids = torch.tensor([[3, 127, 3], [1, 5, 0]], dtype=torch.int32).t()
+        for per_row, convrot in ((False, False), (True, False), (True, True)):
+            embed = ops.mixed_precision_ops().Embedding(128, 256, device="cpu")
+            config = {"format": "int8_tensorwise", "convrot": convrot}
+            scale = torch.arange(1, 129).float().view(-1, 1) / 128 if per_row else torch.tensor(0.25)
+            embed.load_state_dict({
+                "weight": torch.randint(-127, 128, (128, 256), dtype=torch.int8),
+                "weight_scale": scale,
+                "comfy_quant": torch.tensor(list(json.dumps(config).encode()), dtype=torch.uint8),
+            })
+            expected = embed(ids, out_dtype=torch.float32)
+            self.assertTrue(torch.equal(embed.host_rows(ids, out_dtype=torch.float32), expected))
+            with self.assertRaises(IndexError):
+                embed.host_rows(torch.tensor([-1]))
+            if has_gpu():
+                with unittest.mock.patch.object(ops, "CastBiasWeightContext", side_effect=AssertionError("streamed full table")):
+                    actual = embed(ids.cuda(), out_dtype=torch.float32)
+                self.assertTrue(torch.equal(actual.cpu(), expected))
+
     def test_all_layers_standard(self):
         """Test that model with no quantization works normally"""
         # Create model

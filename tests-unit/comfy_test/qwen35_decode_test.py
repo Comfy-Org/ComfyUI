@@ -18,6 +18,7 @@ import comfy.model_state  # noqa: E402
 import comfy.ops  # noqa: E402
 from comfy.model_patcher import ModelPatcher  # noqa: E402
 from comfy.quant_ops import QuantizedTensor  # noqa: E402
+from comfy.text_encoders import qwen35
 from comfy.text_encoders.llama import MLP, RMSNorm  # noqa: E402
 from comfy.text_encoders.token_stream import stream_generated_tokens  # noqa: E402
 
@@ -239,6 +240,29 @@ def _fake_kitchen(monkeypatch):
         return torch.zeros(q.shape[0], q.shape[2], q.shape[1] * q.shape[3], dtype=q.dtype)
     monkeypatch.setattr(llama.comfy_kitchen, "flash_attention_decode_gqa", flash_gqa)
     return calls
+
+
+def test_delta_rule_expands_grouped_heads_only_for_torch_and_custom_rules(monkeypatch):
+    config = qwen35.Qwen35Config(hidden_size=16, linear_num_key_heads=1, linear_num_value_heads=2,
+                                linear_key_head_dim=8, linear_value_head_dim=8)
+    layer = qwen35.GatedDeltaNet(config, dtype=torch.float32, ops=torch.nn)
+    for param in layer.parameters():
+        param.data.normal_(std=0.1)
+    x = torch.randn(1, 3, 16)
+    heads = []
+
+    def record(query, key, value, **kwargs):
+        heads.append((query.shape[2], key.shape[2], value.shape[2]))
+        return value, None
+
+    monkeypatch.setattr(comfy_kitchen, "gated_delta_rule_is_available", lambda *args: True, raising=False)
+    monkeypatch.setattr(comfy_kitchen, "gated_delta_rule", record, raising=False)
+    layer(x)
+    layer(x, delta_rule=record)
+    monkeypatch.delattr(comfy_kitchen, "gated_delta_rule_is_available")
+    monkeypatch.setattr(qwen35, "torch_chunk_gated_delta_rule", record)
+    layer(x)
+    assert heads == [(1, 1, 2), (2, 2, 2), (2, 2, 2)]
 
 
 def _gated_attention():
