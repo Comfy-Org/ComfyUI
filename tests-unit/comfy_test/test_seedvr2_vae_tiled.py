@@ -1,6 +1,8 @@
+import math
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
+import pytest
 import torch
 import torch.nn as nn
 
@@ -162,6 +164,29 @@ def test_4d_non_seedvr2_latent_still_routes_to_generic_decode_tiled():
     _dispatch(vae, torch.zeros(1, 4, 8, 8), seedvr2_call, generic_call, False)
     assert generic_call.call_count == 1
     assert seedvr2_call.call_count == 0
+
+
+@pytest.mark.parametrize("available, frames, side", [(4096, 4, 32), (512, 2, 16), (32768, 8, 64)])
+def test_generic_3d_decode_sizes_tiles_from_free_memory_after_reload(monkeypatch, available, frames, side):
+    model = MagicMock(spec=["decode"])
+    model.decode.side_effect = _force_oom
+    vae = _make_vae(model, latent_channels=4, latent_dim=3)
+    samples = torch.zeros(1, 4, 8, 64, 64)
+    vae.decode_tiled_3d = MagicMock(return_value=samples)
+    vae.memory_used_decode = lambda shape, dtype: math.prod(shape[2:])
+
+    load = MagicMock()
+    mm = sd_mod.model_management
+    monkeypatch.setattr(mm, "load_models_gpu", load)
+    monkeypatch.setattr(mm, "soft_empty_cache", MagicMock())
+    monkeypatch.setattr(mm, "get_total_memory", lambda device: 65536)
+    vae.patcher.get_free_memory.side_effect = lambda device: available if load.call_count == 2 else 8192
+
+    vae.decode(samples)
+
+    vae.decode_tiled_3d.assert_called_once_with(
+        samples, tile_t=frames, tile_x=side, tile_y=side, overlap=(1, side // 4, side // 4)
+    )
 
 
 def _populate_common_vae_attrs_fallback(vae):

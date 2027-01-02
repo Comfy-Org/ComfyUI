@@ -1484,14 +1484,19 @@ class VAE:
                         model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
                         pixel_samples = self._decode_tiled_owned(samples_in, tile_x=tile, tile_y=tile, overlap=overlap)
                     else:
-                        # Reserve as much as an untiled decode could use (capped by what the device can provide), then size the tiles to fill that reservation:
-                        # shrink the temporal tile until one tile fits, then grow the spatial tile while it still fits.
-                        budget = min(memory_used, int(model_management.get_total_memory(self.device) * 0.8))
-                        model_management.load_models_gpu([self.patcher], memory_required=budget, force_full_load=self.disable_offload)
+                        # Reloading can free less memory than requested.
+                        reservation = min(memory_used, int(model_management.get_total_memory(self.device) * 0.8))
+                        model_management.load_models_gpu([self.patcher], memory_required=reservation, force_full_load=self.disable_offload)
+                        budget = min(self.patcher.get_free_memory(self.device), reservation)
                         tile_t = samples_in.shape[2]
                         est = lambda tt, txy: self.memory_used_decode(self._tile_bounded_shape(samples_in.shape, txy, txy, tt), self.vae_dtype)
-                        while tile_t > 2 and est(tile_t, tile) > budget:
-                            tile_t = -(-tile_t // 2)
+                        while est(tile_t, tile) > budget:
+                            if tile_t > 2:
+                                tile_t = -(-tile_t // 2)
+                            elif tile > 4:
+                                tile = max(4, tile // 2)  # Keep at least one latent of spatial overlap.
+                            else:
+                                break
                         while tile * 2 <= max(samples_in.shape[3], samples_in.shape[4]) and est(tile_t, tile * 2) <= budget:
                             tile *= 2
                         overlap = tile // 4
