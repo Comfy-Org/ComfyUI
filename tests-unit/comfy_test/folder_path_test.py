@@ -1,5 +1,8 @@
 ### 🗻 This file is created through the spirit of Mount Fuji at its peak
 # TODO(yoland): clean up this after I get back down
+import ntpath
+from types import SimpleNamespace
+
 import pytest
 import os
 import tempfile
@@ -170,3 +173,19 @@ def test_models_directory_cli_and_getters(temp_dir, monkeypatch):
     finally:
         monkeypatch.undo()
         reload(folder_paths)
+
+
+@pytest.mark.parametrize("target, expected", [
+    (r"\\nas\temp_fast", True),
+    ("\\\\nas\\temp_fast\\", True),
+    (r"\\nas\temp_fast\dataset", True),
+    (r"\\NAS\TEMP_FAST\dataset", True),
+    (r"\\nas\temp_faster\dataset", False),
+    (r"\\other\temp_fast\dataset", False),
+    (r"C:\temp_fast\dataset", False),
+])
+def test_is_within_directory_unc_share_root(monkeypatch, target, expected):
+    # Use Windows path semantics on all platforms without contacting a share.
+    path = SimpleNamespace(realpath=ntpath.normpath, splitdrive=ntpath.splitdrive, commonpath=ntpath.commonpath)
+    monkeypatch.setattr(folder_paths, "os", SimpleNamespace(path=path, sep="\\"))
+    assert folder_paths.is_within_directory(r"\\nas\temp_fast", target) is expected
