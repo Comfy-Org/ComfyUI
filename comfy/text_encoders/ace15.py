@@ -60,8 +60,9 @@ def _sample_audio_token(model, x, cfg_scale, temperature, top_p, top_k, min_p, g
         sorted_logits, sorted_indices = torch.sort(cfg_logits, descending=True)
         cumulative_probs = torch.cumsum(torch.softmax(sorted_logits, dim=-1), dim=-1)
         sorted_indices_to_remove = cumulative_probs > top_p
-        sorted_indices_to_remove[..., 1:] = sorted_indices_to_remove[..., :-1].clone()
-        sorted_indices_to_remove[..., 0] = 0
+        shifted = torch.zeros_like(sorted_indices_to_remove)
+        shifted[..., 1:] = sorted_indices_to_remove[..., :-1]
+        sorted_indices_to_remove = shifted
         indices_to_remove = torch.zeros_like(cfg_logits, dtype=torch.bool)
         indices_to_remove.scatter_(1, sorted_indices, sorted_indices_to_remove)
         cfg_logits[indices_to_remove] = remove_logit_value
