@@ -1470,6 +1470,24 @@ class RelayVSRConditioning(io.ComfyNode):
             inputs=[
                 io.Model.Input("model"),
                 io.Image.Input("images", tooltip="The low-quality video at its native resolution, the model decides the upscale factor."),
+                io.Int.Input(
+                    "chunk_tokens",
+                    default=comfy.ldm.wan.model_vsr.RELAY_WAN_CHUNK_TOKENS,
+                    min=1,
+                    max=1048576,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Maximum spatial-temporal tokens processed per keyframe chunk. Lower values (e.g. 8192) reduce peak VRAM on low-VRAM GPUs by splitting long passes into smaller chunks.",
+                ),
+                io.Int.Input(
+                    "cache_keyframes",
+                    default=comfy.ldm.wan.model_vsr.RELAY_WAN_CACHE_KEYFRAMES,
+                    min=0,
+                    max=1024,
+                    optional=True,
+                    advanced=True,
+                    tooltip="Extra keyframes absorbed into a single unchunked pass instead of allocating per-layer KV caches. Set to 0 to always chunk once keyframes exceed chunk_tokens.",
+                ),
             ],
             outputs=[
                 io.Conditioning.Output(display_name="positive"),
@@ -1478,10 +1496,15 @@ class RelayVSRConditioning(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, images) -> io.NodeOutput:
+    def execute(cls, model, images, chunk_tokens=None, cache_keyframes=None) -> io.NodeOutput:
         diffusion_model = model.model.diffusion_model
         keyframes = comfy.ldm.wan.model_vsr.relay_keyframes(images.shape[0])
-        positive = [[diffusion_model.positive_conditioning.unsqueeze(0).clone(), {"lq_images": images[keyframes]}]]
+        cond = {"lq_images": images[keyframes]}
+        if chunk_tokens is not None and chunk_tokens != comfy.ldm.wan.model_vsr.RELAY_WAN_CHUNK_TOKENS:
+            cond["chunk_tokens"] = chunk_tokens
+        if cache_keyframes is not None and cache_keyframes != comfy.ldm.wan.model_vsr.RELAY_WAN_CACHE_KEYFRAMES:
+            cond["cache_keyframes"] = cache_keyframes
+        positive = [[diffusion_model.positive_conditioning.unsqueeze(0).clone(), cond]]
         latent_size = comfy.ldm.wan.model_vsr.relay_latent_size(images.shape[1], images.shape[2], diffusion_model.latent_stride)
         latent = torch.zeros([1, model.model.latent_format.latent_channels, len(keyframes), *latent_size], device=comfy.model_management.intermediate_device())
         return io.NodeOutput(positive, {"samples": latent})
