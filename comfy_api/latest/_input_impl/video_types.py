@@ -716,7 +716,7 @@ class VideoFromFile(VideoInput):
         with av.open(self.__file, mode='r') as container:
             return container.format.name
 
-    def _decode_frames(self, container, video_stream, audio_stream, audio_frames, alphas):
+    def _decode_frames(self, container, video_stream, audio_stream, audio_frames, alphas, timing):
         start_time, duration = self.get_active_trim_window()
 
         start_pts = int(start_time / video_stream.time_base)
@@ -764,6 +764,8 @@ class VideoFromFile(VideoInput):
                         if duration and frame.pts >= end_pts:
                             video_done = True
                             break
+                        timing.setdefault("video_start", frame.time)
+                        timing["video_end"] = frame.time
 
                         if not checked_alpha:
                             alpha_channel = False
@@ -861,6 +863,7 @@ class VideoFromFile(VideoInput):
                         to_skip = max(0, int(offset_seconds * audio_stream.sample_rate))
                         if to_skip < frame.samples:
                             has_first_audio_frame = True
+                            timing["audio_start"] = frame.time + to_skip / audio_stream.sample_rate
                             audio_frames.append(frame.to_ndarray()[..., to_skip:])
                     else:
                         audio_frames.append(frame.to_ndarray())
@@ -874,8 +877,9 @@ class VideoFromFile(VideoInput):
         audio_frames = []
         frames = frame_store()
         alphas = frame_store()
+        timing = {}
 
-        images = frames_to_tensor(self._decode_frames(container, video_stream, audio_stream, audio_frames, alphas), frames)
+        images = frames_to_tensor(self._decode_frames(container, video_stream, audio_stream, audio_frames, alphas, timing), frames)
         if isinstance(alphas, HostFrames):
             alphas = alphas.tensor() if alphas.count > 0 else None
         else:
@@ -886,6 +890,13 @@ class VideoFromFile(VideoInput):
 
         if len(audio_frames) > 0:
             audio_data = np.concatenate(audio_frames, axis=1)  # shape: (channels, total_samples)
+            if "video_start" in timing:
+                # A waveform has no start time: fill the gap before audio that starts after the first
+                # frame with silence. The video span bounds it, in case of broken timestamps.
+                delay = min(timing["audio_start"], timing["video_end"]) - timing["video_start"]
+                delay_samples = round(delay * audio_stream.sample_rate)
+                if delay_samples > 0:
+                    audio_data = np.pad(audio_data, ((0, 0), (delay_samples, 0)))
             if duration:
                 audio_data = audio_data[..., :int(duration * audio_stream.sample_rate)]
 
@@ -1082,6 +1093,7 @@ class VideoFromFile(VideoInput):
         crop_rect = None
         crop_filter = None
         audio_started = False
+        audio_start = None
         samples_written = 0
         pending_audio = []
         # The output opens lazily on the first kept frame: it decides the geometry (90/270 rotation swaps dims),
@@ -1111,10 +1123,15 @@ class VideoFromFile(VideoInput):
 
         def drain_audio(final=False):
             # Audio may cover the pts span of the video written so far, capped by the requested duration
-            nonlocal samples_written, audio_done
+            nonlocal samples_written, audio_done, audio_start
             if last_video_end is None:
                 cap = 0
             else:
+                if audio_start is not None:
+                    # Audio that starts after the first video frame keeps its delay
+                    video_start = (video_pts_offset if video_pts_offset is not None else start_pts) * video_stream.time_base
+                    samples_written = max(0, round((audio_start - float(video_start)) * sample_rate))
+                    audio_start = None
                 cap = math.ceil(last_video_end * video_stream.time_base * sample_rate)
             if duration_cap is not None:
                 cap = min(cap, duration_cap)
@@ -1128,7 +1145,7 @@ class VideoFromFile(VideoInput):
                     pending_audio.pop(0)
                     continue
                 if final:
-                    keep = frame.to_ndarray()[..., :cap - samples_written]
+                    keep = frame.to_ndarray()[..., :max(0, cap - samples_written)]
                     if keep.shape[-1] > 0:
                         tail = audio_frame_from_ndarray(keep)
                         tail.pts = samples_written
@@ -1317,8 +1334,7 @@ class VideoFromFile(VideoInput):
                             if to_skip >= resampled.samples:
                                 continue
                             audio_started = True
-                            if duration and frame_start > start_time:
-                                duration_cap = min(duration_cap, math.ceil((start_time + duration - frame_start) * sample_rate))
+                            audio_start = frame_start + to_skip / sample_rate
                             if to_skip:
                                 pending_audio.append(audio_frame_from_ndarray(resampled.to_ndarray()[..., to_skip:]))
                                 continue
