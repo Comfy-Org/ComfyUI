@@ -393,9 +393,15 @@ def slice_attention(q, k, v):
     if mem_required > mem_free_total:
         steps = 2**(math.ceil(math.log(mem_required / mem_free_total, 2)))
 
+    if q.device.type == "mps":  # MPS rejects tensors with more than INT_MAX elements, regardless of free memory
+        while steps < q.shape[1] and math.ceil(q.shape[1] / steps) * q.shape[0] * k.shape[2] > 2**31 - 1:
+            steps *= 2
+
+    max_steps = max(128, steps * 2)  # always allow at least one OOM retry
+
     while True:
         try:
-            slice_size = q.shape[1] // steps if (q.shape[1] % steps) == 0 else q.shape[1]
+            slice_size = math.ceil(q.shape[1] / steps)
             for i in range(0, q.shape[1], slice_size):
                 end = i + slice_size
                 s1 = torch.bmm(q[:, i:end], k) * scale
@@ -410,7 +416,7 @@ def slice_attention(q, k, v):
             model_management.raise_non_oom(e)
             model_management.soft_empty_cache(True)
             steps *= 2
-            if steps > 128:
+            if steps > max_steps:
                 raise e
             logging.warning("out of memory error, increasing steps and trying again {}".format(steps))
 
