@@ -300,6 +300,8 @@ if args.max_concurrent_workflows < 1:
 if args.high_ram:
     args.cache_classic = True
 
+args.assets_implicitly_enabled = args.windows_standalone_build and not args.enable_assets
+
 if args.windows_standalone_build:
     args.auto_launch = True
     args.enable_assets = True
