@@ -262,6 +262,9 @@ class CLIP:
         dtype = model_options.get("dtype", None)
         if dtype is None:
             dtype = model_management.text_encoder_dtype(load_device)
+        if dtype == torch.bfloat16 and model_management.is_ascend_310(load_device):
+            # 310P has no bf16 kernels in the text encoders
+            dtype = torch.float16
 
         params['dtype'] = dtype
         params['device'] = model_options.get("initial_device", model_management.text_encoder_initial_device(load_device, offload_device, parameters * model_management.dtype_size(dtype)))
@@ -2461,7 +2464,7 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
             return None
         return (diffusion_model, None, VAE(sd={}), None)  # The VAE object is there to throw an exception if it's actually used'
 
-    unet_weight_dtype = list(model_config.supported_inference_dtypes)
+    unet_weight_dtype = model_config.supported_inference_dtypes_for(load_device)
     if model_config.quant_config is not None:
         weight_dtype = None
 
@@ -2471,12 +2474,12 @@ def load_state_dict_guess_config(sd, output_vae=True, output_clip=True, output_c
     unet_dtype = model_options.get("dtype", model_options.get("weight_dtype", None))
 
     if unet_dtype is None:
-        unet_dtype = model_management.unet_dtype(model_params=parameters, supported_dtypes=unet_weight_dtype, weight_dtype=weight_dtype)
+        unet_dtype = model_management.unet_dtype(device=load_device, model_params=parameters, supported_dtypes=unet_weight_dtype, weight_dtype=weight_dtype)
 
     if model_config.quant_config is not None:
-        manual_cast_dtype = model_management.unet_manual_cast(None, load_device, model_config.supported_inference_dtypes)
+        manual_cast_dtype = model_management.unet_manual_cast(None, load_device, unet_weight_dtype)
     else:
-        manual_cast_dtype = model_management.unet_manual_cast(unet_dtype, load_device, model_config.supported_inference_dtypes)
+        manual_cast_dtype = model_management.unet_manual_cast(unet_dtype, load_device, unet_weight_dtype)
     model_config.set_inference_dtype(unet_dtype, manual_cast_dtype, device=load_device)
 
     if model_config.clip_vision_prefix is not None:
@@ -2606,19 +2609,19 @@ def load_diffusion_model_state_dict(sd, model_options={}, metadata=None, disable
                     logging.warning("{} {}".format(diffusers_keys[k], k))
 
     offload_device = model_options.get("offload_device", model_management.unet_offload_device())
-    unet_weight_dtype = list(model_config.supported_inference_dtypes)
+    unet_weight_dtype = model_config.supported_inference_dtypes_for(load_device)
     if model_config.quant_config is not None:
         weight_dtype = None
 
     if dtype is None:
-        unet_dtype = model_management.unet_dtype(model_params=parameters, supported_dtypes=unet_weight_dtype, weight_dtype=weight_dtype)
+        unet_dtype = model_management.unet_dtype(device=load_device, model_params=parameters, supported_dtypes=unet_weight_dtype, weight_dtype=weight_dtype)
     else:
         unet_dtype = dtype
 
     if model_config.quant_config is not None:
-        manual_cast_dtype = model_management.unet_manual_cast(None, load_device, model_config.supported_inference_dtypes)
+        manual_cast_dtype = model_management.unet_manual_cast(None, load_device, unet_weight_dtype)
     else:
-        manual_cast_dtype = model_management.unet_manual_cast(unet_dtype, load_device, model_config.supported_inference_dtypes)
+        manual_cast_dtype = model_management.unet_manual_cast(unet_dtype, load_device, unet_weight_dtype)
     model_config.set_inference_dtype(unet_dtype, manual_cast_dtype, device=load_device)
 
     if custom_operations is not None:
