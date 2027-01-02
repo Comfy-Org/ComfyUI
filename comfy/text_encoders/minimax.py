@@ -22,8 +22,11 @@ returned alongside the embeddings as "minimax_token_tags".
 
 import torch
 import torch.nn.functional as F
+import comfy.model_management
 import comfy.ops
 import comfy.sd1_clip
+import comfy_kitchen
+from .llama import rope_matrix
 from .qwen3vl import Qwen3VL, Qwen3VLSDTokenizer
 from .qwen_vl import smart_resize
 
@@ -38,6 +41,8 @@ QWEN_IMAGE_STD = [0.5, 0.5, 0.5]
 # p-h3-image: Qwen3-VL-4B hidden states read by the text connector, the last one normed
 PH3_IMAGE_HIDDEN_STATES = [13, 19, 25, 31, 36]
 PH3_IMAGE_TEXT_DIM = 5120
+# ref2va: the layer whose attention from the prompt to the references is returned as their importance (PCRG)
+IMPORTANCE_LAYER = 40
 
 
 def process_video_block(frames, patch_size=16, temporal_patch_size=2, merge_size=2,
@@ -83,18 +88,64 @@ class MiniMaxQwen3VL(Qwen3VL):
         if embed["type"] == "image" and embed.get("minimax_video_block", False):
             flatten, grid = process_video_block(embed["data"])
             merged, deepstack = self.visual(flatten.to(device, dtype=torch.float32), grid)
-            return merged, {"grid": grid, "deepstack": deepstack}
-        return super().preprocess_embed(embed, device)
+            extra = {"grid": grid, "deepstack": deepstack}
+        else:
+            merged, extra = super().preprocess_embed(embed, device)
+        if "minimax_ref" in embed:
+            extra["ref"] = embed["minimax_ref"]
+        return merged, extra
 
     def forward(self, input_ids, attention_mask=None, embeds=None, num_tokens=None,
                 intermediate_output=None, final_layer_norm_intermediate=True,
                 dtype=None, embeds_info=[], **kwargs):
         seq = embeds.shape[1] if embeds is not None else input_ids.shape[1]
         self.last_token_tags = token_tags_from_embeds_info(seq, embeds_info)
-        return super().forward(input_ids, attention_mask=attention_mask, embeds=embeds,
-                               num_tokens=num_tokens, intermediate_output=intermediate_output,
-                               final_layer_norm_intermediate=final_layer_norm_intermediate,
-                               dtype=dtype, embeds_info=embeds_info, **kwargs)
+        self.last_ref_importance = None
+        refs = [e for e in embeds_info if "ref" in (e.get("extra") or {})]
+        if not refs or intermediate_output is not None:
+            return super().forward(input_ids, attention_mask=attention_mask, embeds=embeds,
+                                   num_tokens=num_tokens, intermediate_output=intermediate_output,
+                                   final_layer_norm_intermediate=final_layer_norm_intermediate,
+                                   dtype=dtype, embeds_info=embeds_info, **kwargs)
+        position_ids, visual_pos_masks, deepstack = self.build_image_inputs(embeds, embeds_info)
+        x, hidden = super().forward(input_ids, attention_mask=attention_mask, embeds=embeds, num_tokens=num_tokens,
+                                    intermediate_output=[IMPORTANCE_LAYER], final_layer_norm_intermediate=False,
+                                    dtype=dtype, embeds_info=embeds_info, position_ids=position_ids,
+                                    visual_pos_masks=visual_pos_masks, deepstack_embeds=deepstack, **kwargs)
+        self.last_ref_importance = self.reference_importance(hidden[:, 0], position_ids, refs)
+        return x, None
+
+    def reference_importance(self, hidden, position_ids, refs):
+        """PCRG importance of each reference's vision tokens: the attention the prompt places on them at
+        IMPORTANCE_LAYER (summed over the prompt rows under the causal mask and over the heads, averaged over a
+        video's 2-frame blocks), clipped to its 1st-99th percentile and scaled to [0, 1]. hidden is that layer's
+        input. Returns one [rows, columns] map on the Qwen token grid per reference."""
+        seq = hidden.shape[1]
+        start = max(e["index"] + e["size"] for e in refs)  # the prompt follows the last reference
+        layer = self.model.layers[IMPORTANCE_LAYER]
+        attn = layer.self_attn
+        x = layer.input_layernorm(hidden)
+        q = attn.q_norm(attn.q_proj(x[:, start:]).view(1, seq - start, attn.num_heads, attn.head_dim).transpose(1, 2))
+        k = attn.k_norm(attn.k_proj(x).view(1, seq, attn.num_kv_heads, attn.head_dim).transpose(1, 2))
+        rope = rope_matrix(self.model.compute_freqs_cis(position_ids, x.device)).unsqueeze(0)  # [1, 1, seq, head_dim / 2, 2, 2]
+        q = comfy_kitchen.apply_rope_split_half1(q, rope[:, :, start:])[0].float()
+        k = comfy_kitchen.apply_rope_split_half1(k, rope)[0].float()
+        future = torch.ones(seq - start, seq - start, dtype=torch.bool, device=x.device).triu_(1)
+        mass = torch.zeros(seq, device=x.device)
+        for head in range(attn.num_heads):
+            scores = q[head] @ k[head * attn.num_kv_heads // attn.num_heads].T * attn.head_dim ** -0.5
+            scores[:, start:].masked_fill_(future, float("-inf"))
+            mass += scores.softmax(dim=-1).sum(dim=0)
+        blocks = {}
+        for e in refs:
+            _, h, w = e["extra"]["grid"][0].tolist()
+            blocks.setdefault(e["extra"]["ref"], []).append(mass[e["index"]:e["index"] + e["size"]].view(h // 2, w // 2))
+        maps = []
+        for ref in sorted(blocks):
+            m = torch.stack(blocks[ref]).mean(dim=0)
+            low, high = torch.quantile(m.flatten(), torch.tensor([0.01, 0.99], device=m.device))
+            maps.append(((m.clamp(low, high) - low) / (high - low + 1e-9)).to(comfy.model_management.intermediate_device()))
+        return maps
 
 
 class TextConnector(torch.nn.Module):
@@ -145,6 +196,9 @@ class MiniMaxH3ClipModel(comfy.sd1_clip.SDClipModel):
         if tags is not None:
             extra = out[2] if len(out) > 2 and isinstance(out[2], dict) else {}
             extra["minimax_token_tags"] = tags
+            importance = getattr(self.transformer, "last_ref_importance", None)
+            if importance is not None:
+                extra["minimax_ref_importance"] = importance
             out = (out[0], out[1], extra)
         return out
 
@@ -179,10 +233,12 @@ class MiniMaxH3Tokenizer(comfy.sd1_clip.SD1Tokenizer):
         super().__init__(embedding_directory=embedding_directory, tokenizer_data=tokenizer_data, name="qwen3vl_32b", tokenizer=tokenizer)
 
     @staticmethod
-    def _vision_entry(data, video_block=False):
+    def _vision_entry(data, video_block=False, ref=None):
         emb = {"type": "image", "data": data, "original_type": "image"}
         if video_block:
             emb["minimax_video_block"] = True
+        if ref is not None:
+            emb["minimax_ref"] = ref
         return emb
 
     def tokenize_with_weights(self, text, return_word_ids=False, images=[],
@@ -201,9 +257,9 @@ class MiniMaxH3Tokenizer(comfy.sd1_clip.SD1Tokenizer):
                 raise ValueError("MiniMax H3 text segment exceeds the supported prompt length.")
             entries.extend(token_batches[0])
 
-        def add_vision(data, video_block=False):
+        def add_vision(data, video_block=False, ref=None):
             entries.append((VISION_START, 1.0))
-            entries.append((self._vision_entry(data, video_block), 1.0))
+            entries.append((self._vision_entry(data, video_block, ref), 1.0))
             entries.append((VISION_END, 1.0))
 
         if minimax_ref_items:
@@ -211,9 +267,10 @@ class MiniMaxH3Tokenizer(comfy.sd1_clip.SD1Tokenizer):
             for item in minimax_ref_items:
                 kind = item["type"]
                 counters[kind] += 1
+                ref = counters["image"] + counters["video"] - 1  # visual references in request order, as the DiT packs them
                 if kind == "image":
                     add_text("<Picture %d>: " % counters["image"])
-                    add_vision(item["data"])
+                    add_vision(item["data"], ref=ref)
                 elif kind == "audio":
                     add_text("<Audio %d>: " % counters["audio"])
                 elif kind == "video":
@@ -228,7 +285,7 @@ class MiniMaxH3Tokenizer(comfy.sd1_clip.SD1Tokenizer):
                     for i in range(0, frames.shape[0], 2):
                         block_ts = (timestamps[i] + timestamps[i + 1]) / 2.0
                         add_text("<%.1f seconds>" % block_ts)
-                        add_vision(frames[i:i + 2], video_block=True)
+                        add_vision(frames[i:i + 2], video_block=True, ref=ref)
         else:
             for i, img in enumerate(images):
                 add_text(picture_label % (i + 1))

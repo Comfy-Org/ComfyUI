@@ -2320,6 +2320,8 @@ class MiniMaxH3(BaseModel):
         refs = kwargs.get("minimax_refs", None)
         if refs is not None:
             payload["refs"] = refs
+            if any("cache" in r for r in refs):
+                payload["reference_cache"] = {}  # per context window, filled by the first forward
         payload.update(self._cond_latents(keyframes, refs))
         if kwargs.get("minimax_visual_cond_noise_aug", None) is not None:
             payload["visual_cond_noise_aug"] = kwargs["minimax_visual_cond_noise_aug"]
@@ -2418,9 +2420,15 @@ class MiniMaxH3(BaseModel):
     def resize_cond_for_context_window(self, cond_key, cond_value, window, x_in, device, retain_index_list=[]):
         if cond_key == "audio_denoise_mask":
             return cond_value._copy_with(window.get_window_for_modality(1).get_tensor(cond_value.cond, device))
-        if cond_key == "minimax_payload" and (cond_value.cond.get("keyframes") or any(
-                r["kind"] in ("video", "video_audio") and r["latent_t"] == window.total_frames for r in cond_value.cond.get("refs") or [])):
-            return cond_value._copy_with(self._window_payload(cond_value.cond, window))
+        if cond_key == "minimax_payload":
+            payload = cond_value.cond
+            if payload.get("keyframes") or any(r["kind"] in ("video", "video_audio") and r["latent_t"] == window.total_frames for r in payload.get("refs") or []):
+                payload = self._window_payload(payload, window)
+            if "reference_cache" in payload:
+                # a cache per window, the sequential warmup ones included: they sample without the context handler,
+                # so without the causal anchor frame the joint pass adds to the same window
+                payload = dict(payload, reference_window=(tuple(window.index_list), getattr(window, "causal_anchor_index", None)))
+            return cond_value._copy_with(payload)
         return super().resize_cond_for_context_window(cond_key, cond_value, window, x_in, device, retain_index_list=retain_index_list)
 
     def _pool_masks_to_token_grid(self, masks):

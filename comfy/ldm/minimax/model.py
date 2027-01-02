@@ -16,6 +16,7 @@ video schedule (ModelSamplingAV); forward() undoes that scale and converts the
 velocity back, so _forward only ever sees the stream's own latent.
 """
 
+import bisect
 import math
 
 import torch
@@ -94,6 +95,43 @@ def mask_row_values(mask, latent_t, lat_h, lat_w):
     if bool((values >= 1.0 - 1e-3).all()):
         return None
     return values
+
+
+def _scaled(values):
+    return (values - values.min()) / (values.max() - values.min() + 1e-9)
+
+
+def reference_keep(latent, ratio, importance=None, threshold=0.4, block=3):
+    # PCRG (arXiv:2611.22717): [1, C, T, H, W] reference latent -> indices of the 2x2-patch cells it keeps. Its ratio most
+    # redundant cells are dropped unless their importance (a [rows, columns] map in [0, 1] from the text encoder) is above
+    # threshold. Redundancy is 1 - the spatial gradient, averaged for a video with 1 - the temporal variance; a video
+    # drops the same cells in every frame, taken in turn from each block x block tile of the frame
+    c, t, h, w = latent.shape[1:]
+    rows, cols = h // 2, w // 2
+    cells = latent[0].float().reshape(c, t, rows, 2, cols, 2).mean(dim=(3, 5)).cpu()
+    m = cells.mean(dim=(0, 1))
+    edge = torch.zeros_like(m)
+    edge[:, :-1] += (m[:, 1:] - m[:, :-1]).abs()
+    edge[:-1] += (m[1:] - m[:-1]).abs()
+    r = 1.0 - _scaled(edge.flatten())
+    if t == 1:
+        drop = torch.zeros(r.numel(), dtype=torch.bool)
+        drop[torch.argsort(r, descending=True, stable=True)[:round(ratio * r.numel())]] = True
+    else:
+        r = 0.5 * (r + 1.0 - _scaled(cells.var(dim=1).mean(dim=0).flatten()))
+        tile = (torch.arange(rows) // block).repeat_interleave(cols) * -(-cols // block) + (torch.arange(cols) // block).repeat(rows)
+        order = torch.argsort(tile - 0.5 * r)  # cells grouped by tile, most redundant first
+        counts = torch.bincount(tile)
+        count = counts[tile[order]]
+        first = counts.cumsum(0)[tile[order]] - count
+        rank = torch.empty_like(r)
+        rank[order] = (torch.arange(r.numel()) - first + 0.5) / count
+        drop = torch.zeros(r.numel(), dtype=torch.bool)
+        drop[torch.argsort(rank - 1e-3 * r)[:round(ratio * r.numel())]] = True
+    if importance is not None:
+        importance = nn.functional.interpolate(importance[None, None].float().cpu(), size=(rows, cols), mode="bilinear", align_corners=False)
+        drop &= importance.flatten() <= threshold
+    return (~drop).nonzero().flatten()
 
 
 def _frame_grid(h, w):
@@ -182,7 +220,8 @@ class Attention(nn.Module):
             # VSA gate, unused by the dense forward; consumed by sparse attention patches
             self.to_gate_compress = operations.Linear(hidden, inner, bias=False, dtype=dtype, device=device)
 
-    def forward(self, x, rope_freqs=None, transformer_options={}):
+    def forward(self, x, rope_freqs=None, transformer_options={}, rows=None):
+        # rows: the rows that query, all of them by default; every row is a key
         s = x.shape[0]
         q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
         v = v.view(s, self.heads, self.head_dim)
@@ -204,6 +243,8 @@ class Attention(nn.Module):
         else:
             q = self.q_norm(q.view(s, self.heads, self.head_dim))
             k = self.k_norm(k.view(s, self.heads, self.head_dim))
+        if rows is not None:
+            q = q[rows]
 
         q = AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
         k = AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
@@ -405,6 +446,8 @@ class PackedLayout:
 
         img_pos, img_update = [], []
         audio_pos, audio_update = [torch.zeros(0, dtype=torch.long)], [torch.zeros(0, dtype=torch.bool)]
+        cond_rows = []  # per condition latent: (patch rows, the rows that pack or None for all)
+        cached_rows = []
         row = text_len
 
         target_audio_w = (float(w_grid[0]), float(w_grid[-1]))
@@ -422,6 +465,7 @@ class PackedLayout:
                 if video_latent is not None:
                     vt = video_latent.shape[2]
                     n = vt * frame_rows
+                    cond_rows.append((n, None))
                     segments.append(("cond", n))
                     pos.append(_video_grid(vt, frame, cond_t))
                     img_pos.append(torch.arange(row, row + n))
@@ -440,12 +484,21 @@ class PackedLayout:
             cursor = float(text_len)
             for blk in refs:
                 kind = blk["kind"]
+                # a pruned reference packs only its kept 2x2-patch cells, each at its own position;
+                # the cells of its cache, some of the kept ones, run through the blocks once per sampling run
+                keep = blk.get("keep")
+                cached = torch.isin(keep, blk["cache"]).nonzero().flatten() if "cache" in blk else None
                 if kind == "image":
                     r_frame, _ = _frame_grid(blk["latent_h"], blk["latent_w"])
+                    cond_rows.append((r_frame.shape[0], keep))
+                    if keep is not None:
+                        r_frame = r_frame[keep]
                     n = r_frame.shape[0]
                     g = torch.empty(n, 3, dtype=torch.float64)
                     g[:, 0] = cursor
                     g[:, 1:] = r_frame
+                    if cached is not None:
+                        cached_rows.extend((row + cached).tolist())
                     segments.append(("ref_img", n))
                     pos.append(g)
                     img_pos.append(torch.arange(row, row + n))
@@ -473,6 +526,13 @@ class PackedLayout:
                         audio_pos.append(torch.arange(row, row + rt * 2))
                         audio_update.append(torch.zeros(rt * 2, dtype=torch.bool))
                         row += rt * 2
+                    cells = r_frame.shape[0]
+                    if keep is not None:
+                        r_frame = r_frame[keep]
+                        keep = (torch.arange(vt)[:, None] * cells + keep).flatten()
+                    cond_rows.append((vt * cells, keep))
+                    if cached is not None:
+                        cached_rows.extend((row + torch.arange(vt)[:, None] * r_frame.shape[0] + cached).flatten().tolist())
                     n = vt * r_frame.shape[0]
                     segments.append(("ref_img", n))
                     pos.append(_video_grid(vt, r_frame, cursor))
@@ -502,6 +562,15 @@ class PackedLayout:
         self.img_update = torch.cat(img_update)
         self.audio_pos = torch.cat(audio_pos)
         self.audio_update = torch.cat(audio_update)
+        # rows of the concatenated condition latents that pack, None when all of them do
+        self.cond_rows = None
+        if any(keep is not None for _, keep in cond_rows):
+            offsets = [0]
+            for n, _ in cond_rows:
+                offsets.append(offsets[-1] + n)
+            self.cond_rows = torch.cat([off + (torch.arange(n) if keep is None else keep)
+                                        for off, (n, keep) in zip(offsets, cond_rows)])
+        self.cached_rows = cached_rows or None  # ascending
         self.signature = (text_len, latent_t, latent_h, latent_w, audio_t)
         # contiguous segment table (start, stop, kind)
         # kinds: text / cond / cond_audio / ref_img / ref_audio / audio / video
@@ -513,6 +582,41 @@ class PackedLayout:
             seg_abs.append((off, off + n, kind))
             off += n
         self.segments = seg_abs
+
+
+class ReferenceCache:
+    """PCRG cache tier for one forward. The first forward of a sampling run stores each block's attention input for the
+    layout's cached reference rows in `inputs`; later forwards drop those rows from the stream, and each block's attention
+    sees every row again, the cached ones with their stored input. Their outputs are never read: they condition."""
+
+    def __init__(self, layout, inputs, num_blocks, device):
+        self.cached = layout.cached_rows
+        self.rows = torch.tensor(self.cached, device=device)
+        live = torch.ones(layout.seq_len, dtype=torch.bool, device=device)
+        live[self.rows] = False
+        self.live = live.nonzero().flatten()
+        self.inputs = inputs
+        self.filling = len(inputs) < num_blocks
+
+    def compact(self, spans):
+        # (start, stop, ...) spans of the packed sequence -> the same spans of its live rows
+        return [(a - bisect.bisect_left(self.cached, a), b - bisect.bisect_left(self.cached, b), *rest) for a, b, *rest in spans]
+
+    def attention(self, attn, index):
+        # block index's attention for the stream of this forward
+        if self.filling:
+            def store(h, rope_freqs=None, transformer_options={}):
+                with comfy.model_prefetch.pause_malloc_graph():
+                    self.inputs[index] = h[self.rows]
+                return attn(h, rope_freqs=rope_freqs, transformer_options=transformer_options)
+            return store
+
+        def expand(h, rope_freqs=None, transformer_options={}):
+            full = h.new_empty(self.rows.numel() + self.live.numel(), h.shape[1])
+            full[self.live] = h
+            full[self.rows] = self.inputs[index]
+            return attn(full, rope_freqs=rope_freqs, transformer_options=transformer_options, rows=self.live)
+        return expand
 
 
 class MiniMaxH3Model(nn.Module):
@@ -610,6 +714,8 @@ class MiniMaxH3Model(nn.Module):
         audio_update = layout.audio_update.to(device)
         video_rows = patchify_video(video_x.to(torch.float32), self.patch_size)
         cond_video_rows = self._cond_video_rows(payload, device)
+        if layout.cond_rows is not None:
+            cond_video_rows = cond_video_rows[layout.cond_rows.to(device)]
 
         all_video_rows = video_rows
         if cond_video_rows is not None:
@@ -657,7 +763,7 @@ class MiniMaxH3Model(nn.Module):
             return torch.lerp(table[i0], table[i0 + 1], (pos - i0).unsqueeze(1))  # blend the two rows by the fractional part
         return self.time_embedder(t_vals).to(dtype)
 
-    def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+    def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options, cache=None):
         device = h.device
         angles = self.rope_freqs(layout.position_ids, device)
         # rotation table computed once per forward, consumed by the kitchen split-half rope
@@ -691,7 +797,8 @@ class MiniMaxH3Model(nn.Module):
                      "layout": layout, "transformer_options": transformer_options},
                     {"original_block": block_wrap})["img"]
             else:
-                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+                attention = None if cache is None else cache.attention(block.attn, i)
+                h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options, attention=attention)
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None, malloc_scope="block")
         return h
 
@@ -825,11 +932,21 @@ class MiniMaxH3Model(nn.Module):
 
         h = self._embed_and_pack(video_x, audio_x, context, layout, payload, transformer_options)
         t_emb = self._time_embedding(unique_t, device, dtype)
-        h = self._run_blocks(h, t_emb, mod_segments, layout, transformer_options)
+        segments = layout.segments
+        cache = None
+        stores = payload.get("reference_cache")
+        # the cache streams fewer rows than the layout has: off while patches replace blocks or seamless tiling wraps the attention
+        if layout.cached_rows is not None and stores is not None and not (transformer_options.get("patches_replace", {}).get("dit") or transformer_options.get("seamless_tiling")):
+            inputs = stores.setdefault(payload.get("reference_window"), {})
+            cache = ReferenceCache(layout, inputs, len(self.blocks), device)
+            if not cache.filling:
+                h = h[cache.live]
+                mod_segments, segments = cache.compact(mod_segments), cache.compact(segments)
+        h = self._run_blocks(h, t_emb, mod_segments, layout, transformer_options, cache)
 
         # target streams are single contiguous segments (audio then video, last two)
-        va, vb, _ = next(s for s in layout.segments if s[2] == "video")
-        aa, ab, _ = next(s for s in layout.segments if s[2] == "audio")
+        va, vb, _ = next(s for s in segments if s[2] == "video")
+        aa, ab, _ = next(s for s in segments if s[2] == "audio")
         if video_rows_t is not None:
             video_seg = (va, vb, rows_to_mod_index(video_rows_t, 0) // 3)
         else:

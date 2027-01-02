@@ -24,7 +24,7 @@ import comfy.nested_tensor
 import comfy.patcher_extension
 import comfy.utils
 import node_helpers
-from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
+from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE, reference_keep
 from comfy.ldm.minimax.vae import IMAGENET_MEAN
 from comfy_api.latest import ComfyExtension, io
 from comfy_extras.nodes_model_merging import ModelMergeBlocks
@@ -379,6 +379,57 @@ class MiniMaxH3ReferenceToVideo(io.ComfyNode):
         if ref_blocks:
             cond = node_helpers.conditioning_set_values(cond, {"minimax_refs": ref_blocks})
         return io.NodeOutput(cond, latent)
+
+
+class MiniMaxH3PruneReferences(io.ComfyNode):
+    """PCRG (arXiv:2611.22717): reference images and videos drop their most redundant tokens before sampling."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3PruneReferences",
+            display_name="Prune References for MiniMax H3",
+            category="model/conditioning/minimax",
+            description="Drops the flattest, most static tokens of each reference image and video from MiniMax H3 Reference to Video sampling (PCRG), "
+                        "except those the prompt attends to. The tokens that stay keep their positions. Reference tokens ride through every step, so reference-heavy generations get faster.",
+            inputs=[
+                io.Conditioning.Input("positive"),
+                io.Float.Input("video_ratio", default=0.7, min=0.0, max=1.0, step=0.05,
+                               tooltip="Share of each reference video's tokens that are candidates to drop: the same cells in every frame, spread over the frame."),
+                io.Float.Input("image_ratio", default=0.5, min=0.0, max=1.0, step=0.05,
+                               tooltip="Share of each reference image's tokens that are candidates to drop."),
+                io.Float.Input("threshold", default=0.4, min=0.0, max=1.0, step=0.05,
+                               tooltip="Candidates whose share of the prompt's attention, scaled to 0-1 per reference by the text encoder, is above this stay. 1 drops every candidate."),
+                io.Boolean.Input("cache", default=False,
+                                 tooltip="Run the candidates that stay through the model in the first step only and reuse them in the others: a few percent faster, "
+                                         "and holds their inputs to every block in VRAM. Off while a patch replaces the model's blocks, like Block Sparse Attention or a Fun ControlNet."),
+            ],
+            outputs=[io.Conditioning.Output(display_name="positive")],
+        )
+
+    @classmethod
+    def execute(cls, positive, video_ratio, image_ratio, threshold, cache) -> io.NodeOutput:
+        out = []
+        for t in positive:
+            d = t[1].copy()
+            if d.get("minimax_refs"):
+                # one importance map per image and video reference, in the order the references pack
+                importance = iter(d.get("minimax_ref_importance") or [])
+                refs = []
+                for blk in d["minimax_refs"]:
+                    if "latent" in blk:
+                        ratio = image_ratio if blk["kind"] == "image" else video_ratio
+                        keep = reference_keep(blk["latent"], ratio, next(importance, None), threshold)
+                        blk = dict(blk, keep=keep)
+                        blk.pop("cache", None)  # set by an earlier Prune References node
+                        if cache:
+                            spared = keep[~torch.isin(keep, reference_keep(blk["latent"], ratio))]
+                            if spared.numel():
+                                blk["cache"] = spared
+                    refs.append(blk)
+                d["minimax_refs"] = refs
+            out.append([t[0], d])
+        return io.NodeOutput(out)
 
 
 class ModelMergeMiniMaxH3(io.ComfyNode):
@@ -824,6 +875,7 @@ class MiniMaxH3Extension(ComfyExtension):
             MiniMaxH3ImageToVideo,
             MiniMaxH3AddGuide,
             MiniMaxH3ReferenceToVideo,
+            MiniMaxH3PruneReferences,
             ModelMergeMiniMaxH3,
             MiniMaxH3SigmaShift,
             MiniMaxH3FunControlNetApply,
