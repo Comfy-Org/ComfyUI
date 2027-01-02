@@ -113,3 +113,34 @@ def test_embed_and_pack_releases_intermediates(conditioning):
     assert torch.equal(slices["video"], outputs["video"])
     assert torch.equal(slices["audio"], outputs["audio"])
     assert torch.equal(slices["text"], context[0])
+
+
+@pytest.mark.parametrize("target_hw", [(8, 10), (6, 4), (2, 12)])
+def test_packed_layout_rejects_mismatched_keyframe_grid(target_hw):
+    keyframe = {"resolved_frame_index": 0, "latent": torch.zeros(1, 2, 1, 4, 6)}
+    with pytest.raises(ValueError, match="keyframe latent spatial size"):
+        PackedLayout(4, 3, *target_hw, 2, keyframes=[keyframe])
+
+
+def test_packed_layout_keeps_keyframes_and_references_on_their_respective_grids():
+    # The keyframe uses the target's grid; a reference image is allowed its own grid.
+    keyframes = [{"resolved_frame_index": 2, "latent": torch.zeros(1, 2, 1, 4, 6)},
+                 {"resolved_frame_index": 1, "audio_latent": torch.zeros(1, 3, 2, 1)}]
+    refs = [{"kind": "image", "latent_h": 8, "latent_w": 4}]
+    layout = PackedLayout(4, 3, 4, 6, 2, keyframes=keyframes, refs=refs)
+
+    segments = {kind: (a, b) for a, b, kind in layout.segments}
+    ka, kb = segments["cond"]
+    va, vb = segments["video"]
+    ra, rb = segments["ref_img"]
+    assert kb - ka == 6
+    assert vb - va == 18
+    assert rb - ra == 8
+    torch.testing.assert_close(layout.position_ids[ka:kb, 1:], layout.position_ids[va:va + 6, 1:])
+    assert int((~layout.img_update).sum()) == 14
+
+
+def test_packed_layout_accepts_keyframes_matching_padded_grid():
+    keyframe = {"resolved_frame_index": 0, "latent": torch.zeros(1, 2, 1, 3, 5)}
+    layout = PackedLayout(4, 3, 4, 6, 2, keyframes=[keyframe])
+    assert int((~layout.img_update).sum()) == 6
