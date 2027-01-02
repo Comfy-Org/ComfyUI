@@ -1781,16 +1781,30 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 return _quantized_apply(self, fn, recurse)
 
             def _load_from_state_dict(self, state_dict, prefix, *args):
+                weight = state_dict.get(f"{prefix}weight", None)
                 layer_conf = state_dict.get(f"{prefix}comfy_quant", None)
                 quant_format = json.loads(layer_conf.numpy().tobytes()).get("format") if layer_conf is not None else None
                 scale = state_dict.get(f"{prefix}weight_scale", None)
-                if quant_format in _GROUPED_INT8_FORMATS or (quant_format == "int8_tensorwise" and scale is not None and scale.ndim == 3):
+                # a 3-D int8 bank with one scalar scale per expert ([E] or [E, 1]) stays 3-D: the flat layout has one scale per output row
+                per_expert_int8_scale = (
+                    quant_format == "int8_tensorwise" and weight is not None and weight.ndim == 3
+                    and scale is not None and scale.ndim in (1, 2) and scale.shape[0] == self.num_experts
+                    and (scale.ndim == 1 or scale.shape[1] == 1)
+                )
+                if quant_format in _GROUPED_INT8_FORMATS or (quant_format == "int8_tensorwise" and not per_expert_int8_scale):
                     # per-row scaled layouts are 2-D only: keep the bank as [E * out, in] and slice rows per expert
                     for name in ("weight", "weight_scale", "weight_s_rel", "weight_s_channel"):
                         t = state_dict.get(f"{prefix}{name}", None)
-                        if t is not None and t.ndim > 1 and t.shape[0] == self.num_experts:
+                        if t is None or t.ndim == 0 or t.shape[0] != self.num_experts:
+                            continue
+                        if t.ndim == 3:
                             state_dict[f"{prefix}{name}"] = t.reshape(self.num_experts * t.shape[1], *t.shape[2:])
+                        elif t.ndim == 2 and name == "weight_s_channel":
+                            # channel scales carry one value per output row and only a leading expert dimension
+                            state_dict[f"{prefix}{name}"] = t.reshape(self.num_experts * t.shape[1])
                     self._orig_shape = (self.num_experts * self.out_features, self.in_features)
+                else:
+                    self._orig_shape = (self.num_experts, self.out_features, self.in_features)
                 _load_quantized_module(self, super()._load_from_state_dict, state_dict, prefix, *args, load_extra_params=False)
 
             def expert_weight(self, i: int):
