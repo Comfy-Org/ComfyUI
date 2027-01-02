@@ -188,6 +188,262 @@ components:
                 - id
                 - updated_at
             type: object
+        CatalogTemplate:
+            description: One template, with the fields of the static file plus catalog paths and hashes. It has no author name, account id or logo position.
+            properties:
+                date:
+                    type: string
+                description:
+                    description: The long description when one exists, else the description. Translated when a translation exists.
+                    type: string
+                includeOnDistributions:
+                    description: Left out on `cloud_templates`. On `local_templates` it holds only `local`, `desktop`, `mac` or `windows`.
+                    items:
+                        type: string
+                    type: array
+                inputSha256:
+                    additionalProperties:
+                        type: string
+                    description: Sample input file name to its SHA-256, lower-case hex. It has exactly the keys of `inputUrls`.
+                    type: object
+                inputUrls:
+                    $ref: '#/components/schemas/CatalogTemplateFileUrls'
+                io:
+                    description: The template's sample input and output ports, as in the static file
+                    type: object
+                isApp:
+                    type: boolean
+                logos:
+                    items:
+                        properties:
+                            provider:
+                                oneOf:
+                                    - type: string
+                                    - items:
+                                        type: string
+                                      type: array
+                        required:
+                            - provider
+                        type: object
+                    type: array
+                mediaSubtype:
+                    type: string
+                mediaType:
+                    description: 'The thumbnail''s media type, for example `image`. With no thumbnail it comes from `mediaSubtype`: mp3, wav, flac and ogg give `audio`, mp4, webm and mov give `video`, and any other value gives `image`.'
+                    type: string
+                minComfyUIVersion:
+                    type: string
+                models:
+                    items:
+                        type: string
+                    type: array
+                name:
+                    description: The stable template name, for example `image_z_image_turbo`. Deep links and telemetry use it.
+                    type: string
+                openSource:
+                    type: boolean
+                requiresCustomNodes:
+                    items:
+                        type: string
+                    type: array
+                searchRank:
+                    format: double
+                    type: number
+                size:
+                    description: Download size in bytes. A plain JSON number with no format, as in the static index.json, so generated clients keep it exact (Go int) and sort it with number math (zod number, never BigInt).
+                    type: integer
+                tags:
+                    items:
+                        type: string
+                    type: array
+                thumbnailUrls:
+                    description: 'Paths to the one or two thumbnails in catalog media. On `cloud_templates` it is empty when the record has no thumbnail or each thumbnail is still the imported file, and the client uses the static path. On `local_templates` it always holds the catalog paths. It is positional: the thumbnail, then the comparison image. When the first cannot be delivered, it is empty.'
+                    items:
+                        type: string
+                    maxItems: 2
+                    type: array
+                thumbnailVariant:
+                    type: string
+                title:
+                    type: string
+                tutorialUrl:
+                    type: string
+                usage:
+                    description: 'Popularity: the template''s Cloud runs over the last 14 days once the usage sync has run, else the record''s own value'
+                    format: double
+                    type: number
+                workflowSha256:
+                    description: SHA-256 of the graph file, lower-case hex
+                    type: string
+                workflowUrl:
+                    description: Path to the graph in catalog media, `/api/v1/catalog/media/<uid>/<version>`
+                    type: string
+            required:
+                - name
+                - title
+                - description
+                - mediaType
+                - mediaSubtype
+                - workflowUrl
+                - workflowSha256
+                - thumbnailUrls
+                - inputUrls
+                - inputSha256
+            type: object
+        CatalogTemplateCategory:
+            description: One category of the static file. A category title is translated one time per group, so a template without a translation cannot create a second category.
+            properties:
+                category:
+                    description: Translated group name, for example 基礎 for Foundation, or English. Templates are grouped by the English name.
+                    type: string
+                icon:
+                    type: string
+                isEssential:
+                    type: boolean
+                moduleName:
+                    type: string
+                templates:
+                    items:
+                        $ref: '#/components/schemas/CatalogTemplate'
+                    type: array
+                title:
+                    description: Translated category title, or English
+                    type: string
+                type:
+                    type: string
+            required:
+                - moduleName
+                - title
+                - templates
+            type: object
+        CatalogTemplateFacetValues:
+            items:
+                properties:
+                    count:
+                        type: integer
+                    value:
+                        type: string
+                required:
+                    - value
+                    - count
+                type: object
+            type: array
+        CatalogTemplateFacets:
+            description: The sidebar items and the values of the three filter menus, each with a count. All, Popular and Partner Nodes carry only a key. A Basics item also carries its category's translated title and icon, and no group. A grouped category also carries its title, type, icon and group.
+            properties:
+                categories:
+                    items:
+                        properties:
+                            count:
+                                type: integer
+                            group:
+                                description: 'The sidebar group of a real category: the group''s key and its translated title, for example `{"key": "foundation", "title": "基礎"}`. The app shows each category under its group in facet order. All, Popular, Basics and Partner Nodes carry none.'
+                                properties:
+                                    key:
+                                        type: string
+                                    title:
+                                        type: string
+                                required:
+                                    - key
+                                    - title
+                                type: object
+                            icon:
+                                type: string
+                            key:
+                                type: string
+                            title:
+                                type: string
+                            type:
+                                type: string
+                        required:
+                            - key
+                            - count
+                        type: object
+                    type: array
+                models:
+                    $ref: '#/components/schemas/CatalogTemplateFacetValues'
+                runs_on:
+                    $ref: '#/components/schemas/CatalogTemplateFacetValues'
+                tags:
+                    $ref: '#/components/schemas/CatalogTemplateFacetValues'
+            required:
+                - categories
+                - models
+                - tags
+                - runs_on
+            type: object
+        CatalogTemplateFileUrls:
+            additionalProperties:
+                type: string
+            description: Sample input file name to its path in catalog media. A file that catalog media cannot store has no entry, and the client keeps its old path.
+            type: object
+        CatalogTemplateLogoUrls:
+            additionalProperties:
+                type: string
+            description: Provider name to logo path in catalog media, for the providers that the listed templates name. On `cloud_templates` it lists only logos that staff replaced, and the client keeps `index_logo.json` for the others. On `local_templates` it lists every such logo.
+            type: object
+        CatalogTemplatePageItem:
+            allOf:
+                - $ref: '#/components/schemas/CatalogTemplate'
+                - properties:
+                    category:
+                        properties:
+                            key:
+                                type: string
+                            title:
+                                type: string
+                        required:
+                            - key
+                            - title
+                        type: object
+                  required:
+                    - category
+                  type: object
+            description: One query-mode item. Every field of a full-list template, plus its category key and title.
+        CatalogTemplatesFullList:
+            description: 'Full-list mode (`view=full`). Every template of the surface and language, grouped by category in the order of the static `/templates/index.json`. Additive only: clients ignore fields they do not know. Its required fields (`categories`) never appear in `CatalogTemplatesPage`, which keeps the 200 `oneOf` exclusive.'
+            properties:
+                categories:
+                    items:
+                        $ref: '#/components/schemas/CatalogTemplateCategory'
+                    type: array
+                logoUrls:
+                    $ref: '#/components/schemas/CatalogTemplateLogoUrls'
+                snapshot_id:
+                    description: Names the catalog state. Two pods with the same catalog state give the same id. Not a version to pin.
+                    type: string
+            required:
+                - snapshot_id
+                - logoUrls
+                - categories
+            type: object
+        CatalogTemplatesPage:
+            description: Query mode (the default). One ranked page. Facets and `logoUrls` come on the first page only. Each facet is counted with its own filter removed. Additive only.
+            properties:
+                facets:
+                    $ref: '#/components/schemas/CatalogTemplateFacets'
+                items:
+                    items:
+                        $ref: '#/components/schemas/CatalogTemplatePageItem'
+                    type: array
+                logoUrls:
+                    $ref: '#/components/schemas/CatalogTemplateLogoUrls'
+                next_cursor:
+                    description: Absent on the last page
+                    type: string
+                scope_total:
+                    description: 'First page only. Templates in the selected category and `is_app` scope (and `distribution` on `local_templates`) before the search and the filters: the modal''s "Showing n of total".'
+                    type: integer
+                snapshot_id:
+                    type: string
+                total:
+                    description: Templates that match the query
+                    type: integer
+            required:
+                - snapshot_id
+                - total
+                - items
+            type: object
         ChurnkeyAuthResponse:
             description: |
                 Credentials the Churnkey embed requires to launch the cancel flow.
@@ -1452,6 +1708,58 @@ components:
             required:
                 - tasks
                 - pagination
+            type: object
+        TemplateCatalogStatus:
+            description: The template catalog cache of local ComfyUI, for support.
+            properties:
+                catalog_url:
+                    description: Origin of the Comfy Content Catalog, chosen by --comfy-api-base
+                    type: string
+                comfyui_version:
+                    description: The ComfyUI version the cached lists were fetched for
+                    type: string
+                lists:
+                    items:
+                        properties:
+                            etag:
+                                description: ETag of the cached full list
+                                nullable: true
+                                type: string
+                            fetched_at:
+                                description: Unix time of the last successful fetch or 304 check
+                                type: number
+                            last_error:
+                                description: Why the last check failed, or null after a successful one
+                                nullable: true
+                                type: string
+                            locale:
+                                type: string
+                            snapshot_id:
+                                description: snapshot_id of the cached full list
+                                type: string
+                            source:
+                                description: catalog, or cache when the last check failed
+                                enum:
+                                    - catalog
+                                    - cache
+                                type: string
+                            templates:
+                                description: Number of templates in the cached list
+                                type: integer
+                        required:
+                            - locale
+                            - source
+                            - etag
+                            - snapshot_id
+                            - templates
+                            - fetched_at
+                            - last_error
+                        type: object
+                    type: array
+            required:
+                - catalog_url
+                - comfyui_version
+                - lists
             type: object
         UpdateWorkflowRequest:
             description: Request body for updating an existing saved workflow.
@@ -2979,6 +3287,11 @@ paths:
                                     supports_preview_metadata:
                                         description: Whether the server supports preview metadata
                                         type: boolean
+                                    template_catalog:
+                                        description: 'Local ComfyUI only: whether the server serves core workflow templates from the Comfy Content Catalog on /api/v1/catalog/templates and /api/v1/catalog/media. True with --templates-source auto, unless --offline or the ComfyUI version is not a plain x.y.z. Not settable with --feature-flag.'
+                                        type: boolean
+                                        x-runtime:
+                                            - local
                                 type: object
                     description: Success
                     headers:
@@ -4316,6 +4629,38 @@ paths:
             summary: Get task details
             tags:
                 - task
+    /api/templates/refresh:
+        post:
+            description: 'Local ComfyUI with --templates-source auto only: checks every cached template list against the Comfy Content Catalog now, with If-None-Match, and answers when the check is done. At most once every 10 seconds.'
+            operationId: refreshTemplateCatalog
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/TemplateCatalogStatus'
+                    description: The cache after the check
+                "429":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Called again within 10 seconds (`REFRESH_TOO_SOON`)
+            security: []
+            summary: Check the template catalog now
+    /api/templates/status:
+        get:
+            description: 'Local ComfyUI with --templates-source auto only: the cached template lists and the last check of each, for support. Local reads only; makes no network request.'
+            operationId: getTemplateCatalogStatus
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/TemplateCatalogStatus'
+                    description: The template catalog cache
+            security: []
+            summary: Show the template catalog cache
     /api/upload/image:
         post:
             description: |
@@ -4887,6 +5232,234 @@ paths:
             summary: ComfyUI userdata storage info
             tags:
                 - user
+    /api/v1/catalog/templates:
+        get:
+            description: 'Public, no sign-in. Cloud, local ComfyUI, Desktop, comfy-cli, the Cloud MCP server and the Cloud agent read workflow templates here. Every answer comes from a copy of the published templates in the pod''s memory. No request reads the database. `view` selects the mode. With no `view`, or `view=page`, the endpoint answers in query mode: one ranked page with filter counts (`CatalogTemplatesPage`). With `view=full`, it returns every template of the surface and language in the shape of the static `/templates/index.json` (`CatalogTemplatesFullList`). Each mode accepts only its own parameters. Any other, repeated or unknown parameter or value returns 400 `INVALID_REQUEST`. With `view=full`, any query parameter (`q`, a filter, `sort`, `limit`, `cursor`) returns 400. Query mode ranks, filters, sorts and counts exactly as the template dialog does, in every app language: a sidebar `category`, `is_app` and `distribution` set the scope, search runs over that scope, and a `model` or `tag` the scope does not have is ignored. A search (`q`) runs in a small per-pod lane and returns 429 when the lane is full, or when the pod''s search index memory budget cannot fit the search. The endpoint returns only templates that the public catalog shows now: published, enabled, public and past their scheduled visible time. Each pod serves the last snapshot that built. It refreshes within about 10 s of a publish. While refreshes fail, it keeps serving the last snapshot, so a removed template can stay listed until a refresh succeeds. `usage` is each Cloud template''s runs over the last 14 full Pacific days, from a daily sync of PostHog counts. Before the first sync, and when the operator turns the sync off, each template keeps the usage its record stores. After a sync, a Cloud template with no runs gets 0, and a template without the `cloud_templates` surface keeps its record''s usage. Changes to the response are additive only, in both modes. Fields are never removed or renamed, and clients must ignore fields they do not know. The endpoint returns 503 `CATALOG_NOT_READY` with `Retry-After: 5`, in both modes, when the pod has no snapshot yet or the surface has no published templates. Every path in the response is a same-server path under `/api/v1/catalog/media/` that the server builds from media IDs. The language comes only from `locale`, never from `Accept-Language`. A query string the server cannot parse, such as one with `;` between parameters, returns 400. The `Comfy-Usage-Source` header is counted in the `catalog.templates.requests` metric and changes no behavior. The server sets the edge copy: an answer to a URL with no `q` carries `Cloudflare-CDN-Cache-Control: max-age=60, stale-if-error=600`, and a search, an error or a 503 carries `no-store`. The endpoint never sets a cookie. The edge can answer 429 to public callers, in the same JSON error format. Local ComfyUI started with `--templates-source auto` serves the same path for `local_templates` only, and its frontend calls it there instead of the catalog. It adds `comfyui_version` itself, so a request that sends one returns 400 `INVALID_REQUEST`. It forwards query mode to the catalog with a 4 s timeout and returns the answer as it is, with `Cache-Control: no-store`. It answers `view=full` from a disk cache that it checks against the catalog in the background, with `X-Comfy-Template-Source` (`catalog`, or `cache` when the last check failed) and `X-Comfy-Template-Fetched-At` (Unix time of the last good check). It returns 503 `CATALOG_NOT_READY` with no `Retry-After` when a query-mode call to the catalog times out, fails or gets a 5xx, and for `view=full` when the catalog cannot be reached and nothing is cached. The frontend then moves to `view=full`, and from there to the templates of the installed package.'
+            operationId: listCatalogTemplates
+            parameters:
+                - description: The template list. `cloud_templates` for Cloud, `local_templates` for local ComfyUI and Desktop. A template is a workflow with a `template_name` and this surface.
+                  in: query
+                  name: surface
+                  required: true
+                  schema:
+                    enum:
+                        - cloud_templates
+                        - local_templates
+                    type: string
+                - description: The mode. `page` (the default) is query mode. `full` returns the whole list.
+                  in: query
+                  name: view
+                  schema:
+                    default: page
+                    enum:
+                        - page
+                        - full
+                    type: string
+                - description: An app language. Each template uses its translation for this language, and English when it has none. `zh` reads the catalog's `zh-CN` text.
+                  in: query
+                  name: locale
+                  schema:
+                    default: en
+                    enum:
+                        - en
+                        - zh
+                        - zh-TW
+                        - ru
+                        - ja
+                        - ko
+                        - fr
+                        - es
+                        - ar
+                        - tr
+                        - pt-BR
+                        - fa
+                        - he
+                        - it
+                    type: string
+                - description: A plain ComfyUI version such as `0.3.60`. Hides templates whose minimum ComfyUI version is higher. Keeps templates with no minimum. Local and Desktop send it when they call the catalog directly. Local ComfyUI's server adds it itself and returns 400 when the browser sends it. Cloud does not send it.
+                  in: query
+                  name: comfyui_version
+                  schema:
+                    maxLength: 32
+                    pattern: ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$
+                    type: string
+                - description: Query mode, `local_templates` only. The modal's distribution filter. 400 on `cloud_templates`.
+                  explode: true
+                  in: query
+                  name: distribution
+                  schema:
+                    items:
+                        enum:
+                            - local
+                            - desktop
+                            - mac
+                            - windows
+                        type: string
+                    maxItems: 4
+                    type: array
+                  style: form
+                - description: Query mode. Search text, at most 200 characters and 12 terms, no minimum length. With `q`, the default sort is `relevance`.
+                  in: query
+                  name: q
+                  schema:
+                    maxLength: 200
+                    type: string
+                - description: Query mode. One sidebar key from `facets.categories`, for example `all`, `popular` or a category key. A category key comes from the English group and title, so it is the same in every language. An unknown key lists every template and an unknown `basics-` key lists none, as in the dialog. `popular` lists every template in the order of `sort`; the dialog sends `sort=popular` with it.
+                  in: query
+                  name: category
+                  schema:
+                    maxLength: 300
+                    type: string
+                - description: Query mode. Model names. Values are OR. Parameters are AND.
+                  explode: true
+                  in: query
+                  name: model
+                  schema:
+                    items:
+                        maxLength: 300
+                        type: string
+                    maxItems: 20
+                    type: array
+                  style: form
+                - description: Query mode. Tags (use cases). Values are OR. Parameters are AND.
+                  explode: true
+                  in: query
+                  name: tag
+                  schema:
+                    items:
+                        maxLength: 300
+                        type: string
+                    maxItems: 20
+                    type: array
+                  style: form
+                - description: Query mode. Runs-on values from `facets.runs_on`. Values are OR.
+                  explode: true
+                  in: query
+                  name: runs_on
+                  schema:
+                    items:
+                        maxLength: 300
+                        type: string
+                    maxItems: 20
+                    type: array
+                  style: form
+                - description: Query mode. Matches the template's `mediaType`, for example `image` or `video`. Values are OR.
+                  explode: true
+                  in: query
+                  name: media_type
+                  schema:
+                    items:
+                        maxLength: 32
+                        type: string
+                    maxItems: 20
+                    type: array
+                  style: form
+                - description: Query mode. Exact template names, for deep links and tools. It ignores the other filters.
+                  explode: true
+                  in: query
+                  name: name
+                  schema:
+                    items:
+                        maxLength: 200
+                        type: string
+                    maxItems: 50
+                    type: array
+                  style: form
+                - description: Query mode. `true` returns only App Mode templates, `false` only node graphs. The other filters apply after it. It has no facet counts.
+                  in: query
+                  name: is_app
+                  schema:
+                    type: boolean
+                - description: Query mode. The order. `relevance` needs `q` and returns 400 without it. With `q`, the default is `relevance`, and `default` gives the same order. The dialog always sends its own sort (`popular` for a new search). `alphabetical` compares titles in the `locale` language.
+                  in: query
+                  name: sort
+                  schema:
+                    enum:
+                        - default
+                        - recommended
+                        - popular
+                        - newest
+                        - alphabetical
+                        - size
+                        - relevance
+                    type: string
+                - description: Query mode. Items on one page.
+                  in: query
+                  name: limit
+                  schema:
+                    default: 24
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                - description: Query mode. The `next_cursor` of the previous page, for the same `sort`. It holds the sort, the last names of the page (at most 8), the position and, for `popular`, `newest` and `size`, the last sort value, not a snapshot, so it works on every pod and after a publish. In the snapshot that made the cursor, the next page continues right after the last item. After a publish (a new `snapshot_id`), the next page starts again at the first item, so a caller sees repeats and drops names it already has, but never misses a template. A cursor for another sort returns 400; `default` and an omitted sort are one sort.
+                  in: query
+                  name: cursor
+                  schema:
+                    maxLength: 2048
+                    type: string
+                - description: The client, for example `comfy-cloud`, `comfy-desktop`, `comfy-local`, `comfy-cloud-mcp` or `comfy-cli`. Unknown values count as `other`. Used for counts only.
+                  in: header
+                  name: Comfy-Usage-Source
+                  schema:
+                    maxLength: 64
+                    type: string
+                - description: An ETag from an earlier answer. A match returns 304.
+                  in: header
+                  name: If-None-Match
+                  schema:
+                    maxLength: 512
+                    type: string
+            responses:
+                "200":
+                    content:
+                        application/json:
+                            schema:
+                                oneOf:
+                                    - $ref: '#/components/schemas/CatalogTemplatesFullList'
+                                    - $ref: '#/components/schemas/CatalogTemplatesPage'
+                    description: '`CatalogTemplatesFullList` for `view=full`, else `CatalogTemplatesPage`. The body has an ETag, weak for `view=full` because the gzip and the plain body share it. `Access-Control-Allow-Origin` is always `*` with no credentials, so the edge copy serves every origin. `X-Catalog-Snapshot` equals `snapshot_id`.'
+                    headers:
+                        ETag:
+                            schema:
+                                type: string
+                        X-Catalog-Snapshot:
+                            description: The snapshot id of the answer. It equals `snapshot_id`.
+                            schema:
+                                type: string
+                "304":
+                    description: The ETag in If-None-Match still matches
+                    headers:
+                        ETag:
+                            schema:
+                                type: string
+                "400":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: '`INVALID_REQUEST`: an unknown, repeated or invalid parameter, a query string the server cannot parse, a query parameter with `view=full`, or `sort=relevance` without `q`'
+                "429":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: Sent by the edge to a public caller over the per-IP limit, or by the origin when its search lane or search index memory budget is full (a request with `q`), in the same JSON error format
+                "503":
+                    content:
+                        application/json:
+                            schema:
+                                $ref: '#/components/schemas/ErrorResponse'
+                    description: '`CATALOG_NOT_READY`: the pod has no snapshot yet, the surface has no published templates, or the mode is not available yet. When ingest cannot reach catalog-api, or catalog-api does not run, ingest answers 503 with no body and no Retry-After, like every catalog route. Local ComfyUI answers 503 `CATALOG_NOT_READY` with no Retry-After when it cannot reach the catalog (both modes) and, for `view=full`, has nothing cached. A client must treat any 503 as not ready'
+                    headers:
+                        Retry-After:
+                            schema:
+                                type: integer
+            security: []
+            summary: Read the published workflow templates of one template surface
+            tags:
+                - site-catalog
+                - catalog-public-reads
+            x-required-permissions: []
     /api/vhs/queryvideo:
         get:
             description: |
@@ -5686,6 +6259,57 @@ tags:
       name: user
     - description: Background task management
       name: task
+    - description: |
+        Comfy Content Catalog discovery, reads and staff authoring. This tag drives
+        catalog-api's code generation (services/catalog/api/oapi-codegen.yaml), so
+        every generated catalog operation keeps it. The catalog-* tags say who may
+        call each operation.
+
+        Trust model. catalog-api is a separate service behind ingest. Ingest proxies
+        these routes and holds no catalog database or media credentials. It only
+        caches the public root-presentation artifact in Redis. Ingest verifies the
+        caller's credential on every request before it proxies. catalog-api then sends
+        the caller's own credentials back to ingest to confirm who the caller is, and
+        checks its own staff lists on every request. A staff GET or HEAD can reuse
+        that confirmed identity for the same forwarded credential headers for up to
+        CATALOG_IDENTITY_READ_TTL (45 s in staging and production), never past the
+        credential's expiry. Writes, a query with token or workspace_id, and account
+        lookups always ask ingest again.
+
+        - Public website reads are anonymous by design. They return only eligible
+          LIVE content, never Draft.
+        - Editing needs a verified Comfy admin on the editor or publisher list
+          (shown as comfy_site.edit), by signed-in session or comfyui- API key.
+        - Publishing needs a verified Comfy admin on the publisher list (shown as
+          comfy_site.apply). Staging and publishing accept only a signed-in session,
+          so an API key gets 403.
+        - Raw transfer and identity routes are for operators and services. Staff
+          preview reads are for signed-in staff, and the website's Draft console calls
+          them. See catalog-operations.
+
+        comfy_site.edit and comfy_site.apply name those staff lists. They are not
+        scopes inside a token or API key.
+
+        Overload. Each catalog-api pod admits a bounded number of requests per
+        route class: public reads, staff reads, staff writes, and heavy routes
+        (the unpaged staging review, staging decisions, final review and its
+        receipt, publish and discard). A request that waits 5 s for a slot (10 s
+        on a heavy route) gets 503 with Retry-After: 1, Cache-Control: private,
+        no-store, X-Comfy-Catalog-Busy: 1 and X-Comfy-Catalog-Lane naming the
+        lane that refused it (public, cursor, staff, write, heavy or agent). It
+        did no work, so a client can retry it after that delay. With
+        CATALOG_AGENT_LANE set, staff, write and heavy requests from an API key
+        or a Cloud session cookie use the agent lane instead. Public media and schema reads and staff byte
+        downloads (preview-media and raw files) are not admitted this way.
+
+        Publishing markers. Every catalog operation is out of the ComfyUI core
+        projection. Operations with x-runtime [cloud] stay in @comfyorg/ingest-types
+        because comfy.org imports their types. Operations with x-internal stay out
+        of both. Neither marker limits who can reach a route.
+      name: site-catalog
+    - description: |
+        Anonymous reads for the website and other public clients. No sign-in and no permission. Returns only eligible LIVE content and public discovery documents.
+      name: catalog-public-reads
     - description: Workspace billing and subscription management
       name: billing
     - description: Workflow storage and version management

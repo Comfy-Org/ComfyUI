@@ -224,6 +224,8 @@ parser.add_argument("--disable-partner-nodes", action="store_true", help="Disabl
 parser.add_argument("--offline", action="store_true", help="Prevent the frontend from communicating with the internet by setting a restrictive Content-Security-Policy header. Also disables partner nodes.")
 parser.add_argument("--disable-api-nodes", action="store_true", help="Deprecated alias for --offline. Use --offline, or --disable-partner-nodes to only disable partner nodes.")
 
+parser.add_argument("--templates-source", type=str, choices=["bundled", "auto"], default="bundled", help="Where core workflow templates come from. 'bundled' uses only the comfyui-workflow-templates package. 'auto' reads the Comfy Content Catalog, keeps a disk cache, and falls back to the package. --offline forces 'bundled'.")
+
 parser.add_argument("--multi-user", action="store_true", help="Enables per-user storage.")
 
 parser.add_argument("--verbose", action=VerboseAction, nargs='*', default=[], metavar='LEVEL FILE', help='Set console logging with no values or LEVEL, or add a LEVEL FILE log output. May be repeated.')
