@@ -1,6 +1,7 @@
 from typing_extensions import override
 import torch
 
+import comfy.utils
 from comfy_api.latest import ComfyExtension, io
 
 
@@ -30,7 +31,9 @@ class LatentRebatch(io.ComfyNode):
         if mask.shape[-1] != shape[-1] * 8 or mask.shape[-2] != shape[-2]:
             torch.nn.functional.interpolate(mask.reshape((-1, 1, mask.shape[-2], mask.shape[-1])), size=(shape[-2]*8, shape[-1]*8), mode="bilinear")
         if mask.shape[0] < samples.shape[0]:
-            mask = mask.repeat((shape[0] - 1) // mask.shape[0] + 1, 1, 1, 1)[:shape[0]]
+            if mask.ndim == 3:
+                mask = mask.unsqueeze(1)  # Match the channel dimension of unmasked batches.
+            mask = comfy.utils.repeat_to_batch_size(mask, shape[0])
         if 'batch_index' in latents[list_ind]:
             batch_inds = latents[list_ind]['batch_index']
         else:
