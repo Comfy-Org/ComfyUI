@@ -1413,6 +1413,9 @@ class VAE:
         do_tile = False
         if self.latent_dim == 2 and samples_in.ndim == 5:
             samples_in = samples_in[:, :, 0]
+        elif samples_in.ndim == 4 and isinstance(self.first_stage_model, comfy.taesd.taehv.TAEHV):
+            # TAEHV accepts [T, C, H, W]. Keep the whole video together when batching.
+            samples_in = samples_in.transpose(0, 1).unsqueeze(0)
 
         with model_management.cuda_device_context(self.device):
             try:
