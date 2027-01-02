@@ -2329,11 +2329,14 @@ def _fill_holes_v2_gpu(verts, faces, max_perimeter, colors=None, fill_chains=Fal
     e_all = torch.cat([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]], dim=0)
     e_sorted, _ = e_all.sort(dim=1)
     packed = e_sorted[:, 0].long() * V + e_sorted[:, 1].long()
-    unique_packed, counts = torch.unique(packed, return_counts=True)
-    boundary_packed = unique_packed[counts == 1]
-    if boundary_packed.numel() == 0:
+    # Reuse the inverse mapping to avoid a potentially quadratic membership
+    # comparison on backends such as MPS.
+    _, inverse, counts = torch.unique(
+        packed, return_inverse=True, return_counts=True
+    )
+    is_b = counts[inverse] == 1
+    if not is_b.any().item():
         return verts, faces, colors, 0
-    is_b = torch.isin(packed, boundary_packed)
 
     b_directed = e_all[is_b]
     src = b_directed[:, 0].long()
