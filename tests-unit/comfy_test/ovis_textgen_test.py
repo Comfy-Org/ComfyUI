@@ -1,3 +1,5 @@
+from contextvars import copy_context
+from functools import partial
 from itertools import count
 from threading import Event, get_ident
 from types import SimpleNamespace
@@ -17,6 +19,7 @@ from comfy.text_encoders.ovis import OvisTokenizer  # noqa: E402
 from comfy.text_encoders.token_stream import report_generated_tokens  # noqa: E402
 from comfy.text_encoders.z_image import ZImageTokenizer  # noqa: E402
 from comfy_api.latest import io  # noqa: E402
+from comfy_execution.utils import current_prompt_id  # noqa: E402
 from comfy_extras import nodes_textgen  # noqa: E402
 from server import PromptServer  # noqa: E402
 
@@ -131,6 +134,28 @@ def test_generate_text_streams_decoded_prefix_and_flushes_final_text(tokenizer, 
     result = node.execute(clip, PROMPT, 8, {"sampling_mode": "off"})
     assert previews == [("A", "42", "client"), ("A🪼</think> Answer", "42", "client")]
     assert result.args[:2] == ("Answer", "A🪼")
+
+
+def test_generate_text_sends_the_prompt_id_with_preview_and_final_text(tokenizer, monkeypatch):
+    frames = []
+    server = SimpleNamespace(client_id="client", sockets_metadata={"client": {"feature_flags": {"supports_progress_text_metadata": True}}},
+                             send_sync=lambda event, data, sid: frames.append(data))
+    server.send_progress_text = partial(PromptServer.send_progress_text, server)
+    monkeypatch.setattr(PromptServer, "instance", server, raising=False)
+    clip = RecordingClip(tokenizer)
+    ids, _ = tokenize(tokenizer, "A red fox", llama_template="{}", min_length=1)
+
+    def generate(tokens, **kwargs):
+        report_generated_tokens(ids[:1])
+        return ids
+
+    monkeypatch.setattr(clip, "generate", generate)
+    node = nodes_textgen.TextGenerateV2.PREPARE_CLASS_CLONE({"hidden_inputs": {io.Hidden.unique_id: "42"}})
+    context = copy_context()
+    context.run(current_prompt_id.set, "prompt-a")
+    context.run(node.execute, clip, PROMPT, 8, {"sampling_mode": "off"})
+    header = b"\x00\x00\x00\x08prompt-a\x00\x00\x00\x0242"
+    assert frames == [header + b"A", header + b"A red fox"]
 
 
 def tiny_model(vocab_size):
