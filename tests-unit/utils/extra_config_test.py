@@ -4,7 +4,7 @@ import os
 import sys
 from unittest.mock import Mock, patch, mock_open
 
-from utils.extra_config import load_extra_path_config
+from utils.extra_config import load_config_or_exit, load_extra_path_config
 import folder_paths
 
 
@@ -358,8 +358,6 @@ def test_load_extra_path_config_invalid_yaml(tmp_path):
     ],
 )
 def test_load_config_or_exit_missing_file_exits_cleanly(tmp_path, caplog, description, loader):
-    from utils.extra_config import load_config_or_exit
-
     missing = str(tmp_path / "missing.yaml")
     with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
         load_config_or_exit(description, missing, loader)
@@ -371,8 +369,6 @@ def test_load_config_or_exit_missing_file_exits_cleanly(tmp_path, caplog, descri
 
 
 def test_load_config_or_exit_invalid_yaml_exits_cleanly(tmp_path, caplog):
-    from utils.extra_config import load_config_or_exit
-
     config_path = tmp_path / "extra_model_paths.yaml"
     config_path.write_text("test: [unclosed\n", encoding="utf-8")
     with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
@@ -385,6 +381,4 @@ def test_load_config_or_exit_invalid_yaml_exits_cleanly(tmp_path, caplog):
 
 
 def test_load_config_or_exit_returns_loader_result(tmp_path):
-    from utils.extra_config import load_config_or_exit
-
     assert load_config_or_exit("config", str(tmp_path / "x.yaml"), lambda path: {"ok"}) == {"ok"}
