@@ -3,7 +3,7 @@
 ## Running tests locally
 
 Additional requirements for running tests:
-```
+```bash
 pip install pytest
 pip install websocket-client==1.6.1
 opencv-python==4.6.0.66
