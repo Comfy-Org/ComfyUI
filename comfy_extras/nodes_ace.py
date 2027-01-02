@@ -130,6 +130,11 @@ def flash_lm_inputs(*stages):
     return inputs
 
 
+def flash_auto_duration_input():
+    return IO.Boolean.Input("auto_duration", display_name="auto duration", default=False, optional=True,
+                            tooltip="Let the plan choose the length, as the ACE Music app does. Duration is then the maximum.")
+
+
 def flash_plan_input():
     return IO.DynamicCombo.Input("plan_mode", display_name="Plan mode", optional=True, options=[
         IO.DynamicCombo.Option("generate", flash_sampling_inputs("plan")),
@@ -167,18 +172,22 @@ class AceMusicFlashGenerateABC(IO.ComfyNode):
                 IO.Clip.Input("clip"),
                 IO.String.Input("caption", multiline=True, dynamic_prompts=True),
                 IO.String.Input("lyrics", multiline=True, dynamic_prompts=True),
-                IO.Float.Input("duration", default=30, min=0.08, max=600, step=0.04),
+                IO.Float.Input("duration", default=30, min=0.08, max=600, step=0.04,
+                               tooltip="Length of the planned song in seconds, or the maximum with auto duration."),
                 IO.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
                 flash_plan_input(),
                 IO.Int.Input("max_abc_tokens", default=8192, min=1, max=8192, advanced=True),
                 *flash_lm_inputs("abc"),
+                # Last, so workflows saved before it keep their widget values by position.
+                flash_auto_duration_input(),
             ], outputs=[IO.String.Output(display_name="abc"), IO.String.Output(display_name="plan")])
 
     @classmethod
-    def execute(cls, clip, caption, lyrics, duration, seed, max_abc_tokens=8192, plan_mode=None, loop_depth=2, **widgets) -> IO.NodeOutput:
+    def execute(cls, clip, caption, lyrics, duration, seed, max_abc_tokens=8192, plan_mode=None, loop_depth=2, auto_duration=False, **widgets) -> IO.NodeOutput:
         plan = flash_plan_text(plan_mode, widgets)
         sampling = flash_sampling(widgets, "abc", "plan")
-        tokens = clip.tokenize(caption, lyrics=lyrics, duration=duration, seed=seed, plan=plan, sampling=sampling, loop_depth=loop_depth)
+        tokens = clip.tokenize(caption, lyrics=lyrics, duration=duration, seed=seed, plan=plan, sampling=sampling, loop_depth=loop_depth,
+                               auto_duration=auto_duration)
         abc = sampling["abc"]
         ids = clip.generate(tokens, max_length=max_abc_tokens, temperature=abc.temperature, top_k=abc.top_k, top_p=abc.top_p,
                             repetition_penalty=abc.repetition_penalty, seed=seed)
@@ -197,7 +206,8 @@ class TextEncodeAceMusicFlash(IO.ComfyNode):
                 IO.Clip.Input("clip"),
                 IO.String.Input("caption", multiline=True, dynamic_prompts=True),
                 IO.String.Input("lyrics", multiline=True, dynamic_prompts=True),
-                IO.Float.Input("duration", default=30, min=0.08, max=600, step=0.04, tooltip="Maximum duration in seconds. The song can finish earlier."),
+                IO.Float.Input("duration", default=30, min=0.08, max=600, step=0.04,
+                               tooltip="Length of the song in seconds. With auto duration the plan chooses the length and this is the maximum."),
                 IO.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
                 IO.Boolean.Input("use_abc", display_name="generate missing ABC", default=False, advanced=True,
                                  tooltip="Generate a score here if the ABC input is empty."),
@@ -205,13 +215,15 @@ class TextEncodeAceMusicFlash(IO.ComfyNode):
                 IO.String.Input("abc", default="", multiline=True, optional=True,
                                 tooltip="Connect Generate ABC, paste a score, or leave empty for music without a score."),
                 *flash_lm_inputs("music", "abc"),
+                # Last, so workflows saved before it keep their widget values by position.
+                flash_auto_duration_input(),
             ], outputs=[IO.Conditioning.Output(), IO.Float.Output(display_name="seconds")])
 
     @classmethod
-    def execute(cls, clip, caption, lyrics, duration, seed, use_abc=False, plan_mode=None, abc="", loop_depth=2, **widgets) -> IO.NodeOutput:
+    def execute(cls, clip, caption, lyrics, duration, seed, use_abc=False, plan_mode=None, abc="", loop_depth=2, auto_duration=False, **widgets) -> IO.NodeOutput:
         plan = flash_plan_text(plan_mode, widgets)
         tokens = clip.tokenize(caption, lyrics=lyrics, duration=duration, seed=seed, plan=plan, use_abc=use_abc, abc=abc,
-                               sampling=flash_sampling(widgets, "music", "plan", "abc"), loop_depth=loop_depth)
+                               sampling=flash_sampling(widgets, "music", "plan", "abc"), loop_depth=loop_depth, auto_duration=auto_duration)
         conditioning = clip.encode_from_tokens_scheduled(tokens)
         return IO.NodeOutput(conditioning, conditioning[0][1]["audio_codes"].shape[-1] / FRAMES_PER_SECOND)
 

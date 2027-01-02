@@ -62,7 +62,7 @@ class AceMusicFlashTokenizer:
         return self.lm.decode(ids, skip_special_tokens=skip_special_tokens)
 
     def tokenize_with_weights(self, text, return_word_ids=False, lyrics="", duration=30.0, seed=0, plan="", use_abc=True, abc="",
-                              sampling=None, loop_depth=2, **kwargs):
+                              sampling=None, loop_depth=2, auto_duration=False, **kwargs):
         use_abc = use_abc or bool(abc.strip())
         normalized = "\n".join(line.strip() for line in lyrics.splitlines())
         if not re.sub(r"\[[^\]]*\]", "", normalized).strip():
@@ -70,7 +70,7 @@ class AceMusicFlashTokenizer:
         user = f"# Caption\n{text.strip()}\n\n# Lyric\n{normalized}\n"[:4096]
         chat = (f"<|im_start|>system\n# Instruction\n{INSTRUCTION}<|im_end|>\n"
                 f"<|im_start|>user\n{user}\n\n# Reference\nnone\nuse_abc: {str(use_abc).lower()}<|im_end|>\n<|im_start|>assistant\n")
-        return dict(chat=chat, caption=text, lyrics=lyrics, duration=duration, seed=seed, plan=plan, use_abc=use_abc, abc=abc,
+        return dict(chat=chat, caption=text, lyrics=lyrics, duration=duration, seed=seed, plan=plan, use_abc=use_abc, abc=abc, auto_duration=auto_duration,
                     tokenizer=self, sampling=sampling or {}, loop_depth=loop_depth)
 
 
@@ -305,9 +305,21 @@ class AceMusicFlashTextEncoder(nn.Module):
             return meta
 
         duration_line = f"duration: {duration:.15g}"
+
+        def keeps_planned_duration(text):
+            # With auto_duration the plan's own length stands when it is a number within the maximum.
+            if not tokens.get("auto_duration", False):
+                return False
+            try:
+                planned = parse_plan(text).get("duration")
+            except (yaml.YAMLError, ValueError):
+                return False
+            return isinstance(planned, (int, float)) and not isinstance(planned, bool) and 0 < planned <= duration
+
         if plan:
             body = plan.removeprefix("<think>").removesuffix("</think>").strip()
-            body = re.sub(r"(?m)^duration:.*$", duration_line, body) if re.search(r"(?m)^duration:", body) else f"{body}\n{duration_line}"
+            if not keeps_planned_duration(body):
+                body = re.sub(r"(?m)^duration:.*$", duration_line, body) if re.search(r"(?m)^duration:", body) else f"{body}\n{duration_line}"
             plan = f"<think>\n{body}\n</think>"
             meta = parse_plan(plan)
         else:
@@ -315,7 +327,7 @@ class AceMusicFlashTextEncoder(nn.Module):
                 seed = tokens["seed"] + attempt * 1_000_003
                 plan = tok.lm.decode(self._run_stage(tokens, chat, "plan", 1024, seed), skip_special_tokens=False)
                 field = re.search(r"(?m)^duration:.*$", plan)
-                if plan.endswith("</think>") and (field is None or field[0] != duration_line):
+                if plan.endswith("</think>") and (field is None or field[0] != duration_line) and not keeps_planned_duration(plan):
                     boundary = field or re.search(r"(?m)^(keyscale|language|timesignature):|</think>", plan)
                     partial = plan[:boundary.start()] + duration_line + "\n"
                     plan = partial + tok.lm.decode(self._run_stage(tokens, chat + partial, "plan", 1024, seed), skip_special_tokens=False)
@@ -365,6 +377,9 @@ class AceMusicFlashTextEncoder(nn.Module):
         codes = self._run_stage(tokens, prefix + "\n\n", "music", max(1, math.floor(duration * FRAMES_PER_SECOND)), tokens["seed"] + 1)
         if not codes:
             raise ValueError("ACE Music Flash ended the music sequence before producing audio codes")
+        if tokens.get("auto_duration", False):
+            # The song ends where the music tokens ended, which the plan decided.
+            duration = len(codes) / FRAMES_PER_SECOND
         lyrics = tokens["lyrics"]
         words = re.sub(r"\[[^\]]*\]", " ", lyrics).strip()
         language = str(meta.get("language") or "").split(",")[0].strip() if words else "zxx"
