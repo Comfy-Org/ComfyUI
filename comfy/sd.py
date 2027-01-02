@@ -547,6 +547,7 @@ class VAE:
         self.upscale_index_formula = None
         self.extra_1d_channel = None
         self.crop_input = True
+        self.crop_input_frames = True
         self.handles_tiling = False
         self.format_encoded = None
 
@@ -1004,7 +1005,15 @@ class VAE:
                     self.first_stage_model = comfy.taesd.taehv.TAEHV(latent_channels=self.latent_channels, latent_format=None) # taehv doesn't need scaling
                     self.process_input = self.process_output = lambda image: image
                     self.process_output = lambda image: image
-                    self.memory_used_decode = lambda shape, dtype: (1800 * (max(1, (shape[-3] ** 0.7 * 0.1)) * shape[-2] * shape[-1] * 16 * 16) * model_management.dtype_size(dtype))
+                    if self.latent_channels == 128: # taeltx_2: patch size 4 and three time stages -> 32x, 8T-7
+                        self.upscale_ratio = (lambda a: max(0, a * 8 - 7), 32, 32)
+                        self.upscale_index_formula = (8, 32, 32)
+                        self.downscale_ratio = (lambda a: max(0, math.floor((a + 7) / 8)), 32, 32)
+                        self.downscale_index_formula = (8, 32, 32)
+                        self.crop_input_frames = False  # the 32x spatial ratio would drop frames from 5D input
+                        self.memory_used_decode = lambda shape, dtype: (1800 * (max(1, (shape[-3] ** 0.7 * 0.1)) * shape[-2] * shape[-1] * 32 * 32) * model_management.dtype_size(dtype))
+                    else:
+                        self.memory_used_decode = lambda shape, dtype: (1800 * (max(1, (shape[-3] ** 0.7 * 0.1)) * shape[-2] * shape[-1] * 16 * 16) * model_management.dtype_size(dtype))
                 elif self.latent_channels == 32 and sd["decoder.22.bias"].shape[0] == 12: # lighttae_hv15
                     self.first_stage_model = comfy.taesd.taehv.TAEHV(latent_channels=self.latent_channels, latent_format=comfy.latent_formats.HunyuanVideo15)
                     self.memory_used_decode = lambda shape, dtype: (1200 * (max(1, (shape[-3] ** 0.7 * 0.05)) * shape[-2] * shape[-1] * 32 * 32) * model_management.dtype_size(dtype))
@@ -1248,6 +1257,7 @@ class VAE:
         n.upscale_index_formula = self.upscale_index_formula
         n.extra_1d_channel = self.extra_1d_channel
         n.crop_input = self.crop_input
+        n.crop_input_frames = self.crop_input_frames
         n.handles_tiling = self.handles_tiling
         n.format_encoded = self.format_encoded
         n.audio_sample_rate = self.audio_sample_rate
@@ -1281,6 +1291,8 @@ class VAE:
 
             dims = pixels.shape[1:-1]
             for d in range(len(dims)):
+                if len(dims) == 3 and d == 0 and not self.crop_input_frames:
+                    continue
                 x = (dims[d] // downscale_ratio) * downscale_ratio
                 x_offset = (dims[d] % downscale_ratio) // 2
                 if x != dims[d]:
