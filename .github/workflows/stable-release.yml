@@ -107,7 +107,14 @@ jobs:
           path: |
             ${{ inputs.cache_tag }}_python_deps.tar
             update_comfyui_and_python_dependencies.bat
-          key: ${{ runner.os }}-build-${{ inputs.cache_tag }}-${{ inputs.python_minor }}
+          # A run-specific key never exists, so restore-keys below decides:
+          # it matches the NEWEST saved bundle for this flavor/Python
+          # (including the legacy fixed-key entry, until a fresh build
+          # supersedes it). Keeping the fixed key primary would pin the
+          # lookup to the oldest bundle forever.
+          key: ${{ runner.os }}-build-${{ inputs.cache_tag }}-${{ inputs.python_minor }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-build-${{ inputs.cache_tag }}-${{ inputs.python_minor }}-
           fail-on-cache-miss: true
       - shell: bash
         run: |
