@@ -262,12 +262,18 @@ class Direct3DV3(nn.Module):
         return out.clamp_(-1.0, 1.0)
 
     def turn(self, x, coords, axes, flips, grid):
-        """Patches x [..., N, patch^3] and coords [N, 3] rotated on the sample grid: new axis i is old axis axes[i], mirrored
-        where flips[i]."""
+        """Patches x [..., N, patch^3 * channels] and coords [N, 3] rotated on the sample grid: new axis i is old axis axes[i],
+        mirrored where flips[i]."""
         coords = torch.stack([grid - 1 - coords[:, a] if f else coords[:, a] for a, f in zip(axes, flips)], 1)
-        x = x.unflatten(-1, (self.patch_size,) * 3)
-        x = x.permute(*range(x.ndim - 3), *(x.ndim - 3 + a for a in axes)).flip([i - 3 for i, f in enumerate(flips) if f])
-        return x.flatten(-3), coords
+        x = x.unflatten(-1, (self.patch_size,) * 3 + (-1,))
+        x = x.permute(*range(x.ndim - 4), *(x.ndim - 4 + a for a in axes), x.ndim - 1).flip([i - 4 for i, f in enumerate(flips) if f])
+        return x.flatten(-4), coords
+
+    def fill_patches(self, x, voxels, tokens):
+        """Patches [B, tokens, patch^3 * channels] with x [B, M, channels] in the given voxels and zeros in the others."""
+        out = x.new_zeros(x.shape[0], tokens * self.patch_size ** 3, x.shape[2])
+        out[:, voxels] = x
+        return out.unflatten(1, (tokens, -1)).flatten(2)
 
     def forward(self, x, timestep, context, transformer_options={}, **kwargs):
         return comfy.patcher_extension.WrapperExecutor.new_class_executor(
@@ -277,12 +283,18 @@ class Direct3DV3(nn.Module):
         ).execute(x, timestep, context, transformer_options, **kwargs)
 
     def _forward(self, x, timestep, context, transformer_options, direct3d_coords, direct3d_coord_counts, direct3d_resolution,
-                 direct3d_view_weights=None, direct3d_view_context=None, direct3d_view_turns=None, **kwargs):
-        # x [B, patch_voxels, tokens, 1] is zero padded to the longest mesh, and rows cycle through the meshes of direct3d_coords.
-        # Uncond rows have an all-zero context, whose cross-attention is out_proj(0), so they skip it.
+                 direct3d_view_weights=None, direct3d_view_context=None, direct3d_view_turns=None,
+                 direct3d_voxels=None, direct3d_voxel_counts=None, **kwargs):
+        # x [B, patch_voxels, tokens, 1], or [B, channels, voxels, 1] for the albedo model, is zero padded to the longest mesh,
+        # and rows cycle through the meshes of direct3d_coords. Uncond rows have an all-zero context, whose cross-attention is
+        # out_proj(0), so they skip it.
         items = direct3d_coords.split(direct3d_coord_counts)
-        # each extra view also predicts x0 with the mesh turned to face it, blended in per patch by the view weights
-        view_weights = direct3d_view_weights.split(direct3d_coord_counts, 1) if direct3d_view_weights is not None else None
+        # the albedo model only has colours in the voxels of its patches that the surface touches, and sees zeros in the others
+        albedo = direct3d_voxels is not None
+        counts = direct3d_voxel_counts if albedo else direct3d_coord_counts
+        voxels = direct3d_voxels.split(counts) if albedo else None
+        # each extra view also predicts x0 with the mesh turned to face it, blended in per patch or voxel by the view weights
+        view_weights = direct3d_view_weights.split(counts, 1) if direct3d_view_weights is not None else None
         grid = direct3d_resolution // self.patch_size
         has_context = context.flatten(1).any(1).tolist()
         if x.shape[0] % len(items):
@@ -290,7 +302,7 @@ class Direct3DV3(nn.Module):
         sigma = (timestep / 1000.0).view(-1, 1, 1)
         parts = []
         for i, coords in enumerate(items):
-            n = coords.shape[0]
+            n = counts[i]
             if n == 0:  # a mesh with nothing left to refine keeps zero velocity
                 continue
             for conditioned in (True, False):
@@ -300,15 +312,22 @@ class Direct3DV3(nn.Module):
                 if len(rows) == x.shape[0]:
                     rows = slice(None)  # a view rather than a copy of the input
                 xi = x[rows, :, :n, 0].transpose(1, 2)
-                x0 = self.forward_orig(xi, timestep[rows], context[rows] if conditioned else None, coords, direct3d_resolution, transformer_options)
-                if view_weights is not None:
+                state = self.fill_patches(xi, voxels[i], coords.shape[0]) if albedo else xi
+                x0 = self.forward_orig(state, timestep[rows], context[rows] if conditioned else None, coords, direct3d_resolution, transformer_options)
+                if albedo:
+                    x0 = x0.view(x0.shape[0], -1, x.shape[1])[:, voxels[i]]
+                # the albedo model's uncond pass barely depends on the orientation, one serves every view
+                if view_weights is not None and (conditioned or not albedo):
                     weights = view_weights[i].unsqueeze(-1)
                     x0 = x0 * (1 - weights.sum(0))
                     for v, (axes, flips) in enumerate(direct3d_view_turns):
-                        xv, cv = self.turn(xi, coords, axes, flips, grid)
+                        xv, cv = self.turn(state, coords, axes, flips, grid)
                         pred = self.forward_orig(xv, timestep[rows], direct3d_view_context[rows, v] if conditioned else None, cv, direct3d_resolution, transformer_options)
                         back = sorted(range(3), key=axes.__getitem__)
-                        x0.addcmul_(self.turn(pred, cv, back, [flips[a] for a in back], grid)[0], weights[v])
+                        pred = self.turn(pred, cv, back, [flips[a] for a in back], grid)[0]
+                        if albedo:
+                            pred = pred.view(pred.shape[0], -1, x.shape[1])[:, voxels[i]]
+                        x0.addcmul_(pred, weights[v])
                 # the model predicts x0; the sampler takes the flow velocity, subtracted in fp32
                 parts.append((rows, n, ((xi.float() - x0.float()) / sigma[rows]).transpose(1, 2)))
         if len(parts) == 1 and parts[0][0] == slice(None) and parts[0][1] == x.shape[2]:  # one mesh, every row in one pass

@@ -832,7 +832,8 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
 
     if f"{key_prefix}decoder.res_blocks.0.compact_proj.weight" in state_dict_keys and f"{key_prefix}decoder.input_proj.weight" in state_dict_keys:  # Direct3D-V3, also matches the Hunyuan 3D 2.1 keys below
         return {"image_model": "direct3d_v3", "depth": count_blocks(state_dict_keys, f"{key_prefix}blocks.{{}}."),
-                "decoder_channels": state_dict[f"{key_prefix}decoder.input_proj.weight"].shape[0]}
+                "decoder_channels": state_dict[f"{key_prefix}decoder.input_proj.weight"].shape[0],
+                "in_channels": state_dict[f"{key_prefix}decoder.final_layer.linear.weight"].shape[0]}
 
     if f"{key_prefix}t_embedder.mlp.2.weight" in state_dict_keys and f"{key_prefix}blocks.0.attn1.k_norm.weight" in state_dict_keys:  # Hunyuan 3D 2.1
         dit_config = {}

@@ -1716,6 +1716,21 @@ class Direct3DV3_1_1(Direct3DV3):
 
     supported_inference_dtypes = [torch.bfloat16, torch.float32]  # the decoder's per-voxel state exceeds the fp16 range
 
+class Direct3DV3_1_1_Texture(Direct3DV3):
+    # albedo: RGB per surface voxel instead of the SDF; its decoder stays in the fp16 range
+    unet_config = {
+        "image_model": "direct3d_v3",
+        "depth": 22,
+        "in_channels": 3,
+    }
+
+    sampling_settings = {
+        "shift": 2.0,
+    }
+
+    memory_usage_factor = 0.05  # counted per surface voxel, of which a patch has about 70
+    latent_format = latent_formats.Direct3DV3Albedo
+
 class TripoSplat(supported_models_base.BASE):
     # Image -> 3D gaussian splat flow denoiser
     unet_config = {
@@ -2897,6 +2912,7 @@ models = [
     CogVideoX_T2V,
     SVD_img2vid,
     Trellis2,
+    Direct3DV3_1_1_Texture,
     Direct3DV3_1_1,
     Direct3DV3,
     DepthAnything3,

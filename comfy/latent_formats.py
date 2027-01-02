@@ -308,6 +308,10 @@ class Direct3DV3(LatentFormat):
     def process_out(self, latent):
         return latent
 
+class Direct3DV3Albedo(Direct3DV3):
+    # RGB (B, 3, voxels, 1) of the voxels the surface touches
+    latent_channels = 3
+
 class Trellis2(LatentFormat):
     latent_channels = 32
 
