@@ -5,7 +5,7 @@ from torch import nn
 from einops import rearrange
 from einops.layers.torch import Rearrange
 import logging
-from typing import Callable, Optional, Tuple
+from typing import Optional, Tuple
 import math
 
 from .position_embedding import VideoRopePosition3DEmb, LearnablePosEmbAxis
@@ -545,47 +545,63 @@ class Block(nn.Module):
             h=H,
             w=W,
         )
-        x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_self_attn_B_T_1_1_D.to(residual_dtype), result_B_T_H_W_D.to(residual_dtype))
 
-        def _x_fn(
-            _x_B_T_H_W_D: torch.Tensor,
-            layer_norm_cross_attn: Callable,
-            _scale_cross_attn_B_T_1_1_D: torch.Tensor,
-            _shift_cross_attn_B_T_1_1_D: torch.Tensor,
-            transformer_options: Optional[dict] = {},
-        ) -> torch.Tensor:
-            _normalized_x_B_T_H_W_D = _fn(
-                _x_B_T_H_W_D, layer_norm_cross_attn, _scale_cross_attn_B_T_1_1_D, _shift_cross_attn_B_T_1_1_D
-            )
-            _result_B_T_H_W_D = rearrange(
-                self.cross_attn(
-                    rearrange(_normalized_x_B_T_H_W_D.to(compute_dtype), "b t h w d -> b (t h w) d"),
-                    crossattn_emb,
-                    rope_emb=rope_emb_L_1_1_D,
-                    transformer_options=transformer_options,
-                ),
-                "b (t h w) d -> b t h w d",
-                t=T,
-                h=H,
-                w=W,
-            )
-            return _result_B_T_H_W_D
+        def _residual_adaln(x, update, gate, norm, scale, shift):
+            update = update.to(residual_dtype)
+            gate = gate.to(residual_dtype)
+            if (
+                fused_residual_adaln is not None
+                and type(norm) in (comfy.ops.disable_weight_init.LayerNorm, comfy.ops.manual_cast.LayerNorm)
+                and norm.weight is None
+                and norm.bias is None
+                and norm.normalized_shape == (D,)
+                and "forward" not in norm.__dict__
+                and norm._compiled_call_impl is None
+                and not norm._forward_hooks
+                and not norm._forward_pre_hooks
+                and not nn.modules.module._global_forward_hooks
+                and not nn.modules.module._global_forward_pre_hooks
+            ):
+                comfy.ops.run_every_op()
+                return fused_residual_adaln(x, update, gate, scale, shift, norm.eps)
+            x = torch.addcmul(x, gate, update)
+            return x, _fn(x, norm, scale, shift)
 
-        result_B_T_H_W_D = _x_fn(
-            x_B_T_H_W_D,
-            self.layer_norm_cross_attn,
-            scale_cross_attn_B_T_1_1_D,
-            shift_cross_attn_B_T_1_1_D,
-            transformer_options=transformer_options,
+        fused_residual_adaln = None
+        if (
+            T == 1
+            and D == 2048
+            and compute_dtype == residual_dtype == torch.bfloat16
+            and x_B_T_H_W_D.is_cuda
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and comfy.quant_ops._CK_AVAILABLE
+        ):
+            ck = comfy.quant_ops.ck
+            if ck.registry.is_available("triton"):
+                fused_residual_adaln = getattr(ck, "gated_residual_adaln", None)
+
+        x_B_T_H_W_D, normalized_x_B_T_H_W_D = _residual_adaln(
+            x_B_T_H_W_D, result_B_T_H_W_D, gate_self_attn_B_T_1_1_D,
+            self.layer_norm_cross_attn, scale_cross_attn_B_T_1_1_D, shift_cross_attn_B_T_1_1_D,
         )
-        x_B_T_H_W_D = torch.addcmul(x_B_T_H_W_D, gate_cross_attn_B_T_1_1_D.to(residual_dtype), result_B_T_H_W_D.to(residual_dtype))
-
-        normalized_x_B_T_H_W_D = _fn(
-            x_B_T_H_W_D,
-            self.layer_norm_mlp,
-            scale_mlp_B_T_1_1_D,
-            shift_mlp_B_T_1_1_D,
-        ).to(compute_dtype)
+        result_B_T_H_W_D = rearrange(
+            self.cross_attn(
+                rearrange(normalized_x_B_T_H_W_D.to(compute_dtype), "b t h w d -> b (t h w) d"),
+                crossattn_emb,
+                rope_emb=rope_emb_L_1_1_D,
+                transformer_options=transformer_options,
+            ),
+            "b (t h w) d -> b t h w d",
+            t=T,
+            h=H,
+            w=W,
+        )
+        x_B_T_H_W_D, normalized_x_B_T_H_W_D = _residual_adaln(
+            x_B_T_H_W_D, result_B_T_H_W_D, gate_cross_attn_B_T_1_1_D,
+            self.layer_norm_mlp, scale_mlp_B_T_1_1_D, shift_mlp_B_T_1_1_D,
+        )
+        normalized_x_B_T_H_W_D = normalized_x_B_T_H_W_D.to(compute_dtype)
         patches = transformer_options.get("patches", {})
         if "mlp_patch" in patches:
             args = {"x": normalized_x_B_T_H_W_D, "transformer_options": transformer_options}
