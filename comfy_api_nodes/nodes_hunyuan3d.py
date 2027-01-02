@@ -16,6 +16,8 @@ from comfy_api_nodes.apis.hunyuan3d import (
     Hunyuan3D36ViewImage,
     Hunyuan3DPolygenMeshRequest,
     Hunyuan3DPolygenMeshResult,
+    Hunyuan3DTextureRequest,
+    Hunyuan3DTextureUrl,
     Hunyuan3DUVFile,
     Hunyuan3DUVRequest,
     Hunyuan3DUVResult,
@@ -921,6 +923,149 @@ class Tencent3DTextureEditNode(IO.ComfyNode):
         )
 
 
+class TencentHunyuan3DTexture36Node(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="TencentHunyuan3DTexture36Node",
+            display_name="Hy3D Texture 3.6",
+            category="partner/3d/Tencent",
+            search_aliases=["Hunyuan3D", "texture edit", "retexture", "texture model", "pbr"],
+            description="Texture a 3D model from one image or from several views of the same subject. "
+            "Shape and size stay as they are; old textures and rigging are not kept, and the UV layout can change. "
+            "Input up to 50 MB.",
+            inputs=[
+                IO.MultiType.Input(
+                    "model_3d",
+                    types=[IO.File3DGLB, IO.File3DOBJ, IO.File3DAny],
+                    tooltip="3D model in GLB or OBJ format.",
+                ),
+                IO.Image.Input("image", tooltip="Front view."),
+                IO.Image.Input("image_left", optional=True),
+                IO.Image.Input("image_right", optional=True),
+                IO.Image.Input("image_back", optional=True),
+                IO.Combo.Input("texture_resolution", options=["2k", "4k", "8k"], default="4k"),
+                IO.Boolean.Input(
+                    "pbr",
+                    default=False,
+                    tooltip="Add metallic, roughness and normal maps to the GLB, and return them as images.",
+                ),
+                IO.Boolean.Input(
+                    "bake_lighting",
+                    default=False,
+                    tooltip="Bake lighting and shadows into the texture. "
+                    "Off keeps flat base colors that relight correctly in 3D apps.",
+                ),
+                IO.Int.Input(
+                    "seed",
+                    default=42,
+                    min=0,
+                    max=2147483647,
+                    display_mode=IO.NumberDisplay.number,
+                    control_after_generate=True,
+                    tooltip="Seed controls whether the node should re-run; "
+                    "results are non-deterministic regardless of seed.",
+                ),
+            ],
+            outputs=[
+                IO.File3DGLB.Output(display_name="GLB"),
+                IO.File3DOBJ.Output(display_name="OBJ"),
+                IO.Image.Output(display_name="texture_image"),
+                IO.Image.Output(display_name="metallic"),
+                IO.Image.Output(display_name="normal"),
+                IO.Image.Output(display_name="roughness"),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(
+                    widgets=["texture_resolution"],
+                    inputs=["image_left", "image_right", "image_back"],
+                ),
+                expr="""
+                (
+                  $multiview := inputs.image_left.connected or inputs.image_right.connected
+                    or inputs.image_back.connected;
+                  $tex8k := widgets.texture_resolution = "8k";
+                  {"type":"usd","usd": $multiview ? ($tex8k ? 1.859 : 1.716) : ($tex8k ? 1.287 : 1.144)}
+                )
+                """,
+            ),
+        )
+
+    SUPPORTED_FORMATS = {"glb", "obj"}
+
+    @classmethod
+    async def execute(
+        cls,
+        model_3d: Types.File3D,
+        image: Input.Image,
+        texture_resolution: str,
+        pbr: bool,
+        bake_lighting: bool,
+        seed: int,
+        image_left: Input.Image | None = None,
+        image_right: Input.Image | None = None,
+        image_back: Input.Image | None = None,
+    ) -> IO.NodeOutput:
+        _ = seed
+        if model_3d is None:
+            raise ValueError("model_3d is empty; choose a model file in the linked loader.")
+        if image is None:
+            raise ValueError("image is empty; the linked node did not return an image.")
+        file_format = model_3d.format.lower()
+        if file_format not in cls.SUPPORTED_FORMATS:
+            raise ValueError(
+                f"Unsupported file format: '{file_format}'. "
+                f"Supported formats: {', '.join(sorted(cls.SUPPORTED_FORMATS))}."
+            )
+        images = {
+            view_type: downscale_image_tensor_by_max_side(img, max_side=4096)
+            for view_type, img in (("front", image), ("left", image_left), ("right", image_right), ("back", image_back))
+            if img is not None
+        }
+        for img in images.values():
+            validate_image_dimensions(img, min_width=129, min_height=129)
+        model_url = await upload_3d_model_to_comfyapi(cls, model_3d, file_format)
+        urls = {
+            view_type: await upload_image_to_comfyapi(cls, img, mime_type="image/webp", total_pixels=4096 * 4096)
+            for view_type, img in images.items()
+        }
+        single = len(urls) == 1
+        result = await router_op(
+            cls,
+            "tencent/hy-3d-texture-3.6",
+            response_model=Hunyuan3D36Result,
+            data=Hunyuan3DTextureRequest(
+                file_3d=Hunyuan3DTextureUrl(url=model_url),
+                image=Hunyuan3DTextureUrl(url=urls["front"]) if single else None,
+                multi_view_images=None
+                if single
+                else [Hunyuan3D36ViewImage(view_type=view_type, view_image_url=url) for view_type, url in urls.items()],
+                texture_resolution=texture_resolution,
+                enable_pbr=pbr,
+                bake_lighting=bake_lighting,
+            ),
+        )
+        files = {f.type: f.url for f in result.data}
+        if not ("glb" in files and "obj" in files):
+            raise ValueError("Tencent did not return both model files.")
+        maps = [
+            await download_url_to_image_tensor(files[name]) if name in files else torch.zeros(1, 1, 1, 3)
+            for name in ("texture_image", "pbr_metallic", "pbr_normal", "pbr_roughness")
+        ]
+        return IO.NodeOutput(
+            await download_url_to_file_3d(files["glb"], "glb"),
+            await download_url_to_file_3d(files["obj"], "obj"),
+            *maps,
+        )
+
+
 class Tencent3DPartNode(IO.ComfyNode):
 
     @classmethod
@@ -1300,6 +1445,7 @@ class TencentHunyuan3DExtension(ComfyExtension):
             TencentHunyuan3D36ImageToModelNode,
             TencentModelTo3DUVNode,
             Tencent3DTextureEditNode,
+            TencentHunyuan3DTexture36Node,
             Tencent3DPartNode,
             TencentSmartTopologyNode,
             TencentHunyuan3DPolygenMesh30Node,
