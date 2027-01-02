@@ -451,5 +451,29 @@ class TestMixedPrecisionOps(unittest.TestCase):
         self.assertEqual(saved_conf["linear_dtype"], "int8")
         self.assertNotIn("quant_group_size", saved_conf)
 
+    def test_convert_old_quants_idempotent_after_prefix_strip(self):
+        """Repeated convert_old_quants after prefix stripping must not recreate stale prefixed .comfy_quant keys."""
+        prefix = "model.diffusion_model."
+        layer = "test_layer"
+        orig_metadata = {
+            "_quantization_metadata": json.dumps({
+                "format_version": 1,
+                "layers": {prefix + layer: {"format": "nvfp4"}},
+            }),
+            "extra": "preserved",
+        }
+        sd = {prefix + layer + ".weight": torch.zeros((1, 1), dtype=torch.uint8)}
+
+        sd, metadata = comfy.utils.convert_old_quants(sd, "", metadata=orig_metadata)
+        self.assertIn("_quantization_metadata", orig_metadata)
+        self.assertNotIn("_quantization_metadata", metadata)
+        self.assertEqual(metadata["extra"], "preserved")
+
+        sd = comfy.utils.state_dict_prefix_replace(sd, {prefix: ""}, filter_keys=True)
+        sd, metadata = comfy.utils.convert_old_quants(sd, "", metadata=metadata)
+
+        comfy_quant_keys = {k for k in sd if k.endswith(".comfy_quant")}
+        self.assertEqual(comfy_quant_keys, {layer + ".comfy_quant"})
+
 if __name__ == "__main__":
     unittest.main()
