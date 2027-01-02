@@ -371,8 +371,9 @@ class GrowMask(IO.ComfyNode):
                            [1, 1, 1],
                            [c, 1, c]])
         mask = mask.reshape((-1, mask.shape[-2], mask.shape[-1]))
+        cpu_mask = mask.to(device="cpu", dtype=torch.float32 if mask.dtype in (torch.float16, torch.bfloat16) else mask.dtype)
         out = []
-        for m in mask:
+        for m in cpu_mask:
             output = m.numpy()
             for _ in range(abs(expand)):
                 if expand < 0:
@@ -381,7 +382,7 @@ class GrowMask(IO.ComfyNode):
                     output = scipy.ndimage.grey_dilation(output, footprint=kernel)
             output = torch.from_numpy(output)
             out.append(output)
-        return IO.NodeOutput(torch.stack(out, dim=0))
+        return IO.NodeOutput(torch.stack(out, dim=0).to(mask))
 
     expand_mask = execute  # TODO: remove
 
