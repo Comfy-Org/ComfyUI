@@ -11,12 +11,18 @@ import safetensors
 import comfy.model_management
 import folder_paths
 from app.database.db import dependencies_available
-from app.model_state import state_path
+from app.model_state import state_path as model_state_path
 from comfy.model_state import METADATA_KEY
 from server import PromptServer
 
 if dependencies_available():
     from app.assets.services.ingest import upload_from_temp_path
+
+
+def state_path(filename):
+    if folder_paths.annotated_filepath(filename)[1] is None:
+        return model_state_path(filename)
+    return folder_paths.get_annotated_filepath(filename)
 
 
 def store_media(files, kind):
@@ -52,11 +58,10 @@ waiters_lock = threading.Lock()
 
 
 def read_chat_history(filename):
-    try:
-        with safetensors.safe_open(state_path(filename), "pt") as file:
-            metadata = file.metadata() or {}
-    except FileNotFoundError:
+    if not filename:
         return []
+    with safetensors.safe_open(state_path(filename), "pt") as file:
+        metadata = file.metadata() or {}
     if METADATA_KEY not in metadata:
         raise ValueError(f"Not a model state file: {filename}")
     history = json.loads(metadata[METADATA_KEY]).get("chat history", [])
@@ -141,7 +146,7 @@ async def get_chat_history(request):
         return web.json_response({"error": "filename is required"}, status=400)
     try:
         history = read_chat_history(filename)
-    except ValueError as error:
+    except (ValueError, OSError, safetensors.SafetensorError) as error:
         return web.json_response({"error": str(error)}, status=400)
     return web.json_response(history, headers={
         "Cache-Control": "no-store",
@@ -150,68 +155,30 @@ async def get_chat_history(request):
 
 
 async def get_chat_files(request):
-    directory = os.path.join(folder_paths.models_dir, "model_states")
     files = []
-    for root, _, names in os.walk(directory):
-        for name in names:
-            path = os.path.join(root, name)
-            if name.endswith(".safetensors") and folder_paths.is_within_directory(directory, path):
-                files.append(os.path.relpath(path, directory).replace(os.sep, "/").removesuffix(".safetensors"))
+    for directory, folder_type in (
+        (folder_paths.get_output_directory(), "output"),
+        (folder_paths.get_input_directory(), "input"),
+        (os.path.join(folder_paths.models_dir, "model_states"), None),
+    ):
+        for root, _, names in os.walk(directory):
+            for name in names:
+                path = os.path.join(root, name)
+                if name.endswith(".safetensors") and folder_paths.is_within_directory(directory, path):
+                    try:
+                        with safetensors.safe_open(path, "pt") as file:
+                            metadata = file.metadata() or {}
+                            if METADATA_KEY not in metadata:
+                                continue
+                            metadata = json.loads(metadata[METADATA_KEY])
+                            if not isinstance(metadata, dict):
+                                continue
+                    except (ValueError, OSError, safetensors.SafetensorError):
+                        continue
+                    filename = os.path.relpath(path, directory).replace(os.sep, "/")
+                    files.append((f"{filename} [{folder_type}]" if folder_type else filename,
+                                  metadata.get("user_metadata", {})))
     return web.json_response(sorted(files), headers={"Cache-Control": "no-store"})
-
-
-async def create_chat(request):
-    try:
-        body = await request.json()
-    except ValueError:
-        body = None
-    if not isinstance(body, dict) or not isinstance(body.get("filename"), str) or not body["filename"].strip():
-        return web.json_response({"error": "expected a nonempty JSON string filename"}, status=400)
-    try:
-        path = state_path(body["filename"])
-    except ValueError as error:
-        return web.json_response({"error": str(error)}, status=400)
-    try:
-        with open(path, "xb") as file:
-            file.write(safetensors.serialize({}, metadata={METADATA_KEY: json.dumps({"chat history": []})}))
-    except FileExistsError:
-        return web.json_response({"error": "A model state with this filename already exists"}, status=409)
-    return web.json_response({"filename": body["filename"]}, status=201)
-
-
-async def reset_chat(request):
-    try:
-        body = await request.json()
-    except ValueError:
-        body = None
-    if not isinstance(body, dict) or not isinstance(body.get("filename"), str):
-        return web.json_response({"error": "expected a JSON string filename"}, status=400)
-    try:
-        path = state_path(body["filename"])
-    except ValueError as error:
-        return web.json_response({"error": str(error)}, status=400)
-    running, queued = PromptServer.instance.prompt_queue.get_current_queue_volatile()
-    for item in running + queued:
-        for node in item[2].values():
-            if node["class_type"] not in ("Chat", "SaveModelState"):
-                continue
-            filename = node["inputs"].get("filename")
-            # A connected filename is not known until execution.
-            if isinstance(filename, list):
-                return web.json_response({"error": "Finish or stop model-state writes before resetting"}, status=409)
-            if not isinstance(filename, str):
-                continue
-            try:
-                active_path = state_path(filename)
-            except ValueError:
-                continue
-            if active_path == path:
-                return web.json_response({"error": "Finish or stop this chat turn before resetting"}, status=409)
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    return web.json_response({"filename": body["filename"]})
 
 
 def add_routes(routes):
@@ -219,5 +186,3 @@ def add_routes(routes):
     routes.get("/chat/waiting")(get_chat_waiting)
     routes.get("/chat/history")(get_chat_history)
     routes.get("/chat/files")(get_chat_files)
-    routes.post("/chat/files")(create_chat)
-    routes.post("/chat/reset")(reset_chat)

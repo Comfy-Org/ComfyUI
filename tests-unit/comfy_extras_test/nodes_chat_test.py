@@ -1,6 +1,7 @@
 import asyncio
 import copy
 import json
+import threading
 from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
@@ -27,11 +28,11 @@ import comfy.model_management
 from app import chat
 from app.assets.database.models import Base
 from app.assets.services import asset_management, ingest
-from app.model_state import state_path
 from comfy.model_state import METADATA_KEY, ModelState
 from comfy.text_encoders.token_stream import report_generated_tokens
 from comfy_api.latest import InputImpl, Types
 from comfy_extras.nodes_chat import Chat, ChatInput, save_media
+from comfy_extras.nodes_model_state import OpenModelState
 from comfy_extras.nodes_string import RegexExtract
 from comfy_extras.nodes_textgen import TextGenerateV2
 from server import PromptServer
@@ -63,6 +64,7 @@ class Clip:
 
     def generate(self, tokens, state, **kwargs):
         assert "chat history" not in state.metadata
+        assert "user_metadata" not in state.metadata
         turn = state.metadata.get("turn", 0) + 1
         self.turns.append(turn)
         state.metadata.update(turn=turn, pending=[self.reply])
@@ -134,8 +136,10 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(PromptServer, "instance", fake, raising=False)
     monkeypatch.setattr(folder_paths, "models_dir", str(tmp_path / "models"))
     monkeypatch.setattr(folder_paths, "temp_directory", str(tmp_path / "temp"))
+    monkeypatch.setattr(folder_paths, "output_directory", str(tmp_path / "output"))
+    monkeypatch.setattr(folder_paths, "input_directory", str(tmp_path / "input"))
     (tmp_path / "temp").mkdir()
-    for node in (ChatInput, Chat, RegexExtract, TextGenerateV2):
+    for node in (ChatInput, Chat, OpenModelState, RegexExtract, TextGenerateV2):
         monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, node.GET_SCHEMA().node_id, node)
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestLoader", Loader)
     monkeypatch.setitem(nodes.NODE_CLASS_MAPPINGS, "TestMedia", Media)
@@ -155,7 +159,9 @@ def prompt(media=False):
             "max_length": 64, "thinking": False, "sampling_mode": "off", "mtp": "off",
         }},
         "4": {"class_type": "Chat", "inputs": {
-            "text": ["3", 0], "model_state": ["3", 2], "filename": "test", "user_message": ["2", 0],
+            "text": ["3", 0], "model_state": ["3", 2], "filename": "",
+            "filename_prefix": "chat/test",
+            "user_message": ["2", 0],
         }},
     }
     if media:
@@ -166,6 +172,15 @@ def prompt(media=False):
         result["6"] = {"class_type": "TestMedia", "inputs": {"prompt": ["5", 1]}}
         result["4"]["inputs"]["media.media0"] = ["6", 0]
     return result
+
+
+def snapshot_prompt():
+    return {
+        "1": {"class_type": "OpenModelState", "inputs": {"filename": "test", "mode": "create state"}},
+        "4": {"class_type": "Chat", "inputs": {
+            "text": "saved reply", "filename": "", "filename_prefix": "chat/test", "model_state": ["1", 0],
+        }},
+    }
 
 
 async def wait_for(condition):
@@ -202,25 +217,55 @@ async def run_turn(server, client, graph, prompt_id, text, executor=None):
     run = await asyncio.wait_for(task, 20)
     assert run.success, run.status_messages
     assert (await client.post("/chat/input", json=body)).status == 404
+    saved = run.history_result["outputs"]["4"]["files"][0]
+    graph["4"]["inputs"]["filename"] = f'{saved["subfolder"]}/{saved["filename"]} [output]'
     return executor
 
 
-def test_native_generation_saves_two_turns_and_streams_before_terminal_output(server):
+def saved_filename(server, prompt_id=None):
+    outputs = [data["output"]["files"][0] for event, data, _ in server.events
+               if event == "executed" and "files" in data["output"]
+               and (prompt_id is None or data["prompt_id"] == prompt_id)]
+    saved = outputs[-1]
+    return f'{saved["subfolder"]}/{saved["filename"]} [output]'
+
+
+def initial_state(metadata, tensors=None):
+    directory = Path(folder_paths.get_output_directory())
+    filename = f"initial-{len(list(directory.glob('initial-*.safetensors')))}.safetensors [output]"
+    path = Path(chat.state_path(filename))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    asyncio.run(ModelState(tensors=tensors, metadata=metadata).save_async(str(path)))
+    return filename
+
+
+@pytest.mark.parametrize("filename_prefix", ["chat/test", None])
+def test_native_generation_saves_two_turns_and_streams_before_terminal_output(server, filename_prefix):
     Loader.clip = Clip()
+    graph = prompt()
+    if filename_prefix is None:
+        del graph["4"]["inputs"]["filename_prefix"]
+    expected_prefix = filename_prefix or "chat/chat-001"
 
     async def test(client):
-        executor = await run_turn(server, client, prompt(), "first", "hello")
-        await run_turn(server, client, prompt(), "second", "remember me", executor)
+        executor = await run_turn(server, client, graph, "first", "hello")
+        await run_turn(server, client, graph, "second", "remember me", executor)
     asyncio.run(routes(test))
-    state = ModelState.open(state_path("test"))
+    filename = saved_filename(server)
+    state = ModelState.open(chat.state_path(filename))
     assert state.metadata["turn"] == 2 and state.tensors["counter"].item() == 2
+    assert state.metadata["user_metadata"] == {}
     assert Loader.clip.turns == [1, 2]
-    history = chat.read_chat_history("test")
+    history = chat.read_chat_history(filename)
     assert [(m["kind"], m["text"]) for m in history] == [
         ("user", "hello"), ("assistant", "hello"), ("user", "remember me"), ("assistant", "hello"),
     ]
-    with safetensors.safe_open(state_path("test"), "pt") as file:
+    with safetensors.safe_open(chat.state_path(filename), "pt") as file:
         assert json.loads(file.metadata()[METADATA_KEY])["chat history"] == history
+    first = saved_filename(server, "first")
+    assert first == f"{expected_prefix}_00001_.safetensors [output]"
+    assert filename == f"{expected_prefix}_00002_.safetensors [output]"
+    assert len(chat.read_chat_history(first)) == 2
     preview = next(i for i, (event, data, _) in enumerate(server.events)
                    if event == "progress_text" and data["nodeId"] == "3" and data["text"] == "hello")
     final = next(i for i, (event, data, _) in enumerate(server.events)
@@ -231,32 +276,169 @@ def test_native_generation_saves_two_turns_and_streams_before_terminal_output(se
 
 def test_history_only_state_does_not_initialize_inference(server):
     earlier = [{"message_id": "earlier", "kind": "user", "text": "previous message"}]
-    ModelState(metadata={"chat history": earlier}).save(state_path("test"))
+    graph = prompt()
+    graph["4"]["inputs"]["filename"] = initial_state({
+        "chat history": earlier, "user_metadata": {"conversation_name": "test", "message_index": 7},
+    })
     Loader.clip = Clip()
-    asyncio.run(routes(lambda client: run_turn(server, client, prompt(), "new", "hello")))
+    asyncio.run(routes(lambda client: run_turn(server, client, graph, "new", "hello")))
     assert Loader.clip.turns == [1]
-    assert chat.read_chat_history("test")[0] == earlier[0]
+    assert chat.read_chat_history(saved_filename(server))[0] == earlier[0]
+
+
+@pytest.mark.parametrize("filename", ["legacy", "legacy.safetensors"])
+def test_loading_legacy_model_state_names_preserves_extension_handling(server, filename):
+    Loader.clip = Clip()
+    path = chat.state_path("legacy")
+    asyncio.run(ModelState(metadata={"turn": 4}, tensors={"counter": torch.tensor([4])}).save_async(path))
+    graph = prompt()
+    graph["4"]["inputs"]["filename"] = filename
+    asyncio.run(routes(lambda client: run_turn(server, client, graph, "legacy", "continue")))
+    assert Loader.clip.turns == [5]
+
+
+def test_overlapping_saves_reserve_different_numbered_files(server, monkeypatch):
+    original = comfy.model_state._save_tensors
+    writers = threading.Barrier(2, timeout=5)
+
+    def save(tensors, path, metadata):
+        writers.wait()
+        original(tensors, path, metadata)
+    monkeypatch.setattr(comfy.model_state, "_save_tensors", save)
+    graph = snapshot_prompt()
+    graph["5"] = copy.deepcopy(graph["4"])
+    graph["5"]["inputs"]["text"] = "another reply"
+
+    async def test():
+        valid, error, outputs, _ = await execution.validate_prompt("overlap", graph, None)
+        assert valid, error
+        executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+        run = await asyncio.to_thread(executor.execute, graph, "overlap", {"client_id": "rattus"}, outputs)
+        assert run.success, run.status_messages
+        saved = [run.history_result["outputs"][node]["files"][0] for node in ("4", "5")]
+        assert {item["filename"] for item in saved} == {"test_00001_.safetensors", "test_00002_.safetensors"}
+        assert [chat.read_chat_history(f'chat/{item["filename"]} [output]')[0]["text"] for item in saved] == [
+            "saved reply", "another reply",
+        ]
+    asyncio.run(test())
+
+
+def test_failed_save_removes_reservation_and_returns_no_saved_file(server, monkeypatch, tmp_path):
+    def fail(*args):
+        raise OSError("disk full")
+    monkeypatch.setattr(comfy.model_state, "_save_tensors", fail)
+    graph = snapshot_prompt()
+
+    async def test():
+        valid, error, outputs, _ = await execution.validate_prompt("failure", graph, None)
+        assert valid, error
+        executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+        run = await asyncio.to_thread(executor.execute, graph, "failure", {"client_id": "rattus"}, outputs)
+        assert not run.success
+        assert "disk full" in str(run.status_messages)
+        assert not any(data["output"].get("files") for event, data, _ in server.events if event == "executed")
+        assert not list((tmp_path / "output").rglob("*.safetensors"))
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_save_prefix_cannot_escape_output_directory(server, tmp_path, symlink):
+    prefix = "../escape"
+    if symlink:
+        output = tmp_path / "output"
+        output.mkdir()
+        (output / "link").symlink_to(tmp_path, target_is_directory=True)
+        prefix = "link/escape"
+    graph = snapshot_prompt()
+    graph["4"]["inputs"]["filename_prefix"] = prefix
+
+    async def test():
+        valid, error, outputs, _ = await execution.validate_prompt("escape", graph, None)
+        assert valid, error
+        executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+        run = await asyncio.to_thread(executor.execute, graph, "escape", {"client_id": "rattus"}, outputs)
+        assert not run.success
+        assert "outside the output folder" in str(run.status_messages)
+        assert not list(tmp_path.glob("escape*.safetensors"))
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("filename,expected_error", [
+    ("missing.safetensors [output]", "FileNotFoundError"),
+    ("../../escape.safetensors [output]", "Invalid file path"),
+])
+def test_missing_snapshot_does_not_silently_start_a_new_conversation(server, tmp_path, filename, expected_error):
+    Loader.clip = Clip()
+    graph = prompt()
+    graph["4"]["inputs"]["filename"] = filename
+
+    async def test():
+        valid, error, outputs, _ = await execution.validate_prompt("missing", graph, None)
+        assert valid, error
+        executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+        run = await asyncio.to_thread(executor.execute, graph, "missing", {"client_id": "rattus"}, outputs)
+        assert not run.success
+        assert expected_error in str(run.status_messages)
+        assert not list((tmp_path / "output").rglob("*.safetensors"))
+    asyncio.run(test())
+
+
+def test_chat_without_model_state_remains_display_only(server, tmp_path):
+    async def test():
+        graph = {"4": {"class_type": "Chat", "inputs": {
+            "text": "display only", "filename": "missing.safetensors [output]", "filename_prefix": "ignored",
+        }}}
+        valid, error, outputs, _ = await execution.validate_prompt("display", graph, None)
+        assert valid, error
+        executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+        run = await asyncio.to_thread(executor.execute, graph, "display", {"client_id": "rattus"}, outputs)
+        assert run.success, run.status_messages
+        assert run.history_result["outputs"]["4"]["files"] == []
+        assert run.history_result["outputs"]["4"]["chat"][0]["text"] == "display only"
+        assert not list((tmp_path / "output").rglob("*.safetensors"))
+    asyncio.run(test())
+
+
+def test_two_runs_from_one_snapshot_create_independent_branches(server):
+    Loader.clip = Clip()
+    graph = prompt()
+
+    async def test(client):
+        executor = await run_turn(server, client, graph, "parent", "start")
+        left = copy.deepcopy(graph)
+        right = copy.deepcopy(graph)
+        parent = graph["4"]["inputs"]["filename"]
+        original = Path(chat.state_path(parent)).read_bytes()
+        await run_turn(server, client, left, "left", "left branch", executor)
+        await run_turn(server, client, right, "right", "right branch", executor)
+        assert Path(chat.state_path(parent)).read_bytes() == original
+        assert left["4"]["inputs"]["filename"] != right["4"]["inputs"]["filename"]
+
+    asyncio.run(routes(test))
+    left, right = saved_filename(server, "left"), saved_filename(server, "right")
+    assert [m["text"] for m in chat.read_chat_history(left)] == ["start", "hello", "left branch", "hello"]
+    assert [m["text"] for m in chat.read_chat_history(right)] == ["start", "hello", "right branch", "hello"]
+    assert left == "chat/test_00002_.safetensors [output]"
+    assert right == "chat/test_00003_.safetensors [output]"
 
 
 def test_history_reads_only_header_and_accepts_older_states(server, monkeypatch):
     history = [{"message_id": "saved", "kind": "assistant", "text": "Saved conversation"}]
-    ModelState(tensors={"cache": torch.zeros(4)}, metadata={"chat history": history}).save(state_path("test"))
-    ModelState(metadata={}).save(state_path("older"))
+    filename = initial_state({"chat history": history}, {"cache": torch.zeros(4)})
+    older = initial_state({})
 
     def no_load(*args, **kwargs):
         raise AssertionError("History must not load KV tensors")
     monkeypatch.setattr(ModelState, "open", no_load)
 
     async def test(client):
-        response = await client.get("/chat/history", params={"filename": "test"})
+        response = await client.get("/chat/history", params={"filename": filename})
         assert response.headers["Cache-Control"] == "no-store"
         assert response.headers["X-Comfy-Assets-Enabled"] == "false"
         assert await response.json() == history
-        updated = history + [{"message_id": "new", "kind": "user", "text": "A later turn"}]
-        ModelState(metadata={"chat history": updated}).save(state_path("test"))
-        assert await (await client.get("/chat/history", params={"filename": "test"})).json() == updated
-        assert await (await client.get("/chat/history", params={"filename": "older"})).json() == []
-        assert await (await client.get("/chat/history", params={"filename": "missing"})).json() == []
+        assert await (await client.get("/chat/history", params={"filename": older})).json() == []
+        assert await (await client.get("/chat/history", params={"filename": ""})).json() == []
+        assert (await client.get("/chat/history", params={"filename": "missing"})).status == 400
         assert (await client.get("/chat/history", params={"filename": "../../escape"})).status == 400
         assert (await client.get("/chat/history")).status == 400
     asyncio.run(routes(test))
@@ -329,7 +511,7 @@ def test_tagged_branches_reconstruct_interleaved_media_and_keep_batches(server, 
             with Image.open(tmp_path / "temp" / item["filename"]) as image:
                 assert image.getpixel((0, 0)) == expected
     assert (tmp_path / "temp" / replacements[1]["items"][0]["filename"]).stat().st_size > 0
-    assert chat.read_chat_history("test")[-1]["media_tags"] == ["video1", "image1", "image2", "audio1"]
+    assert chat.read_chat_history(saved_filename(server))[-1]["media_tags"] == ["video1", "image1", "image2", "audio1"]
 
 
 def test_saved_chat_media_uses_assets_hashes(server, monkeypatch, tmp_path):
@@ -347,7 +529,8 @@ def test_saved_chat_media_uses_assets_hashes(server, monkeypatch, tmp_path):
     monkeypatch.setattr(asset_management, "create_session", session)
     Loader.clip = Clip("😀 <image>cat</image> and <image>dog</image>")
     asyncio.run(routes(lambda client: run_turn(server, client, prompt(media=True), "media", "hi")))
-    history = chat.read_chat_history("test")
+    filename = saved_filename(server)
+    history = chat.read_chat_history(filename)
     saved = history[-1]
     assert len(saved["replacements"]) == 2
     hashes = [item["items"][0]["filename"] for item in saved["replacements"]]
@@ -361,15 +544,24 @@ def test_saved_chat_media_uses_assets_hashes(server, monkeypatch, tmp_path):
     assert not list((tmp_path / "temp").glob("*.png"))
     assert (tmp_path / "temp").is_dir()
     assert all(item["items"][0]["type"] == "output" for item in saved["replacements"])
-    with safetensors.safe_open(state_path("test"), "pt") as file:
+    with safetensors.safe_open(chat.state_path(filename), "pt") as file:
         assert json.loads(file.metadata()[METADATA_KEY])["chat history"][-1] == saved
     engine.dispose()
 
 
-def test_chat_files_list_and_create_without_overwriting_states(server, monkeypatch):
-    ModelState(metadata={}).save(state_path("chat-002"))
-    ModelState(metadata={}).save(state_path("folder/other"))
-    original = Path(state_path("chat-002")).read_bytes()
+def test_chat_files_list_all_model_states_and_opaque_metadata_without_loading_tensors(server, monkeypatch, tmp_path):
+    metadata = {"conversation_name": [], "message_index": -123, "custom": {"value": True}}
+    filename = initial_state({"user_metadata": metadata})
+    original = Path(chat.state_path(filename)).read_bytes()
+    for directory, name in (("input", "uploaded.safetensors"), ("models/model_states", "saved.safetensors")):
+        path = tmp_path / directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        asyncio.run(ModelState().save_async(str(path)))
+    safetensors.torch.save_file({}, str(tmp_path / "output" / "unrelated.safetensors"))
+    for index, value in enumerate(("not json", "[]")):
+        safetensors.torch.save_file({}, str(tmp_path / "output" / f"invalid-{index}.safetensors"),
+                                    metadata={METADATA_KEY: value})
+    (tmp_path / "output" / "reserved_00001_.safetensors").touch()
 
     def no_load(*args, **kwargs):
         raise AssertionError("Listing chats must not load state tensors")
@@ -378,59 +570,78 @@ def test_chat_files_list_and_create_without_overwriting_states(server, monkeypat
     async def test(client):
         response = await client.get("/chat/files")
         assert response.headers["Cache-Control"] == "no-store"
-        assert await response.json() == ["chat-002", "folder/other"]
-        response = await client.post("/chat/files", json={"filename": "chat-003"})
-        assert response.status == 201
-        assert await response.json() == {"filename": "chat-003"}
-        assert chat.read_chat_history("chat-003") == []
-        assert await (await client.get("/chat/files")).json() == ["chat-002", "chat-003", "folder/other"]
-        assert (await client.post("/chat/files", json={"filename": "chat-002.safetensors"})).status == 409
-        assert Path(state_path("chat-002")).read_bytes() == original
-        for body in ({}, {"filename": ""}, {"filename": 1}, {"filename": "../../escape"}):
-            assert (await client.post("/chat/files", json=body)).status == 400
-        assert (await client.post("/chat/files", data="not json")).status == 400
+        assert await response.json() == [
+            [filename, metadata], ["saved.safetensors", {}], ["uploaded.safetensors [input]", {}],
+        ]
+        assert Path(chat.state_path(filename)).read_bytes() == original
+        assert (await client.post("/chat/files", json={})).status == 405
+        assert (await client.post("/chat/reset", json={})).status == 404
     asyncio.run(routes(test))
 
 
-def test_reset_clears_only_selected_state_and_next_turn_starts_fresh(server):
+def test_chat_metadata_round_trips_without_interpreting_or_incrementing_fields(server):
     Loader.clip = Clip()
-    path = Path(state_path("test"))
-    other = Path(state_path("other"))
+    graph = prompt()
+    metadata = {"conversation_name": "Trip 🌸 / %year%", "message_index": 37, "custom": {"values": [1, True, None]}}
+    graph["4"]["inputs"]["metadata"] = json.dumps(metadata)
+    graph["4"]["inputs"]["filename_prefix"] = "unrelated/snapshot"
 
     async def test(client):
-        executor = await run_turn(server, client, prompt(), "first", "hello")
-        other.write_bytes(b"keep")
-        assert (await client.post("/chat/reset", json={"filename": "test"})).status == 200
-        assert not path.exists() and other.read_bytes() == b"keep"
-        assert await (await client.get("/chat/history", params={"filename": "test"})).json() == []
-        await run_turn(server, client, prompt(), "second", "again", executor)
+        executor = await run_turn(server, client, graph, "first", "hello")
+        first = saved_filename(server)
+        first_bytes = Path(chat.state_path(first)).read_bytes()
+        await run_turn(server, client, graph, "second", "continue", executor)
+        second = saved_filename(server)
+        assert first != second
+        assert Path(chat.state_path(first)).read_bytes() == first_bytes
+        for filename in (first, second):
+            with safetensors.safe_open(chat.state_path(filename), "pt") as file:
+                assert json.loads(file.metadata()[METADATA_KEY])["user_metadata"] == metadata
+        outputs = [data["output"]["files"][0] for event, data, _ in server.events if event == "executed"]
+        assert [saved["metadata"] for saved in outputs] == [metadata, metadata]
+        assert await (await client.get("/chat/files")).json() == [[first, metadata], [second, metadata]]
+    asyncio.run(routes(test))
+
+
+@pytest.mark.parametrize("metadata", ["not json", "[]"])
+def test_invalid_metadata_does_not_write_a_snapshot(server, tmp_path, metadata):
+    graph = snapshot_prompt()
+    graph["4"]["inputs"]["metadata"] = metadata
+
+    async def test():
+        valid, error, outputs, _ = await execution.validate_prompt("invalid-metadata", graph, None)
+        assert valid, error
+        executor = execution.PromptExecutor(server, cache_type=False, cache_args={"ram": 0, "ram_inactive": 0})
+        run = await asyncio.to_thread(executor.execute, graph, "invalid-metadata", {"client_id": "rattus"}, outputs)
+        assert not run.success
+        assert not list((tmp_path / "output").rglob("*.safetensors"))
+    asyncio.run(test())
+
+
+def test_clearing_selected_file_starts_fresh_and_preserves_previous_state(server):
+    Loader.clip = Clip()
+    graph = prompt()
+
+    async def test(client):
+        executor = await run_turn(server, client, graph, "first", "hello")
+        previous = graph["4"]["inputs"]["filename"]
+        original = Path(chat.state_path(previous)).read_bytes()
+        graph["4"]["inputs"]["filename"] = ""
+        await run_turn(server, client, graph, "second", "again", executor)
+        assert Path(chat.state_path(previous)).read_bytes() == original
     asyncio.run(routes(test))
     assert Loader.clip.turns == [1, 1]
-    assert [m["text"] for m in chat.read_chat_history("test")] == ["again", "hello"]
-
-
-@pytest.mark.parametrize("queued", [False, True])
-@pytest.mark.parametrize("kind", ["Chat", "SaveModelState"])
-def test_reset_rejects_running_and_queued_writes(server, queued, kind):
-    item = (0, "active", {"4": {"class_type": kind, "inputs": {"filename": "test"}}}, {}, ["4"])
-    server.prompt_queue.get_current_queue_volatile = lambda: ([], [item]) if queued else ([item], [])
-
-    async def test(client):
-        assert (await client.post("/chat/reset", json={"filename": "test.safetensors"})).status == 409
-        assert (await client.post("/chat/reset", json={"filename": "other"})).status == 200
-    asyncio.run(routes(test))
+    assert [m["text"] for m in chat.read_chat_history(saved_filename(server))] == ["again", "hello"]
 
 
 def test_invalid_routes_and_history(server):
-    ModelState(metadata={"chat history": "bad"}).save(state_path("test"))
+    filename = initial_state({"chat history": "bad"})
 
     async def test(client):
-        for route in ("input", "reset"):
-            for body in ("not json", "[]", '{"filename": 3}'):
-                assert (await client.post(f"/chat/{route}", data=body)).status == 400
+        for body in ("not json", "[]", '{"filename": 3}'):
+            assert (await client.post("/chat/input", data=body)).status == 400
         assert (await client.get("/chat/waiting")).status == 400
-        assert (await client.get("/chat/history", params={"filename": "test"})).status == 400
-        assert (await client.post("/chat/reset", json={"filename": "../../escape"})).status == 400
+        assert (await client.get("/chat/history", params={"filename": filename})).status == 400
     asyncio.run(routes(test))
 
 
