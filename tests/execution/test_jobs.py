@@ -2,6 +2,7 @@
 
 import pytest
 
+from comfy_execution import jobs
 from comfy_execution.jobs import (
     JobStatus,
     is_previewable,
@@ -9,6 +10,7 @@ from comfy_execution.jobs import (
     normalize_history_item,
     normalize_output_item,
     normalize_outputs,
+    get_all_jobs,
     get_job_create_times,
     get_outputs_summary,
     count_previewable_outputs,
@@ -494,6 +496,86 @@ class TestApplySorting:
         ]
         result = apply_sorting(jobs, 'execution_duration', 'asc')
         assert result[0]['id'] == 'b'  # None treated as 0, comes first
+
+
+class TestGetAllJobs:
+    @staticmethod
+    def history_item(job_id, workflow_id, created, start, end, terminal):
+        return {
+            'prompt': (
+                0, job_id, {},
+                {'create_time': created, 'extra_pnginfo': {'workflow': {'id': workflow_id}}},
+                [],
+            ),
+            'outputs': {'7': {'images': [
+                {'filename': f'{job_id}.png', 'type': 'output', 'subfolder': ''}
+            ]}},
+            'status': {
+                'status_str': 'success' if terminal == 'execution_success' else 'error',
+                'messages': [
+                    ('execution_start', {'timestamp': start}),
+                    (terminal, {'timestamp': end}),
+                ],
+            },
+        }
+
+    @pytest.mark.parametrize(
+        'statuses,workflow,sort_by,order,offset,limit,ids,total',
+        [
+            (None, None, 'created_at', 'desc', 0, 4,
+             ['running', 'cancelled', 'first', 'second'], 6),
+            (None, None, 'created_at', 'asc', 1, None,
+             ['failed', 'first', 'second', 'cancelled', 'running'], 6),
+            ([JobStatus.COMPLETED, JobStatus.CANCELLED], 'one', 'execution_duration',
+             'desc', 1, 1, ['cancelled'], 3),
+            ([JobStatus.FAILED], None, 'execution_duration', 'asc', 2, 1, [], 1),
+            ([JobStatus.PENDING], None, 'created_at', 'desc', 0, 1, ['pending'], 1),
+            ([], None, 'created_at', 'desc', 0, 1, [], 0),
+        ],
+    )
+    def test_page_only_summarizes_returned_history(
+        self, monkeypatch, statuses, workflow, sort_by, order, offset, limit, ids, total
+    ):
+        history = {
+            'first': self.history_item('first', 'one', 5, 10, 30, 'execution_success'),
+            'second': self.history_item('second', 'one', 5, 10, 20, 'execution_success'),
+            'failed': self.history_item('failed', 'two', 2, 10, 100, 'execution_error'),
+            'cancelled': self.history_item('cancelled', 'one', 6, 10, 25, 'execution_interrupted'),
+        }
+        running = [(4, 'running', {}, {'create_time': 7}, [])]
+        queued = [(5, 'pending', {}, {'create_time': 1}, [])]
+        expected = {
+            **{job_id: normalize_history_item(job_id, item) for job_id, item in history.items()},
+            'running': normalize_queue_item(running[0], JobStatus.IN_PROGRESS),
+            'pending': normalize_queue_item(queued[0], JobStatus.PENDING),
+        }
+
+        calls = []
+        summary = jobs.get_outputs_summary
+        count = jobs.count_previewable_outputs
+
+        def summarize(outputs):
+            calls.append(('preview', outputs['7']['images'][0]['filename']))
+            return summary(outputs)
+
+        def count_previewable(outputs):
+            calls.append(('count', outputs['7']['images'][0]['filename']))
+            return count(outputs)
+
+        monkeypatch.setattr(jobs, 'get_outputs_summary', summarize)
+        monkeypatch.setattr(jobs, 'count_previewable_outputs', count_previewable)
+
+        result, actual_total = get_all_jobs(
+            running, queued, history, statuses, workflow, sort_by, order, limit, offset
+        )
+
+        assert actual_total == total
+        assert result == [expected[job_id] for job_id in ids]
+        assert calls == [
+            (operation, f'{job_id}.png')
+            for job_id in ids if job_id in history
+            for operation in ('preview', 'count')
+        ]
 
 
 class TestGetJobCreateTimes:
