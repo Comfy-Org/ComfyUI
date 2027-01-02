@@ -4,6 +4,7 @@ import ast
 import importlib
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -79,11 +80,15 @@ def test_debug_hang_interval_reports_a_waiting_custom_node(tmp_path):
     (pack,) = (tmp_path / "custom_nodes").iterdir()
     script = pack / "prestartup_script.py"
     script.write_text("import time\ntime.sleep(3)\nraise SystemExit(0)\n")
-    main = Path(__file__).resolve().parents[1] / "main.py"
+    # main.py reads extra_model_paths.yaml beside itself even with --base-directory.
+    root = Path(__file__).resolve().parents[1]
+    main = tmp_path / "main.py"
+    shutil.copyfile(root / "main.py", main)
     result = subprocess.run(
         [sys.executable, str(main), "--cpu", "--offline", "--base-directory", str(tmp_path),
          "--debug-hang-interval", "1", "--disable-all-custom-nodes",
          "--whitelist-custom-nodes", pack.name],
+        env={**os.environ, "PYTHONPATH": str(root)},
         capture_output=True, text=True, timeout=90, check=True,
     )
 
