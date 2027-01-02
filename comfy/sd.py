@@ -2143,7 +2143,8 @@ def load_text_encoder_state_dicts(state_dicts=[], embedding_directory=None, clip
         elif te_model in (TEModel.QWEN35_08B, TEModel.QWEN35_2B, TEModel.QWEN35_4B, TEModel.QWEN35_9B, TEModel.QWEN35_27B):
             clip_data[0] = comfy.utils.state_dict_prefix_replace(clip_data[0], {"model.language_model.": "model.", "model.visual.": "visual.", "lm_head.": "model.lm_head."})
             if clip_type == CLIPType.MOSS_IMAGE and te_model == TEModel.QWEN35_9B:  # MOSS-Image: stock Qwen3.5-9B, last hidden state, open think block.
-                clip_target.clip = comfy.text_encoders.moss_image.te(**llama_detect(clip_data), mtp="mtp.fc.weight" in clip_data[0])
+                clip_target.clip = comfy.text_encoders.moss_image.te(**llama_detect(clip_data), mtp="mtp.fc.weight" in clip_data[0],
+                    vocab_size=clip_data[0]["model.embed_tokens.weight"].shape[0], tokenizer_json=tokenizer_data.get("qwen35_9b_tokenizer_json"))
                 clip_target.tokenizer = comfy.text_encoders.moss_image.MOSSImageTokenizer
             elif clip_type == CLIPType.PAN2 and te_model == TEModel.QWEN35_9B:  # PAN 2: stock Qwen3.5-9B, layer 30 of 32, the caption span after the system turn.
                 clip_target.clip = comfy.text_encoders.pan2.te(**llama_detect(clip_data), mtp="mtp.fc.weight" in clip_data[0])

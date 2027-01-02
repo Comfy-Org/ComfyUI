@@ -1,5 +1,6 @@
 import comfy.text_encoders.qwen35
 from comfy import sd1_clip
+from comfy.text_encoders.tokenizer import tokenizer_from_json
 
 
 class MOSSImageTokenizer(comfy.text_encoders.qwen35.Qwen35ImageTokenizer):
@@ -19,13 +20,19 @@ class MOSSImageTEModel(sd1_clip.SD1ClipModel):
         super().__init__(device=device, dtype=dtype, name="qwen35_9b", clip_model=clip_model, model_options=model_options)
 
 
-def te(dtype_llama=None, llama_quantization_metadata=None, mtp=False):
+def te(dtype_llama=None, llama_quantization_metadata=None, mtp=False, vocab_size=comfy.text_encoders.qwen35.Qwen35Config.vocab_size, tokenizer_json=None):
+    config = {"vocab_size": vocab_size}
+    if tokenizer_json is not None:
+        vocab = tokenizer_from_json(tokenizer_json).get_vocab()
+        config["stop_tokens"] = [vocab["<|endoftext|>"], vocab["<|im_end|>"]]
+
     class MOSSImageTEModel_(MOSSImageTEModel):
         def __init__(self, device="cpu", dtype=None, model_options={}):
             if dtype_llama is not None:
                 dtype = dtype_llama
+            model_options = model_options.copy()
+            model_options["qwen35_9b_model_config"] = {**config, **model_options.get("qwen35_9b_model_config", {})}
             if llama_quantization_metadata is not None:
-                model_options = model_options.copy()
                 model_options["quantization_metadata"] = llama_quantization_metadata
             super().__init__(device=device, dtype=dtype, model_options=model_options, mtp=mtp)
     return MOSSImageTEModel_
