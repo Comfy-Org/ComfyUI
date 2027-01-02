@@ -19,6 +19,7 @@ from comfy_api_nodes.apis.quiver import (
 )
 from comfy_api_nodes.util import (
     ApiEndpoint,
+    router_op,
     sync_op,
     upload_image_to_comfyapi,
     validate_string,
@@ -35,7 +36,7 @@ _TOKEN_MODEL_RATES = {
     "arrow-2.5-telos": (6, 30),
 }
 _NO_SAMPLING_MODELS = ("arrow-2-telos", "arrow-2.5-telos")
-_ICON_MODELS = ["arrow-2.5", "arrow-2.5-telos"]
+_ARROW_25_MODELS = ["arrow-2.5", "arrow-2.5-telos"]
 _ICON_LINE_CAPS = ["default", "butt", "round", "square"]
 _ICON_FILL_STYLES = ["default", "outline", "solid"]
 _MAX_ICON_SUBJECTS = 9
@@ -303,9 +304,10 @@ def _view_box_attributes(model):
     return None
 
 
-def _v2_price_badge(tokens):
+def _v2_price_badge(tokens, models):
     return _arrow_price_badge(
         tokens,
+        models=models,
         effort='$lookup(widgets, "model.reasoning_effort")',
         effort_widget="model.reasoning_effort",
     )
@@ -515,12 +517,54 @@ class QuiverImageToSVGNode(IO.ComfyNode):
         return IO.NodeOutput(SVG(svg_data))
 
 
+async def _v2_text_request(cls: type[IO.ComfyNode], model: dict) -> QuiverTextToSVGRequest:
+    validate_string(model["prompt"], strip_whitespace=False, min_length=1)
+
+    references = None
+    reference_images = model.get("reference_images")
+    if reference_images:
+        references = []
+        for key in reference_images:
+            url = await upload_image_to_comfyapi(cls, reference_images[key], mime_type="image/png")
+            references.append(QuiverImageObject(url=url))
+
+    instructions = (model.get("instructions") or "").strip() or None
+
+    return QuiverTextToSVGRequest(
+        model=model["model"],
+        prompt=model["prompt"],
+        instructions=instructions,
+        references=references,
+        reasoning_effort=model.get("reasoning_effort"),
+        temperature=model.get("temperature"),
+        top_p=model.get("top_p"),
+        presence_penalty=model.get("presence_penalty"),
+        attributes=_view_box_attributes(model),
+    )
+
+
+async def _v2_image_request(cls: type[IO.ComfyNode], model: dict) -> QuiverImageToSVGRequest:
+    image_url = await upload_image_to_comfyapi(cls, model["image"], mime_type="image/png")
+
+    return QuiverImageToSVGRequest(
+        model=model["model"],
+        image=QuiverImageObject(url=image_url),
+        auto_crop=model.get("auto_crop") or None,
+        target_size=_target_size(model),
+        reasoning_effort=model.get("reasoning_effort"),
+        temperature=model.get("temperature"),
+        top_p=model.get("top_p"),
+        presence_penalty=model.get("presence_penalty"),
+        attributes=_view_box_attributes(model),
+    )
+
+
 class QuiverTextToSVGNodeV2(IO.ComfyNode):
     @classmethod
     def define_schema(cls):
         return IO.Schema(
             node_id="QuiverTextToSVGNodeV2",
-            display_name="Quiver Text to SVG",
+            display_name="Quiver Text to SVG (Legacy)",
             category="partner/image/Quiver",
             description="Generate an SVG from a text prompt using Quiver AI.",
             inputs=[
@@ -539,38 +583,17 @@ class QuiverTextToSVGNodeV2(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
-            price_badge=_v2_price_badge(_GENERATION_TOKENS),
+            is_deprecated=True,
+            price_badge=_v2_price_badge(_GENERATION_TOKENS, _ARROW_MODELS),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        validate_string(model["prompt"], strip_whitespace=False, min_length=1)
-
-        references = None
-        reference_images = model.get("reference_images")
-        if reference_images:
-            references = []
-            for key in reference_images:
-                url = await upload_image_to_comfyapi(cls, reference_images[key], mime_type="image/png")
-                references.append(QuiverImageObject(url=url))
-
-        instructions = (model.get("instructions") or "").strip() or None
-
         response = await sync_op(
             cls,
             ApiEndpoint(path="/proxy/quiver/v1/svgs/generations", method="POST"),
             response_model=QuiverSVGResponse,
-            data=QuiverTextToSVGRequest(
-                model=model["model"],
-                prompt=model["prompt"],
-                instructions=instructions,
-                references=references,
-                reasoning_effort=model.get("reasoning_effort"),
-                temperature=model.get("temperature"),
-                top_p=model.get("top_p"),
-                presence_penalty=model.get("presence_penalty"),
-                attributes=_view_box_attributes(model),
-            ),
+            data=await _v2_text_request(cls, model),
         )
 
         svg_data = [BytesIO(item.svg.encode("utf-8")) for item in response.data]
@@ -582,7 +605,7 @@ class QuiverImageToSVGNodeV2(IO.ComfyNode):
     def define_schema(cls):
         return IO.Schema(
             node_id="QuiverImageToSVGNodeV2",
-            display_name="Quiver Image to SVG",
+            display_name="Quiver Image to SVG (Legacy)",
             category="partner/image/Quiver",
             description="Vectorize a raster image into SVG using Quiver AI.",
             inputs=[
@@ -601,28 +624,97 @@ class QuiverImageToSVGNodeV2(IO.ComfyNode):
                 IO.Hidden.unique_id,
             ],
             is_api_node=True,
-            price_badge=_v2_price_badge(_VECTORIZATION_TOKENS),
+            is_deprecated=True,
+            price_badge=_v2_price_badge(_VECTORIZATION_TOKENS, _ARROW_MODELS),
         )
 
     @classmethod
     async def execute(cls, model: dict) -> IO.NodeOutput:
-        image_url = await upload_image_to_comfyapi(cls, model["image"], mime_type="image/png")
-
         response = await sync_op(
             cls,
             ApiEndpoint(path="/proxy/quiver/v1/svgs/vectorizations", method="POST"),
             response_model=QuiverSVGResponse,
-            data=QuiverImageToSVGRequest(
-                model=model["model"],
-                image=QuiverImageObject(url=image_url),
-                auto_crop=model.get("auto_crop") or None,
-                target_size=_target_size(model),
-                reasoning_effort=model.get("reasoning_effort"),
-                temperature=model.get("temperature"),
-                top_p=model.get("top_p"),
-                presence_penalty=model.get("presence_penalty"),
-                attributes=_view_box_attributes(model),
-            ),
+            data=await _v2_image_request(cls, model),
+        )
+
+        svg_data = [BytesIO(item.svg.encode("utf-8")) for item in response.data]
+        return IO.NodeOutput(SVG(svg_data))
+
+
+class QuiverTextToSVGNodeV3(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="QuiverTextToSVGNodeV3",
+            display_name="Quiver Text to SVG",
+            category="partner/image/Quiver",
+            description="Generate an SVG from a text prompt using Quiver AI.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[_v2_text_option(model) for model in _ARROW_25_MODELS],
+                    tooltip="Model to use for SVG generation.",
+                ),
+            ],
+            outputs=[
+                IO.SVG.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=_v2_price_badge(_GENERATION_TOKENS, _ARROW_25_MODELS),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict) -> IO.NodeOutput:
+        response = await router_op(
+            cls,
+            f"quiver/{model['model']}",
+            response_model=QuiverSVGResponse,
+            data=await _v2_text_request(cls, model),
+        )
+
+        svg_data = [BytesIO(item.svg.encode("utf-8")) for item in response.data]
+        return IO.NodeOutput(SVG(svg_data))
+
+
+class QuiverImageToSVGNodeV3(IO.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="QuiverImageToSVGNodeV3",
+            display_name="Quiver Image to SVG",
+            category="partner/image/Quiver",
+            description="Vectorize a raster image into SVG using Quiver AI.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[_v2_image_option(model) for model in _ARROW_25_MODELS],
+                    tooltip="Model to use for SVG vectorization.",
+                ),
+            ],
+            outputs=[
+                IO.SVG.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=_v2_price_badge(_VECTORIZATION_TOKENS, _ARROW_25_MODELS),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict) -> IO.NodeOutput:
+        response = await router_op(
+            cls,
+            f"quiver/{model['model']}-image-to-svg",
+            response_model=QuiverSVGResponse,
+            data=await _v2_image_request(cls, model),
         )
 
         svg_data = [BytesIO(item.svg.encode("utf-8")) for item in response.data]
@@ -701,7 +793,7 @@ class QuiverIconsNode(IO.ComfyNode):
                 ),
                 IO.Combo.Input(
                     "model",
-                    options=_ICON_MODELS,
+                    options=_ARROW_25_MODELS,
                     default="arrow-2.5",
                     tooltip="Model to draw the set with. Telos reasons more about structure and holds detail "
                     "better on complex icons, for about the same price.",
@@ -817,9 +909,9 @@ class QuiverIconsNode(IO.ComfyNode):
                 style_prompt.strip() or None, references, colors, stroke_width, line_cap, fill_style
             )
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path="/proxy/quiver/v1/icons/generations", method="POST"),
+            f"quiver/{model}-icon-set",
             response_model=QuiverIconsResponse,
             data=QuiverIconsRequest(
                 model=model,
@@ -848,6 +940,8 @@ class QuiverExtension(ComfyExtension):
             QuiverImageToSVGNode,
             QuiverTextToSVGNodeV2,
             QuiverImageToSVGNodeV2,
+            QuiverTextToSVGNodeV3,
+            QuiverImageToSVGNodeV3,
             QuiverIconsNode,
         ]
 

@@ -1,3 +1,4 @@
+import asyncio
 import math
 import re
 from io import BytesIO
@@ -10,6 +11,8 @@ import torch
 from comfy_api_nodes.apis.ideogram import (
     Ideogram45Request,
     IdeogramGenerateResponse,
+    IdeogramLayerizeRequest,
+    IdeogramLayerizeResponse,
     IdeogramPImageRequest,
     IdeogramV3Request,
     IdeogramV3EditRequest,
@@ -27,6 +30,7 @@ from comfy_api_nodes.util import (
     downscale_image_tensor,
     downscale_image_tensor_by_max_side,
     downscale_image_tensor_by_max_sides,
+    get_number_of_images,
     pil_to_bytesio,
     poll_op,
     resize_mask_to_image,
@@ -235,6 +239,7 @@ IDEOGRAM_46_SIZES = [
     "(4K) 2048x6144 (1:3)",
     "(4K) 6144x2048 (3:1)",
 ]
+IDEOGRAM_46_LAYERIZE_PATH = "/proxy/ideogram/v2/design/layerize/ideogram-4-6"
 IDEOGRAM_VECTOR_GENERATE_PATH = "/proxy/ideogram/v2/svg/generate/ideogram-vector-1"
 IDEOGRAM_VECTOR_VECTORIZE_PATH = "/proxy/ideogram/v2/svg/vectorize/ideogram-vector-1"
 IDEOGRAM_VECTOR_MODELS = ["ideogram-vector-1"]
@@ -1167,7 +1172,7 @@ def _ideogram_text_to_image_price_badge() -> IO.PriceBadge:
               : $q = "low" ? ($big ? 0.0858 : 0.0429)
               : $q = "high" ? ($big ? 0.286 : 0.143)
               : ($big ? 0.1716 : 0.0858)}
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
+          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.143 : 0.0858}
         )
         """,
     )
@@ -1194,7 +1199,7 @@ def _ideogram_edit_price_badge() -> IO.PriceBadge:
                     ? $lookup(widgets, "model.width") * $lookup(widgets, "model.height") > 4194304
                     : $contains($string($s), "(4k)")
                 ) ? $p[1] : $p[0]}
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
+          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.3146 : 0.0858}
         )
         """,
     )
@@ -1212,7 +1217,7 @@ def _ideogram_precise_edit_price_badge() -> IO.PriceBadge:
               "min_usd": $q = "low" ? 0.0429 : $q = "high" ? 0.3146 : 0.0858,
               "max_usd": $q = "low" ? 0.0858 : $q = "high" ? 0.858 : 0.286
             }
-          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.286 : 0.0858}
+          ) : {"type": "usd", "usd": $q = "very_low" ? 0.01144 : $q = "low" ? 0.0429 : $q = "high" ? 0.3146 : 0.0858}
         )
         """,
     )
@@ -1707,6 +1712,143 @@ class IdeogramVectorImageToSVGApi(IO.ComfyNode):
         return IO.NodeOutput(SVG(svgs))
 
 
+async def _ideogram_layer_images(cls: type[IO.ComfyNode], urls: list[str]) -> list[torch.Tensor]:
+    semaphore = asyncio.Semaphore(8)
+
+    async def fetch(url: str) -> torch.Tensor:
+        async with semaphore:
+            return await download_url_to_image_tensor(url, cls=cls)
+
+    tasks = [asyncio.create_task(fetch(url)) for url in urls]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+class IdeogramLayerizeApi(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls):
+        return IO.Schema(
+            node_id="IdeogramLayerizeApi",
+            display_name="Ideogram Layerize",
+            search_aliases=["ideogram 4.6", "layer separation", "split layers", "decompose", "cutout"],
+            category="partner/image/Ideogram",
+            description="Splits a flat image into a background and separate transparent layers using Ideogram Layerize.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "ideogram-4.6",
+                            [
+                                IO.Image.Input(
+                                    "image",
+                                    tooltip="The image to split. Transparency is ignored.",
+                                ),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="What to separate; leave empty to separate everything. "
+                                    "Add 'at most 10 layers' to limit the layer count and the price. "
+                                    "Asking only for something that is not in the image fails.",
+                                ),
+                                IO.Combo.Input(
+                                    "resolution",
+                                    options=["auto", "1K", "2K"],
+                                    default="auto",
+                                    tooltip="'auto' keeps the input size, but scales small images up to about "
+                                    "1 megapixel and large ones down to 2048 pixels on the long side.",
+                                ),
+                                _ideogram_45_seed_input(
+                                    "Seed controls whether the node should re-run; "
+                                    "results are non-deterministic regardless of seed."
+                                ),
+                            ],
+                        ),
+                    ],
+                    tooltip="Model to use.",
+                ),
+            ],
+            outputs=[
+                IO.Image.Output(
+                    display_name="background",
+                    tooltip="The image with all separated objects removed.",
+                ),
+                IO.Image.Output(
+                    display_name="layers",
+                    is_output_list=True,
+                    tooltip="Transparent layers from bottom to top, each cropped to its own size.",
+                ),
+                IO.Layers.Output(
+                    display_name="layer_stack",
+                    tooltip="The background and all layers at their original positions, for Create Layered Image.",
+                ),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                depends_on=IO.PriceBadgeDepends(),
+                expr="""{"type":"usd","usd": 0.0429,"format":{"suffix":" x layers/Run","approximate":true}}""",
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict):
+        image = model["image"]
+        if get_number_of_images(image) != 1:
+            raise ValueError("Only a single input image is supported.")
+        validate_string(model["prompt"], max_length=2048)
+        response = await sync_op(
+            cls,
+            ApiEndpoint(path=IDEOGRAM_46_LAYERIZE_PATH, method="POST"),
+            response_model=IdeogramLayerizeResponse,
+            data=IdeogramLayerizeRequest(
+                prompt=model["prompt"].strip() or None,
+                resolution_tier=model["resolution"].lower(),
+            ),
+            files=[("image", ("image.png", tensor_to_bytesio(image[..., :3]), "image/png"))],
+            content_type="multipart/form-data",
+            wait_label="Separating layers",
+        )
+        if response.error:
+            raise Exception(
+                f"Ideogram could not separate this image: {response.error}. "
+                "Very detailed images can fail; add 'at most 30 layers' to the prompt and try again."
+            )
+        result = response.data[0] if response.data else None
+        if result and result.is_image_safe is False:
+            raise Exception(
+                "The result was blocked by Ideogram's content safety filter. Adjust the prompt or image and try again."
+            )
+        if not result or not result.document or len(result.document.layers) < 2:
+            raise Exception("Ideogram found nothing to separate. Try a different prompt or image.")
+        document = result.document
+        background, *layers = await _ideogram_layer_images(cls, [layer.image.url for layer in document.layers])
+        stack = [{"image": background, "type": "raster", "x": 0, "y": 0, "z_index": 0, "name": "background"}]
+        for i, (layer, layer_image) in enumerate(zip(document.layers[1:], layers), start=1):
+            stack.append(
+                {
+                    "image": layer_image,
+                    "type": "raster",
+                    "x": round(layer.box.x),
+                    "y": round(layer.box.y),
+                    "z_index": i,
+                    "name": f"layer {i}",
+                }
+            )
+        layer_stack = {"version": 1, "canvas": (document.canvas.width, document.canvas.height), "layers": stack}
+        return IO.NodeOutput(background, layers, layer_stack)
+
+
 class IdeogramExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -1719,6 +1861,7 @@ class IdeogramExtension(ComfyExtension):
             IdeogramPreciseEditApi,
             IdeogramVectorGenerateApi,
             IdeogramVectorImageToSVGApi,
+            IdeogramLayerizeApi,
         ]
 
 

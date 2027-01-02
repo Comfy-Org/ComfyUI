@@ -1890,7 +1890,7 @@ class LoadImageOutput(LoadImage):
 
 
 class ImageScale:
-    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
+    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "ravu"]
     crop_methods = ["disabled", "center"]
 
     @classmethod
@@ -1923,7 +1923,7 @@ class ImageScale:
 
 class ImageScaleBy:
     ESSENTIALS_CATEGORY = "Image Tools"
-    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos"]
+    upscale_methods = ["nearest-exact", "bilinear", "area", "bicubic", "lanczos", "ravu"]
 
     @classmethod
     def INPUT_TYPES(s):
@@ -1942,24 +1942,31 @@ class ImageScaleBy:
         s = s.movedim(1,-1)
         return (s,)
 
-class ImageInvert:
-    SEARCH_ALIASES = ["reverse colors"]
-    ESSENTIALS_CATEGORY = "Image Tools"
+class ImageInvert(io.ComfyNode):
+    RELATIVE_PYTHON_MODULE = "nodes"
 
     @classmethod
-    def INPUT_TYPES(s):
-        return {"required": { "image": ("IMAGE",)}}
+    def define_schema(cls):
+        template = io.MatchType.Template("input_type", [io.Image, io.Mask])
+        return io.Schema(
+            node_id="ImageInvert",
+            display_name=NODE_DISPLAY_NAME_MAPPINGS["ImageInvert"],
+            search_aliases=["reverse colors", "invert image colors", "invert mask"],
+            category="image/color",
+            essentials_category="Image Tools",
+            inputs=[io.MatchType.Input("image", template=template, display_name="image or mask")],
+            outputs=[io.MatchType.Output(template=template, display_name="inverted")],
+        )
 
-    RETURN_TYPES = ("IMAGE",)
-    FUNCTION = "invert"
-
-    CATEGORY = "image/color"
+    @classmethod
+    def execute(cls, image) -> io.NodeOutput:
+        s = 1.0 - image
+        if image.ndim == 4 and image.shape[-1] == 4:  # alpha stores transparency, not color
+            s[..., 3] = image[..., 3]
+        return io.NodeOutput(s)
 
     def invert(self, image):
-        s = 1.0 - image
-        if image.shape[-1] == 4:  # alpha stores transparency, not color
-            s[..., 3] = image[..., 3]
-        return (s,)
+        return self.execute(image).result
 
 class ImageBatch:
     SEARCH_ALIASES = ["combine images", "merge images", "stack images"]
@@ -2209,7 +2216,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoadImageOutput": "Load Image (from Outputs)",
     "ImageScale": "Upscale Image",
     "ImageScaleBy": "Upscale Image By",
-    "ImageInvert": "Invert Image Colors",
+    "ImageInvert": "Invert Image/Mask",
     "ImagePadForOutpaint": "Pad Image for Outpainting",
     "ImageBatch": "Batch Images (DEPRECATED)",
     "VAEDecodeTiled": "VAE Decode (Tiled)",
@@ -2417,6 +2424,7 @@ async def init_builtin_extra_nodes():
         "nodes_latent.py",
         "nodes_hypernetwork.py",
         "nodes_upscale_model.py",
+        "nodes_ravu.py",
         "nodes_post_processing.py",
         "nodes_mask.py",
         "nodes_compositing.py",

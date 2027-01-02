@@ -101,7 +101,6 @@ from server import PromptServer
 GEMINI_BASE_ENDPOINT = "/proxy/vertexai/gemini"
 GEMINI_FILE_URI_MAX_BYTES = 15 * 1024 * 1024
 GEMINI_INTERACTIONS_ENDPOINT = "/proxy/gemini-interactions"
-GEMINI_DECISIONS_ENDPOINT = "/proxy/gemini-decisions"
 GEMINI_MAX_INPUT_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
 GEMINI_URL_INPUT_BUDGET = 10
 GEMINI_MAX_INLINE_BYTES = 18 * 1024 * 1024
@@ -483,8 +482,8 @@ async def build_gemini_media_parts(
                     f"Too much media to send inline (over {max_inline_bytes // (1024 * 1024)}MB{detail}). "
                     "Reduce the number or size of attached media."
                 )
-        if kind == "video" and video_processing == "agentic":
-            part.mediaProcessing = "AGENTIC"
+        if kind == "video" and video_processing in ("auto", "agentic"):
+            part.mediaProcessing = video_processing.upper()
         parts.append(part)
     return parts
 
@@ -693,7 +692,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
         "usd": [0.00572, 0.0286],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
       }
-      : ($contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
+      : ($contains($m, "helium") or $contains($m, "hydrogen") or $contains($m, "3.7 flash") or $contains($m, "3.8 flash")) ? {
         "type": "list_usd",
         "usd": [0.002145, 0.010725],
         "format": { "approximate": true, "separator": "-", "suffix": " per 1K tokens" }
@@ -714,6 +713,7 @@ GEMINI_TEXT_PRICE_BADGE = IO.PriceBadge(
 
 
 GEMINI_TEXT_MODELS: dict[str, str] = {
+    "Gemini Helium": "gemini-helium",
     "Gemini 4 Neon": "gemini-4-neon",
     "Gemini 4 Hydrogen": "gemini-4-hydrogen",
     "Gemini 4 Argon": "gemini-4-argon",
@@ -839,17 +839,19 @@ def _gemini_v3_model_inputs(
     max_output_tokens: int,
     sampling: bool = True,
     agentic_video: bool = False,
+    auto_video: bool = False,
 ) -> list[Input]:
     video_processing_inputs: list[Input] = (
         [
             IO.Combo.Input(
                 "video_processing",
-                options=["static", "agentic"],
+                options=["auto", "static", "agentic"] if auto_video else ["static", "agentic"],
                 default="static",
                 tooltip="How the model reads the attached video. "
-                "`static` samples frames at a fixed rate and sends all of them as context; "
+                + ("`auto` uses `static` up to about 5 minutes and `agentic` for longer videos; " if auto_video else "")
+                + "`static` samples frames at a fixed rate and sends all of them as context; "
                 "`agentic` lets the model navigate the timeline itself and load only the frames, "
-                "audio or transcript it needs, which costs far fewer input tokens on long videos.",
+                "audio or transcript it needs, which usually costs far fewer input tokens on long videos.",
             )
         ]
         if agentic_video
@@ -917,9 +919,9 @@ async def _run_gemini_text(
     if system_prompt:
         gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-    response = await sync_op(
+    response = await router_op(
         cls,
-        endpoint=ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/{model_id}", method="POST"),
+        f"vertexai/{model_id}",
         data=GeminiGenerateContentRequest(
             contents=[
                 GeminiContent(
@@ -1050,6 +1052,17 @@ class GeminiNodeV3(IO.ComfyNode):
                 IO.DynamicCombo.Input(
                     "model",
                     options=[
+                        IO.DynamicCombo.Option(
+                            "Gemini Helium",
+                            _gemini_v3_model_inputs(
+                                "HIGH",
+                                ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"],
+                                max_output_tokens=65536,
+                                sampling=False,
+                                agentic_video=True,
+                                auto_video=True,
+                            ),
+                        ),
                         IO.DynamicCombo.Option(
                             "Gemini 4 Neon",
                             _gemini_v3_model_inputs(
@@ -1485,9 +1498,9 @@ class GeminiImage2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model}", method="POST"),
+            f"vertexai/{model}",
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -1897,9 +1910,9 @@ class GeminiNanoBanana2V2(IO.ComfyNode):
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"/proxy/vertexai/gemini/{model_id}", method="POST"),
+            f"vertexai/{model_id}",
             data=GeminiImageGenerateContentRequest(
                 contents=[
                     GeminiContent(role=GeminiRole.user, parts=parts),
@@ -2192,9 +2205,9 @@ class GeminiNanoBanana3(IO.ComfyNode):
         if system_prompt and mask is None:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
 
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            "vertexai/gemini-nano-banana-pro-3",
             data=GeminiImageGenerateContentRequest(
                 contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
                 generationConfig=GeminiImageGenerationConfig(
@@ -2281,9 +2294,9 @@ class GeminiNanoBanana3Upscale(IO.ComfyNode):
                     frame = downscale_image_tensor(frame, total_pixels=int(pixels * 0.9))
                     png = tensor_to_bytesio(frame, total_pixels=None)
                 image_url = await upload_file_to_comfyapi(cls, png, png.name, "image/png")
-                response = await sync_op(
+                response = await router_op(
                     cls,
-                    ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+                    "vertexai/gemini-nano-banana-pro-3",
                     data=GeminiImageGenerateContentRequest(
                         contents=[
                             GeminiContent(
@@ -2500,9 +2513,9 @@ class GeminiNanoBanana3SVG(IO.ComfyNode):
         gemini_system_prompt = None
         if system_prompt:
             gemini_system_prompt = GeminiSystemInstructionContent(parts=[GeminiTextPart(text=system_prompt)], role=None)
-        response = await sync_op(
+        response = await router_op(
             cls,
-            ApiEndpoint(path=f"{GEMINI_BASE_ENDPOINT}/gemini-nano-banana-pro-3", method="POST"),
+            "vertexai/gemini-nano-banana-pro-3",
             data=GeminiImageGenerateContentRequest(
                 contents=[GeminiContent(role=GeminiRole.user, parts=parts)],
                 generationConfig=GeminiImageGenerationConfig(
@@ -2984,9 +2997,9 @@ class GeminiVideoOmniV2(IO.ComfyNode):
                 video_config=GeminiInteractionVideoConfig(task=task) if task != "auto" else None,
             )
 
-        interaction = await sync_op(
+        interaction = await router_op(
             cls,
-            ApiEndpoint(path=GEMINI_INTERACTIONS_ENDPOINT, method="POST"),
+            f"gemini-interactions/{model_id}",
             data=GeminiInteractionRequest(
                 model=model_id,
                 input=parts,
@@ -2994,7 +3007,6 @@ class GeminiVideoOmniV2(IO.ComfyNode):
                 response_format=response_format,
             ),
             response_model=GeminiInteraction,
-            asset_urls=True,
         )
         if interaction.status != "completed":
             model_message = get_text_from_interaction(interaction).strip()
@@ -3069,9 +3081,9 @@ async def _run_gemini_decision(
     question: GeminiDecisionNoulQuestion | GeminiDecisionChoiceQuestion | GeminiDecisionScoreQuestion,
     blocks: list[GeminiInteractionTextPart | GeminiInteractionMediaPart],
 ) -> GeminiDecisionAnswer:
-    response = await sync_op(
+    response = await router_op(
         cls,
-        ApiEndpoint(path=GEMINI_DECISIONS_ENDPOINT, method="POST"),
+        f"gemini-decisions/{model}",
         response_model=GeminiDecisionResponse,
         data=GeminiDecisionRequest(model=model, input=blocks, questions={"answer": question}),
     )
