@@ -860,21 +860,28 @@ class MiniMaxH3ImageModel(MiniMaxH3Model):
         self.pdd_sigmas = [float(s) for s in pdd_sigmas]
 
     def forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
+        if isinstance(x, list):
+            if len(x) != 1:
+                raise ValueError(f"MiniMaxH3ImageModel expects a single image latent, got {len(x)}")
+            x = x[0]
         compile_allocations = comfy.model_prefetch.malloc_graph_enabled(x.device)
         if compile_allocations:
             out = torch.empty_like(x)
             comfy.model_prefetch.malloc_graph_begin(x.device)
-        graph_out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
-            self._forward,
-            self,
-            comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
-        ).execute(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kwargs)
-        if not compile_allocations:
-            return graph_out
-        out.copy_(graph_out)
-        del graph_out
-        comfy.model_prefetch.malloc_graph_end()
-        return out
+        try:
+            graph_out = comfy.patcher_extension.WrapperExecutor.new_class_executor(
+                self._forward,
+                self,
+                comfy.patcher_extension.get_all_wrappers(comfy.patcher_extension.WrappersMP.DIFFUSION_MODEL, transformer_options)
+            ).execute(x, timestep, context, transformer_options, minimax_payload=minimax_payload, **kwargs)
+            if not compile_allocations:
+                return graph_out
+            out.copy_(graph_out)
+            del graph_out
+            return out
+        finally:
+            if compile_allocations:
+                comfy.model_prefetch.malloc_graph_end()
 
     def _forward(self, x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
         orig_h, orig_w = x.shape[3], x.shape[4]
