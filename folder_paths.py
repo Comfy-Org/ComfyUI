@@ -247,13 +247,17 @@ def filter_files_content_types(files: list[str], content_types: List[Literal["im
     global extension_mimetypes_cache
     result = []
     for file in files:
-        extension = file.split('.')[-1]
+        extension = os.path.splitext(file)[1][1:]
+        if not extension:
+            continue
         if extension not in extension_mimetypes_cache:
-            mime_type, _ = mimetypes.guess_type(file, strict=False)
+            mime_type, encoding = mimetypes.guess_type(file, strict=False)
             if not mime_type:
                 continue
             content_type = mime_type.split('/')[0]
-            extension_mimetypes_cache[extension] = content_type
+            # For compressed files the last suffix describes the encoding, not the media type.
+            if encoding is None:
+                extension_mimetypes_cache[extension] = content_type
         else:
             content_type = extension_mimetypes_cache[extension]
 

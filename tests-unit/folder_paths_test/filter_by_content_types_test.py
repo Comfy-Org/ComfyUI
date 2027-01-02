@@ -63,6 +63,17 @@ def test_handles_no_extension():
     assert filter_files_content_types(files, ["image", "audio", "video"]) == []
 
 
+def test_extensionless_names_do_not_match_cached_extensions():
+    assert filter_files_content_types(["fbx", "webp"], ["model", "image"]) == []
+
+
+def test_compressed_files_do_not_share_a_media_type():
+    with patch("folder_paths.extension_mimetypes_cache", {}):
+        files = ["photo.png.gz", "music.wav.gz", "notes.txt.gz"]
+        assert filter_files_content_types(files, ["image"]) == ["photo.png.gz"]
+        assert filter_files_content_types(files, ["audio"]) == ["music.wav.gz"]
+
+
 def test_handles_no_files():
     files = []
     assert filter_files_content_types(files, ["image", "audio", "video"]) == []
