@@ -1,7 +1,7 @@
 {
   "revision": 0,
   "last_node_id": 15,
-  "last_link_id": 0,
+  "last_link_id": 26,
   "nodes": [
     {
       "id": 15,
@@ -11,8 +11,8 @@
         2040
       ],
       "size": [
-        400,
-        260
+        420,
+        265
       ],
       "flags": {},
       "order": 0,
@@ -21,16 +21,25 @@
         {
           "name": "prompt",
           "type": "STRING",
+          "link": null,
           "widget": {
             "name": "prompt"
-          },
-          "link": null
+          }
         },
         {
-          "label": "reference images",
           "name": "images",
           "type": "IMAGE",
-          "link": null
+          "link": null,
+          "label": "reference images"
+        },
+        {
+          "name": "clip_name",
+          "type": "COMBO",
+          "link": null,
+          "widget": {
+            "name": "clip_name"
+          },
+          "label": "text_encoder"
         }
       ],
       "outputs": [
@@ -40,19 +49,23 @@
           "links": null
         }
       ],
-      "title": "Prompt Enhance",
       "properties": {
         "proxyWidgets": [
           [
             "-1",
             "prompt"
+          ],
+          [
+            "-1",
+            "clip_name"
           ]
         ],
         "cnr_id": "comfy-core",
         "ver": "0.14.1"
       },
       "widgets_values": [
-        ""
+        "",
+        "qwen3.5_2b_bf16.safetensors"
       ]
     }
   ],
@@ -65,8 +78,8 @@
         "version": 1,
         "state": {
           "lastGroupId": 0,
-          "lastNodeId": 15,
-          "lastLinkId": 14,
+          "lastNodeId": 5,
+          "lastLinkId": 26,
           "lastRerouteId": 0
         },
         "revision": 0,
@@ -75,18 +88,18 @@
         "inputNode": {
           "id": -10,
           "bounding": [
-            -2170,
-            2110,
-            138.876953125,
-            80
+            -300,
+            80,
+            160,
+            110
           ]
         },
         "outputNode": {
           "id": -20,
           "bounding": [
-            -640,
-            2110,
-            120,
+            1090,
+            80,
+            140,
             60
           ]
         },
@@ -96,11 +109,11 @@
             "name": "prompt",
             "type": "STRING",
             "linkIds": [
-              11
+              22
             ],
             "pos": [
-              -2051.123046875,
-              2130
+              -160,
+              100
             ]
           },
           {
@@ -108,12 +121,25 @@
             "name": "images",
             "type": "IMAGE",
             "linkIds": [
-              14
+              25
             ],
             "label": "reference images",
             "pos": [
-              -2051.123046875,
-              2150
+              -160,
+              120
+            ]
+          },
+          {
+            "id": "1e76c3c5-ef42-570f-87d1-cad27064aad8",
+            "name": "clip_name",
+            "type": "COMBO",
+            "label": "text_encoder",
+            "linkIds": [
+              20
+            ],
+            "pos": [
+              -160,
+              140
             ]
           }
         ],
@@ -123,141 +149,302 @@
             "name": "STRING",
             "type": "STRING",
             "linkIds": [
-              13
+              24
             ],
             "pos": [
-              -620,
-              2130
+              1110,
+              100
             ]
           }
         ],
         "widgets": [],
         "nodes": [
           {
-            "id": 11,
-            "type": "GeminiNodeV3",
+            "id": 2,
+            "type": "CLIPLoader",
             "pos": [
-              -1560,
-              1990
+              0,
+              0
             ],
             "size": [
-              470,
-              470
+              410,
+              120
             ],
             "flags": {},
             "order": 0,
             "mode": 0,
+            "showAdvanced": false,
             "inputs": [
               {
-                "localized_name": "model.prompt",
-                "name": "model.prompt",
-                "type": "STRING",
+                "localized_name": "clip_name",
+                "name": "clip_name",
+                "type": "COMBO",
                 "widget": {
-                  "name": "model.prompt"
+                  "name": "clip_name"
                 },
-                "link": 11
+                "link": 20
               },
               {
-                "localized_name": "model.images.image_1",
-                "name": "model.images.image_1",
-                "type": "IMAGE",
-                "link": 14
-              },
-              {
-                "localized_name": "model.images.image_2",
-                "name": "model.images.image_2",
-                "type": "IMAGE",
+                "localized_name": "type",
+                "name": "type",
+                "type": "COMBO",
+                "widget": {
+                  "name": "type"
+                },
                 "link": null
               },
               {
-                "localized_name": "model.audio.audio_1",
-                "name": "model.audio.audio_1",
-                "type": "AUDIO",
-                "link": null
-              },
-              {
-                "localized_name": "model.video.video_1",
-                "name": "model.video.video_1",
-                "type": "VIDEO",
-                "link": null
-              },
-              {
-                "localized_name": "model.files",
-                "name": "model.files",
-                "type": "GEMINI_INPUT_FILES",
+                "localized_name": "device",
+                "name": "device",
+                "shape": 7,
+                "type": "COMBO",
+                "widget": {
+                  "name": "device"
+                },
                 "link": null
               }
             ],
             "outputs": [
               {
-                "name": "STRING",
-                "type": "STRING",
+                "localized_name": "CLIP",
+                "name": "CLIP",
+                "type": "CLIP",
                 "links": [
-                  13
+                  21
                 ]
               }
             ],
             "properties": {
+              "Node name for S&R": "CLIPLoader",
               "cnr_id": "comfy-core",
-              "ver": "0.14.1",
-              "Node name for S&R": "GeminiNodeV3"
+              "ver": "0.18.1",
+              "models": [
+                {
+                  "name": "qwen3.5_2b_bf16.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/Qwen3.5/resolve/main/text_encoders/qwen3.5_2b_bf16.safetensors",
+                  "directory": "text_encoders"
+                }
+              ],
+              "enableTabs": false,
+              "tabWidth": 65,
+              "tabXOffset": 10,
+              "hasSecondTab": false,
+              "secondTabText": "Send Back",
+              "secondTabOffset": 80,
+              "secondTabWidth": 65
             },
             "widgets_values": [
-              "Gemini 3.1 Pro",
+              "qwen3.5_2b_bf16.safetensors",
+              "stable_diffusion",
+              "default"
+            ]
+          },
+          {
+            "id": 4,
+            "type": "PrimitiveStringMultiline",
+            "pos": [
+              0,
+              235
+            ],
+            "size": [
+              410,
+              190
+            ],
+            "flags": {},
+            "order": 1,
+            "mode": 0,
+            "inputs": [],
+            "outputs": [
+              {
+                "name": "STRING",
+                "type": "STRING",
+                "links": [
+                  23
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "PrimitiveStringMultiline",
+              "cnr_id": "comfy-core"
+            },
+            "widgets_values": [
+              "Rewrite the user’s idea as one precise image generation prompt in their language. Keep the main subject and any explicit constraints. Add composition, setting, lighting, detail and color. If a reference image is attached, use its visual details where relevant. Return only the rewritten prompt."
+            ]
+          },
+          {
+            "id": 3,
+            "type": "TextGenerateV2",
+            "pos": [
+              540,
+              0
+            ],
+            "size": [
+              430,
+              520
+            ],
+            "flags": {},
+            "order": 3,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "clip",
+                "name": "clip",
+                "type": "CLIP",
+                "link": 21
+              },
+              {
+                "localized_name": "prompt",
+                "name": "prompt",
+                "type": "STRING",
+                "link": 22,
+                "widget": {
+                  "name": "prompt"
+                }
+              },
+              {
+                "localized_name": "images.image1",
+                "name": "images.image1",
+                "type": "IMAGE",
+                "link": 25
+              },
+              {
+                "localized_name": "videos.video1",
+                "name": "videos.video1",
+                "type": "IMAGE",
+                "link": null
+              },
+              {
+                "localized_name": "audios.audio1",
+                "name": "audios.audio1",
+                "type": "AUDIO",
+                "link": null
+              },
+              {
+                "localized_name": "system_prompt",
+                "name": "system_prompt",
+                "type": "STRING",
+                "link": 23
+              }
+            ],
+            "outputs": [
+              {
+                "name": "generated_text",
+                "type": "STRING",
+                "links": [
+                  24
+                ]
+              },
+              {
+                "name": "thinking",
+                "type": "STRING",
+                "links": null
+              },
+              {
+                "name": "model_state",
+                "type": "MODEL_STATE",
+                "links": []
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "TextGenerateV2",
+              "cnr_id": "comfy-core",
+              "ver": "0.18.1",
+              "enableTabs": false,
+              "tabWidth": 65,
+              "tabXOffset": 10,
+              "hasSecondTab": false,
+              "secondTabText": "Send Back",
+              "secondTabOffset": 80,
+              "secondTabWidth": 65
+            },
+            "widgets_values": [
               "",
-              "HIGH",
-              1.0,
+              384,
+              "on",
+              0.4,
+              64,
               0.95,
-              32768,
-              42,
-              "randomize",
-              "You are an expert in prompt writing.\nBased on the input, rewrite the user's input into a detailed prompt.\nincluding camera settings, lighting, composition, and style.\nReturn the prompt only"
+              0.05,
+              1.05,
+              0,
+              0,
+              false,
+              true,
+              "auto"
             ],
             "widgets_values_named": {
-              "model": "Gemini 3.1 Pro",
-              "model.prompt": "",
-              "model.thinking_level": "HIGH",
-              "model.temperature": 1.0,
-              "model.top_p": 0.95,
-              "model.max_output_tokens": 32768,
-              "model.seed": 42,
-              "control_after_generate": "randomize",
-              "model.system_prompt": "You are an expert in prompt writing.\nBased on the input, rewrite the user's input into a detailed prompt.\nincluding camera settings, lighting, composition, and style.\nReturn the prompt only"
+              "prompt": "",
+              "max_length": 384,
+              "sampling_mode": "on",
+              "sampling_mode.temperature": 0.4,
+              "sampling_mode.top_k": 64,
+              "sampling_mode.top_p": 0.95,
+              "sampling_mode.min_p": 0.05,
+              "sampling_mode.repetition_penalty": 1.05,
+              "sampling_mode.presence_penalty": 0,
+              "sampling_mode.seed": 0,
+              "thinking": false,
+              "use_default_template": true,
+              "mtp": "auto"
             }
           }
         ],
         "groups": [],
         "links": [
           {
-            "id": 11,
-            "origin_id": -10,
+            "id": 21,
+            "origin_id": 2,
             "origin_slot": 0,
-            "target_id": 11,
+            "target_id": 3,
             "target_slot": 0,
+            "type": "CLIP"
+          },
+          {
+            "id": 23,
+            "origin_id": 4,
+            "origin_slot": 0,
+            "target_id": 3,
+            "target_slot": 5,
             "type": "STRING"
           },
           {
-            "id": 13,
-            "origin_id": 11,
+            "id": 24,
+            "origin_id": 3,
             "origin_slot": 0,
             "target_id": -20,
             "target_slot": 0,
             "type": "STRING"
           },
           {
-            "id": 14,
+            "id": 22,
+            "origin_id": -10,
+            "origin_slot": 0,
+            "target_id": 3,
+            "target_slot": 1,
+            "type": "STRING"
+          },
+          {
+            "id": 25,
             "origin_id": -10,
             "origin_slot": 1,
-            "target_id": 11,
-            "target_slot": 1,
+            "target_id": 3,
+            "target_slot": 2,
             "type": "IMAGE"
+          },
+          {
+            "id": 20,
+            "origin_id": -10,
+            "origin_slot": 2,
+            "target_id": 2,
+            "target_slot": 0,
+            "type": "COMBO"
           }
         ],
         "extra": {
           "workflowRendererVersion": "LG"
         },
         "category": "Text Tools",
-        "description": "Expands short text prompts into detailed descriptions using a text generation model for better generation quality."
+        "description": "Expand an image prompt locally with Qwen3.5 2B. Optionally connect a reference image."
       }
     ]
   },

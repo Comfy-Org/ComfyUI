@@ -12,7 +12,7 @@
       ],
       "size": [
         500,
-        790
+        816
       ],
       "flags": {},
       "order": 4,
@@ -66,6 +66,14 @@
           "type": "FLOAT",
           "widget": {
             "name": "pose_start_percent"
+          },
+          "link": null
+        },
+        {
+          "name": "pose_end_percent",
+          "type": "FLOAT",
+          "widget": {
+            "name": "pose_end_percent"
           },
           "link": null
         },
@@ -197,6 +205,7 @@
         "",
         1,
         0,
+        1,
         false,
         "gpu",
         "int8",
@@ -216,6 +225,7 @@
         "text": "",
         "pose_strength": 1,
         "pose_start_percent": 0,
+        "pose_end_percent": 1,
         "switch": false,
         "device": "gpu",
         "dtype": "int8",
@@ -288,7 +298,7 @@
             ],
             "pos": [
               -67.16026727907905,
-              6662.8727366667945
+              6542.8727366667945
             ]
           },
           {
@@ -301,7 +311,7 @@
             "label": "pose_prompt",
             "pos": [
               -67.16026727907905,
-              6542.8727366667945
+              6562.8727366667945
             ]
           },
           {
@@ -314,7 +324,7 @@
             "label": "negative_prompt",
             "pos": [
               -67.16026727907905,
-              6562.8727366667945
+              6582.8727366667945
             ]
           },
           {
@@ -326,7 +336,7 @@
             ],
             "pos": [
               -67.16026727907905,
-              6622.8727366667945
+              6602.8727366667945
             ]
           },
           {
@@ -334,7 +344,18 @@
             "name": "pose_start_percent",
             "type": "FLOAT",
             "linkIds": [
-              1001,
+              1001
+            ],
+            "pos": [
+              -67.16026727907905,
+              6622.8727366667945
+            ]
+          },
+          {
+            "id": "2fdc222d-810c-488e-9ad6-f43f95e29cb8",
+            "name": "pose_end_percent",
+            "type": "FLOAT",
+            "linkIds": [
               1002
             ],
             "pos": [
@@ -352,7 +373,7 @@
             "label": "enable_context_window",
             "pos": [
               -67.16026727907905,
-              6682.8727366667945
+              6662.8727366667945
             ]
           },
           {
@@ -365,7 +386,7 @@
             "label": "cache_device",
             "pos": [
               -67.16026727907905,
-              6702.8727366667945
+              6682.8727366667945
             ]
           },
           {
@@ -378,7 +399,7 @@
             "label": "cache_dtype",
             "pos": [
               -67.16026727907905,
-              6722.8727366667945
+              6702.8727366667945
             ]
           },
           {
@@ -391,7 +412,7 @@
             "label": "width",
             "pos": [
               -67.16026727907905,
-              6742.8727366667945
+              6722.8727366667945
             ]
           },
           {
@@ -404,7 +425,7 @@
             "label": "height",
             "pos": [
               -67.16026727907905,
-              6762.8727366667945
+              6742.8727366667945
             ]
           },
           {
@@ -417,7 +438,7 @@
             "label": "fragment_length",
             "pos": [
               -67.16026727907905,
-              6782.8727366667945
+              6762.8727366667945
             ]
           },
           {
@@ -429,7 +450,7 @@
             ],
             "pos": [
               -67.16026727907905,
-              6802.8727366667945
+              6782.8727366667945
             ]
           },
           {
@@ -441,7 +462,7 @@
             ],
             "pos": [
               -67.16026727907905,
-              6822.8727366667945
+              6802.8727366667945
             ]
           },
           {
@@ -453,7 +474,7 @@
             ],
             "pos": [
               -67.16026727907905,
-              6842.8727366667945
+              6822.8727366667945
             ]
           },
           {
@@ -466,7 +487,7 @@
             "label": "clip_vision",
             "pos": [
               -67.16026727907905,
-              6862.8727366667945
+              6842.8727366667945
             ]
           },
           {
@@ -478,7 +499,7 @@
             ],
             "pos": [
               -67.16026727907905,
-              6882.8727366667945
+              6862.8727366667945
             ]
           },
           {
@@ -492,7 +513,7 @@
             "label": "reference_image",
             "pos": [
               -67.16026727907905,
-              6582.8727366667945
+              6882.8727366667945
             ]
           },
           {
@@ -507,7 +528,7 @@
             "label": "pose_video",
             "pos": [
               -67.16026727907905,
-              6602.8727366667945
+              6902.8727366667945
             ]
           }
         ],
@@ -1709,7 +1730,6 @@
                   914,
                   923,
                   982,
-                  985,
                   992
                 ]
               }
@@ -3015,10 +3035,10 @@
             "title": "Loop math (exact frame count)",
             "properties": {},
             "widgets_values": [
-              "# Start Loop math - why these numbers line up\n\n`b` = `#635` (fragment_length)   |   `F` = `#537` (driving-video frame count)\n\nEach continuation repeats the previous segment's **last** frame as its own first frame\n(`CONTINUE_MOTION_FRAMES = 1` in `WanAnimate2ToVideo`), and `#604 ImageFromBatch`\ntrims that duplicate - so a segment of length `b` only adds `b - 1` frames.\n\n    k continuations   =>   sum(lengths) = F + k      (k extra frames feed the k repeats)\n\nKeeping segment 0 inside one context window (1 <= len0 <= b):\n\n    #636    k    = floor((F - 2) / (b - 1))\n    #639    len0 = 4 * ceil((F - (b-1)*k - 1) / 4) + 1      <- rounded up to a legal 4n+1\n    #645    n    = k + 1                  (num_iterations)\n\n`#639` rounds **up**, so the loop always generates at least F frames, and `#667`\n(`ImageFromBatch`, length = F) trims the tail back to exactly F.\n\n    Exact w/o trim?  =  (F % 4 == 1) and (b % 4 == 1)\n      True  -> generated == F, `#668` bypasses the trim\n      False -> generated  > F, `#668` applies the trim        (any F still works)\n\n`b` should be a legal Wan length (81, 85, 89 ...) : `latent_T = ((len-1)//4)+1`.\n\nFormula and requirements verified against ComfyUI `nodes_wan.py` + the Wan VAE kernel."
+              "# Start Loop math - why these numbers line up\n\n`b` = `#704` (fragment_length)   |   `F` = `#689` (driving-video frame count)\n\nEach continuation repeats the previous segment's **last** frame as its own first frame\n(`CONTINUE_MOTION_FRAMES = 1` in `WanAnimate2ToVideo`), and `#713 ImageFromBatch`\ntrims that duplicate - so a segment of length `b` only adds `b - 1` frames.\n\n    k continuations   =>   sum(lengths) = F + k      (k extra frames feed the k repeats)\n\nKeeping segment 0 inside one context window (1 <= len0 <= b):\n\n    #690    k    = floor((F - 2) / (b - 1))\n    #705    len0 = 4 * ceil((F - (b-1)*k - 1) / 4) + 1      <- rounded up to a legal 4n+1\n    #692    n    = k + 1                  (num_iterations)\n\nNode #705 rounds up to a legal length. Node #717 splits the result into batches of F frames. If rounding adds up to three extra frames, they form a second batch. Node #718 keeps only the first batch so #720 creates a single video.\n\nWhen F and b are both 4n+1, node #719 bypasses this selection.\n\nUse a fragment length of 4n+1 (81, 85, 89 …)."
             ],
             "widgets_values_named": {
-              "text": "# Start Loop math - why these numbers line up\n\n`b` = `#635` (fragment_length)   |   `F` = `#537` (driving-video frame count)\n\nEach continuation repeats the previous segment's **last** frame as its own first frame\n(`CONTINUE_MOTION_FRAMES = 1` in `WanAnimate2ToVideo`), and `#604 ImageFromBatch`\ntrims that duplicate - so a segment of length `b` only adds `b - 1` frames.\n\n    k continuations   =>   sum(lengths) = F + k      (k extra frames feed the k repeats)\n\nKeeping segment 0 inside one context window (1 <= len0 <= b):\n\n    #636    k    = floor((F - 2) / (b - 1))\n    #639    len0 = 4 * ceil((F - (b-1)*k - 1) / 4) + 1      <- rounded up to a legal 4n+1\n    #645    n    = k + 1                  (num_iterations)\n\n`#639` rounds **up**, so the loop always generates at least F frames, and `#667`\n(`ImageFromBatch`, length = F) trims the tail back to exactly F.\n\n    Exact w/o trim?  =  (F % 4 == 1) and (b % 4 == 1)\n      True  -> generated == F, `#668` bypasses the trim\n      False -> generated  > F, `#668` applies the trim        (any F still works)\n\n`b` should be a legal Wan length (81, 85, 89 ...) : `latent_T = ((len-1)//4)+1`.\n\nFormula and requirements verified against ComfyUI `nodes_wan.py` + the Wan VAE kernel."
+              "text": "# Start Loop math - why these numbers line up\n\n`b` = `#704` (fragment_length)   |   `F` = `#689` (driving-video frame count)\n\nEach continuation repeats the previous segment's **last** frame as its own first frame\n(`CONTINUE_MOTION_FRAMES = 1` in `WanAnimate2ToVideo`), and `#713 ImageFromBatch`\ntrims that duplicate - so a segment of length `b` only adds `b - 1` frames.\n\n    k continuations   =>   sum(lengths) = F + k      (k extra frames feed the k repeats)\n\nKeeping segment 0 inside one context window (1 <= len0 <= b):\n\n    #690    k    = floor((F - 2) / (b - 1))\n    #705    len0 = 4 * ceil((F - (b-1)*k - 1) / 4) + 1      <- rounded up to a legal 4n+1\n    #692    n    = k + 1                  (num_iterations)\n\nNode #705 rounds up to a legal length. Node #717 splits the result into batches of F frames. If rounding adds up to three extra frames, they form a second batch. Node #718 keeps only the first batch so #720 creates a single video.\n\nWhen F and b are both 4n+1, node #719 bypasses this selection.\n\nUse a fragment length of 4n+1 (81, 85, 89 …)."
             },
             "color": "#222",
             "bgcolor": "#000"
@@ -3604,65 +3624,45 @@
           },
           {
             "id": 718,
-            "type": "ImageFromBatch",
+            "type": "GetItemFromList",
             "pos": [
               6970,
               7450
             ],
             "size": [
               270,
-              90
+              62
             ],
             "flags": {},
             "order": 45,
             "mode": 0,
             "inputs": [
               {
-                "localized_name": "image",
-                "name": "image",
-                "type": "IMAGE",
-                "link": 986
-              },
-              {
-                "localized_name": "batch_index",
-                "name": "batch_index",
-                "type": "INT",
-                "widget": {
-                  "name": "batch_index"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "length",
-                "name": "length",
-                "type": "INT",
-                "widget": {
-                  "name": "length"
-                },
-                "link": 985
+                "name": "list",
+                "type": "*",
+                "link": 986,
+                "localized_name": "list"
               }
             ],
             "outputs": [
               {
-                "localized_name": "IMAGE",
-                "name": "IMAGE",
-                "type": "IMAGE",
+                "name": "*",
+                "type": "*",
                 "links": [
                   987
-                ]
+                ],
+                "localized_name": "*"
               }
             ],
-            "title": "Trim tail to F",
+            "title": "Keep first batch (F frames)",
             "properties": {
-              "Node name for S&R": "ImageFromBatch"
+              "Node name for S&R": "GetItemFromList"
             },
             "widgets_values": [
-              0,
-              4096
+              0
             ],
             "widgets_values_named": {
-              "batch_index": 0,
-              "length": 4096
+              "index": 0
             }
           },
           {
@@ -4548,20 +4548,12 @@
             "type": "IMAGE"
           },
           {
-            "id": 985,
-            "origin_id": 689,
-            "origin_slot": 2,
-            "target_id": 718,
-            "target_slot": 2,
-            "type": "INT"
-          },
-          {
             "id": 987,
             "origin_id": 718,
             "origin_slot": 0,
             "target_id": 719,
             "target_slot": 0,
-            "type": "IMAGE"
+            "type": "*"
           },
           {
             "id": 988,
@@ -4606,7 +4598,7 @@
           {
             "id": 902,
             "origin_id": -10,
-            "origin_slot": 17,
+            "origin_slot": 18,
             "target_id": 678,
             "target_slot": 0,
             "type": "IMAGE,MASK"
@@ -4614,7 +4606,7 @@
           {
             "id": 971,
             "origin_id": -10,
-            "origin_slot": 18,
+            "origin_slot": 19,
             "target_id": 679,
             "target_slot": 0,
             "type": "VIDEO"
@@ -4622,7 +4614,7 @@
           {
             "id": 969,
             "origin_id": -10,
-            "origin_slot": 18,
+            "origin_slot": 19,
             "target_id": 695,
             "target_slot": 0,
             "type": "VIDEO"
@@ -4678,7 +4670,7 @@
           {
             "id": 1002,
             "origin_id": -10,
-            "origin_slot": 5,
+            "origin_slot": 6,
             "target_id": 696,
             "target_slot": 16,
             "type": "FLOAT"
@@ -4694,7 +4686,7 @@
           {
             "id": 1004,
             "origin_id": -10,
-            "origin_slot": 6,
+            "origin_slot": 7,
             "target_id": 697,
             "target_slot": 2,
             "type": "BOOLEAN"
@@ -4702,7 +4694,7 @@
           {
             "id": 1005,
             "origin_id": -10,
-            "origin_slot": 7,
+            "origin_slot": 8,
             "target_id": 698,
             "target_slot": 1,
             "type": "COMBO"
@@ -4710,7 +4702,7 @@
           {
             "id": 1006,
             "origin_id": -10,
-            "origin_slot": 8,
+            "origin_slot": 9,
             "target_id": 698,
             "target_slot": 2,
             "type": "COMBO"
@@ -4718,7 +4710,7 @@
           {
             "id": 1007,
             "origin_id": -10,
-            "origin_slot": 9,
+            "origin_slot": 10,
             "target_id": 682,
             "target_slot": 2,
             "type": "INT"
@@ -4726,7 +4718,7 @@
           {
             "id": 1008,
             "origin_id": -10,
-            "origin_slot": 10,
+            "origin_slot": 11,
             "target_id": 682,
             "target_slot": 3,
             "type": "INT"
@@ -4734,7 +4726,7 @@
           {
             "id": 1009,
             "origin_id": -10,
-            "origin_slot": 11,
+            "origin_slot": 12,
             "target_id": 704,
             "target_slot": 0,
             "type": "INT"
@@ -4742,7 +4734,7 @@
           {
             "id": 1010,
             "origin_id": -10,
-            "origin_slot": 12,
+            "origin_slot": 13,
             "target_id": 673,
             "target_slot": 0,
             "type": "COMBO"
@@ -4750,7 +4742,7 @@
           {
             "id": 1011,
             "origin_id": -10,
-            "origin_slot": 13,
+            "origin_slot": 14,
             "target_id": 674,
             "target_slot": 1,
             "type": "COMBO"
@@ -4758,7 +4750,7 @@
           {
             "id": 1012,
             "origin_id": -10,
-            "origin_slot": 14,
+            "origin_slot": 15,
             "target_id": 675,
             "target_slot": 0,
             "type": "COMBO"
@@ -4766,7 +4758,7 @@
           {
             "id": 1013,
             "origin_id": -10,
-            "origin_slot": 15,
+            "origin_slot": 16,
             "target_id": 676,
             "target_slot": 0,
             "type": "COMBO"
@@ -4774,7 +4766,7 @@
           {
             "id": 1014,
             "origin_id": -10,
-            "origin_slot": 16,
+            "origin_slot": 17,
             "target_id": 677,
             "target_slot": 0,
             "type": "COMBO"

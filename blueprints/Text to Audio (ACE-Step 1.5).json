@@ -137,11 +137,11 @@
           ],
           [
             "-1",
-            "language"
+            "timesignature"
           ],
           [
             "-1",
-            "timesignature"
+            "language"
           ],
           [
             "-1",
@@ -156,12 +156,8 @@
             "cfg_scale"
           ],
           [
-            "102",
+            "-1",
             "value"
-          ],
-          [
-            "102",
-            "control_after_generate"
           ],
           [
             "-1",
@@ -178,6 +174,14 @@
           [
             "-1",
             "vae_name"
+          ],
+          [
+            "102",
+            "value"
+          ],
+          [
+            "102",
+            "control_after_generate"
           ]
         ],
         "cnr_id": "comfy-core",
@@ -193,17 +197,18 @@
       "widgets_values": [
         "",
         "",
-        "en",
         "4",
+        "en",
         "E minor",
         true,
         2,
-        0,
-        "randomize",
+        120,
         "acestep_v1.5_turbo.safetensors",
         "qwen_0.6b_ace15.safetensors",
         "qwen_4b_ace15.safetensors",
-        "ace_1.5_vae.safetensors"
+        "ace_1.5_vae.safetensors",
+        0,
+        "randomize"
       ]
     }
   ],

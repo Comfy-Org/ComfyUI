@@ -3355,38 +3355,19 @@
           },
           {
             "id": 322,
-            "type": "LoadImage",
+            "type": "EmptyImage",
             "pos": [
               1150,
               4940
             ],
             "size": [
-              400,
-              480
+              330,
+              330
             ],
             "flags": {},
             "order": 7,
             "mode": 0,
-            "inputs": [
-              {
-                "localized_name": "image",
-                "name": "image",
-                "type": "COMBO",
-                "widget": {
-                  "name": "image"
-                },
-                "link": null
-              },
-              {
-                "localized_name": "choose file to upload",
-                "name": "upload",
-                "type": "IMAGEUPLOAD",
-                "widget": {
-                  "name": "upload"
-                },
-                "link": null
-              }
-            ],
+            "inputs": [],
             "outputs": [
               {
                 "localized_name": "IMAGE",
@@ -3395,23 +3376,12 @@
                 "links": [
                   626
                 ]
-              },
-              {
-                "localized_name": "MASK",
-                "name": "MASK",
-                "type": "MASK",
-                "links": null
               }
             ],
             "properties": {
-              "ue_properties": {
-                "widget_ue_connectable": {},
-                "version": "7.7",
-                "input_ue_unconnectable": {}
-              },
+              "Node name for S&R": "EmptyImage",
               "cnr_id": "comfy-core",
-              "ver": "0.16.3",
-              "Node name for S&R": "LoadImage",
+              "ver": "0.22.0",
               "enableTabs": false,
               "tabWidth": 65,
               "tabXOffset": 10,
@@ -3421,9 +3391,17 @@
               "secondTabWidth": 65
             },
             "widgets_values": [
-              "example.png",
-              "image"
-            ]
+              512,
+              512,
+              1,
+              0
+            ],
+            "widgets_values_named": {
+              "width": 512,
+              "height": 512,
+              "batch_size": 1,
+              "color": 0
+            }
           },
           {
             "id": 323,

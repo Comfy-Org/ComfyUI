@@ -89,8 +89,8 @@
         2048,
         12,
         43,
-        "ming_image_0.1_design_int8_convrot.safetensors",
-        "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
+        "ming_image_0.2_design_int8_convrot.safetensors",
+        "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
         "ming_image_vae_bf16.safetensors",
         true,
         "qwen3.8_27b_w4a8.safetensors",
@@ -102,8 +102,8 @@
         "value_1": 2048,
         "steps": 12,
         "noise_seed": 43,
-        "unet_name": "ming_image_0.1_design_int8_convrot.safetensors",
-        "clip_name": "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
+        "unet_name": "ming_image_0.2_design_int8_convrot.safetensors",
+        "clip_name": "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
         "vae_name": "ming_image_vae_bf16.safetensors",
         "switch": true,
         "clip_name_1": "qwen3.8_27b_w4a8.safetensors",
@@ -126,7 +126,7 @@
         },
         "revision": 0,
         "config": {},
-        "name": "Text to Image (Ming Image 0.1 Design)",
+        "name": "Text to Image (Ming Image 0.2 Design)",
         "inputNode": {
           "id": -10,
           "bounding": [
@@ -541,19 +541,19 @@
               "Node name for S&R": "CLIPLoader",
               "models": [
                 {
-                  "name": "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
-                  "url": "https://huggingface.co/Comfy-Org/Ming-Image/resolve/main/text_encoders/ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
+                  "name": "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/Ming-Image/resolve/main/text_encoders/ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
                   "directory": "text_encoders"
                 }
               ]
             },
             "widgets_values": [
-              "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
+              "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
               "qwen_image",
               "default"
             ],
             "widgets_values_named": {
-              "clip_name": "ming_image_0.1_ling_mini_2.0_int8_convrot.safetensors",
+              "clip_name": "ming_image_0.2_ling_mini_2.0_int8_convrot.safetensors",
               "type": "qwen_image",
               "device": "default"
             },
@@ -599,18 +599,18 @@
               "Node name for S&R": "UNETLoader",
               "models": [
                 {
-                  "name": "ming_image_0.1_design_int8_convrot.safetensors",
-                  "url": "https://huggingface.co/Comfy-Org/Ming-Image/resolve/main/diffusion_models/ming_image_0.1_design_int8_convrot.safetensors",
+                  "name": "ming_image_0.2_design_int8_convrot.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/Ming-Image/resolve/main/diffusion_models/ming_image_0.2_design_int8_convrot.safetensors",
                   "directory": "diffusion_models"
                 }
               ]
             },
             "widgets_values": [
-              "ming_image_0.1_design_int8_convrot.safetensors",
+              "ming_image_0.2_design_int8_convrot.safetensors",
               "default"
             ],
             "widgets_values_named": {
-              "unet_name": "ming_image_0.1_design_int8_convrot.safetensors",
+              "unet_name": "ming_image_0.2_design_int8_convrot.safetensors",
               "weight_dtype": "default"
             },
             "color": "#223",
@@ -1799,7 +1799,7 @@
         ],
         "extra": {},
         "category": "Image generation/Text to image",
-        "description": "Generates images from text prompts using Ming Image 0.1 Design."
+        "description": "Generates images from text prompts using Ming Image 0.2 Design."
       }
     ]
   },
