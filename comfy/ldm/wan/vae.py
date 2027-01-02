@@ -458,8 +458,9 @@ class WanVAE(nn.Module):
         self.decoder = Decoder3d(dim, z_dim, conv_out_channels, dim_mult, num_res_blocks,
                                  attn_scales, self.temperal_upsample, dropout)
 
-    def encode(self, x):
-        conv_idx = [0]
+    comfy_chunked_preprocess = True
+
+    def encode(self, x, prepare_chunk=None):
         ## cache
         t = x.shape[2]
         t = 1 + ((t - 1) // 4) * 4
@@ -468,23 +469,35 @@ class WanVAE(nn.Module):
         if iter_ > 1:
             feat_map = [None] * count_cache_layers(self.encoder)
         ## 对encode输入的x，按时间拆分为1、2、2、2....(总帧数先按4N+1向下取整)
+        out = None
+        offset = 0
         for i in range(iter_):
-            conv_idx = [0]
-            if i == 0:
-                out = self.encoder(
-                    x[:, :, :1, :, :],
-                    feat_cache=feat_map,
-                    feat_idx=conv_idx)
-            else:
-                out_ = self.encoder(
-                    x[:, :, 1 + 2 * (i - 1):1 + 2 * i, :, :],
-                    feat_cache=feat_map,
-                    feat_idx=conv_idx,
-                    final=(i == (iter_ - 1)))
-                if out_ is None:
-                    continue
-                out = torch.cat([out, out_], 2)
+            chunk = x[:, :, :1] if i == 0 else x[:, :, 2 * i - 1:2 * i + 1]
+            if prepare_chunk is not None:
+                chunk = prepare_chunk(chunk)
+            encoded = self.encoder(
+                chunk,
+                feat_cache=feat_map,
+                feat_idx=[0],
+                final=(i > 0 and i == iter_ - 1))
+            if encoded is None:
+                continue
+            if prepare_chunk is None:
+                out = encoded if out is None else torch.cat([out, encoded], 2)
+                continue
 
+            # Wan 2.1 emits one latent for the first frame and one per four more.
+            # Keep one allocation instead of copying the growing prefix each time.
+            if out is None:
+                shape = list(encoded.shape)
+                shape[2] = 1 + (t - 1) // 4
+                out = encoded.new_empty(shape)
+            n = encoded.shape[2]
+            out[:, :, offset:offset + n].copy_(encoded)
+            offset += n
+
+        if prepare_chunk is not None and (out is None or offset != out.shape[2]):
+            raise RuntimeError("Unexpected Wan encoder temporal output length")
         mu, log_var = self.conv1(out).chunk(2, dim=1)
         return mu
 
