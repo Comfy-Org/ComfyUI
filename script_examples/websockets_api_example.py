@@ -39,9 +39,11 @@ def get_images(ws, prompt):
                 if data['node'] is None and data['prompt_id'] == prompt_id:
                     break #Execution is done
         else:
-            # If you want to be able to decode the binary stream for latent previews, here is how you can do it:
-            # bytesIO = BytesIO(out[8:])
-            # preview_image = Image.open(bytesIO) # This is your preview in PIL image format, store it in a global
+            # To decode a PREVIEW_IMAGE with Pillow, import BytesIO from io and Image from PIL:
+            # if int.from_bytes(out[:4], "big") == 1:
+            #     # Skip the 4-byte event ID and 4-byte image format before decoding.
+            #     with Image.open(BytesIO(out[8:])) as preview:
+            #         preview_image = preview.copy()
             continue #previews are binary data
 
     history = get_history(prompt_id)[prompt_id]
