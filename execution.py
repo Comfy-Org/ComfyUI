@@ -120,7 +120,8 @@ class CacheType(Enum):
 
 
 class CacheSet:
-    def __init__(self, cache_type=None, cache_args={}):
+    def __init__(self, cache_type=None, cache_args=None):
+        cache_args = cache_args or {}
         if cache_type == CacheType.NONE:
             self.init_null_cache()
             logging.info("Disabling intermediate node cache.")
@@ -713,7 +714,7 @@ class PromptRun:
 
 class PromptExecutor:
     def __init__(self, server: "ExecutionServer", cache_type=False, cache_args=None, asset_manager: AssetManager | None = None):
-        self.cache_args = cache_args
+        self.cache_args = cache_args or {}
         self.cache_type = cache_type
         self.server = server
         self.asset_manager = asset_manager if asset_manager is not None else NoAssets(args)
@@ -838,8 +839,8 @@ class PromptExecutor:
             self.add_message(run, "execution_start", { "prompt_id": prompt_id}, broadcast=False)
 
             self._notify_prompt_lifecycle("start", prompt_id)
-            ram_headroom = int(self.cache_args["ram"] * (1024 ** 3))
-            ram_inactive_headroom = int(self.cache_args["ram_inactive"] * (1024 ** 3))
+            ram_headroom = int(self.cache_args.get("ram", 0) * (1024 ** 3))
+            ram_inactive_headroom = int(self.cache_args.get("ram_inactive", 0) * (1024 ** 3))
             ram_release_callback = self.caches.outputs.ram_release if self.cache_type == CacheType.RAM_PRESSURE else None
             comfy.memory_management.set_ram_cache_release_state(ram_release_callback, ram_headroom)
 
