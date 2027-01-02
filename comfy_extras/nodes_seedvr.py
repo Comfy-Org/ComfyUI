@@ -143,7 +143,7 @@ class SeedVR2Preprocess(io.ComfyNode):
             description="Pad a resized image for SeedVR2 model. Alpha channel is dropped. The node Post-Process SeedVR2 Output re-applies it from the original resized image.",
             search_aliases=["seedvr2", "upscale", "video upscale", "pad", "preprocess"],
             inputs=[
-                io.Image.Input("resized_images", tooltip="The resized image to process."),
+                io.Image.Input("resized_images", tooltip="A resized still image or video frame sequence. A 4-D image batch is treated as one video; process unrelated still images in separate runs."),
             ],
             outputs=[
                 io.Image.Output("images", tooltip="The padded image for VAE encoding."),
