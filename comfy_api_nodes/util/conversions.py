@@ -421,7 +421,7 @@ def bake_video_rotation(video: Input.Video) -> Input.Video:
     Returns the original video object untouched when it has no rotation or is only mirrored, when it is cropped
     (saving re-encodes it upright anyway), and when the parts of a joined video would get different orientations.
     """
-    parts = video.videos if isinstance(video, InputImpl.VideoFromList) else [video]
+    parts = video.iter_file_sources() if isinstance(video, InputImpl.VideoFromList) else [video]
     rotations = [_get_video_rotation(part) for part in parts]
     if not any(rotations) or len({rotation % 180 for rotation in rotations}) > 1:
         return video

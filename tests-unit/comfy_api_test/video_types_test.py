@@ -825,7 +825,7 @@ def test_save_to_mp4_writes_metadata_before_media(video_components, tmp_path):
 
 def create_transcode_source(
     width=64, height=64, frames=30, fps=30, audio_streams=1, undecodable_audio=0, rotation=False,
-    container_format="mov", audio_codec="pcm_s16le",
+    container_format="mov", audio_codec="pcm_s16le", audio_seconds=None,
 ):
     """Create a temp video that save_to must transcode (mpeg4 video, so codec != h264).
 
@@ -853,9 +853,10 @@ def create_transcode_source(
             container.mux(video_stream.encode(frame.reformat(format="yuv420p")))
         # write audio in 1024-sample frames, like real decoders produce, so the
         # per-frame skip/cap logic in the transcode path actually runs
+        samples = 44100 * frames // fps if audio_seconds is None else 44100 * audio_seconds
         for stream in audio:
-            for offset in range(0, 44100 * frames // fps, 1024):
-                n = min(1024, 44100 * frames // fps - offset)
+            for offset in range(0, samples, 1024):
+                n = min(1024, samples - offset)
                 audio_frame = av.AudioFrame.from_ndarray(
                     torch.zeros(1, n, dtype=torch.int16).numpy(), format="s16", layout="mono"
                 )
@@ -1338,6 +1339,198 @@ def test_concatenation_conforms_clips_to_the_first_clip_frame_rate(first_fps, se
     finally:
         os.unlink(first)
         os.unlink(second)
+
+
+@pytest.mark.parametrize("first_fps,second_fps", [(25, 50), (50, 25)])
+def test_trim_keeps_concatenation_rate_after_removing_first_clip(first_fps, second_fps):
+    first = create_transcode_source(frames=first_fps, fps=first_fps, audio_streams=0)
+    second = create_transcode_source(frames=second_fps, fps=second_fps, audio_streams=0)
+    try:
+        video = VideoFromList([VideoFromFile(first), VideoFromFile(second)])
+        tail = video.as_trimmed(1, 1)
+        assert tail.get_frame_rate() == first_fps
+        assert tail.get_frame_count() == first_fps
+        components = tail.get_components()
+        assert components.frame_rate == first_fps
+        torch.testing.assert_close(components.images, video.get_components().images[first_fps:])
+        assert transcode_and_probe(tail)["frames"] == first_fps
+        assert tail.as_cropped(0, 0, 8, 8).get_frame_rate() == first_fps
+        assert VideoFromList([tail, video]).get_frame_rate() == first_fps
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+@pytest.mark.parametrize("fps,start,duration", [(50, 1.02, 0.08), (30, 1, 4 / 30)])
+def test_conformed_trim_counts_partial_last_frame(fps, start, duration):
+    first = create_transcode_source(frames=fps, fps=fps, audio_streams=0)
+    second = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    try:
+        parent = VideoFromList([VideoFromFile(first), VideoFromFile(second)])
+        trim = parent.as_trimmed(start, duration)
+        assert trim.get_frame_count() == 4
+        expected = parent.get_components().images[round(start * fps):][:4]
+        torch.testing.assert_close(trim.get_components().images, expected)
+        assert transcode_and_probe(trim)["frames"] == 4
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+def test_nested_trim_uses_outer_soundtrack():
+    slow = create_transcode_source(frames=25, fps=25)
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    try:
+        tail = VideoFromList([VideoFromFile(slow), VideoFromFile(fast)]).as_trimmed(0.96, 1.04)
+        audio = AudioInput({"waveform": torch.full((1, 1, 48000 * 3), 0.25), "sample_rate": 48000})
+        joined = VideoFromList([VideoFromFile(fast), tail], complete_audio=audio)
+        assert joined.get_components().audio["waveform"].mean().item() == pytest.approx(0.25)
+        exported = VideoFromFile(joined.get_stream_source()).get_components()
+        assert len(exported.images) == 102
+        assert exported.audio["waveform"].mean().item() == pytest.approx(0.25, abs=0.02)
+    finally:
+        os.unlink(slow)
+        os.unlink(fast)
+
+
+def test_repeated_frame_trim_preserves_prores_alpha():
+    def clip(rate):
+        images = torch.zeros(rate, 32, 32, 3)
+        alpha = torch.full((rate, 32, 32, 1), 0.25)
+        video = VideoFromComponents(VideoComponents(images=images, frame_rate=Fraction(rate), audio=None, alpha=alpha))
+        buffer = io.BytesIO()
+        video.save_to(buffer, codec=VideoCodec.PRORES, chroma_subsampling="444")
+        return VideoFromFile(buffer)
+
+    trimmed = VideoFromList([clip(50), clip(25)]).as_trimmed(1.02, 0.98)
+    output = io.BytesIO()
+    trimmed.save_to(output, codec=VideoCodec.PRORES, chroma_subsampling="444")
+    alpha = VideoFromFile(output).get_components().alpha
+    assert alpha is not None and len(alpha) == 49
+    assert alpha.mean().item() == pytest.approx(0.25, abs=0.02)
+
+
+@pytest.mark.parametrize("first_fps,second_fps,start,duration,expected", [
+    (25, 30, 1, 7 / 25, 7),
+    (50, 25, 1.04001, 0.03999, 2),
+])
+def test_trim_count_uses_stream_ticks(first_fps, second_fps, start, duration, expected):
+    first = create_transcode_source(frames=first_fps, fps=first_fps, audio_streams=0)
+    second = create_transcode_source(frames=second_fps, fps=second_fps, audio_streams=0)
+    try:
+        trim = VideoFromList([VideoFromFile(first), VideoFromFile(second)]).as_trimmed(start, duration)
+        assert trim.get_frame_count() == expected
+        assert len(trim.get_components().images) == expected
+        assert transcode_and_probe(trim)["frames"] == expected
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+def test_trim_count_excludes_trailing_audio():
+    first = create_transcode_source(frames=50, fps=50)
+    second = create_transcode_source(frames=25, fps=25, audio_seconds=2)
+    try:
+        trim = VideoFromList([VideoFromFile(first), VideoFromFile(second)]).as_trimmed(1, 2)
+        assert trim.get_frame_count() == len(trim.get_components().images) == 50
+    finally:
+        os.unlink(first)
+        os.unlink(second)
+
+
+def test_nested_stream_probes_do_not_export_child(monkeypatch):
+    from comfy_api_nodes.util.conversions import bake_video_rotation
+
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    slow = create_transcode_source(frames=25, fps=25)
+    try:
+        clips = [VideoFromFile(fast), VideoFromFile(slow), VideoFromFile(fast)]
+        child = VideoFromList(clips).as_trimmed(1.02, 1.98)
+        audio = AudioInput({"waveform": torch.zeros(1, 1, 96000), "sample_rate": 48000})
+        parent = VideoFromList([child], complete_audio=audio)
+        monkeypatch.setattr(child, "get_stream_source", lambda: pytest.fail("unexpected child export"))
+        assert bake_video_rotation(parent) is parent
+        assert parent.get_stream_source().read(1)
+    finally:
+        os.unlink(fast)
+        os.unlink(slow)
+
+
+def test_failed_stream_is_not_cached(monkeypatch, simple_video_file):
+    video = VideoFromList([VideoFromFile(simple_video_file)])
+
+    def fail(buffer, **kwargs):
+        buffer.write(b"partial")
+        raise ValueError("failed export")
+
+    monkeypatch.setattr(video, "save_to", fail)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="failed export"):
+            video.get_stream_source()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_trim_starts_on_repeated_timeline_frame(nested):
+    slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    try:
+        tail = VideoFromFile(slow)
+        if nested:
+            tail = VideoFromList([tail, VideoFromFile(fast)]).as_trimmed(1, 1)
+        parent = VideoFromList([VideoFromFile(fast), tail])
+        expected = parent.get_components().images[51:]
+        trimmed = parent.as_trimmed(1.02, 0.98)
+        assert trimmed.get_frame_count() == 49
+        torch.testing.assert_close(trimmed.get_components().images, expected)
+        torch.testing.assert_close(trimmed.as_trimmed(0.02).get_components().images, expected[1:])
+        exported = VideoFromFile(trimmed.get_stream_source()).get_components().images
+        torch.testing.assert_close(exported, expected, atol=4 / 255, rtol=0)
+    finally:
+        os.unlink(slow)
+        os.unlink(fast)
+
+
+@pytest.mark.parametrize("tail_frames", [25, 26])
+def test_later_trimmed_clip_repeats_only_the_frames_kept_by_its_timeline(tail_frames, monkeypatch):
+    slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    try:
+        parent = VideoFromList([VideoFromFile(slow), VideoFromFile(fast)])
+        tail = parent.as_trimmed((50 - tail_frames) / 25, tail_frames / 25)
+        joined = VideoFromList([VideoFromFile(fast), tail])
+        expected = tail.get_components().images.repeat_interleave(2, dim=0)
+        torch.testing.assert_close(joined.get_components().images[50:], expected)
+        retrimmed = joined.as_trimmed(1, tail_frames / 25)
+        torch.testing.assert_close(retrimmed.get_components().images, expected)
+
+        def unexpected_decode():
+            pytest.fail("Export must not materialize the entire tail")
+
+        monkeypatch.setattr(tail, "get_components", unexpected_decode)
+        exported = VideoFromFile(joined.get_stream_source()).get_components().images
+        torch.testing.assert_close(exported[50:], expected, atol=4 / 255, rtol=0)
+
+        # A one-frame lead must not shorten the 10-bit intermediate through B-frame reordering.
+        output = io.BytesIO()
+        joined.save_to(output, format=VideoContainer.MP4, codec=VideoCodec.H264, bit_depth=10, crf=0)
+        high_depth = VideoFromFile(output)
+        assert high_depth.get_bit_depth() == 10
+        torch.testing.assert_close(high_depth.get_components().images[50:], expected, atol=4 / 255, rtol=0)
+    finally:
+        os.unlink(slow)
+        os.unlink(fast)
+
+
+def test_trimmed_partial_frame_has_the_same_count_after_export():
+    fast = create_transcode_source(frames=50, fps=50, audio_streams=0)
+    slow = create_transcode_source(frames=25, fps=25, audio_streams=0)
+    try:
+        tail = VideoFromList([VideoFromFile(fast), VideoFromFile(slow)]).as_trimmed(1, 0.064)
+        assert transcode_and_probe(tail)["frames"] == 3
+        assert len(tail.get_components().images) == tail.get_frame_count() == 3
+    finally:
+        os.unlink(fast)
+        os.unlink(slow)
 
 
 @pytest.mark.parametrize(
