@@ -301,3 +301,37 @@ def test_load_extra_path_config_no_base_path(
     actual_diffusion = folder_paths.folder_names_and_paths["diffusion_models"][0]
     assert len(actual_diffusion) == 1, "Should have one path for 'diffusion_models'."
     assert actual_diffusion[0] == os.path.abspath(expected_unet)
+
+
+def test_load_extra_path_config_empty_file_is_ignored(tmp_path):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text("# only comments\n", encoding="utf-8")
+
+    load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize("content", ["just a string\n", "- checkpoints\n"])
+def test_load_extra_path_config_rejects_non_mapping(tmp_path, content):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must be a mapping"):
+        load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize("content", ["test: checkpoints\n", "test:\n  checkpoints: [models]\n"])
+def test_load_extra_path_config_rejects_non_mapping_entry(tmp_path, content):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must be a"):
+        load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize("content", ["test:\n  base_path: 123\n  checkpoints: models\n", "test:\n  base_path: [models]\n  checkpoints: models\n"])
+def test_load_extra_path_config_rejects_non_string_base_path(tmp_path, content):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="base_path.*must be a string"):
+        load_extra_path_config(str(config_path))

@@ -30,6 +30,7 @@ from utils.install_util import get_missing_requirements_message
 from app.assets.lifecycle import cleanup_temp_filesystem
 import itertools
 import utils.extra_config
+import yaml
 from utils.mime_types import init_mime_types
 import faulthandler
 import logging
@@ -134,15 +135,31 @@ if args.enable_agent:
     app.agent_host.load()  # a failure stays reported: the agent's paths answer 503 with the reason
 
 
+def config_error_detail(error):
+    problem = getattr(error, "problem", None)
+    mark = getattr(error, "problem_mark", None)
+    if problem and mark is not None:
+        return f"{problem} (line {mark.line + 1}, column {mark.column + 1})"
+    return str(error).splitlines()[0] if str(error) else error.__class__.__name__
+
+
+def load_extra_path_config_or_exit(config_path):
+    try:
+        utils.extra_config.load_extra_path_config(config_path)
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        logging.error(f"Failed to load extra model paths config '{config_path}': {config_error_detail(e)}")
+        sys.exit(1)
+
+
 def apply_custom_paths():
     # extra model paths
     extra_model_paths_config_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "extra_model_paths.yaml")
     if os.path.isfile(extra_model_paths_config_path):
-        utils.extra_config.load_extra_path_config(extra_model_paths_config_path)
+        load_extra_path_config_or_exit(extra_model_paths_config_path)
 
     if args.extra_model_paths_config:
         for config_path in itertools.chain(*args.extra_model_paths_config):
-            utils.extra_config.load_extra_path_config(config_path)
+            load_extra_path_config_or_exit(config_path)
 
     # --base-directory
     if args.base_directory:
@@ -239,6 +256,13 @@ def execute_prestartup_script():
         logging.info("")
 
 governance.initialize()
+disabled_nodes = set()
+if args.disabled_nodes_config:
+    try:
+        disabled_nodes = governance.load_disabled_nodes(args.disabled_nodes_config)
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        logging.error(f"Failed to load --disabled-nodes-config '{args.disabled_nodes_config}': {config_error_detail(e)}")
+        sys.exit(1)
 apply_custom_paths()
 init_mime_types()
 
@@ -654,7 +678,6 @@ def start_comfyui(asyncio_loop=None):
         init_custom_nodes=(not args.disable_all_custom_nodes) or len(args.whitelist_custom_nodes) > 0,
         init_api_nodes=not args.disable_partner_nodes
     ))
-    disabled_nodes = governance.load_disabled_nodes(args.disabled_nodes_config) if args.disabled_nodes_config else set()
     governance.apply_disabled_nodes(disabled_nodes)
 
     # Re-apply Comfy's cuDNN benchmark policy after custom-node imports. Benchmark
