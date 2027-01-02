@@ -10,6 +10,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, List, Literal, NamedTuple, Optional, Union
 import asyncio
 import contextlib
+import contextvars
 
 import torch
 
@@ -323,9 +324,17 @@ async def _async_map_node_over_list(prompt_id, unique_id, obj, input_data_all, f
     elif max_len_input == 0:
         await process_inputs({})
     else:
-        for i in range(max_len_input):
-            input_dict = slice_dict(input_data_all, i)
-            await process_inputs(input_dict, i)
+        try:
+            for i in range(max_len_input):
+                input_dict = slice_dict(input_data_all, i)
+                await process_inputs(input_dict, i)
+        except BaseException:
+            started_tasks = [r for r in results if isinstance(r, asyncio.Task)]
+            for task in started_tasks:
+                task.cancel()
+            # Not awaited: the tasks finish cancelling in the background; gather only retrieves their exceptions.
+            asyncio.gather(*started_tasks, return_exceptions=True)
+            raise
     return results
 
 
@@ -693,7 +702,8 @@ class PromptRun:
         self.prompt_id = prompt_id
         self.client_id = client_id
         self.blocked = False
-        self.interrupted = False
+        self.interrupted = comfy.model_management.InterruptEvent()
+        self.cancel_requested = False
         self.last_node_id = None
         self.model_tracker = comfy.model_patcher.PromptModelTracker()
         self.pending_async_nodes = {} # TODO - Unify this with pending_subgraph_results
@@ -728,11 +738,20 @@ class PromptExecutor:
 
     def interrupt(self, prompt_id=None):
         """Interrupt the in-flight prompt with this id, or every in-flight prompt."""
-        for run in self.runs:
-            if prompt_id is None or run.prompt_id == prompt_id:
-                run.interrupted = True
-                if run is self.turn_holder:
-                    nodes.interrupt_processing()
+        with comfy.model_management.interrupt_processing_mutex:
+            targets = [run for run in self.runs if prompt_id is None or run.prompt_id == prompt_id]
+            for run in targets:
+                run.cancel_requested = True
+                if run is not self.turn_holder:
+                    run.interrupted.set()
+            notify = self.turn_holder in targets or (bool(targets) and self.turn_holder is None and len(targets) == len(self.runs))
+            if notify:
+                comfy.model_management.interrupt_processing = True
+        if notify:
+            # Wrappers of interrupt_current_processing run outside the lock, on a throwaway event instead of the real flags.
+            context = contextvars.copy_context()
+            context.run(comfy.model_management.interrupt_processing_event.set, comfy.model_management.InterruptEvent())
+            context.run(nodes.interrupt_processing)
 
     def can_start(self):
         """A new prompt may start only while every in-flight prompt is blocked on async work."""
@@ -751,9 +770,12 @@ class PromptExecutor:
         async with self.turn_changed:
             self.turn_changed.notify_all()
             await self.turn_changed.wait_for(earlier_runs_blocked)
-            self.turn_holder = run
+            with comfy.model_management.interrupt_processing_mutex:
+                comfy.model_management.interrupt_processing_holder = run.interrupted
+                comfy.model_management.interrupt_processing = run.interrupted.is_set()
+                run.interrupted.clear()
+                self.turn_holder = run
         run.blocked = False
-        nodes.interrupt_processing(run.interrupted)
         activate_progress_state(run.prompt_id)
         self.server.client_id = run.client_id
         self.server.last_prompt_id = run.prompt_id
@@ -762,9 +784,13 @@ class PromptExecutor:
     async def release_turn(self, run, blocked=False):
         run.blocked = blocked
         run.last_node_id = self.server.last_node_id
-        run.interrupted = comfy.model_management.processing_interrupted()
         if self.turn_holder is run:
-            self.turn_holder = None
+            with comfy.model_management.interrupt_processing_mutex:
+                if comfy.model_management.interrupt_processing:
+                    run.interrupted.set()
+                    comfy.model_management.interrupt_processing = self.runs == [run]
+                comfy.model_management.interrupt_processing_holder = None
+                self.turn_holder = None
         async with self.turn_changed:
             self.turn_changed.notify_all()
 
@@ -783,7 +809,7 @@ class PromptExecutor:
 
         # First, send back the status to the frontend depending
         # on the exception type
-        if isinstance(ex, comfy.model_management.InterruptProcessingException):
+        if isinstance(ex, comfy.model_management.InterruptProcessingException) or run.cancel_requested:
             mes = {
                 "prompt_id": run.prompt_id,
                 "node_id": node_id,
@@ -828,6 +854,7 @@ class PromptExecutor:
         hands the turn back as soon as an earlier prompt can progress. Returns the PromptRun."""
         current_prompt_id.set(prompt_id)
         run = PromptRun(prompt_id, extra_data.get("client_id"))
+        interrupt_event_token = comfy.model_management.interrupt_processing_event.set(run.interrupted)
         self.runs.append(run)
         dynamic_prompt = DynamicPrompt(prompt)
         reset_progress_state(prompt_id, dynamic_prompt, run.client_id)
@@ -943,6 +970,11 @@ class PromptExecutor:
                 if comfy.model_management.DISABLE_SMART_MEMORY:
                     comfy.model_management.unload_all_models()
         finally:
+            leftover_tasks = [r for results in run.pending_async_nodes.values() for r in results if isinstance(r, asyncio.Task)]
+            for task in leftover_tasks:
+                task.cancel()
+            # Not awaited: waiting here would hold the turn while the tasks finish cancelling; gather only retrieves their exceptions.
+            asyncio.gather(*leftover_tasks, return_exceptions=True)
             self.runs.remove(run)
             for cache in self.caches.all:
                 cache.end_prompt()
@@ -954,6 +986,8 @@ class PromptExecutor:
             run.model_tracker.end()
             self._notify_prompt_lifecycle("end", prompt_id)
             await self.release_turn(run)
+            run.interrupted.closed = True
+            comfy.model_management.interrupt_processing_event.reset(interrupt_event_token)
         return run
 
 

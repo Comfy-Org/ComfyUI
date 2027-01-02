@@ -22,6 +22,7 @@ import logging
 from enum import Enum
 from comfy.cli_args import args, PerformanceFeature
 import threading
+import contextvars
 import torch
 import sys
 import platform
@@ -2303,22 +2304,51 @@ class InterruptProcessingException(BaseException):
 interrupt_processing_mutex = threading.RLock()
 
 interrupt_processing = False
+interrupt_processing_event = contextvars.ContextVar("interrupt_processing_event", default=None)
+interrupt_processing_holder = None
+
+class InterruptEvent(threading.Event):
+    closed = False
+
+def detached_interrupt_event():
+    event = interrupt_processing_event.get()
+    if event is None or event is interrupt_processing_holder or event.closed:
+        return None
+    return event
+
 def interrupt_current_processing(value=True):
     global interrupt_processing
     global interrupt_processing_mutex
     with interrupt_processing_mutex:
-        interrupt_processing = value
+        event = detached_interrupt_event()
+        if event is None:
+            interrupt_processing = value
+        elif value:
+            event.set()
+        else:
+            event.clear()
 
 def processing_interrupted():
     global interrupt_processing
     global interrupt_processing_mutex
     with interrupt_processing_mutex:
+        event = detached_interrupt_event()
+        if event is not None and (event.is_set() or interrupt_processing_holder is not None):
+            return event.is_set()
         return interrupt_processing
 
 def throw_exception_if_processing_interrupted():
     global interrupt_processing
     global interrupt_processing_mutex
     with interrupt_processing_mutex:
+        event = detached_interrupt_event()
+        if event is not None:
+            if event.is_set():
+                event.clear()
+                raise InterruptProcessingException()
+            if interrupt_processing_holder is not None:
+                return
         if interrupt_processing:
-            interrupt_processing = False
+            event = interrupt_processing_event.get()
+            interrupt_processing = event is not None and event.closed
             raise InterruptProcessingException()
