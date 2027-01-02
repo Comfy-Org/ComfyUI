@@ -1393,6 +1393,19 @@ SCHEDULER_HANDLERS = {
 }
 SCHEDULER_NAMES = list(SCHEDULER_HANDLERS)
 
+def partial_denoise_total_steps(steps: int, denoise: float) -> int:
+    """Length of the full schedule whose last `steps` steps cover `denoise`.
+
+    steps/denoise is floored, but a ratio that is an integer up to float error
+    (17 / 0.68 == 24.999999999999996) must not lose a whole step.
+    """
+    ratio = steps / denoise
+    nearest = round(ratio)
+    if abs(ratio - nearest) < 1e-6:
+        return int(nearest)
+    return int(ratio)
+
+
 def calculate_sigmas(model_sampling: object, scheduler_name: str, steps: int) -> torch.Tensor:
     handler = SCHEDULER_HANDLERS.get(scheduler_name)
     if handler is None:
@@ -1454,7 +1467,7 @@ class KSampler:
             if denoise <= 0.0:
                 self.sigmas = torch.FloatTensor([])
             else:
-                new_steps = int(steps/denoise)
+                new_steps = partial_denoise_total_steps(steps, denoise)
                 sigmas = self.calculate_sigmas(new_steps).to(self.device)
                 self.sigmas = sigmas[-(steps + 1):]
 
