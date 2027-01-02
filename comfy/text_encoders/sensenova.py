@@ -13,7 +13,7 @@ import comfy.utils
 from comfy.ldm.sensenova import model as sensenova_model
 from comfy.ldm.sensenova.conditioning import (
     IMAGE_START_ID, IM_END_ID, MERGED_PATCH_SIZE,
-    prepare_prefix_inputs, split_reference_batches,
+    prepare_incremental_prefix_inputs, prepare_prefix_inputs, split_reference_batches,
 )
 from comfy.text_encoders.llama import generate_dtype
 
@@ -141,6 +141,16 @@ class SenseNovaTokenizer(sd1_clip.SD1Tokenizer):
             tokenizer=SenseNovaQwenTokenizer,
         )
 
+    def _encode_segments(self, text, split_special_tokens):
+        # Preserve SDTokenizer's segmentation even without textual-inversion embeddings.
+        for segment in re.split(r"(?<=\s)(?={})".format(re.escape(self.sensenova_u15.embedding_identifier)), text):
+            yield self.sensenova_u15.tokenizer.encode(segment, add_special_tokens=False, split_special_tokens=split_special_tokens)
+
+    def strip_role_newline(self, ids):
+        # The instruction has already passed through Comfy's prompt unescaping.
+        text = self.decode(ids, skip_special_tokens=False).removeprefix("\n")
+        return [token for segment in self._encode_segments(text, split_special_tokens=True) for token in segment]
+
     def tokenize_with_weights(self, text, return_word_ids=False, **kwargs):
         thinking = kwargs.pop("thinking", False)
         # Generate Text supplies skip_template; CLIP Text Encode uses the image prompt.
@@ -161,14 +171,9 @@ class SenseNovaTokenizer(sd1_clip.SD1Tokenizer):
         word_id = 1
         for index, part in enumerate(parts):
             part = sd1_clip.unescape_important(sd1_clip.escape_important(part))
-            # Preserve SDTokenizer's segmentation even without textual-inversion embeddings.
-            segments = re.split(r"(?<=\s)(?={})".format(re.escape(self.sensenova_u15.embedding_identifier)), part)
-            for segment_index, segment in enumerate(segments):
+            # Only the template may introduce protocol IDs; user markers remain text.
+            for segment_index, ids in enumerate(self._encode_segments(part, split_special_tokens=index == 1 or skip_template)):
                 word_id += int(segment_index > 0)
-                # Only the template may introduce protocol IDs; user markers remain text.
-                ids = self.sensenova_u15.tokenizer.encode(
-                    segment, add_special_tokens=False, split_special_tokens=index == 1 or skip_template,
-                )
                 values.extend((token, 1.0, word_id) if return_word_ids else (token, 1.0) for token in ids)
         tokens = {"sensenova_u15": [values], "sensenova_prompt": text}
         images = kwargs.get("images") or []
@@ -241,17 +246,32 @@ class SenseNovaTextEncoder(sensenova_model.SenseNovaTextModel):
 
     def encode_token_weights(self, tokens):
         dtype = generate_dtype(self.execution_device)
+        device = comfy.model_management.intermediate_device()
         try:
+            if "past_prefix_keys" in tokens:
+                past_keys = tokens["past_prefix_keys"]
+                suffix_ids, references, indexes, mask = prepare_incremental_prefix_inputs(
+                    tokens["suffix_input_ids"], tokens["suffix_reference_latents"], MERGED_PATCH_SIZE, dtype,
+                    past_length=past_keys[0].shape[2], start_time=tokens["past_prefix_time"][0].item(),
+                )
+                prefix = dict(
+                    text_input_ids=suffix_ids.to(self.execution_device),
+                    reference_images=[image.to(device=self.execution_device, dtype=dtype) for image in references] if references else None,
+                    prefix_indexes=indexes.to(self.execution_device), prefix_mask=mask.to(self.execution_device),
+                    past_keys=past_keys, past_values=tokens["past_prefix_values"],
+                )
+            else:
+                prefix = self._prefix_arguments(tokens, dtype)
             keys, values, time = self.preprocess_prefix(
-                **self._prefix_arguments(tokens, dtype), compute_dtype=dtype,
+                **prefix, compute_dtype=dtype,
                 transformer_options={"prefetch_dynamic_vbars": True},
+                output_device=device,
             )
-            device = comfy.model_management.intermediate_device()
             input_ids = self._input_ids(tokens).to(device)
             extra = {
                 "text_input_ids": input_ids,
-                "prefix_keys": [key.to(device) for key in keys],
-                "prefix_values": [value.to(device) for value in values],
+                "prefix_keys": keys,
+                "prefix_values": values,
                 "prefix_time": time.to(device),
                 "sensenova_reference_count": len(split_reference_batches(tokens.get("reference_latents") or [])),
             }
