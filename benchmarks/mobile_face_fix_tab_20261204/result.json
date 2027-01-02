@@ -1,0 +1,25 @@
+{
+  "ok": true,
+  "checks": {
+    "studio_has_tools_mode": true,
+    "studio_has_face_fix_config": true,
+    "studio_graph_identity_ref": true,
+    "template_exists": true,
+    "video_fixture": true,
+    "face_fixture": true,
+    "extra_fixture": true,
+    "config_http": true,
+    "config_has_track": true,
+    "config_has_video": true,
+    "config_has_face": true,
+    "mobile_health": true,
+    "prompt_accepted": true,
+    "job_completed": true,
+    "crops_saved": true
+  },
+  "errors": [],
+  "config_name": "MiniMax H3 - Face Fix (PixelAI · MainPC)",
+  "prompt_id": "ef8b9841-5de9-40a1-a0a0-9ebe77c98d05",
+  "job_status": "completed",
+  "crop_count": 8
+}

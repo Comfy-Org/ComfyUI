@@ -1767,9 +1767,14 @@ class LoadImage:
         dtype = comfy.model_management.intermediate_dtype()
         device = comfy.model_management.intermediate_device()
 
-        components = InputImpl.VideoFromFile(image_path).get_components()
-        if components.images.shape[0] > 0:
-            return (components.images.to(device=device, dtype=dtype), (1.0 - components.alpha[..., -1]).to(device=device, dtype=dtype) if components.alpha is not None else torch.zeros((components.images.shape[0], 64, 64), dtype=dtype, device=device))
+        try:
+            components = InputImpl.VideoFromFile(image_path).get_components()
+            if components.images.shape[0] > 0:
+                return (components.images.to(device=device, dtype=dtype), (1.0 - components.alpha[..., -1]).to(device=device, dtype=dtype) if components.alpha is not None else torch.zeros((components.images.shape[0], 64, 64), dtype=dtype, device=device))
+        except MemoryError as e:
+            # Windows commit/pagefile pressure (aimdo HostFrames + large resident models) can fail a tiny
+            # float32 frame alloc inside VideoFromFile; still photos recover via Pillow below.
+            logging.warning("VideoFromFile could not load %s (%s); falling back to Pillow", image, e)
 
         # This code is left here to handle animated webp which pyav does not support loading
         img = node_helpers.pillow(Image.open, image_path)
@@ -1790,14 +1795,13 @@ class LoadImage:
             if image.size[0] != w or image.size[1] != h:
                 continue
 
-            image = np.array(image).astype(np.float32) / 255.0
-            image = torch.from_numpy(image)[None,]
+            # Keep uint8 until torch converts — avoids a second numpy float32 commit under memory pressure.
+            rgb = torch.from_numpy(np.asarray(image)).to(dtype=torch.float32).div_(255)[None,]
             if 'A' in i.getbands():
-                mask = np.array(i.getchannel('A')).astype(np.float32) / 255.0
-                mask = 1. - torch.from_numpy(mask)
+                mask = 1. - torch.from_numpy(np.asarray(i.getchannel('A'))).to(dtype=torch.float32).div_(255)
             else:
                 mask = torch.zeros((64, 64), dtype=torch.float32, device="cpu")
-            output_images.append(image.to(dtype=dtype))
+            output_images.append(rgb.to(dtype=dtype))
             output_masks.append(mask.unsqueeze(0).to(dtype=dtype))
 
         output_image = torch.cat(output_images, dim=0)
