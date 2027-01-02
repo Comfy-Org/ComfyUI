@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
+from unicodedata import normalize
+
+import pytest
 
 from sqlalchemy.orm import Session
 
@@ -196,3 +199,22 @@ def test_list_refine_and_tags_agree_on_counts_including_missing(
     assert list_tally == expected
     assert refine == expected
     assert global_usage == expected
+
+
+@pytest.mark.parametrize("word", ["café", "스크린샷"])
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+def test_name_filter_matches_nfc_and_nfd_in_list_and_refine(
+    session: Session, word: str, form: str
+) -> None:
+    composed = _seed_asset(session, "/unicode/a", f"{normalize('NFC', word)}%_!.png", ["matches", "composed"])
+    decomposed = _seed_asset(session, "/unicode/b", f"{normalize('NFD', word)}%_!.png", ["matches", "decomposed"])
+    _seed_asset(session, "/unicode/c", f"{word}XY!.png", ["other"])
+    session.commit()
+
+    search = normalize(form, word) + "%_!"
+    records, _, total = list_records_page(session, RecordPageSpec(name_contains=search, limit=100))
+    assert {record.id for record in records} == {composed.id, decomposed.id}
+    assert total == 2
+
+    histogram = list_tag_counts_for_filtered_assets(session, name_contains=search)
+    assert histogram == {"matches": 2, "composed": 1, "decomposed": 1}

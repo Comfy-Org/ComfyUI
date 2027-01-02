@@ -21,9 +21,9 @@ from app.assets.database.models import (
     Tag,
 )
 from app.assets.database.queries.records import (
+    build_record_name_filter_clause,
     build_record_tag_filter_clauses,
 )
-from app.assets.helpers import escape_sql_like_string
 
 
 @dataclass(frozen=True)
@@ -126,8 +126,7 @@ def list_tag_counts_for_filtered_assets(
         )
     )
     if name_contains:
-        escaped, esc = escape_sql_like_string(name_contains)
-        filters.append(Asset.name.ilike(f"%{escaped}%", escape=esc))
+        filters.append(build_record_name_filter_clause(name_contains))
 
     asset_sq = (
         select(Asset.id)

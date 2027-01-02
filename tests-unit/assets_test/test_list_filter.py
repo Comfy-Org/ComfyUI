@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import urllib.parse
 from datetime import datetime
+from unicodedata import normalize
 
 import pytest
 from sqlalchemy import event
@@ -104,6 +105,18 @@ async def test_name_contains_filters_records(route_database: RouteDatabase) -> N
 
     body = _asset_list_body(response)
     assert [asset["id"] for asset in body["assets"]] == [match.id]
+
+
+@pytest.mark.asyncio
+async def test_name_contains_matches_decomposed_filename(route_database: RouteDatabase) -> None:
+    _, session = route_database
+    match = _seed_record(session, RecordSeed(normalize("NFD", "스크린샷") + ".png"))
+    _seed_record(session, RecordSeed("other.png"))
+    session.commit()
+
+    response = await _request_assets(urllib.parse.urlencode({"name_contains": "스크린샷"}))
+
+    assert [asset["id"] for asset in _asset_list_body(response)["assets"]] == [match.id]
 
 
 @pytest.mark.asyncio
