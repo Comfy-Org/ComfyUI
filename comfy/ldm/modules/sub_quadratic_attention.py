@@ -38,6 +38,9 @@ class AttnChunk(NamedTuple):
     exp_values: Tensor
     exp_weights_sum: Tensor
     max_score: Tensor
+    # the shift of the chunk's weights past max_score (by a mask), kept apart from max_score: added to a large
+    # max_score a small bias would round away
+    max_offset: Tensor
 
 class SummarizeChunk(Protocol):
     @staticmethod
@@ -82,16 +85,32 @@ def _summarize_chunk(
             alpha=scale,
             beta=0,
         )
-    max_score, _ = torch.max(attn_weights, -1, keepdim=True)
-    max_score = max_score.detach()
-    attn_weights -= max_score
-    if mask is not None:
+    if mask is None:
+        max_score, _ = torch.max(attn_weights, -1, keepdim=True)
+        max_score = max_score.detach()
+        attn_weights -= max_score
+        max_offset = torch.zeros_like(max_score)
+    else:
+        # in the scores' and the mask's widest dtype, and at least fp32, up to the exp. The mask is added after
+        # the scores' maximum is subtracted, so that a small bias is not rounded away on a large score; the
+        # result is then shifted by its own maximum, so that a masked key cannot set it and the highest
+        # attended score is exactly 0 (no rounding can leave it above 0, where exp could overflow, or far below)
+        attn_weights = attn_weights.to(torch.promote_types(torch.promote_types(attn_weights.dtype, mask.dtype), torch.float32))
+        max_score, _ = torch.max(attn_weights, -1, keepdim=True)
+        max_score = max_score.detach()
+        attn_weights -= max_score
         attn_weights += mask
+        masked_max, _ = torch.max(attn_weights, -1, keepdim=True)
+        masked_max = masked_max.detach()
+        # a chunk whose keys are all masked (-inf) gets no weight, and the lowest finite offset, so it cannot set
+        # the maximum of the chunks
+        fully_masked = masked_max == float("-inf")
+        attn_weights -= masked_max.masked_fill(fully_masked, 0)
+        max_offset = masked_max.masked_fill(fully_masked, torch.finfo(attn_weights.dtype).min)
     torch.exp(attn_weights, out=attn_weights)
     exp_weights = attn_weights.to(value.dtype)
     exp_values = torch.bmm(exp_weights, value)
-    max_score = max_score.squeeze(-1)
-    return AttnChunk(exp_values, exp_weights.sum(dim=-1), max_score)
+    return AttnChunk(exp_values, exp_weights.sum(dim=-1), max_score.squeeze(-1), max_offset.squeeze(-1))
 
 def _query_chunk_attention(
     query: Tensor,
@@ -124,10 +143,17 @@ def _query_chunk_attention(
         chunk_scanner(chunk, mask) for chunk in torch.arange(0, k_tokens, kv_chunk_size)
     ]
     acc_chunk = AttnChunk(*map(torch.stack, zip(*chunks)))
-    chunk_values, chunk_weights, chunk_max = acc_chunk
+    chunk_values, chunk_weights, chunk_max, chunk_offset = acc_chunk
 
     global_max, _ = torch.max(chunk_max, 0, keepdim=True)
-    max_diffs = torch.exp(chunk_max - global_max)
+    if mask is None:
+        max_diffs = torch.exp(chunk_max - global_max)
+    else:
+        # the large scores' difference first, then the mask's offsets, so that they are not rounded away; a
+        # fully masked chunk's lowest finite offset stays finite
+        chunk_shift = ((chunk_max - global_max) + chunk_offset).clamp(min=torch.finfo(chunk_offset.dtype).min)
+        shift_max, _ = torch.max(chunk_shift, 0, keepdim=True)
+        max_diffs = torch.exp(chunk_shift - shift_max)
     chunk_values *= torch.unsqueeze(max_diffs, -1)
     chunk_weights *= max_diffs
 
