@@ -1546,8 +1546,12 @@ class PromptServer():
 
     async def publish_loop(self):
         while True:
-            msg = await self.messages.get()
-            await self.send(*msg)
+            event, data, sid = await self.messages.get()
+            try:
+                await self.send(event, data, sid)
+            except Exception:
+                # This loop ending shuts down the whole server.
+                logging.exception(f"Failed to send websocket message {event!r}")
 
     async def start(self, address, port, verbose=True, call_on_start=None):
         await self.start_multi_address([(address, port)], call_on_start=call_on_start)
