@@ -4,7 +4,7 @@ import os
 import sys
 from unittest.mock import Mock, patch, mock_open
 
-from utils.extra_config import load_extra_path_config
+from utils.extra_config import load_config_or_exit, load_extra_path_config
 import folder_paths
 
 
@@ -301,3 +301,84 @@ def test_load_extra_path_config_no_base_path(
     actual_diffusion = folder_paths.folder_names_and_paths["diffusion_models"][0]
     assert len(actual_diffusion) == 1, "Should have one path for 'diffusion_models'."
     assert actual_diffusion[0] == os.path.abspath(expected_unet)
+
+
+def test_load_extra_path_config_empty_file_is_ignored(tmp_path):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text("# only comments\n", encoding="utf-8")
+
+    load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize("content", ["just a string\n", "- checkpoints\n"])
+def test_load_extra_path_config_rejects_non_mapping(tmp_path, content):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must be a mapping"):
+        load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize("content", ["test: checkpoints\n", "test:\n  checkpoints: [models]\n"])
+def test_load_extra_path_config_rejects_non_mapping_entry(tmp_path, content):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must be a"):
+        load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize("content", ["test:\n  base_path: 123\n  checkpoints: models\n", "test:\n  base_path: [models]\n  checkpoints: models\n"])
+def test_load_extra_path_config_rejects_non_string_base_path(tmp_path, content):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text(content, encoding="utf-8")
+
+    with pytest.raises(ValueError, match="base_path.*must be a string"):
+        load_extra_path_config(str(config_path))
+
+
+def test_load_extra_path_config_missing_file(tmp_path):
+    with pytest.raises(OSError):
+        load_extra_path_config(str(tmp_path / "missing.yaml"))
+
+
+def test_load_extra_path_config_invalid_yaml(tmp_path):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text("test: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(yaml.YAMLError):
+        load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize(
+    "description,loader",
+    [
+        ("extra model paths config", load_extra_path_config),
+        ("--disabled-nodes-config", lambda path: (_ for _ in ()).throw(OSError("missing"))),
+    ],
+)
+def test_load_config_or_exit_missing_file_exits_cleanly(tmp_path, caplog, description, loader):
+    missing = str(tmp_path / "missing.yaml")
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
+        load_config_or_exit(description, missing, loader)
+
+    assert excinfo.value.code == 1
+    assert description in caplog.text
+    assert missing in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_load_config_or_exit_invalid_yaml_exits_cleanly(tmp_path, caplog):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text("test: [unclosed\n", encoding="utf-8")
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
+        load_config_or_exit("extra model paths config", str(config_path), load_extra_path_config)
+
+    assert excinfo.value.code == 1
+    assert str(config_path) in caplog.text
+    assert "line" in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_load_config_or_exit_returns_loader_result(tmp_path):
+    assert load_config_or_exit("config", str(tmp_path / "x.yaml"), lambda path: {"ok"}) == {"ok"}

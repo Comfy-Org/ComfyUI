@@ -134,15 +134,21 @@ if args.enable_agent:
     app.agent_host.load()  # a failure stays reported: the agent's paths answer 503 with the reason
 
 
+def load_extra_path_config_or_exit(config_path):
+    utils.extra_config.load_config_or_exit(
+        "extra model paths config", config_path, utils.extra_config.load_extra_path_config
+    )
+
+
 def apply_custom_paths():
     # extra model paths
     extra_model_paths_config_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "extra_model_paths.yaml")
     if os.path.isfile(extra_model_paths_config_path):
-        utils.extra_config.load_extra_path_config(extra_model_paths_config_path)
+        load_extra_path_config_or_exit(extra_model_paths_config_path)
 
     if args.extra_model_paths_config:
         for config_path in itertools.chain(*args.extra_model_paths_config):
-            utils.extra_config.load_extra_path_config(config_path)
+            load_extra_path_config_or_exit(config_path)
 
     # --base-directory
     if args.base_directory:
@@ -239,6 +245,11 @@ def execute_prestartup_script():
         logging.info("")
 
 governance.initialize()
+disabled_nodes = set()
+if args.disabled_nodes_config:
+    disabled_nodes = utils.extra_config.load_config_or_exit(
+        "--disabled-nodes-config", args.disabled_nodes_config, governance.load_disabled_nodes
+    )
 apply_custom_paths()
 init_mime_types()
 
@@ -654,7 +665,6 @@ def start_comfyui(asyncio_loop=None):
         init_custom_nodes=(not args.disable_all_custom_nodes) or len(args.whitelist_custom_nodes) > 0,
         init_api_nodes=not args.disable_partner_nodes
     ))
-    disabled_nodes = governance.load_disabled_nodes(args.disabled_nodes_config) if args.disabled_nodes_config else set()
     governance.apply_disabled_nodes(disabled_nodes)
 
     # Re-apply Comfy's cuDNN benchmark policy after custom-node imports. Benchmark
