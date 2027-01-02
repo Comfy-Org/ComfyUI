@@ -43,6 +43,9 @@ def test_annotated_filepath():
     assert folder_paths.annotated_filepath("test.txt [output]") == ("test.txt", folder_paths.get_output_directory())
     assert folder_paths.annotated_filepath("test.txt [input]") == ("test.txt", folder_paths.get_input_directory())
     assert folder_paths.annotated_filepath("test.txt [temp]") == ("test.txt", folder_paths.get_temp_directory())
+    assert folder_paths.annotated_filepath("test.txt[output]") == ("test.txt[output]", None)
+    assert folder_paths.annotated_filepath("test.txt[input]") == ("test.txt[input]", None)
+    assert folder_paths.annotated_filepath("test.txt[temp]") == ("test.txt[temp]", None)
 
 def test_get_annotated_filepath():
     default_dir = "/default/dir"
