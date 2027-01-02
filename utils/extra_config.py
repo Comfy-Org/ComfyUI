@@ -1,7 +1,25 @@
 import os
+import sys
 import yaml
 import folder_paths
 import logging
+
+def config_error_detail(error):
+    problem = getattr(error, "problem", None)
+    mark = getattr(error, "problem_mark", None)
+    if problem and mark is not None:
+        return f"{problem} (line {mark.line + 1}, column {mark.column + 1})"
+    return str(error).splitlines()[0] if str(error) else error.__class__.__name__
+
+
+def load_config_or_exit(description, config_path, loader):
+    """Load a config file, exiting cleanly (code 1, one log line, no traceback) on error."""
+    try:
+        return loader(config_path)
+    except (OSError, ValueError, yaml.YAMLError) as e:
+        logging.error(f"Failed to load {description} '{config_path}': {config_error_detail(e)}")
+        sys.exit(1)
+
 
 def load_extra_path_config(yaml_path):
     with open(yaml_path, 'r', encoding='utf-8') as stream:

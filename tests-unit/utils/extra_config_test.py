@@ -335,3 +335,56 @@ def test_load_extra_path_config_rejects_non_string_base_path(tmp_path, content):
 
     with pytest.raises(ValueError, match="base_path.*must be a string"):
         load_extra_path_config(str(config_path))
+
+
+def test_load_extra_path_config_missing_file(tmp_path):
+    with pytest.raises(OSError):
+        load_extra_path_config(str(tmp_path / "missing.yaml"))
+
+
+def test_load_extra_path_config_invalid_yaml(tmp_path):
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text("test: [unclosed\n", encoding="utf-8")
+
+    with pytest.raises(yaml.YAMLError):
+        load_extra_path_config(str(config_path))
+
+
+@pytest.mark.parametrize(
+    "description,loader",
+    [
+        ("extra model paths config", load_extra_path_config),
+        ("--disabled-nodes-config", lambda path: (_ for _ in ()).throw(OSError("missing"))),
+    ],
+)
+def test_load_config_or_exit_missing_file_exits_cleanly(tmp_path, caplog, description, loader):
+    from utils.extra_config import load_config_or_exit
+
+    missing = str(tmp_path / "missing.yaml")
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
+        load_config_or_exit(description, missing, loader)
+
+    assert excinfo.value.code == 1
+    assert description in caplog.text
+    assert missing in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_load_config_or_exit_invalid_yaml_exits_cleanly(tmp_path, caplog):
+    from utils.extra_config import load_config_or_exit
+
+    config_path = tmp_path / "extra_model_paths.yaml"
+    config_path.write_text("test: [unclosed\n", encoding="utf-8")
+    with caplog.at_level("ERROR"), pytest.raises(SystemExit) as excinfo:
+        load_config_or_exit("extra model paths config", str(config_path), load_extra_path_config)
+
+    assert excinfo.value.code == 1
+    assert str(config_path) in caplog.text
+    assert "line" in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_load_config_or_exit_returns_loader_result(tmp_path):
+    from utils.extra_config import load_config_or_exit
+
+    assert load_config_or_exit("config", str(tmp_path / "x.yaml"), lambda path: {"ok"}) == {"ok"}
