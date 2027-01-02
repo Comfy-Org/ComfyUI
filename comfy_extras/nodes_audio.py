@@ -673,6 +673,13 @@ class AudioConcat(IO.ComfyNode):
 
         waveform_1, waveform_2, output_sample_rate = match_audio_sample_rates(waveform_1, sample_rate_1, waveform_2, sample_rate_2)
 
+        # Pad missing channels with silence
+        channels = max(waveform_1.shape[1], waveform_2.shape[1])
+        if waveform_1.shape[1] != channels:
+            waveform_1 = torch.nn.functional.pad(waveform_1, (0, 0, 0, channels - waveform_1.shape[1]))
+        if waveform_2.shape[1] != channels:
+            waveform_2 = torch.nn.functional.pad(waveform_2, (0, 0, 0, channels - waveform_2.shape[1]))
+
         if direction == 'after':
             concatenated_audio = torch.cat((waveform_1, waveform_2), dim=2)
         elif direction == 'before':
