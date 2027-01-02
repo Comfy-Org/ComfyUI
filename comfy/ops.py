@@ -153,6 +153,19 @@ def vbar_above_watermark(s):
     return alloc - vbar.base_addr + size > vbar.get_watermark() * (32 << 20)  # watermark is in VBAR pages
 
 
+def try_host_logits(head, x):
+    if (args.disable_pinned_memory and x.is_cuda and comfy.model_management.is_nvidia()
+            and x.dtype == torch.bfloat16 and x.shape[0] == 1 and hasattr(head, "_v")
+            and head.weight.device.type == "cpu" and head.weight.dtype == x.dtype
+            and not isinstance(head.weight, QuantizedTensor)
+            and head.weight_lowvram_function is None and not head.weight_function
+            and vbar_above_watermark(head)):
+        comfy.model_management.mark_mmap_dirty(head.weight.untyped_storage())
+        # A 2D input avoids copying the transposed table for batched matmul during prefill.
+        return torch.nn.functional.linear(x[:, -1].cpu(), head.weight).unsqueeze(1).to(x.device)
+    return None
+
+
 # FIXME: add n=1 cache hit fast path
 def cast_modules_with_vbar(comfy_modules, dtype, device, bias_dtype, non_blocking, return_faulted=False):
     offload_stream = None
