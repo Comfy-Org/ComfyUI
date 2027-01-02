@@ -70,6 +70,26 @@ class LinearKV(FixedKV):
     def decode_step(self, num_tokens):
         return self.index > 0 and num_tokens <= SPEC_ROWS
 
+    # the deferred decode kernel credits the prefetch ring for the fp32 recurrent state
+    prefetch_credit = "delta"
+
+    def prefetch_region_state(self, seq_len, device=None):
+        """O(1) DeltaNet state descriptor metadata `(state_ptr, 0, 1, nbytes, state_stride, meta)`."""
+        if self.ctl is None:
+            return ()
+        state = self._live_tensor("value", device=device)
+        if state is None or not state.is_contiguous():
+            return None
+        return (state.data_ptr(), 0, 1, state.numel() * state.element_size(), state.stride(), (state.shape, state.dtype))
+
+    def prefetch_regions(self, seq_len, device=None):
+        if self.ctl is None:
+            return []
+        state = self._live_tensor("value", device=device)
+        if state is None or not state.is_contiguous():
+            return None
+        return [(state.data_ptr(), state.numel() * state.element_size())]
+
     def prepare(self, num_tokens):
         # runs eagerly before the layer (a replayed graph skips its Python): the first linear
         # layer of a step hands the kernels what to commit, every layer records what it leaves
@@ -449,6 +469,10 @@ class GatedAttention(nn.Module):
             shared[cache_type] = cache_type.shared(batch, device)
         return cache_type.zeros(batch, self.num_kv_heads, capacity, self.head_dim, device if storage_device is None else storage_device, dtype, shared[cache_type])
 
+    def kernel_attend(self, cache):
+        # the cache's decode kernel attends it; otherwise configured attention reads it through mask()
+        return isinstance(cache, Int8FixedKVCache) or self.comfy_attention.method is None and not comfy.model_management.comfy_kitchen_attention_enabled()
+
     def forward(self, x, attention_mask=None, freqs_cis=None, optimized_attention=None, past_key_value=None):
         batch_size, seq_length, _ = x.shape
 
@@ -479,8 +503,7 @@ class GatedAttention(nn.Module):
         if decode:
             past_key_value.write(xk, xv)
 
-        if decode and (isinstance(past_key_value, Int8FixedKVCache) or
-                       self.comfy_attention.method is None and not comfy.model_management.comfy_kitchen_attention_enabled()):
+        if decode and self.kernel_attend(past_key_value):
             output = past_key_value.attend(xq, xk, xv)
         else:
             if decode:
@@ -523,6 +546,24 @@ class Qwen35TransformerBlock(nn.Module):
         x = torch.add(x, h, out=output)
         x = torch.add(x, self.mlp(x, norm=self.post_attention_layernorm), out=output)
         return x, present_key_value
+
+    def prefetch_reads(self, kv):
+        # what a decode step reads, in order, for the prefetch ring (the attention state ahead of the
+        # weights); norm scales are per-call temporaries and kv-owned tensors are None until prefill
+        reads = [kv]
+        if self.layer_type == "linear_attention":
+            a = self.linear_attn
+            conv_state = kv._live_tensor("key") if kv is not None else None
+            reads += [a.combined_qkvz, a.conv1d, conv_state, a.in_proj_a, a.in_proj_b, kv.dt_bias, kv.g_decay, kv.norm_weight, a.out_proj]
+        else:
+            a = self.self_attn
+            if not a.kernel_attend(kv):
+                reads[0] = None  # configured attention does not credit the ring
+            reads += [a.combined_qkv, a.o_proj]
+        m = self.mlp
+        reads += [m.gate_up_proj] if m.merged_mlp else [m.combined_gate_up]
+        reads.append(m.down_proj)
+        return reads
 
 
 # Qwen35 Transformer Backbone

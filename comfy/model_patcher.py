@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import inspect
 import logging
 import math
@@ -408,7 +409,7 @@ class ModelPatcher:
     def model_size(self):
         if self.size > 0:
             return self.size
-        self.size = comfy.model_management.module_size(self.model)
+        self.size = comfy.model_management.module_size(self.model, exclude_host_only=True)
         return self.size
 
     def loaded_size(self):
@@ -969,10 +970,34 @@ class ModelPatcher:
         for key in list(self.pinned):
             self.unpin_weight(key)
 
+    def _move_model_excluding_host_only(self, device_to):
+        def _move(mod):
+            if getattr(mod, "_comfy_host_only", False):
+                return
+            for name, param in list(mod._parameters.items()):
+                if param is not None:
+                    mod._parameters[name] = torch.nn.Parameter(
+                        param.to(device_to), requires_grad=param.requires_grad
+                    )
+            for name, buf in list(mod._buffers.items()):
+                if buf is not None:
+                    mod._buffers[name] = buf.to(device_to)
+            for child in mod._modules.values():
+                if child is not None:
+                    _move(child)
+            adapter = getattr(mod, "_dp4a_adapter", None)
+            if adapter is not None and hasattr(adapter, "sync_from_module"):
+                adapter.sync_from_module(mod, lambda t: t.to(device_to))
+            bank = getattr(mod, "nvfp4_bank", None) or getattr(mod, "dyn_bank", None)
+            if bank is not None and hasattr(bank, "sync_from_module"):
+                bank.sync_from_module(mod)
+
+        _move(self.model)
+
     def _load_list(self, for_dynamic=False, default_device=None, modules=None):
         loading = []
         for n, m in self.model.named_modules():
-            if modules is not None and m not in modules:
+            if getattr(m, "_comfy_host_only", False) or (modules is not None and m not in modules):
                 continue
             default = False
             params = { name: param for name, param in m.named_parameters(recurse=False) }
@@ -984,7 +1009,7 @@ class ModelPatcher:
                 for param_name, param in params.items():
                     param.data = param.data.to(device=default_device, dtype=getattr(m, param_name + "_comfy_model_dtype", None))
             if not default and (hasattr(m, "comfy_cast_weights") or len(params) > 0):
-                module_mem = comfy.model_management.module_size(m)
+                module_mem = comfy.model_management.module_size(m, exclude_host_only=True)
                 module_offload_mem = module_mem
                 if hasattr(m, "comfy_cast_weights"):
                     def check_module_offload_mem(key):
@@ -1023,6 +1048,8 @@ class ModelPatcher:
             loading.sort(reverse=True)
             for i, x in enumerate(loading):
                 module_offload_mem, module_mem, n, m, params = x
+                if getattr(m, "_comfy_host_only", False):
+                    continue
 
                 lowvram_weight = False
 
@@ -1125,7 +1152,7 @@ class ModelPatcher:
                 logging.info("loaded completely; {} {:.2f} MB loaded, full load: {}".format(usable_stat, mem_counter / (1024 * 1024), full_load))
                 self.model.model_lowvram = False
                 if full_load:
-                    self.model.to(device_to)
+                    self._move_model_excluding_host_only(device_to)
                     mem_counter = self.model_size()
 
             self.model.lowvram_patch_counter += patch_counter
@@ -1158,6 +1185,8 @@ class ModelPatcher:
 
     def unpatch_model(self, device_to=None, unpatch_weights=True):
         self.eject_model()
+        if unpatch_weights or self.object_patches_backup:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
         if unpatch_weights:
             self.unpatch_hooks()
             self.unpin_all_weights()
@@ -1199,6 +1228,7 @@ class ModelPatcher:
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         with self.use_ejected():
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
             hooks_unpatched = False
             memory_freed = 0
             patch_counter = 0
@@ -1893,6 +1923,30 @@ class ModelPatcherDynamic(ModelPatcher):
         vbar = self._vbar_get()
         return (vbar.loaded_size() if vbar is not None else 0) + self.model.model_loaded_weight_memory
 
+    def is_vbar_fully_resident(self, device=None):
+        """Return True iff every VBAR page allocated for this model on ``device`` is resident in VRAM."""
+        target_device = self.load_device if device is None else device
+        vbar = self.model.dynamic_vbars.get(target_device, None)
+        if vbar is None:
+            return not any(
+                hasattr(m, "_v") and not getattr(m, "_comfy_host_only", False)
+                for m in self.model.modules()
+            )
+        allocated_bytes = int(getattr(vbar, "offset", 0))
+        if allocated_bytes <= 0:
+            return True
+        page_size = 32 << 20
+        required_pages = (allocated_bytes + page_size - 1) // page_size
+        get_residency = getattr(vbar, "get_residency", None)
+        if callable(get_residency):
+            residency = get_residency()
+            if len(residency) < required_pages:
+                return False
+            if any((int(residency[p]) & 1) == 0 for p in range(required_pages)):
+                return False
+            return int(vbar.loaded_size()) >= required_pages * page_size
+        return int(vbar.loaded_size()) >= allocated_bytes
+
     #Pinning is deferred to ops time. Assert against this API to avoid pin leaks.
 
     def pin_weight_to_device(self, key):
@@ -1950,6 +2004,8 @@ class ModelPatcherDynamic(ModelPatcher):
 
         num_patches = 0
         allocated_size = 0
+        if dirty or self.backup or self.backup_buffers:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
         self.restore_loaded_backups()
 
         with self.use_ejected():
@@ -1966,7 +2022,7 @@ class ModelPatcherDynamic(ModelPatcher):
                         m.__dict__.pop(name, None)
                     group = getattr(m, "_combined_linear", None)
                     if group is not None:
-                        group._v = group._v_weight = None
+                        group.invalidate()
                 self.model.dynamic_vbars.pop(self.load_device).close()
             pin_state["load_modules"] = modules
             vbar = self._vbar_get(create=True)
@@ -2018,10 +2074,22 @@ class ModelPatcherDynamic(ModelPatcher):
 
             for x in loading:
                 *_, module_mem, n, m, params, end_of_block = x
+                if getattr(m, "_comfy_host_only", False):
+                    if end_of_block is not None:
+                        unit = end_of_block
+                        (unit[0] if isinstance(unit, (list, tuple)) else unit)._v_block = v_block
+                        v_block = None
+                    continue
 
                 def set_dirty(item, dirty):
                     if dirty or not hasattr(item, "_v_signature"):
-                        item._v_signature = None
+                        with comfy.model_prefetch.prefetch_ring_mutation_scope(device_to, retire=True):
+                            item._v_signature = None
+                            item._layout_generation = getattr(item, "_layout_generation", 0) + 1
+                            comfy.model_prefetch.invalidate_module_graphs(item)
+                            group = getattr(item, "_combined_linear", None)
+                            if group is not None:
+                                group.invalidate(device_to)
 
                 def setup_param(self, m, n, param_key):
                     nonlocal num_patches
@@ -2119,7 +2187,7 @@ class ModelPatcherDynamic(ModelPatcher):
 
             for key, buf in self.model.named_buffers(recurse=True):
                 module, buf_name = comfy.utils.resolve_attr(self.model, key)
-                if modules is not None and module not in modules:
+                if getattr(module, "_comfy_host_only", False) or (modules is not None and module not in modules):
                     continue
                 if key not in self.backup_buffers:
                     self.backup_buffers[key] = (module, buf)
@@ -2149,13 +2217,38 @@ class ModelPatcherDynamic(ModelPatcher):
         assert self.load_device != torch.device("cpu")
 
         vbar = self._vbar_get()
-        vbar_freed = 0 if vbar is None else vbar.free_memory(memory_to_free)
+        vbar_loaded = 0 if vbar is None else int(vbar.loaded_size()) if hasattr(vbar, "loaded_size") else 0
+        selective_invalidate = getattr(self.model, "invalidate_vbar_cuda_graphs", None)
+        is_partial_vbar_eviction = (
+            vbar is not None
+            and callable(selective_invalidate)
+            and 0 < memory_to_free < vbar_loaded
+        )
+        if vbar is not None and memory_to_free > 0:
+            # Strict global lock order: acquire model execution lock (if any) BEFORE
+            # PREFETCH_RING_LOCK so eviction and Qwen4Transformer.forward() never deadlock AB/BA.
+            exec_lock = getattr(self.model, "_exec_lock", None)
+            if exec_lock is None and hasattr(self.model, "model"):
+                exec_lock = getattr(self.model.model, "_exec_lock", None)
+            with (exec_lock if exec_lock is not None else contextlib.nullcontext()):
+                if is_partial_vbar_eviction:
+                    selective_invalidate(vbar, bytes_to_free=int(memory_to_free))
+                else:
+                    comfy.model_management.invalidate_model_cuda_graphs(self.model)
+                with comfy.model_prefetch.prefetch_ring_mutation_scope(self.load_device, retire=True):
+                    vbar_freed = vbar.free_memory(memory_to_free)
+        else:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
+            vbar_freed = 0 if vbar is None else vbar.free_memory(memory_to_free)
         freed = vbar_freed
 
         backup_freed = 0
         if freed < memory_to_free:
+            comfy.model_management.invalidate_model_cuda_graphs(self.model)
             backup_freed = self.restore_loaded_backups()
             freed += backup_freed
+        elif is_partial_vbar_eviction:
+            selective_invalidate(vbar)
 
         method = "vbar+backups" if vbar_freed and backup_freed else "vbar" if vbar_freed else "backups" if backup_freed else "none"
         free_methods = getattr(self, "_free_methods", {})
