@@ -480,6 +480,20 @@ SUPPORT_FP8_OPS = args.supports_fp8_compute
 AMD_RDNA2_AND_OLDER_ARCH = ["gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036", "gfx1010", "gfx1011", "gfx1012", "gfx906", "gfx900", "gfx803"]
 AMD_ENABLE_MIOPEN_ENV = 'COMFYUI_ENABLE_MIOPEN'
 
+
+def should_disable_miopen_3d(device=None):
+    """Return True when 3D convolutions hit MIOpen regressions on RDNA2 and older AMD GPUs."""
+    if not is_amd() or os.getenv(AMD_ENABLE_MIOPEN_ENV) == '1':
+        return False
+    target_device = torch.device(device) if device is not None else get_torch_device()
+    if getattr(target_device, "type", None) != "cuda":
+        return False
+    try:
+        arch = torch.cuda.get_device_properties(target_device).gcnArchName.split(':')[0]
+    except Exception:
+        return False
+    return any(a in arch for a in AMD_RDNA2_AND_OLDER_ARCH)
+
 try:
     if is_amd():
         arch = torch.cuda.get_device_properties(get_torch_device()).gcnArchName.split(':')[0]

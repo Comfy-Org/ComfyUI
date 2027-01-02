@@ -2,6 +2,7 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 
 
+import contextlib
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -719,28 +720,34 @@ class WanVAE(nn.Module):
             # single image: no temporal cache, which would keep every conv input alive for the whole pass
             x = patchify(x.unsqueeze(2), patch_size=self.patch_size)
             return self.conv1(self.encoder(x)).chunk(2, dim=1)[0].squeeze(2)
-        conv_idx = [0]
-        feat_map = [None] * count_conv3d(self.encoder)
-        x = patchify(x, patch_size=self.patch_size)
-        t = x.shape[2]
-        iter_ = 1 + (t - 1) // 4
-        for i in range(iter_):
+        ctx = (
+            torch.backends.cudnn.flags(enabled=False)
+            if x.ndim == 5 and comfy.model_management.should_disable_miopen_3d(x.device)
+            else contextlib.nullcontext()
+        )
+        with ctx:
             conv_idx = [0]
-            if i == 0:
-                out = self.encoder(
-                    x[:, :, :1, :, :],
-                    feat_cache=feat_map,
-                    feat_idx=conv_idx,
-                )
-            else:
-                out_ = self.encoder(
-                    x[:, :, 1 + 4 * (i - 1):1 + 4 * i, :, :],
-                    feat_cache=feat_map,
-                    feat_idx=conv_idx,
-                )
-                out = torch.cat([out, out_], 2)
-        mu, log_var = self.conv1(out).chunk(2, dim=1)
-        return mu
+            feat_map = [None] * count_conv3d(self.encoder)
+            x = patchify(x, patch_size=self.patch_size)
+            t = x.shape[2]
+            iter_ = 1 + (t - 1) // 4
+            for i in range(iter_):
+                conv_idx = [0]
+                if i == 0:
+                    out = self.encoder(
+                        x[:, :, :1, :, :],
+                        feat_cache=feat_map,
+                        feat_idx=conv_idx,
+                    )
+                else:
+                    out_ = self.encoder(
+                        x[:, :, 1 + 4 * (i - 1):1 + 4 * i, :, :],
+                        feat_cache=feat_map,
+                        feat_idx=conv_idx,
+                    )
+                    out = torch.cat([out, out_], 2)
+            mu, log_var = self.conv1(out).chunk(2, dim=1)
+            return mu
 
     def decode(self, z):
         if z.ndim == 4:
