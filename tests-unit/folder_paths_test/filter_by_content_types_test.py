@@ -63,6 +63,12 @@ def test_handles_no_extension():
     assert filter_files_content_types(files, ["image", "audio", "video"]) == []
 
 
+def test_extensionless_file_named_like_cached_extension():
+    with patch("folder_paths.extension_mimetypes_cache", extension_mimetypes_cache.copy()):
+        assert filter_files_content_types(["a.webp", "webp", "fbx"], ["image", "model"]) == ["a.webp"]
+        assert filter_files_content_types(["a.png", "png"], ["image"]) == ["a.png"]
+
+
 def test_handles_no_files():
     files = []
     assert filter_files_content_types(files, ["image", "audio", "video"]) == []
