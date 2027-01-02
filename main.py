@@ -114,6 +114,15 @@ if __name__ == "__main__":
 
     if "rocm" in cuda_malloc.get_torch_version_noimport():
         os.environ['OCL_SET_SVM_SIZE'] = '4194304'  # 4TB. Much larger than the ROCM 64GB/256GB defaults for Aimdos liberal VA use
+        try:
+            import resource
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            target = min(max(soft, 4096), hard) if hard != resource.RLIM_INFINITY else max(soft, 4096)
+            if soft < target:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                logging.info("Raised ROCm RLIMIT_NOFILE soft limit from %d to %d", soft, target)
+        except (ImportError, ValueError, OSError) as e:
+            logging.warning("Could not raise RLIMIT_NOFILE soft limit on ROCm: %s", e)
 
 
 def handle_comfyui_manager_unavailable():
