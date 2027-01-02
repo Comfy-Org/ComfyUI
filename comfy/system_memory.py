@@ -1,3 +1,4 @@
+import ctypes
 import os
 import sys
 
@@ -8,6 +9,18 @@ CGROUP_V1_MEMORY_ROOT = "/sys/fs/cgroup/memory"
 PROC_SELF_CGROUP = "/proc/self/cgroup"
 
 _cgroup_dirs = None
+
+
+class _MemoryStatusEx(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + [(name, ctypes.c_ulonglong) for name in (
+        "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+
+
+def _windows_memory_available():
+    status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.ullAvailPhys
+    return psutil.virtual_memory().available
 
 
 def _read_text(path):
@@ -120,6 +133,8 @@ def virtual_memory_total():
 
 
 def virtual_memory_available():
+    if sys.platform == "win32":
+        return _windows_memory_available()
     host = psutil.virtual_memory()
     available = host.available
     for limit, directory in _limited(host.total):
