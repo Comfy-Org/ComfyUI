@@ -125,6 +125,26 @@ def _make_joyimage_edit_plus_sd():
     return sd
 
 
+def _make_kandinsky_s2v_sd(n_grid):
+    sd = {
+        "audio_embeddings.in_layer.bias": torch.empty(1792, device="meta"),
+        "visual_embeddings.in_layer.bias": torch.empty(1792, device="meta"),
+        "time_embeddings.in_layer.bias": torch.empty(512, device="meta"),
+        "out_layer.out_layer.bias": torch.empty(64 * n_grid, device="meta"),
+        "visual_transformer_blocks.0.feed_forward.in_layer.weight": torch.empty(7168, 1792, device="meta"),
+        # the Kandinsky 5 signature, which S2V checkpoints also carry
+        "visual_transformer_blocks.0.cross_attention.key_norm.weight": torch.empty(128, device="meta"),
+    }
+    for i in range(2):
+        sd[f"text_transformer_blocks.{i}.self_attention.query_norm.weight"] = torch.empty(128, device="meta")
+        sd[f"audio_transformer_blocks.{i}.self_attention.query_norm.weight"] = torch.empty(128, device="meta")
+    for i in range(32):
+        sd[f"visual_transformer_blocks.{i}.self_attention.query_norm.weight"] = torch.empty(128, device="meta")
+    for i in (0, 3, 31):
+        sd[f"visual_transformer_blocks.{i}.cross_attention_v2a.to_query.bias"] = torch.empty(1792, device="meta")
+    return sd
+
+
 def _add_model_diffusion_prefix(sd):
     return {f"model.diffusion_model.{k}": v for k, v in sd.items()}
 
@@ -333,6 +353,17 @@ class TestModelDetection:
             unprefixed = {k.removeprefix("model.diffusion_model."): v for k, v in saved_sd.items()}
             assert type(model_config_from_unet(unprefixed, "")) is comfy.supported_models.MingImage
             model.load_state_dict(reloaded.process_unet_state_dict(unprefixed), strict=True, assign=True)
+
+    def test_kandinsky_s2v_detected_before_kandinsky5(self):
+        for n_grid in (1, 5):
+            sd = _make_kandinsky_s2v_sd(n_grid)
+            unet_config = detect_unet_config(sd, "")
+            assert unet_config["image_model"] == "kandinsky_s2v"
+            assert unet_config["n_grid"] == n_grid
+            assert unet_config["axes_dims"] == (32, 48, 48)
+            assert unet_config["num_visual_blocks"] == 32
+            assert unet_config["audio_inject_layers"] == [0, 3, 31]
+            assert type(model_config_from_unet(sd, "")) is comfy.supported_models.KandinskyS2V
 
     def test_unet_config_and_required_keys_combination_is_unique(self):
         """Each model in the registry must have a unique combination of

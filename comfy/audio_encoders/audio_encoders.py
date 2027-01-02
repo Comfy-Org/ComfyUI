@@ -1,5 +1,6 @@
 from .wav2vec2 import Wav2Vec2Model
 from .whisper import WhisperLargeV3
+from .qwen25_omni import Qwen25OmniAudioEncoder
 from .sheetsage2 import SheetSage2
 from .sheetsage2_abc import events_to_abc
 import comfy.model_management
@@ -31,6 +32,8 @@ class AudioEncoderModel():
             self.model = Wav2Vec2Model(**model_config)
         elif model_type == "whisper3":
             self.model = WhisperLargeV3(**model_config)
+        elif model_type == "qwen25_omni":
+            self.model = Qwen25OmniAudioEncoder(**model_config)
         elif model_type == "sheetsage2":
             self.model = SheetSage2(**model_config)
         self.model.eval()
@@ -97,6 +100,11 @@ def load_audio_encoder_from_sd(sd, prefix=""):
         sd = comfy.utils.state_dict_prefix_replace(sd, {"model.": ""})
         config = {
             "model_type": "whisper3",
+        }
+    elif "audio_tower.ln_post.weight" in sd:
+        sd = comfy.utils.state_dict_prefix_replace(sd, {"audio_tower.": ""})
+        config = {
+            "model_type": "qwen25_omni",
         }
     elif "encoder.feature_extractor.mel_mean" in sd and "decoder.layernorm_embedding.weight" in sd and "layer_weight" in sd:
         config = {"model_type": "sheetsage2", "model_sample_rate": 24000}

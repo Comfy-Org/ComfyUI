@@ -53,6 +53,59 @@ class Kandinsky5ImageToVideo(io.ComfyNode):
         return io.NodeOutput(positive, negative, out_latent, cond_latent_out)
 
 
+class KandinskyS2VImageToVideo(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="KandinskyS2VImageToVideo",
+            category="model/conditioning/kandinsky",
+            description="Conditions one chunk of a Kandinsky S2V talking video on a reference image and speech. To continue, use Batch Latents to join all previous chunks in order. They must have the same frame count.",
+            inputs=[
+                io.Conditioning.Input("positive"),
+                io.Conditioning.Input("negative"),
+                io.Vae.Input("vae"),
+                io.Int.Input("width", default=512, min=16, max=nodes.MAX_RESOLUTION, step=16),
+                io.Int.Input("height", default=768, min=16, max=nodes.MAX_RESOLUTION, step=16),
+                io.Int.Input("length", default=125, min=1, max=nodes.MAX_RESOLUTION, step=4),
+                io.Image.Input("reference_image"),
+                io.AudioEncoderOutput.Input("audio_encoder_output", optional=True, tooltip="For a partial final chunk, append silence to the audio before encoding so it covers the full chunk. Missing encoded frames otherwise use zero embeddings."),
+                io.Latent.Input("previous_latent", optional=True, tooltip="Connect all previous chunks in order, one per batch entry, with the same frame count. Passing only the last chunk after several chunks will misalign the speech."),
+            ],
+            outputs=[
+                io.Conditioning.Output(display_name="positive"),
+                io.Conditioning.Output(display_name="negative"),
+                io.Latent.Output(display_name="latent"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, positive, negative, vae, width, height, length, reference_image, audio_encoder_output=None, previous_latent=None) -> io.NodeOutput:
+        latent = torch.zeros([1, 16, ((length - 1) // 4) + 1, height // 8, width // 8], device=comfy.model_management.intermediate_device())
+        reference_image = comfy.utils.common_upscale(reference_image[:1].movedim(-1, 1), width, height, "bilinear", "center").movedim(1, -1)
+        values = {"reference_latents": [vae.encode(reference_image[:, :, :, :3])]}
+
+        frame_offset = 0
+        if previous_latent is not None:
+            previous = previous_latent["samples"]
+            values["reference_motion"] = previous
+            frame_offset = previous.shape[0] * ((previous.shape[2] - 1) * 4 + 1)
+
+        positive = node_helpers.conditioning_set_values(positive, values)
+        negative = node_helpers.conditioning_set_values(negative, values)
+
+        if audio_encoder_output is not None:
+            # 25 speech features per second, one per video frame at 25 fps; past the end of the speech they are zero
+            frames = (latent.shape[2] - 1) * 4 + 1
+            audio_embed = audio_encoder_output["encoded_audio"][:, frame_offset:frame_offset + frames]
+            audio_embed = torch.nn.functional.pad(audio_embed, (0, 0, 0, frames - audio_embed.shape[1]))
+            positive = node_helpers.conditioning_set_values(positive, {"audio_embed": audio_embed})
+            negative = node_helpers.conditioning_set_values(negative, {"audio_embed": audio_embed * 0.0})
+
+        out_latent = {}
+        out_latent["samples"] = latent
+        return io.NodeOutput(positive, negative, out_latent)
+
+
 def adaptive_mean_std_normalization(source, reference, clump_mean_low=0.3, clump_mean_high=0.35, clump_std_low=0.35, clump_std_high=0.5):
     source_mean = source.mean(dim=(1, 3, 4), keepdim=True)  # mean over C, H, W
     source_std = source.std(dim=(1, 3, 4), keepdim=True)    # std over C, H, W
@@ -168,6 +221,7 @@ class Kandinsky5Extension(ComfyExtension):
     async def get_node_list(self) -> list[type[io.ComfyNode]]:
         return [
             Kandinsky5ImageToVideo,
+            KandinskyS2VImageToVideo,
             NormalizeVideoLatentStart,
             CLIPTextEncodeKandinsky5,
             KandinskyImageSRScheduler,

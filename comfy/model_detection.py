@@ -1102,6 +1102,21 @@ def detect_unet_config(state_dict, key_prefix, metadata=None):
         dit_config["txtdim"] = state_dict['{}txtfusion.layerwise_blocks.0.prenorm.scale'.format(key_prefix)].shape[0]
         return dit_config
 
+    if all('{}{}'.format(key_prefix, k) in state_dict_keys for k in ('audio_embeddings.in_layer.bias', 'visual_embeddings.in_layer.bias', 'time_embeddings.in_layer.bias', 'out_layer.out_layer.bias', 'visual_transformer_blocks.0.feed_forward.in_layer.weight', 'visual_transformer_blocks.0.self_attention.query_norm.weight')): # Kandinsky S2V
+        dit_config = {}
+        dit_config["image_model"] = "kandinsky_s2v"
+        dit_config["model_dim"] = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["time_dim"] = state_dict['{}time_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
+        dit_config["ff_dim"] = state_dict['{}visual_transformer_blocks.0.feed_forward.in_layer.weight'.format(key_prefix)].shape[0]
+        head_dim = state_dict['{}visual_transformer_blocks.0.self_attention.query_norm.weight'.format(key_prefix)].shape[0]
+        dit_config["axes_dims"] = (head_dim // 4, head_dim * 3 // 8, head_dim * 3 // 8)
+        dit_config["n_grid"] = state_dict['{}out_layer.out_layer.bias'.format(key_prefix)].shape[0] // 64  # 2x2 patches of 16 channels per grid point
+        dit_config["num_text_blocks"] = count_blocks(state_dict_keys, '{}text_transformer_blocks.'.format(key_prefix) + '{}.')
+        dit_config["num_audio_blocks"] = count_blocks(state_dict_keys, '{}audio_transformer_blocks.'.format(key_prefix) + '{}.')
+        dit_config["num_visual_blocks"] = count_blocks(state_dict_keys, '{}visual_transformer_blocks.'.format(key_prefix) + '{}.')
+        dit_config["audio_inject_layers"] = [i for i in range(dit_config["num_visual_blocks"]) if '{}visual_transformer_blocks.{}.cross_attention_v2a.to_query.bias'.format(key_prefix, i) in state_dict_keys]
+        return dit_config
+
     if '{}visual_transformer_blocks.0.cross_attention.key_norm.weight'.format(key_prefix) in state_dict_keys: # Kandinsky 5
         dit_config = {}
         model_dim = state_dict['{}visual_embeddings.in_layer.bias'.format(key_prefix)].shape[0]
