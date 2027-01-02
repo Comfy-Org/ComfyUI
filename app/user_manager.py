@@ -1,5 +1,6 @@
 import json
 import os
+import errno
 import re
 import uuid
 import glob
@@ -15,6 +16,23 @@ from .app_settings import AppSettings
 from typing import TypedDict
 
 default_user = "default"
+
+# Windows error codes that os.replace/mkstemp raise for reasons other than the name.
+_WINERROR_FILE_IN_USE = (5, 32, 33)  # access denied, sharing violation, lock violation
+_WINERROR_PATH_TOO_LONG = (206,)
+_WINERROR_DISK_FULL = (39, 112)
+
+
+def save_error_reason(error: OSError) -> str:
+    """Reason text for a failed userdata write; every OSError used to say 'Invalid filename'."""
+    winerror = getattr(error, "winerror", None)
+    if isinstance(error, PermissionError) or winerror in _WINERROR_FILE_IN_USE:
+        return "Could not save the file: it is read-only, in use by another program, or access is denied"
+    if error.errno == errno.ENOSPC or winerror in _WINERROR_DISK_FULL:
+        return "Could not save the file: the disk is full"
+    if error.errno == errno.ENAMETOOLONG or winerror in _WINERROR_PATH_TOO_LONG:
+        return "Could not save the file: the file path is too long"
+    return "Invalid filename. Please avoid special characters like :\\/*?\"<>|"
 
 
 class FileInfo(TypedDict):
@@ -441,10 +459,7 @@ class UserManager():
                     raise
             except OSError as e:
                 logging.warning(f"Error saving file '{path}': {e}")
-                return web.Response(
-                    status=400,
-                    reason="Invalid filename. Please avoid special characters like :\\/*?\"<>|"
-                )
+                return web.Response(status=400, reason=save_error_reason(e))
 
             user_path = self.get_request_user_filepath(request, None)
             if full_info:

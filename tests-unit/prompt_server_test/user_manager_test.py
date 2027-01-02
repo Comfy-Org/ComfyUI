@@ -1,5 +1,6 @@
 import pytest
 import os
+import errno
 from aiohttp import web
 from app.user_manager import UserManager
 from unittest.mock import patch
@@ -165,6 +166,30 @@ async def test_post_userdata_no_overwrite(aiohttp_client, app, tmp_path):
     # Verify original content unchanged
     with open(tmp_path / "test.txt", "r") as f:
         assert f.read() == "initial content"
+
+
+@pytest.mark.parametrize(
+    "error, reason",
+    [
+        (PermissionError(errno.EACCES, "Permission denied"), "Could not save the file: it is read-only, in use by another program, or access is denied"),
+        (OSError(errno.ENOSPC, "No space left on device"), "Could not save the file: the disk is full"),
+        (OSError(errno.ENAMETOOLONG, "File name too long"), "Could not save the file: the file path is too long"),
+        (OSError(errno.EINVAL, "Invalid argument"), "Invalid filename. Please avoid special characters like :\\/*?\"<>|"),
+    ],
+)
+async def test_post_userdata_write_error_reason(aiohttp_client, app, tmp_path, error, reason):
+    with open(tmp_path / "test.txt", "w") as f:
+        f.write("initial content")
+
+    client = await aiohttp_client(app)
+    with patch("app.user_manager.os.replace", side_effect=error):
+        resp = await client.post("/userdata/test.txt", data=b"new content")
+
+    assert resp.status == 400
+    assert resp.reason == reason
+    with open(tmp_path / "test.txt", "r") as f:
+        assert f.read() == "initial content"
+    assert os.listdir(tmp_path) == ["test.txt"]
 
 
 async def test_post_userdata_full_info(aiohttp_client, app, tmp_path):
