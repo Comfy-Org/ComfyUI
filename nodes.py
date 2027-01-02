@@ -587,6 +587,8 @@ class LoadLatent:
 
     @classmethod
     def IS_CHANGED(s, latent):
+        if latent is None:
+            return float("NaN")
         image_path = folder_paths.get_annotated_filepath(latent)
         m = hashlib.sha256()
         with open(image_path, 'rb') as f:
@@ -595,6 +597,8 @@ class LoadLatent:
 
     @classmethod
     def VALIDATE_INPUTS(s, latent):
+        if latent is None:
+            return True
         if not folder_paths.exists_annotated_filepath(latent):
             return "Invalid latent file: {}".format(latent)
         return True
@@ -1807,6 +1811,8 @@ class LoadImage:
 
     @classmethod
     def IS_CHANGED(s, image):
+        if image is None:
+            return float("NaN")
         image_path = folder_paths.get_annotated_filepath(image)
         m = hashlib.sha256()
         with open(image_path, 'rb') as f:
@@ -1815,6 +1821,8 @@ class LoadImage:
 
     @classmethod
     def VALIDATE_INPUTS(s, image):
+        if image is None:
+            return True
         if not folder_paths.exists_annotated_filepath(image):
             return "Invalid image file: {}".format(image)
 

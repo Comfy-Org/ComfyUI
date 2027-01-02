@@ -367,6 +367,8 @@ def get_annotated_filepath(name: str, default_dir: str | None=None) -> str:
 
 
 def exists_annotated_filepath(name) -> bool:
+    if not isinstance(name, str):
+        return False
     name, base_dir = annotated_filepath(name)
 
     if base_dir is None:
