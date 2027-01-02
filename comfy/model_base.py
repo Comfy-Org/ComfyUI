@@ -46,6 +46,7 @@ import comfy.ldm.flux3.model
 import comfy.ldm.lens.model
 import comfy.ldm.lightricks.model
 import comfy.ldm.hunyuan_video.model
+import comfy.ldm.hunyuan_video.movieroll as movieroll
 import comfy.ldm.cosmos.model
 import comfy.ldm.cosmos.predict2
 import comfy.ldm.lumina.model
@@ -3151,6 +3152,40 @@ class HunyuanVideo15(HunyuanVideo):
             out['clip_fea'] = comfy.conds.CONDRegular(clip_vision_output.last_hidden_state)
 
         return out
+
+class MovieRoll(BaseModel):
+    def __init__(self, model_config, device=None):
+        super().__init__(model_config, ModelType.FLOW, device=device, unet_model=movieroll.MovieRoll)
+
+    def memory_required(self, input_shape, cond_shapes={}):
+        b, c, t, h, w = input_shape
+        chunks = (t - 1) // 4
+        cached = min(movieroll.REBUILD_AT, chunks - 1)
+        full = movieroll.FULL_HISTORY_BLOCKS
+        short = len(self.diffusion_model.double_blocks) - full
+        kv_frames = full * (4 * cached + 1) + short * (4 * min(cached, 2) + 1) if cached else 0
+        kv_bytes = 2 * kv_frames * h * w * self.diffusion_model.hidden_size * comfy.model_management.dtype_size(self.get_dtype_inference())
+        window = 5 * movieroll.WINDOW if chunks == 1 else 4 * movieroll.WINDOW + 1
+        return super().memory_required([b, c, window, h, w], cond_shapes) + kv_bytes
+
+    def generate(self, positive, shape, seed, device, options, model_sampling=None):
+        context, extra = positive
+        mask = extra.get("attention_mask")
+        if mask is not None:
+            mask = mask[0].to(device=context.device, dtype=torch.bool).reshape(-1)
+            if mask.shape[0] == context.shape[1] and mask.any():
+                context = context[:, mask]
+        dtype = self.get_dtype_inference()
+        context = context.to(device=device, dtype=dtype)
+        byt5 = extra.get("conditioning_byt5small")
+        if byt5 is not None:
+            byt5 = byt5.to(device=device, dtype=dtype)
+        sampling = self.model_sampling if model_sampling is None else model_sampling
+        sigmas = sampling.sigma(torch.arange(1000, -1, -200, device=device, dtype=torch.float32))
+        progress = comfy.utils.ProgressBar((shape[2] - 1) // 4 + movieroll.WINDOW - 1)
+        samples = movieroll.rollout(self.diffusion_model, context, byt5, shape, sigmas, seed, options, progress)
+        return self.process_latent_out(samples)
+
 
 class HunyuanVideo15_SR_Distilled(HunyuanVideo15):
     def __init__(self, model_config, model_type=ModelType.FLOW, device=None):

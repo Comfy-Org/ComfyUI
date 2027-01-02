@@ -2,6 +2,7 @@ import nodes
 import node_helpers
 import torch
 import comfy.model_management
+import comfy.model_base
 import comfy.model_patcher
 import comfy.storage
 import comfy.ops
@@ -80,6 +81,46 @@ class EmptyHunyuanVideo15Latent(EmptyHunyuanLatentVideo):
         # Using scale factor of 16 instead of 8
         latent = torch.zeros([batch_size, 32, ((length - 1) // 4) + 1, height // 16, width // 16], device=comfy.model_management.intermediate_device())
         return io.NodeOutput({"samples": latent, "downscale_ratio_spacial": 16})
+
+
+class MovieRollDistilledT2V(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MovieRollDistilledT2V",
+            display_name="MovieRoll Distilled T2V",
+            category="model/sampling/hunyuan video",
+            description="Generates video from one prompt with the MovieRoll distilled/t2v checkpoint and HunyuanVideo 1.5 text encoders.",
+            inputs=[
+                io.Model.Input("model", tooltip="Select distilled/t2v. Base and I2V checkpoints have the same layout but require different sampling."),
+                io.Conditioning.Input("positive"),
+                io.Combo.Input("resolution", options=["864x480", "480x864"]),
+                io.Int.Input("length", default=33, min=17, max=nodes.MAX_RESOLUTION, step=16),
+                io.Int.Input("seed", default=0, min=0, max=0xffffffffffffffff, control_after_generate=True),
+            ],
+            outputs=[io.Latent.Output()],
+        )
+
+    @classmethod
+    def execute(cls, model, positive, resolution, length, seed) -> io.NodeOutput:
+        if not isinstance(model.model, comfy.model_base.MovieRoll):
+            raise ValueError("Load the MovieRoll distilled/t2v diffusion model.")
+        if len(positive) != 1 or positive[0][0].shape[0] != 1:
+            raise ValueError("MovieRoll Distilled T2V requires a single prompt.")
+        if length < 17 or (length - 1) % 16:
+            raise ValueError("MovieRoll length must be 16n + 1 frames (17, 33, 49, ...).")
+        width, height = map(int, resolution.split("x"))
+        shape = (1, 32, (length - 1) // 4 + 1, height // 16, width // 16)
+        comfy.model_management.load_models_gpu([model], memory_required=model.model.memory_required(shape))
+        options = model.model_options["transformer_options"].copy()
+        options["prefetch_dynamic_vbars"] = model.is_dynamic()
+        model_sampling = model.get_model_object("model_sampling")
+        try:
+            model.pre_run()
+            samples = model.model.generate(positive[0], shape, seed, model.load_device, options, model_sampling=model_sampling)
+        finally:
+            model.cleanup()
+        return io.NodeOutput({"samples": samples.to(comfy.model_management.intermediate_device()), "downscale_ratio_spacial": 16})
 
 
 class HunyuanVideo15ImageToVideo(io.ComfyNode):
@@ -441,6 +482,7 @@ class HunyuanExtension(ComfyExtension):
             TextEncodeHunyuanVideo_ImageToVideo,
             EmptyHunyuanLatentVideo,
             EmptyHunyuanVideo15Latent,
+            MovieRollDistilledT2V,
             HunyuanVideo15ImageToVideo,
             HunyuanVideo15SuperResolution,
             HunyuanVideo15LatentUpscaleWithModel,
