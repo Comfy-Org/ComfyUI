@@ -30,6 +30,10 @@ def execution_list():
     result.execution_cache = {node_id: {} for node_id in result.pendingNodes}
     result.execution_cache_listeners = {node_id: set() for node_id in result.pendingNodes}
     result.execution_cache_listeners["start"] = {("first", 0), ("end", 0)}
+    result.dynprompt = DynamicPrompt({node_id: {"inputs": {}} for node_id in result.pendingNodes})
+    result.consumers = {}
+    result.inherited = {}
+    result.completed = set()
     result.externalBlocks = 0
     result.externalBlockResults = {}
     result.unblockedEvent = asyncio.Event()

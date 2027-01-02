@@ -19,6 +19,7 @@ def _expand_loop(dynprompt, opener_id, body, close_id, values, list_items, initi
     previous_dependencies = []
     previous_progress = None
     result_inputs = {"close_id": close_id}
+    transient_ids = [] # Every iteration's LoopIteration and body copies
 
     for position, value in enumerate(values):
         item = list_items[position] if list_items is not None else None
@@ -37,12 +38,14 @@ def _expand_loop(dynprompt, opener_id, body, close_id, values, list_items, initi
             **iteration_inputs,
         )
         iteration.set_override_display_id(opener_id)
+        transient_ids.append(iteration.id)
         copies = {}
         for node_id in body:
             original = dynprompt.get_node(node_id)
             copy = graph.node(original["class_type"], f"{position}_{node_id}")
             copy.set_override_display_id(node_id)
             copies[node_id] = copy
+            transient_ids.append(copy.id)
 
         def copied_link(source):
             if not is_link(source):
@@ -99,6 +102,10 @@ def _expand_loop(dynprompt, opener_id, body, close_id, values, list_items, initi
     expanded = graph.finalize()
     for node_id, metadata in loop_metadata.items():
         expanded[node_id].update(metadata)
+    if not reuse_cache:
+        # Iterations that are never reused are dropped from the output cache once their consumers have run.
+        for node_id in transient_ids:
+            expanded[node_id]["_transient"] = True
     return expanded
 
 
@@ -228,7 +235,7 @@ class StartLoop(io.ComfyNode):
         execution_list.add_node(close_id)
         execution_list.add_external_block(close_id)
         execution_list.inhibit_nodes(body)
-        dynprompt.override_node(close_id, {"class_type": close["class_type"], "inputs": close_inputs})
+        dynprompt.override_node(close_id, {"class_type": close["class_type"], "inputs": close_inputs, "_transient": close.get("_transient", False)})
         PromptServer.instance.send_progress_text(f"Iteration 0 / {len(values)}", unique_id)
         return io.NodeOutput(None, False, not values, None, None, expand=graph)
 
