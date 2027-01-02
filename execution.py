@@ -666,7 +666,11 @@ async def execute(server: "ExecutionServer", dynprompt, caches, current_item, ex
             tips = "This error means you ran out of memory on your GPU.\n\nTIPS: If the workflow worked before you might have accidentally set the batch_size to a large number."
             logging.info("Memory summary:\n{}".format(comfy.model_management.debug_memory_summary()))
             logging.error("Got an OOM, unloading all loaded models.")
-            comfy.model_management.unload_all_models()
+            try:
+                comfy.model_management.unload_all_models()
+            except Exception:
+                # Offloading can run out of RAM too. Raising here would kill the prompt worker and hide the OOM.
+                logging.exception("Failed to unload all models after the OOM.")
         elif isinstance(ex, RuntimeError) and ("mat1 and mat2 shapes" in str(ex)) and "Sampler" in class_type:
             tips = "\n\nTIPS: If you have any \"Load CLIP\" or \"*CLIP Loader\" nodes in your workflow connected to this sampler node make sure the correct file(s) and type is selected."
         elif isinstance(ex, TypeError) and "Cannot handle this data type: (1, 1," in str(ex) and "|u1" in str(ex):
