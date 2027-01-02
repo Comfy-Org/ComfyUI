@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import logging
 from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import Iterable
@@ -43,6 +44,9 @@ class UploadType(str, Enum):
     audio = "audio_upload"
     video = "video_upload"
     model = "file_upload"
+
+
+COMBO_UPLOAD_FLAGS = ("image_upload", "animated_image_upload", "video_upload", "audio_upload", "file_upload", "mesh_upload")
 
 
 class RemoteOptions:
@@ -401,17 +405,24 @@ class MultiCombo(ComfyTypeI):
     class Input(Combo.Input):
         def __init__(self, id: str, options: list[str], display_name: str=None, optional=False, tooltip: str=None, lazy: bool=None,
                     default: list[str]=None, placeholder: str=None, chip: bool=None, control_after_generate: bool | ControlAfterGenerate=None,
-                    socketless: bool=None, extra_dict=None, raw_link: bool=None, advanced: bool=None):
-            super().__init__(id, options, display_name, optional, tooltip, lazy, default, control_after_generate, socketless=socketless, extra_dict=extra_dict, raw_link=raw_link, advanced=advanced)
+                    socketless: bool=None, extra_dict=None, raw_link: bool=None, advanced: bool=None,
+                    upload: UploadType=None, image_folder: FolderType=None, min: int=None, max: int=None):
+            '''`min`/`max` bound how many files an upload picker may select; `min=0` with `max=1` is an optional single file picker.'''
+            super().__init__(id, options, display_name, optional, tooltip, lazy, default, control_after_generate,
+                             upload=upload, image_folder=image_folder, socketless=socketless, extra_dict=extra_dict, raw_link=raw_link, advanced=advanced)
             self.multiselect = True
             self.placeholder = placeholder
             self.chip = chip
+            self.min = min
+            self.max = max
             self.default: list[str]
 
         def as_dict(self):
             # Frontend expects `multi_select` to be an object config (not a boolean).
             # Keep top-level `multiselect` from Combo.Input for backwards compatibility.
             return super().as_dict() | prune_dict({
+                "min": self.min,
+                "max": self.max,
                 "multi_select": prune_dict({
                     "placeholder": self.placeholder,
                     "chip": self.chip,
@@ -1844,6 +1855,24 @@ class PriceBadge:
         }
 
 
+_multicombo_bounds_warned: set[str] = set()
+
+
+def _multicombo_ids_with_ignored_bounds(inputs: list[Input], prefix: list[str]):
+    for i in inputs:
+        if isinstance(i, Autogrow.Input):
+            yield from _multicombo_ids_with_ignored_bounds([i.template.input], prefix + [i.id])
+        elif isinstance(i, DynamicSlot.Input):
+            yield from _multicombo_ids_with_ignored_bounds([i.slot], prefix)
+            yield from _multicombo_ids_with_ignored_bounds(i.inputs, prefix + [i.id])
+        elif isinstance(i, DynamicInput):
+            yield from _multicombo_ids_with_ignored_bounds(i.get_all()[1:], prefix + [i.id])
+        elif isinstance(i, MultiCombo.Input):
+            options = i.as_dict()
+            if ("min" in options or "max" in options) and not any(options.get(flag) for flag in COMBO_UPLOAD_FLAGS):
+                yield finalize_prefix(prefix, i.id)
+
+
 @dataclass
 class Schema:
     """Definition of V3 node properties."""
@@ -1941,6 +1970,11 @@ class Schema:
             output.validate()
         if self.price_badge is not None:
             self.price_badge.validate()
+        if self.node_id not in _multicombo_bounds_warned:
+            ignored = list(dict.fromkeys(_multicombo_ids_with_ignored_bounds(self.inputs, [])))
+            if ignored:
+                _multicombo_bounds_warned.add(self.node_id)
+                logging.warning(f"{self.node_id}: MultiCombo min and max are ignored without upload on {ignored}")
 
     def finalize(self):
         """Add hidden based on selected schema options, and give outputs without ids default ids."""

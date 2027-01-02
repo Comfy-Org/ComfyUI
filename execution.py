@@ -957,6 +957,60 @@ class PromptExecutor:
         return run
 
 
+def selection_bound(value):
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+        return int(value) if value.is_integer() else value
+    return value if isinstance(value, (int, float)) else None
+
+
+_invalid_selection_bounds_warned = set()
+
+
+def combo_selection_limits(class_type, input_name, extra_info):
+    if not any(extra_info.get(flag) for flag in _io.COMBO_UPLOAD_FLAGS):
+        return None
+    raw_min = extra_info.get("min")
+    raw_max = extra_info.get("max")
+    if raw_min is None and raw_max is None:
+        return None
+    minimum = None if raw_min is None else selection_bound(raw_min)
+    maximum = None if raw_max is None else selection_bound(raw_max)
+    if (raw_min is not None and minimum is None) or (raw_max is not None and maximum is None):
+        if (class_type, input_name) not in _invalid_selection_bounds_warned:
+            _invalid_selection_bounds_warned.add((class_type, input_name))
+            logging.warning(f"{class_type}: min and max on '{input_name}' are ignored because they are not numbers (min={raw_min!r}, max={raw_max!r})")
+        return None
+    minimum = 1 if minimum is None else minimum
+    return minimum, max(1, minimum) if maximum is None else maximum
+
+
+def combo_selection_count_error(input_name, val, input_config, limits):
+    if limits is None:
+        return None
+    minimum, maximum = limits
+    count = len(val) if isinstance(val, list) else 1
+    if count < minimum:
+        error_type, message = "value_smaller_than_min", f"Selected {count} items, fewer than min of {minimum}"
+    elif count > maximum:
+        error_type, message = "value_bigger_than_max", f"Selected {count} items, more than max of {maximum}"
+    else:
+        return None
+    return {
+        "type": error_type,
+        "message": message,
+        "details": f"{input_name}",
+        "extra_info": {
+            "input_name": input_name,
+            "input_config": input_config,
+            "received_value": val,
+        }
+    }
+
+
 async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
     if visiting is None:
         visiting = []
@@ -1141,7 +1195,10 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                 continue
 
             if x not in validate_function_inputs and not validate_has_kwargs:
-                if "min" in extra_info and val < extra_info["min"]:
+                is_combo = isinstance(input_type, list) or input_type == io.Combo.io_type
+                selection_limits = combo_selection_limits(class_type, x, extra_info) if is_combo else None
+                is_bounded_selection = selection_limits is not None
+                if not is_combo and "min" in extra_info and val < extra_info["min"]:
                     error = {
                         "type": "value_smaller_than_min",
                         "message": "Value {} smaller than min of {}".format(val, extra_info["min"]),
@@ -1154,7 +1211,7 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                     }
                     errors.append(error)
                     continue
-                if "max" in extra_info and val > extra_info["max"]:
+                if not is_combo and "max" in extra_info and val > extra_info["max"]:
                     error = {
                         "type": "value_bigger_than_max",
                         "message": "Value {} bigger than max of {}".format(val, extra_info["max"]),
@@ -1168,25 +1225,23 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                     errors.append(error)
                     continue
 
-                if isinstance(input_type, list) or input_type == io.Combo.io_type:
+                if is_combo:
                     if input_type == io.Combo.io_type:
                         combo_options = extra_info.get("options", [])
                     else:
                         combo_options = input_type
-                    is_multiselect = extra_info.get("multiselect", False)
-                    if is_multiselect and isinstance(val, list):
+                    accepts_list = extra_info.get("multiselect", False) or is_bounded_selection
+                    if accepts_list and isinstance(val, list):
                         invalid_vals = [v for v in val if v not in combo_options]
                     else:
                         invalid_vals = [val] if val not in combo_options else []
-                    if invalid_vals:
-                        input_config = info
-                        list_info = ""
 
-                        # Don't send back gigantic lists like if they're lots of
-                        # scanned model filepaths
-                        if len(combo_options) > 20:
+                    # Don't send back gigantic lists like if they're lots of
+                    # scanned model filepaths
+                    input_config = info if len(combo_options) <= 20 else None
+                    if invalid_vals:
+                        if input_config is None:
                             list_info = f"(list of length {len(combo_options)})"
-                            input_config = None
                         else:
                             list_info = str(combo_options)
 
@@ -1201,6 +1256,11 @@ async def validate_inputs(prompt_id, prompt, item, validated, visiting=None):
                             }
                         }
                         errors.append(error)
+                        continue
+
+                    count_error = combo_selection_count_error(x, val, input_config, selection_limits)
+                    if count_error is not None:
+                        errors.append(count_error)
                         continue
 
     if len(validate_function_inputs) > 0 or validate_has_kwargs:
