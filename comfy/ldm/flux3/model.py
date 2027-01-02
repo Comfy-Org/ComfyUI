@@ -72,6 +72,9 @@ class Block(nn.Module):
         out = comfy.ops.linear_input_act(self.mlp_out, mlp, "swiglu", residual=out, residual_scale=out.new_ones(out.shape[-1]))
         del mlp
 
+        if comfy.model_management.in_training:
+            # training must not mutate the block input: backward and the checkpoint recompute read it
+            return torch.cat([torch.addcmul(x[:, a:b], out[:, a:b], mod.gate) for a, b, mod in spans], dim=1)
         for start, end, mod in spans:
             x[:, start:end].addcmul_(out[:, start:end], mod.gate)
         return x
@@ -146,7 +149,11 @@ class Flux3(nn.Module):
             pe = self.rope(ids)
             for block in blocks:
                 comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, tokens.dtype)
-                block(tokens, [(0, tokens.shape[1], mod)], pe)
+                tokens = block(tokens, [(0, tokens.shape[1], mod)], pe)
+            if mode == "txt":
+                txt = tokens
+            elif mode == "image_cond":
+                refs = tokens
         comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
         return txt, refs
 
@@ -193,7 +200,8 @@ class Flux3(nn.Module):
             spans.append((start, start + tokens.shape[1], self.single_stream_modulations[mode](vec_img if mode == "image" else vec_zero)[0]))
             start += tokens.shape[1]
         # joint sequence allocated outside the memory compiler region, filled after the image's early blocks
-        x = torch.empty(B, start, img.shape[-1], device=device, dtype=img.dtype)
+        # (training builds it with a plain cat below, so it needs no preallocated buffer)
+        x = None if comfy.model_management.in_training else torch.empty(B, start, img.shape[-1], device=device, dtype=img.dtype)
         tiling = transformer_options.get("seamless_tiling")
         if tiling:
             # image-only early blocks, then the joint [image, references, text] blocks
@@ -207,7 +215,11 @@ class Flux3(nn.Module):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block, dtype, malloc_scope="block")
             img = block(img, [(0, H * W, early)], pe[:, :H * W], transformer_options)
 
-        torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1, out=x)
+        if comfy.model_management.in_training:
+            # out= has no autograd support, so training builds the joint sequence with a plain cat
+            x = torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1)
+        else:
+            torch.cat([img] + [tokens for tokens, _, _ in parts[1:]], dim=1, out=x)
         del img, parts
         transformer_options["total_blocks"] = len(self.single_blocks)
         transformer_options["block_type"] = "single"
