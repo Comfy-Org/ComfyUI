@@ -364,6 +364,7 @@ class Load3DAdvanced(IO.ComfyNode):
                 IO.Load3DCamera.Output(display_name="camera_info", tooltip="Viewport camera information: position, look-at target, zoom, and type."),
                 IO.Int.Output(display_name="width", tooltip="Render width of the viewport in pixels."),
                 IO.Int.Output(display_name="height", tooltip="Render height of the viewport in pixels."),
+                IO.Load3DLightInfo.Output(display_name="light_info", tooltip="The viewport's lights at their current intensity."),
             ],
         )
 
@@ -382,7 +383,8 @@ class Load3DAdvanced(IO.ComfyNode):
             file_3d = Types.File3D(folder_paths.get_annotated_filepath(model_file))
         viewport_state = viewport_state if isinstance(viewport_state, dict) else {}
         model_3d_info = viewport_state.get('model_3d_info', [])
-        return IO.NodeOutput(file_3d, model_3d_info, viewport_state.get('camera_info'), width, height)
+        return IO.NodeOutput(file_3d, model_3d_info, viewport_state.get('camera_info'), width, height,
+                             viewport_state.get('light_info'))
 
 
 class Load3DExtension(ComfyExtension):

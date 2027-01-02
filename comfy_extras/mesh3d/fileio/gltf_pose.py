@@ -1,0 +1,113 @@
+"""glTF animation sampling and the material parts the 3D renderers read, following three.js (GLTFLoader +
+AnimationMixer) so a pose matches what the Load 3D viewer shows for the same clip and time. The posed geometry
+itself comes from gltf_read.load_scene_geometry."""
+
+import numpy as np
+
+from comfy_extras.mesh3d.fileio.gltf_read import _decode_texture, read_accessor, to_float
+
+
+def _channel_values(gltf, buffers, sampler):
+    times = to_float(*read_accessor(gltf, buffers, sampler["input"])).reshape(-1).astype(np.float64)
+    values = to_float(*read_accessor(gltf, buffers, sampler["output"])).astype(np.float64)
+    return times, values
+
+
+def _hermite(p0, m0, p1, m1, s):
+    s2, s3 = s * s, s * s * s
+    return ((2 * s3 - 3 * s2 + 1) * p0 + (s3 - 2 * s2 + s) * m0
+            + (-2 * s3 + 3 * s2) * p1 + (s3 - s2) * m1)
+
+
+def _slerp(a, b, alpha):
+    a = a / max(float(np.linalg.norm(a)), 1e-12)
+    b = b / max(float(np.linalg.norm(b)), 1e-12)
+    dot = float(np.dot(a, b))
+    if dot < 0.0:
+        b, dot = -b, -dot
+    if dot > 0.9995:
+        out = a + (b - a) * alpha
+        return out / max(float(np.linalg.norm(out)), 1e-12)
+    theta = np.arccos(min(dot, 1.0))
+    return (np.sin((1.0 - alpha) * theta) * a + np.sin(alpha * theta) * b) / np.sin(theta)
+
+
+def sample_channel(times, values, interpolation, path, t):
+    """Value of one animation channel at time t (seconds), clamped to the clip range."""
+    if interpolation == "CUBICSPLINE":
+        triplets = values.reshape(len(times), 3, -1)
+        keys = triplets[:, 1]
+    else:
+        keys = values.reshape(len(times), -1)
+    if len(times) == 1 or t <= times[0]:
+        return keys[0]
+    if t >= times[-1]:
+        return keys[-1]
+    hi = int(np.searchsorted(times, t, side="right"))
+    lo = hi - 1
+    span = times[hi] - times[lo]
+    alpha = (t - times[lo]) / span if span > 0 else 0.0
+    if interpolation == "STEP":
+        return keys[lo]
+    if interpolation == "CUBICSPLINE":
+        out = _hermite(keys[lo], triplets[lo, 2] * span, keys[hi], triplets[hi, 0] * span, alpha)
+        return out / max(float(np.linalg.norm(out)), 1e-12) if path == "rotation" else out
+    if path == "rotation":
+        return _slerp(keys[lo], keys[hi], alpha)
+    return keys[lo] + (keys[hi] - keys[lo]) * alpha
+
+
+def sample_pose(gltf: dict, buffers: list[bytes], clip_index: int, t: float) -> dict[int, dict[str, np.ndarray]]:
+    """Node TRS overrides of one clip at time t: node index -> {'translation'|'rotation'|'scale': value}."""
+    anim = gltf["animations"][clip_index]
+    pose: dict[int, dict[str, np.ndarray]] = {}
+    for channel in anim.get("channels", []):
+        target = channel.get("target", {})
+        path = target.get("path")
+        if "node" not in target or path not in ("translation", "rotation", "scale"):
+            continue
+        sampler = anim["samplers"][channel["sampler"]]
+        times, values = _channel_values(gltf, buffers, sampler)
+        if times.size == 0:
+            continue
+        pose.setdefault(target["node"], {})[path] = sample_channel(
+            times, values, sampler.get("interpolation", "LINEAR"), path, t)
+    return pose
+
+
+WRAP_REPEAT = 10497
+
+
+def texture_wrap(gltf: dict, tex_info) -> tuple[int, int]:
+    """(wrapS, wrapT) of a texture's glTF sampler; REPEAT when unset, as the spec and three.js default."""
+    if tex_info is None:
+        return WRAP_REPEAT, WRAP_REPEAT
+    sampler_index = gltf["textures"][tex_info["index"]].get("sampler")
+    sampler = gltf.get("samplers", [])[sampler_index] if sampler_index is not None else {}
+    return int(sampler.get("wrapS", WRAP_REPEAT)), int(sampler.get("wrapT", WRAP_REPEAT))
+
+
+def surface_material(gltf: dict, buffers: list[bytes], base_dir: str | None, material_index, warn) -> dict:
+    """The parts of a glTF material the renderer uses, as three.js GLTFLoader reads them: sRGB base color and
+    emissive textures with their sampler wrap modes, linear base color and emissive factors (emissive defaults to
+    black), the KHR_materials_emissive_strength multiplier and the KHR_materials_unlit flag."""
+    if material_index is None:
+        return {"texture": None, "factor": np.ones(3, np.float32), "unlit": False,
+                "emissive": None, "emissive_factor": np.zeros(3, np.float32), "emissive_strength": 1.0,
+                "wrap": (WRAP_REPEAT, WRAP_REPEAT), "emissive_wrap": (WRAP_REPEAT, WRAP_REPEAT)}
+    mat = gltf["materials"][material_index]
+    pbr = mat.get("pbrMetallicRoughness", {})
+    extensions = mat.get("extensions", {})
+    factor = np.asarray(pbr.get("baseColorFactor", (1.0, 1.0, 1.0, 1.0))[:3], np.float32)
+    texture = _decode_texture(gltf, buffers, base_dir, pbr.get("baseColorTexture"), warn, "baseColorTexture")
+    emissive = _decode_texture(gltf, buffers, base_dir, mat.get("emissiveTexture"), warn, "emissiveTexture")
+    return {
+        "texture": texture,
+        "factor": factor,
+        "unlit": "KHR_materials_unlit" in extensions,
+        "emissive": emissive,
+        "emissive_factor": np.asarray(mat.get("emissiveFactor", (0.0, 0.0, 0.0))[:3], np.float32),
+        "emissive_strength": float(extensions.get("KHR_materials_emissive_strength", {}).get("emissiveStrength", 1.0)),
+        "wrap": texture_wrap(gltf, pbr.get("baseColorTexture")),
+        "emissive_wrap": texture_wrap(gltf, mat.get("emissiveTexture")),
+    }
