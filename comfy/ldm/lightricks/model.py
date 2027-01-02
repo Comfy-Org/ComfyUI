@@ -950,7 +950,7 @@ class LTXBaseModel(torch.nn.Module, ABC):
         return attention_mask
 
     def forward(
-        self, x, timestep, context, attention_mask, frame_rate=25, transformer_options={}, keyframe_idxs=None, denoise_mask=None, **kwargs
+        self, x, timestep, context, attention_mask=None, frame_rate=25, transformer_options={}, keyframe_idxs=None, denoise_mask=None, **kwargs
     ):
         """
         Forward pass for LTX models.
@@ -977,7 +977,7 @@ class LTXBaseModel(torch.nn.Module, ABC):
         ).execute(x, timestep, context, attention_mask, frame_rate, transformer_options, keyframe_idxs, denoise_mask=denoise_mask, **kwargs)
 
     def _forward(
-        self, x, timestep, context, attention_mask, frame_rate=25, transformer_options={}, keyframe_idxs=None, denoise_mask=None, **kwargs
+        self, x, timestep, context, attention_mask=None, frame_rate=25, transformer_options={}, keyframe_idxs=None, denoise_mask=None, **kwargs
     ):
         """
         Internal forward pass for LTX models.
