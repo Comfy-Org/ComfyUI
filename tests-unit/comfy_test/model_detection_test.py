@@ -303,6 +303,18 @@ class TestModelDetection:
         assert unet_config["proj_in_channels_shape"] == 2048
         assert unet_config["proj_in_channels_structure"] == 1024
 
+    def test_z_image_allow_fp16_with_fp8_weights(self):
+        sd = {
+            "cap_embedder.1.weight": torch.empty(3840, 2560, device="meta"),
+            "noise_refiner.0.attention.k_norm.weight": torch.empty(128, device="meta"),
+            "cap_pad_token": torch.empty(1, 3840, device="meta"),
+            "layers.0.ffn_norm1.weight": torch.full((3840,), 0.3).to(torch.float8_e4m3fn),
+            "layers.1.ffn_norm1.weight": torch.empty(3840, device="meta"),
+        }
+        sd["layers.0.ffn_norm1.weight"][::2] = 0.5
+
+        assert detect_unet_config(sd, "")["allow_fp16"] is True
+
     def test_ming_image_save_preserves_identity_without_metadata(self):
         for learned_padding in (False, True):
             sd = {
