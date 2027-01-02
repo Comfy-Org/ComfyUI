@@ -1,17 +1,24 @@
 import argparse
+import asyncio
+import os
+import tempfile
 from importlib.metadata import PackageNotFoundError
 from types import SimpleNamespace
 from unittest.mock import Mock, patch, mock_open
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from requests.exceptions import HTTPError
 
 from app.frontend_management import (
+    AssetTreeResource,
     FrontendManager,
     FrontEndProvider,
     RELEASES_PER_PAGE,
     REQUEST_TIMEOUT,
     Release,
+    trusted_asset_locations,
 )
 from comfy.cli_args import DEFAULT_VERSION_STRING
 
@@ -538,6 +545,7 @@ def test_serves_bundled_only_for_the_package_frontend():
         assert FrontendManager.serves_bundled("/site/static") is False
 
 
+
 def test_prerelease_skips_releases_without_a_frontend(mock_releases):
     provider = FrontEndProvider(owner="test-owner", repo="test-repo")
     screenshots = {**_prerelease("evidence/pr-1"), "assets": [{"name": "shot.png", "url": "https://example.com/shot.png"}]}
@@ -562,3 +570,209 @@ def test_prerelease_is_not_picked_from_older_pages(mock_releases):
         with pytest.raises(ValueError, match="No usable pre-release"):
             provider.get_release("prerelease")
     mock_get.assert_called_once_with(provider.release_url, timeout=REQUEST_TIMEOUT)
+
+
+def test_default_frontend_path_resolves_install_symlinks(tmp_path):
+    """Package managers that symlink the install site (uv's symlink link mode
+    points site-packages entries at a cache that may live on another drive)
+    left the static route rooted behind a symlink, and aiohttp's web.static
+    refuses to follow symlinks inside the served tree by design — so every
+    static asset 404'd (issue #17190)."""
+    real_static = tmp_path / "cache" / "static"
+    real_static.mkdir(parents=True)
+    site = tmp_path / "site-packages" / "comfyui_frontend_package"
+    site.parent.mkdir(parents=True)
+    try:
+        os.symlink(real_static.parent, site)
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+
+    with patch("importlib.resources.files", return_value=site):
+        path = FrontendManager.default_frontend_path()
+
+    assert path == os.path.realpath(str(real_static))
+
+
+def test_trusted_asset_locations_are_per_link_not_per_directory(tmp_path):
+    """The walk trusts exactly what the install shipped: a file link trusts
+    its target file (not the directory that file lives in), a directory link
+    trusts the target directory (not its parent)."""
+    cache = tmp_path / "cache" / "static"
+    shared = tmp_path / "shared" / "assets"
+    cache.mkdir(parents=True)
+    shared.mkdir(parents=True)
+    (cache / "index.html").write_text("installed")
+    (shared / "app.js").write_text("vendored")
+    served = tmp_path / "site-packages" / "comfyui_frontend_package" / "static"
+    served.mkdir(parents=True)
+    try:
+        os.symlink(cache / "index.html", served / "index.html")
+        os.symlink(shared, served / "assets")
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+
+    dirs, files = trusted_asset_locations(str(served))
+    real_dirs = {os.path.realpath(d) for d in dirs}
+    real_files = {os.path.realpath(f) for f in files}
+    assert os.path.realpath(served) in real_dirs
+    # the per-file link: the exact target is trusted, its directory is not
+    assert os.path.realpath(cache / "index.html") in real_files
+    assert os.path.realpath(cache) not in real_dirs
+    # the directory link: the target directory itself, not its parent
+    assert os.path.realpath(shared) in real_dirs
+    assert os.path.realpath(shared.parent) not in real_dirs
+    # a plain tree trusts nothing new
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "index.html").write_text("plain")
+    plain_dirs, plain_files = trusted_asset_locations(str(plain))
+    assert {os.path.realpath(d) for d in plain_dirs} == {os.path.realpath(plain)}
+    assert plain_files == ()
+
+
+def test_the_resource_serves_installed_targets_and_refuses_later_links():
+    """The containment decisions of AssetTreeResource, driven directly - no
+    symlinks needed, so every platform runs them.
+
+    The trusted locations are what a uv install leaves: per-file links into
+    a cache (exact targets) and one directory link. Everything else -
+    including a later link into the very directory the install links to -
+    is refused.
+    """
+    from pathlib import Path
+
+    from aiohttp import web
+
+    from app.frontend_management import AssetTreeResource
+
+    base = Path(tempfile.mkdtemp(prefix="asset_tree_resource_"))
+    served = base / "site-packages" / "comfyui_frontend_package" / "static"
+    served.mkdir(parents=True)
+    (served / "index.html").write_text("<html>plain</html>")
+    resource = AssetTreeResource("", str(served))
+    # what the walk would have collected for the uv layout, injected: the
+    # exact file targets of the install's own links, and one directory link
+    cache = base / "cache" / "static"
+    shared = base / "shared" / "assets"
+    for path in (cache, shared):
+        path.mkdir(parents=True)
+    (cache / "index.html").write_text("<html>installed</html>")
+    (cache / "private.txt").write_text("not shipped")
+    (shared / "app.js").write_text("vendored")
+    resource._trusted_dirs = (Path(os.path.realpath(served)), Path(os.path.realpath(shared)))
+    resource._trusted_files = frozenset({Path(os.path.realpath(cache / "index.html"))})
+
+    def resolution(path):
+        try:
+            return resource._resolve_path_to_response(path)
+        except web.HTTPException as e:
+            return e
+
+    # an installed asset, reached through its link, is served
+    assert isinstance(resolution(cache / "index.html"), web.FileResponse)
+    # a plain in-tree file is served
+    assert isinstance(resolution(served / "index.html"), web.FileResponse)
+    # a directory link's target serves the files inside it
+    assert isinstance(resolution(shared / "app.js"), web.FileResponse)
+    # a link planted after the walk, pointing outside the install, is refused
+    assert isinstance(resolution(base / "secret.txt"), web.HTTPNotFound)
+    # ...including one pointing INTO the directory the install links to:
+    # trust is per link, so a file the install did not ship is not served
+    assert isinstance(resolution(cache / "private.txt"), web.HTTPNotFound)
+    assert isinstance(resolution(shared.parent / "secret.txt"), web.HTTPNotFound)
+    # a URI that walks out of the route resolves outside and is refused
+    assert isinstance(resolution(served / ".." / "secret.txt"), web.HTTPNotFound)
+    # a missing file is a 404, a directory a 403 (show_index is off)
+    assert isinstance(resolution(served / "nope.js"), web.HTTPNotFound)
+    assert isinstance(resolution(served), web.HTTPForbidden)
+
+
+def test_the_root_resource_is_registered_and_served(tmp_path):
+    """A root-mounted resource: register_resource (a StaticResource is not
+    a route definition) and the EMPTY prefix - a '/' prefix builds
+    _prefix2 == '//' and matches no URL."""
+    app = web.Application()
+    served = tmp_path / "static"
+    served.mkdir()
+    (served / "index.html").write_text("<html>root</html>")
+    app.router.register_resource(AssetTreeResource("", str(served)))
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            index = await client.get("/index.html")
+            assert index.status == 200
+            assert "root" in await index.text()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_symlinked_static_files_are_served(tmp_path):
+    """The uv symlink layout links individual FILES, not only directories
+    (uv 0.9.0's linker creates per-file symlinks), so the assets sit behind
+    links out of a real route root and every one of them 404'd under the
+    default containment. The route serves the install tree's own links, and
+    still refuses a link created LATER pointing anywhere else (issue #17190).
+    """
+    cache = tmp_path / "cache"
+    real_static = cache / "static"
+    (real_static / "assets").mkdir(parents=True)
+    (cache / "secret.txt").write_text("outside")
+    (tmp_path / "site-packages" / "secret.txt").parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "site-packages" / "secret.txt").write_text("outside")
+    (real_static / "index.html").write_text("<html>real index</html>")
+    (real_static / "assets" / "app.js").write_text("console.log(1)")
+
+    # the served tree: a real directory whose files are links into the cache
+    served = tmp_path / "site-packages" / "comfyui_frontend_package" / "static"
+    served.mkdir(parents=True)
+    (served / "assets").mkdir()
+    try:
+        os.symlink(real_static / "index.html", served / "index.html")
+        os.symlink(real_static / "assets" / "app.js", served / "assets" / "app.js")
+    except OSError:
+        pytest.skip("creating symlinks requires privileges on this platform")
+    # the resource walks the tree once at construction: these two links are
+    # the install's own, the ones planted below are not
+    resource = AssetTreeResource("", str(served))
+    os.symlink(cache / "secret.txt", served / "leak.txt")
+    # a link into the very directory the install links out of, to a file the
+    # install never shipped: per-link trust refuses it too
+    (real_static / "private.txt").write_text("not shipped")
+    os.symlink(real_static / "private.txt", served / "private.txt")
+
+    app = web.Application()
+    app.router.register_resource(resource)
+
+    async def run():
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            index = await client.get("/index.html")
+            assert index.status == 200
+            assert "real index" in await index.text()
+            inside = await client.get("/assets/app.js")
+            assert inside.status == 200
+            # a link planted after the walk, pointing outside the install,
+            # is refused exactly as aiohttp's default would refuse it.
+            leak = await client.get("/leak.txt")
+            assert leak.status == 404
+            assert (await leak.text()) != "outside"
+            # ...and so is a link into the install's own cache directory,
+            # to a file the install did not ship.
+            private = await client.get("/private.txt")
+            assert private.status == 404
+            assert (await private.text()) != "not shipped"
+            # ...and a URI that walks out of the route is refused. The
+            # sentinel at served.parent makes the refusal meaningful: an
+            # escaped read would find a file and answer 200.
+            escape = await client.get("/../secret.txt")
+            assert escape.status == 404
+            assert (await escape.text()) != "outside"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
