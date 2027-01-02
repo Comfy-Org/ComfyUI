@@ -645,7 +645,7 @@ WINDOWS_PIN_EVICTION_EMERGENCY_AVAILABLE = 512 * 1024 ** 2
 
 def module_size(module):
     module_mem = 0
-    sd = module.state_dict()
+    sd = module.state_dict(keep_vars=True)
     for k in sd:
         t = sd[k]
         module_mem += t.nbytes
