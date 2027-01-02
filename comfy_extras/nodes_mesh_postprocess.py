@@ -853,6 +853,29 @@ def _onb(n):
     return t, torch.cross(n, t, dim=-1)
 
 
+def _use_mps_chunked_bvh(dev, bvh):
+    return dev.type == "mps" and "ck" not in bvh
+
+
+def _ao_ray_chunk_size(dev, bvh, num_samples, mps_chunked=None):
+    # ~376 B/ray (int32 stack max_stack*4 + a few [N,3] ray buffers); spend a quarter of free
+    # device memory. Speed saturates around 4M rays/chunk, so cap there (≈2 GB peak) rather than
+    # grow memory for no gain; floor keeps tiny GPUs from thrashing into too many chunks.
+    # On MPS pure-torch BVH traversal, cap smaller so shrinking-active masks don't balloon Metal buffers.
+    if mps_chunked is None:
+        mps_chunked = _use_mps_chunked_bvh(dev, bvh)
+    free = comfy.model_management.get_free_memory(dev)
+    if mps_chunked:
+        return int(min(1 << 18, max(1 << 16, (free * 0.1) / (int(num_samples) * 4 + 200))))
+    return int(min(1 << 22, max(1 << 20, (free * 0.25) / (int(num_samples) * 4 + 200))))
+
+
+def _flush_mps_cache(dev):
+    if dev.type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+        torch.mps.synchronize()
+    comfy.model_management.soft_empty_cache()
+
+
 def _bake_ambient_occlusion(high_v, high_f, low_v_np, low_f_np, low_uv_np, low_n, resolution,
                             num_samples=64, max_distance=0.5, strength=1.0, bias=0.01,
                             ray_chunk=None, pbar=None, pbar_range=None):
@@ -866,69 +889,89 @@ def _bake_ambient_occlusion(high_v, high_f, low_v_np, low_f_np, low_uv_np, low_n
     dev = comfy.model_management.get_torch_device()
     H = W = int(resolution)
     S = int(num_samples)
-    if ray_chunk is None:
-        # ~376 B/ray (int32 stack max_stack*4 + a few [N,3] ray buffers); spend a quarter of free
-        # device memory. Speed saturates around 4M rays/chunk, so cap there (≈2 GB peak) rather than
-        # grow memory for no gain; floor keeps tiny GPUs from thrashing into too many chunks.
-        free = comfy.model_management.get_free_memory(dev)
-        ray_chunk = int(min(1 << 22, max(1 << 20, (free * 0.25) / (num_samples * 4 + 200))))
-    face_idx, bary_uv, mask = _rasterize_uv_barycentric(low_f_np, low_uv_np, resolution)
-    if not mask.any():
-        return np.ones((H, W, 3), dtype=np.float32)
-    lf = torch.from_numpy(np.ascontiguousarray(low_f_np).astype(np.int64)).to(dev)
-    lv = torch.from_numpy(np.ascontiguousarray(low_v_np, dtype=np.float32)).to(dev)
-    low_n = low_n.to(dev).float()
-    m = mask
-    vtri = lf[face_idx[m]]                                                 # [K,3] vertex ids
-    bsel = bary_uv[m]                                                      # [K,3]
-    P = (bsel[:, :, None] * lv[vtri]).sum(1)                               # [K,3]
-    Nl = torch.nn.functional.normalize((bsel[:, :, None] * low_n[vtri]).sum(1), dim=-1, eps=1e-6)
+    with torch.no_grad():
+        try:
+            face_idx, bary_uv, mask = _rasterize_uv_barycentric(low_f_np, low_uv_np, resolution)
+            if not mask.any():
+                return np.ones((H, W, 3), dtype=np.float32)
+            lf = torch.from_numpy(np.ascontiguousarray(low_f_np).astype(np.int64)).to(dev)
+            lv = torch.from_numpy(np.ascontiguousarray(low_v_np, dtype=np.float32)).to(dev)
+            low_n = low_n.to(dev).float()
+            m = mask
+            vtri = lf[face_idx[m]]                                                 # [K,3] vertex ids
+            bsel = bary_uv[m]                                                      # [K,3]
+            P = (bsel[:, :, None] * lv[vtri]).sum(1)                               # [K,3]
+            Nl = torch.nn.functional.normalize((bsel[:, :, None] * low_n[vtri]).sum(1), dim=-1, eps=1e-6)
+            del face_idx, bary_uv, lf, lv, low_n, vtri, bsel
 
-    hv = high_v.to(dev).float()
-    hf = high_f.to(device=dev, dtype=torch.int32)
-    tri = hv[hf]
-    bvh = _build_triangle_bvh(tri)
-    diag = float((hv.amax(0) - hv.amin(0)).norm().clamp_min(1e-6))
-    biasw = max(1e-5, float(bias) * diag)
-    tmax = float(max_distance) * diag
+            hv = high_v.to(dev).float()
+            hf = high_f.to(device=dev, dtype=torch.int32)
+            tri = hv[hf]
+            bvh = _build_triangle_bvh(tri)
+            diag = float((hv.amax(0) - hv.amin(0)).norm().clamp_min(1e-6))
+            biasw = max(1e-5, float(bias) * diag)
+            tmax = float(max_distance) * diag
+            del hv, hf
 
-    # Back-project onto the high surface, then lift along the normal: the low-poly chord can sit
-    # below the high surface, and casting from below floods false self-occlusion (dark blotches).
-    bp = _closest_points_on_mesh_bvh(P, tri, bvh)
-    origins = bp + Nl * biasw
+            is_mps_torch_bvh = _use_mps_chunked_bvh(dev, bvh)
+            if ray_chunk is None:
+                ray_chunk = _ao_ray_chunk_size(dev, bvh, S, mps_chunked=is_mps_torch_bvh)
 
-    K = P.shape[0]
-    T, B = _onb(Nl)
-    occ = torch.zeros(K, device=dev)
-    tex_per_chunk = max(1, int(ray_chunk) // max(1, S))
-    n_chunks = max(1, (K + tex_per_chunk - 1) // tex_per_chunk)
-    for ci, s in enumerate(range(0, K, tex_per_chunk)):
-        e = min(s + tex_per_chunk, K)
-        kk = e - s
-        o, n, t, b = origins[s:e], Nl[s:e], T[s:e], B[s:e]
-        r1 = torch.rand(kk, S, device=dev)
-        r2 = torch.rand(kk, S, device=dev)
-        sr = r1.sqrt()
-        lz = r1.mul_(-1.0).add_(1.0).clamp_min_(0.0).sqrt_()             # sqrt(1-r1) (r1 dead after sr)
-        ang = r2.mul_(2.0 * math.pi)                                      # in place (r2 dead)
-        lx = ang.cos().mul_(sr)
-        ly = ang.sin().mul_(sr)
-        d = t[:, None, :] * lx[..., None]                                 # cosine-weighted hemisphere,
-        d.addcmul_(b[:, None, :], ly[..., None])                          # fused d += b*ly
-        d.addcmul_(n[:, None, :], lz[..., None])                          # fused d += n*lz  (no extra temps)
-        d = torch.nn.functional.normalize(d.reshape(-1, 3), dim=-1, eps=1e-6)
-        oo = o[:, None, :].expand(-1, S, -1).reshape(-1, 3)
-        hit = _any_hit_rays_bvh(oo, d, tri, bvh, tmin=biasw, tmax=tmax)
-        occ[s:e] = hit.reshape(kk, S).sum(1, dtype=torch.float32).div_(float(S))   # mean without a float copy
-        if pbar is not None and pbar_range is not None:
-            lo, hi = pbar_range
-            pbar.update_absolute(lo + ((hi - lo) * (ci + 1)) // n_chunks, 1000)
+            # Back-project onto the high surface, then lift along the normal: the low-poly chord can sit
+            # below the high surface, and casting from below floods false self-occlusion (dark blotches).
+            K = P.shape[0]
+            bp_chunk = 1 << 16
+            if is_mps_torch_bvh and K > bp_chunk:
+                bp = torch.empty_like(P)
+                for s in range(0, K, bp_chunk):
+                    e = min(s + bp_chunk, K)
+                    bp[s:e] = _closest_points_on_mesh_bvh(P[s:e], tri, bvh)
+                    _flush_mps_cache(dev)
+            else:
+                bp = _closest_points_on_mesh_bvh(P, tri, bvh)
+            origins = bp + Nl * biasw
+            del bp, P
 
-    ao = occ.mul_(-float(strength)).add_(1.0).clamp_(0.0, 1.0)   # 1 - occ*strength, in place (occ is dead)
-    out = torch.ones((H, W), device=dev)
-    out[m] = ao
-    out3 = np.repeat(out.cpu().numpy()[..., None], 3, axis=2)
-    return _jfa_fill_gpu(np.ascontiguousarray(out3, dtype=np.float32), mask.cpu().numpy())
+            T, B = _onb(Nl)
+            occ = torch.zeros(K, device=dev)
+            tex_per_chunk = max(1, int(ray_chunk) // max(1, S))
+            n_chunks = max(1, (K + tex_per_chunk - 1) // tex_per_chunk)
+            for ci, s in enumerate(range(0, K, tex_per_chunk)):
+                e = min(s + tex_per_chunk, K)
+                kk = e - s
+                o, n, t, b = origins[s:e], Nl[s:e], T[s:e], B[s:e]
+                r1 = torch.rand(kk, S, device=dev)
+                r2 = torch.rand(kk, S, device=dev)
+                sr = r1.sqrt()
+                lz = r1.mul_(-1.0).add_(1.0).clamp_min_(0.0).sqrt_()             # sqrt(1-r1) (r1 dead after sr)
+                ang = r2.mul_(2.0 * math.pi)                                      # in place (r2 dead)
+                lx = ang.cos().mul_(sr)
+                ly = ang.sin().mul_(sr)
+                d = t[:, None, :] * lx[..., None]                                 # cosine-weighted hemisphere,
+                d.addcmul_(b[:, None, :], ly[..., None])                          # fused d += b*ly
+                d.addcmul_(n[:, None, :], lz[..., None])                          # fused d += n*lz  (no extra temps)
+                d = torch.nn.functional.normalize(d.reshape(-1, 3), dim=-1, eps=1e-6)
+                oo = o[:, None, :].expand(-1, S, -1).reshape(-1, 3)
+                hit = _any_hit_rays_bvh(oo, d, tri, bvh, tmin=biasw, tmax=tmax)
+                occ[s:e] = hit.reshape(kk, S).sum(1, dtype=torch.float32).div_(float(S))   # mean without a float copy
+                del o, n, t, b, r1, r2, sr, lz, ang, lx, ly, d, oo, hit
+                if is_mps_torch_bvh:
+                    _flush_mps_cache(dev)
+                if pbar is not None and pbar_range is not None:
+                    lo, hi = pbar_range
+                    pbar.update_absolute(lo + ((hi - lo) * (ci + 1)) // n_chunks, 1000)
+
+            ao = occ.mul_(-float(strength)).add_(1.0).clamp_(0.0, 1.0)   # 1 - occ*strength, in place (occ is dead)
+            out = torch.ones((H, W), device=dev)
+            out[m] = ao
+            out3 = np.repeat(out.cpu().numpy()[..., None], 3, axis=2)
+            mask_np = mask.cpu().numpy()
+            del origins, Nl, T, B, tri, bvh, occ, ao, out, mask, m
+            if is_mps_torch_bvh:
+                _flush_mps_cache(dev)
+            return _jfa_fill_gpu(np.ascontiguousarray(out3, dtype=np.float32), mask_np)
+        finally:
+            _flush_mps_cache(dev)
 
 
 def _camera_basis(eye, center, up_hint):
