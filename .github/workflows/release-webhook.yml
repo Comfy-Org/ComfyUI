@@ -4,6 +4,8 @@ on:
   release:
     types: [published]
 
+permissions: {}
+
 jobs:
   send-webhook:
     runs-on: ubuntu-latest
@@ -14,84 +16,194 @@ jobs:
         env:
           WEBHOOK_URL: ${{ secrets.RELEASE_GITHUB_WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.RELEASE_GITHUB_WEBHOOK_SECRET }}
+          RELEASE_ID: ${{ toJSON(github.event.release.id) }}
+          RELEASE_NODE_ID: ${{ github.event.release.node_id }}
+          RELEASE_URL: ${{ github.event.release.url }}
+          RELEASE_HTML_URL: ${{ github.event.release.html_url }}
+          RELEASE_ASSETS_URL: ${{ github.event.release.assets_url }}
+          RELEASE_UPLOAD_URL: ${{ github.event.release.upload_url }}
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+          RELEASE_TARGET_COMMITISH: ${{ github.event.release.target_commitish }}
+          RELEASE_NAME: ${{ toJSON(github.event.release.name) }}
+          RELEASE_BODY: ${{ toJSON(github.event.release.body) }}
+          RELEASE_DRAFT: ${{ toJSON(github.event.release.draft) }}
+          RELEASE_PRERELEASE: ${{ toJSON(github.event.release.prerelease) }}
+          RELEASE_CREATED_AT: ${{ github.event.release.created_at }}
+          RELEASE_PUBLISHED_AT: ${{ github.event.release.published_at }}
+          RELEASE_AUTHOR_LOGIN: ${{ github.event.release.author.login }}
+          RELEASE_AUTHOR_ID: ${{ toJSON(github.event.release.author.id) }}
+          RELEASE_AUTHOR_NODE_ID: ${{ github.event.release.author.node_id }}
+          RELEASE_AUTHOR_AVATAR_URL: ${{ github.event.release.author.avatar_url }}
+          RELEASE_AUTHOR_URL: ${{ github.event.release.author.url }}
+          RELEASE_AUTHOR_HTML_URL: ${{ github.event.release.author.html_url }}
+          RELEASE_AUTHOR_TYPE: ${{ github.event.release.author.type }}
+          RELEASE_AUTHOR_SITE_ADMIN: ${{ toJSON(github.event.release.author.site_admin) }}
+          RELEASE_TARBALL_URL: ${{ github.event.release.tarball_url }}
+          RELEASE_ZIPBALL_URL: ${{ github.event.release.zipball_url }}
+          RELEASE_ASSETS: ${{ toJSON(github.event.release.assets) }}
+          REPO_ID: ${{ toJSON(github.event.repository.id) }}
+          REPO_NODE_ID: ${{ github.event.repository.node_id }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REPO_FULL_NAME: ${{ github.event.repository.full_name }}
+          REPO_PRIVATE: ${{ toJSON(github.event.repository.private) }}
+          REPO_OWNER_LOGIN: ${{ github.event.repository.owner.login }}
+          REPO_OWNER_ID: ${{ toJSON(github.event.repository.owner.id) }}
+          REPO_OWNER_NODE_ID: ${{ github.event.repository.owner.node_id }}
+          REPO_OWNER_AVATAR_URL: ${{ github.event.repository.owner.avatar_url }}
+          REPO_OWNER_URL: ${{ github.event.repository.owner.url }}
+          REPO_OWNER_HTML_URL: ${{ github.event.repository.owner.html_url }}
+          REPO_OWNER_TYPE: ${{ github.event.repository.owner.type }}
+          REPO_OWNER_SITE_ADMIN: ${{ toJSON(github.event.repository.owner.site_admin) }}
+          REPO_HTML_URL: ${{ github.event.repository.html_url }}
+          REPO_CLONE_URL: ${{ github.event.repository.clone_url }}
+          REPO_GIT_URL: ${{ github.event.repository.git_url }}
+          REPO_SSH_URL: ${{ github.event.repository.ssh_url }}
+          REPO_URL: ${{ github.event.repository.url }}
+          REPO_CREATED_AT: ${{ github.event.repository.created_at }}
+          REPO_UPDATED_AT: ${{ github.event.repository.updated_at }}
+          REPO_PUSHED_AT: ${{ github.event.repository.pushed_at }}
+          REPO_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          REPO_FORK: ${{ toJSON(github.event.repository.fork) }}
+          SENDER_LOGIN: ${{ github.event.sender.login }}
+          SENDER_ID: ${{ toJSON(github.event.sender.id) }}
+          SENDER_NODE_ID: ${{ github.event.sender.node_id }}
+          SENDER_AVATAR_URL: ${{ github.event.sender.avatar_url }}
+          SENDER_URL: ${{ github.event.sender.url }}
+          SENDER_HTML_URL: ${{ github.event.sender.html_url }}
+          SENDER_TYPE: ${{ github.event.sender.type }}
+          SENDER_SITE_ADMIN: ${{ toJSON(github.event.sender.site_admin) }}
         run: |
           # Generate UUID for delivery ID
           DELIVERY_ID=$(uuidgen)
           HOOK_ID="release-webhook-$(date +%s)"
-          
+
           # Create webhook payload matching GitHub release webhook format
-          PAYLOAD=$(cat <<EOF
-          {
-            "action": "published",
-            "release": {
-              "id": ${{ github.event.release.id }},
-              "node_id": "${{ github.event.release.node_id }}",
-              "url": "${{ github.event.release.url }}",
-              "html_url": "${{ github.event.release.html_url }}",
-              "assets_url": "${{ github.event.release.assets_url }}",
-              "upload_url": "${{ github.event.release.upload_url }}",
-              "tag_name": "${{ github.event.release.tag_name }}",
-              "target_commitish": "${{ github.event.release.target_commitish }}",
-              "name": ${{ toJSON(github.event.release.name) }},
-              "body": ${{ toJSON(github.event.release.body) }},
-              "draft": ${{ github.event.release.draft }},
-              "prerelease": ${{ github.event.release.prerelease }},
-              "created_at": "${{ github.event.release.created_at }}",
-              "published_at": "${{ github.event.release.published_at }}",
-              "author": {
-                "login": "${{ github.event.release.author.login }}",
-                "id": ${{ github.event.release.author.id }},
-                "node_id": "${{ github.event.release.author.node_id }}",
-                "avatar_url": "${{ github.event.release.author.avatar_url }}",
-                "url": "${{ github.event.release.author.url }}",
-                "html_url": "${{ github.event.release.author.html_url }}",
-                "type": "${{ github.event.release.author.type }}",
-                "site_admin": ${{ github.event.release.author.site_admin }}
+          PAYLOAD="$(jq -n \
+            --argjson release_id "$RELEASE_ID" \
+            --arg release_node_id "$RELEASE_NODE_ID" \
+            --arg release_url "$RELEASE_URL" \
+            --arg release_html_url "$RELEASE_HTML_URL" \
+            --arg release_assets_url "$RELEASE_ASSETS_URL" \
+            --arg release_upload_url "$RELEASE_UPLOAD_URL" \
+            --arg release_tag_name "$RELEASE_TAG_NAME" \
+            --arg release_target_commitish "$RELEASE_TARGET_COMMITISH" \
+            --argjson release_name "$RELEASE_NAME" \
+            --argjson release_body "$RELEASE_BODY" \
+            --argjson release_draft "$RELEASE_DRAFT" \
+            --argjson release_prerelease "$RELEASE_PRERELEASE" \
+            --arg release_created_at "$RELEASE_CREATED_AT" \
+            --arg release_published_at "$RELEASE_PUBLISHED_AT" \
+            --arg release_author_login "$RELEASE_AUTHOR_LOGIN" \
+            --argjson release_author_id "$RELEASE_AUTHOR_ID" \
+            --arg release_author_node_id "$RELEASE_AUTHOR_NODE_ID" \
+            --arg release_author_avatar_url "$RELEASE_AUTHOR_AVATAR_URL" \
+            --arg release_author_url "$RELEASE_AUTHOR_URL" \
+            --arg release_author_html_url "$RELEASE_AUTHOR_HTML_URL" \
+            --arg release_author_type "$RELEASE_AUTHOR_TYPE" \
+            --argjson release_author_site_admin "$RELEASE_AUTHOR_SITE_ADMIN" \
+            --arg release_tarball_url "$RELEASE_TARBALL_URL" \
+            --arg release_zipball_url "$RELEASE_ZIPBALL_URL" \
+            --argjson release_assets "$RELEASE_ASSETS" \
+            --argjson repo_id "$REPO_ID" \
+            --arg repo_node_id "$REPO_NODE_ID" \
+            --arg repo_name "$REPO_NAME" \
+            --arg repo_full_name "$REPO_FULL_NAME" \
+            --argjson repo_private "$REPO_PRIVATE" \
+            --arg repo_owner_login "$REPO_OWNER_LOGIN" \
+            --argjson repo_owner_id "$REPO_OWNER_ID" \
+            --arg repo_owner_node_id "$REPO_OWNER_NODE_ID" \
+            --arg repo_owner_avatar_url "$REPO_OWNER_AVATAR_URL" \
+            --arg repo_owner_url "$REPO_OWNER_URL" \
+            --arg repo_owner_html_url "$REPO_OWNER_HTML_URL" \
+            --arg repo_owner_type "$REPO_OWNER_TYPE" \
+            --argjson repo_owner_site_admin "$REPO_OWNER_SITE_ADMIN" \
+            --arg repo_html_url "$REPO_HTML_URL" \
+            --arg repo_clone_url "$REPO_CLONE_URL" \
+            --arg repo_git_url "$REPO_GIT_URL" \
+            --arg repo_ssh_url "$REPO_SSH_URL" \
+            --arg repo_url "$REPO_URL" \
+            --arg repo_created_at "$REPO_CREATED_AT" \
+            --arg repo_updated_at "$REPO_UPDATED_AT" \
+            --arg repo_pushed_at "$REPO_PUSHED_AT" \
+            --arg repo_default_branch "$REPO_DEFAULT_BRANCH" \
+            --argjson repo_fork "$REPO_FORK" \
+            --arg sender_login "$SENDER_LOGIN" \
+            --argjson sender_id "$SENDER_ID" \
+            --arg sender_node_id "$SENDER_NODE_ID" \
+            --arg sender_avatar_url "$SENDER_AVATAR_URL" \
+            --arg sender_url "$SENDER_URL" \
+            --arg sender_html_url "$SENDER_HTML_URL" \
+            --arg sender_type "$SENDER_TYPE" \
+            --argjson sender_site_admin "$SENDER_SITE_ADMIN" \
+            '{
+              action: "published",
+              release: {
+                id: $release_id,
+                node_id: $release_node_id,
+                url: $release_url,
+                html_url: $release_html_url,
+                assets_url: $release_assets_url,
+                upload_url: $release_upload_url,
+                tag_name: $release_tag_name,
+                target_commitish: $release_target_commitish,
+                name: $release_name,
+                body: $release_body,
+                draft: $release_draft,
+                prerelease: $release_prerelease,
+                created_at: $release_created_at,
+                published_at: $release_published_at,
+                author: {
+                  login: $release_author_login,
+                  id: $release_author_id,
+                  node_id: $release_author_node_id,
+                  avatar_url: $release_author_avatar_url,
+                  url: $release_author_url,
+                  html_url: $release_author_html_url,
+                  type: $release_author_type,
+                  site_admin: $release_author_site_admin
+                },
+                tarball_url: $release_tarball_url,
+                zipball_url: $release_zipball_url,
+                assets: $release_assets
               },
-              "tarball_url": "${{ github.event.release.tarball_url }}",
-              "zipball_url": "${{ github.event.release.zipball_url }}",
-              "assets": ${{ toJSON(github.event.release.assets) }}
-            },
-            "repository": {
-              "id": ${{ github.event.repository.id }},
-              "node_id": "${{ github.event.repository.node_id }}",
-              "name": "${{ github.event.repository.name }}",
-              "full_name": "${{ github.event.repository.full_name }}",
-              "private": ${{ github.event.repository.private }},
-              "owner": {
-                "login": "${{ github.event.repository.owner.login }}",
-                "id": ${{ github.event.repository.owner.id }},
-                "node_id": "${{ github.event.repository.owner.node_id }}",
-                "avatar_url": "${{ github.event.repository.owner.avatar_url }}",
-                "url": "${{ github.event.repository.owner.url }}",
-                "html_url": "${{ github.event.repository.owner.html_url }}",
-                "type": "${{ github.event.repository.owner.type }}",
-                "site_admin": ${{ github.event.repository.owner.site_admin }}
+              repository: {
+                id: $repo_id,
+                node_id: $repo_node_id,
+                name: $repo_name,
+                full_name: $repo_full_name,
+                private: $repo_private,
+                owner: {
+                  login: $repo_owner_login,
+                  id: $repo_owner_id,
+                  node_id: $repo_owner_node_id,
+                  avatar_url: $repo_owner_avatar_url,
+                  url: $repo_owner_url,
+                  html_url: $repo_owner_html_url,
+                  type: $repo_owner_type,
+                  site_admin: $repo_owner_site_admin
+                },
+                html_url: $repo_html_url,
+                clone_url: $repo_clone_url,
+                git_url: $repo_git_url,
+                ssh_url: $repo_ssh_url,
+                url: $repo_url,
+                created_at: $repo_created_at,
+                updated_at: $repo_updated_at,
+                pushed_at: $repo_pushed_at,
+                default_branch: $repo_default_branch,
+                fork: $repo_fork
               },
-              "html_url": "${{ github.event.repository.html_url }}",
-              "clone_url": "${{ github.event.repository.clone_url }}",
-              "git_url": "${{ github.event.repository.git_url }}",
-              "ssh_url": "${{ github.event.repository.ssh_url }}",
-              "url": "${{ github.event.repository.url }}",
-              "created_at": "${{ github.event.repository.created_at }}",
-              "updated_at": "${{ github.event.repository.updated_at }}",
-              "pushed_at": "${{ github.event.repository.pushed_at }}",
-              "default_branch": "${{ github.event.repository.default_branch }}",
-              "fork": ${{ github.event.repository.fork }}
-            },
-            "sender": {
-              "login": "${{ github.event.sender.login }}",
-              "id": ${{ github.event.sender.id }},
-              "node_id": "${{ github.event.sender.node_id }}",
-              "avatar_url": "${{ github.event.sender.avatar_url }}",
-              "url": "${{ github.event.sender.url }}",
-              "html_url": "${{ github.event.sender.html_url }}",
-              "type": "${{ github.event.sender.type }}",
-              "site_admin": ${{ github.event.sender.site_admin }}
-            }
-          }
-          EOF
-          )
+              sender: {
+                login: $sender_login,
+                id: $sender_id,
+                node_id: $sender_node_id,
+                avatar_url: $sender_avatar_url,
+                url: $sender_url,
+                html_url: $sender_html_url,
+                type: $sender_type,
+                site_admin: $sender_site_admin
+              }
+            }')"
           
           # Generate HMAC-SHA256 signature
           SIGNATURE=$(echo -n "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" -hex | cut -d' ' -f2)
