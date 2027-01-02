@@ -1364,12 +1364,12 @@ class VideoFromFile(VideoInput):
         raise ValueError(f"No video stream found in file '{self.__file}'")
 
     def as_trimmed(
-        self, start_time: float = 0, duration: float = 0, strict_duration: bool = True
+        self, start_time: float | None = 0, duration: float | None = 0, strict_duration: bool = True
     ) -> VideoInput | None:
         trimmed = VideoFromFile(
             self.get_stream_source(),
-            start_time=start_time + self.__start_time,
-            duration=duration,
+            start_time=(start_time or 0.0) + self.__start_time,
+            duration=duration or 0.0,
             crop=self.__crop,
         )
         if strict_duration and duration and trimmed.get_duration() < duration:
@@ -1545,6 +1545,8 @@ class VideoFromComponents(VideoInput):
         duration: float | None = None,
         strict_duration: bool = True,
     ) -> VideoInput | None:
+        start_time = start_time or 0.0
+        duration = duration or 0.0
         if self.get_duration() < start_time + duration:
             return None
         #TODO Consider tracking duration and trimming at time of save?
