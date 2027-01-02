@@ -11,6 +11,10 @@ from typing_extensions import override
 import folder_paths
 import node_helpers
 from comfy_api.latest import ComfyExtension, io, Input, InputImpl, Types
+from comfy_api.latest._input_impl.video_types import (
+    _FrameOrientationReader,
+    normalize_crop_rect,
+)
 
 
 def load_and_process_images(image_files, input_dir):
@@ -141,27 +145,79 @@ VALID_VIDEO_EXTENSIONS = [".mp4", ".avi", ".mov", ".webm", ".mkv", ".flv"]
 def _decode_selected_frames(video: Input.Video, indices: list[int]) -> Input.Video:
     """Decode only the requested frame indices from a video.
 
-    Opens the underlying container once, decodes frames in presentation order,
-    keeps only the ones whose index is in ``indices``, and returns the result
-    wrapped in a VideoFromComponents so it still satisfies the VideoInput
-    contract for downstream nodes.
+    Opens the underlying container once, decodes frames in presentation order
+    within the active trim window (applying orientation and active crop), keeps
+    only the ones whose index is in ``indices``, and returns the result wrapped
+    in a VideoFromComponents so it still satisfies the VideoInput contract for
+    downstream nodes.
     """
+    if isinstance(video, InputImpl.VideoFromComponents):
+        components = video.get_components()
+        stacked = components.images[indices]
+        return InputImpl.VideoFromComponents(
+            Types.VideoComponents(images=stacked, frame_rate=components.frame_rate)
+        )
+
     indices_sorted = sorted(set(indices))
     max_idx = indices_sorted[-1]
     source = video.get_stream_source()
+    start_time, duration = video.get_active_trim_window()
+    crop_spec = video.get_active_crop_rect()
 
     frames_by_idx: dict[int, torch.Tensor] = {}
     with av.open(source, mode="r") as container:
         stream = container.streams.video[0]
+        start_pts = int(start_time / stream.time_base)
+        end_pts = int((start_time + duration) / stream.time_base) if duration else None
+        if start_pts != 0:
+            container.seek(start_pts, stream=stream)
+
+        orientation_reader = _FrameOrientationReader()
+        orientation = None
+        apng = container.format.name == "apng"
+        crop_rect = None
+        crop_resolved = False
         wanted = set(indices_sorted)
-        for frame_idx, frame in enumerate(container.decode(stream)):
-            if frame_idx in wanted:
+        trimmed_idx = 0
+
+        for frame in container.decode(stream):
+            # APNG carries the display matrix on the first frame only.
+            if orientation is None or not apng:
+                orientation = orientation_reader.read(frame)
+            if frame.pts is not None:
+                if frame.pts < start_pts:
+                    continue
+                if end_pts is not None and frame.pts >= end_pts:
+                    break
+
+            if trimmed_idx in wanted:
                 img = frame.to_ndarray(format="rgb24")
-                frames_by_idx[frame_idx] = torch.from_numpy(img.copy()).float() / 255.0
-            if frame_idx >= max_idx:
+                rotation_quadrant, mirrored = orientation
+                if mirrored:
+                    img = img[::-1]
+                if rotation_quadrant or mirrored:
+                    img = np.rot90(img, k=rotation_quadrant).copy()
+                if crop_spec is not None:
+                    if not crop_resolved:
+                        crop_rect = normalize_crop_rect(
+                            *crop_spec, img.shape[1], img.shape[0]
+                        )
+                        crop_resolved = True
+                    if crop_rect is not None:
+                        cx, cy, cw, ch = crop_rect
+                        img = np.ascontiguousarray(img[cy : cy + ch, cx : cx + cw])
+                frames_by_idx[trimmed_idx] = (
+                    torch.from_numpy(img.copy()).float() / 255.0
+                )
+
+            trimmed_idx += 1
+            if trimmed_idx > max_idx:
                 break
 
-    stacked = torch.stack([frames_by_idx[i] for i in indices])
+    if not frames_by_idx:
+        raise ValueError("No frames decoded for the requested indices.")
+    last_idx = max(frames_by_idx)
+    stacked = torch.stack([frames_by_idx.get(i, frames_by_idx[last_idx]) for i in indices])
     return InputImpl.VideoFromComponents(
         Types.VideoComponents(images=stacked, frame_rate=video.get_frame_rate())
     )
