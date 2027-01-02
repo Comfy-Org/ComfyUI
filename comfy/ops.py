@@ -1623,9 +1623,14 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                 weight_only_quant=False,
             ):
                 if not weight_only_quant:
+                    # Pass dtype/device instead of the tensor so TorchDynamo does not trace
+                    # symbolic sizes on QuantizedTensor subclasses through CastBiasWeightContext.
                     with CastBiasWeightContext(
                         self,
-                        input,
+                        input=None,
+                        dtype=input.dtype,
+                        device=input.device,
+                        bias_dtype=input.dtype,
                         offloadable=True,
                         compute_dtype=compute_dtype,
                         want_requant=want_requant,
