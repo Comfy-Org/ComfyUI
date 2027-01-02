@@ -1,4 +1,5 @@
 """Muse Glimmer text LM with bundled DFlash2 speculative decoding."""
+import weakref
 import contextlib
 import json
 from dataclasses import dataclass, field
@@ -25,7 +26,6 @@ from comfy.text_encoders.llama import (
     FixedKVCache,
     KVCacheModel,
     apply_rope,
-    generate_dtype,
     get_graph_owner,
     precompute_freqs_cis,
     rope_matrix,
@@ -34,6 +34,9 @@ from comfy.text_encoders.tokenizer import FastTokenizer
 
 
 PREFILL_CHUNK_SIZE = 2048
+# Bounded prefetch window: at most this many blocks are pinned, and offloaded blocks are spread one per window.
+PREFETCH_DEPTH = 3
+_DEFAULT_VBAR_ABOVE_WATERMARK = comfy.ops.vbar_above_watermark
 
 
 @dataclass
@@ -117,6 +120,32 @@ class MuseRingKV(FixedKVCache):
         self.position.remainder_(cap)
         # DFlash's verification chain still needs the absolute ring end.
         self.seqlen.fill_(self.index + num_tokens)
+
+
+@dataclass
+class MuseGlobalKV(FixedKVCache):
+    """Global-layer cache whose speculative verify is always a chain.
+
+    DFlash verifies a chain, so the causal decode staircase over index + rows gives the same
+    result as prefix attention plus tree merge, without the head_dim-128 tree-merge fallback.
+    """
+
+    def attend(self, xq, xk, xv):
+        return comfy_kitchen.flash_attention_decode_gqa(xq, self.key, self.value, self.seqlen)
+
+    def _mask_visible(self, seq):
+        slots = self.tracker.get("slots")
+        if slots is None:
+            slots = torch.arange(self.key.shape[2], device=self.position.device)
+        rel = slots - self.seqlen.view(-1, 1, 1, 1)
+        return rel < torch.arange(1 - seq, 1, device=self.position.device).view(seq, 1)
+
+    def prepare(self, num_tokens):
+        t = self.tracker
+        previous = t["step"]
+        super().prepare(num_tokens)
+        if t["step"] is not previous:
+            self.seqlen.fill_(self.index + num_tokens)
 
 
 def _normed_embedding(ops, config, device, dtype):
@@ -231,9 +260,46 @@ class MuseGlimmerModel(nn.Module):
         self.layers = nn.ModuleList([MuseGlimmerLayer(config, i, device, dtype, operations) for i in range(config.num_hidden_layers)])
         self.norm = operations.RMSNorm(config.hidden_size, eps=config.rms_norm_eps, device=device, dtype=dtype)
         self.lm_head = operations.Linear(config.hidden_size, config.vocab_size, bias=False, device=device, dtype=dtype)
+        self.prefetch_depth = None
+        self._vbar_reps = None
+        self._vbar_layers_ref = None
 
     def get_dynamic_vram__units(self):
-        return (list(self.layers), []) if self.graph_dynamic_vbar_blocks else ([], [])
+        # Spread offloaded blocks one per triple so the bounded prefetch window always has compute to hide behind.
+        return (comfy.model_prefetch.interleave_units(self.layers, PREFETCH_DEPTH), []) if self.graph_dynamic_vbar_blocks else ([], [])
+
+    def _muse_prefetch_depth(self):
+        # Explicit experiment override; bypasses residency gating.
+        if self.prefetch_depth is not None:
+            return int(self.prefetch_depth)
+        if comfy.ops.vbar_above_watermark is not _DEFAULT_VBAR_ABOVE_WATERMARK:
+            for layer in self.layers:
+                if any(getattr(s, "_v", None) is not None and comfy.ops.vbar_above_watermark(s) for s in layer.modules()):
+                    return PREFETCH_DEPTH
+            return 1
+        layers = self.layers
+        reps = self._vbar_reps
+        layers_ref = self._vbar_layers_ref
+        cached_layers = layers_ref() if layers_ref is not None else None
+        if cached_layers is not layers or reps is None or any(getattr(s, "_v", None) is not v for s, v in reps):
+            # vbar_above_watermark is monotonic in (alloc - base_addr + size) per VBAR,
+            # so keeping the highest-offset submodule per VBAR gives exact gating in O(1).
+            by_vbar = {}
+            for layer in layers:
+                for s in layer.modules():
+                    v = getattr(s, "_v", None)
+                    if v is None:
+                        continue
+                    vbar, alloc, size = v
+                    end = alloc - vbar.base_addr + size
+                    key = id(vbar)
+                    prev = by_vbar.get(key)
+                    if prev is None or end > prev[0]:
+                        by_vbar[key] = (end, s, v)
+            reps = tuple((s, v) for _, s, v in by_vbar.values())
+            self._vbar_reps = reps if reps else None
+            self._vbar_layers_ref = weakref.ref(layers)
+        return PREFETCH_DEPTH if reps and any(comfy.ops.vbar_above_watermark(s) for s, _ in reps) else 1
 
     def get_past_len(self, past_key_values):
         return past_key_values[0].index
@@ -258,7 +324,7 @@ class MuseGlimmerModel(nn.Module):
                 geom = ("ring", capacity, window)
             else:
                 capacity = max_cache_len
-                cls = FixedKVCache
+                cls = MuseGlobalKV
                 geom = ("fixed", capacity, 0)
             if geom not in shared:
                 shared[geom] = cls.shared(batch, device)
@@ -320,8 +386,10 @@ class MuseGlimmerModel(nn.Module):
             [(layer, kv.storage) for layer, kv in zip(self.layers, past_key_values)]
             if fixed_kv else list(self.layers)
         )
+        use_prefetch = self.prefetch_dynamic_vbars and past_key_values is not None
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(
-            prefetch_modules, x.device, {"prefetch_dynamic_vbars": self.prefetch_dynamic_vbars and past_key_values is not None}
+            prefetch_modules, x.device, {"prefetch_dynamic_vbars": use_prefetch,
+                                         "prefetch_depth": self._muse_prefetch_depth() if use_prefetch else 1}
         )
 
         for i, layer in enumerate(self.layers):
@@ -467,18 +535,6 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
             return result[0], inter, result[2]
         return result
 
-    @staticmethod
-    def _dflash_dtype_compatible(drafter, dt):
-        selector = getattr(drafter, "candidate_selector", None)
-        if selector is None:
-            return True
-        for attr in ("predecessor_codebook", "successor_codebook"):
-            mod = getattr(selector, attr, None)
-            weight = getattr(mod, "weight", None)
-            if isinstance(weight, torch.Tensor) and weight.dtype.is_floating_point and weight.dtype != dt:
-                return False
-        return True
-
     def generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0, top_k=50, top_p=0.9,
                  min_p=0.0, repetition_penalty=1.0, seed=42, stop_tokens=None, **kwargs):
         mtp = resolve_generation_mode(kwargs.pop("mtp", True), False, self.dflash is not None)
@@ -499,12 +555,10 @@ class MuseGlimmer(BaseLlama, BaseGenerate, nn.Module):
             state["penalty_tokens"] = merged_penalty
         batch_size = embeds.shape[0] if embeds is not None and embeds.ndim == 3 else 1
         execution_dtype = kwargs.get("execution_dtype")
-        dt = execution_dtype if execution_dtype is not None else (generate_dtype(embeds.device) if embeds is not None else None)
         dflash_ok = (
             drafter is not None
             and kwargs.get("initial_input_ids") is None
             and batch_size == 1
-            and (dt is None or self._dflash_dtype_compatible(drafter, dt))
         )
         try:
             if not dflash_ok:

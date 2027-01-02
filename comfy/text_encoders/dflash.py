@@ -68,6 +68,38 @@ class DynamicConv(nn.Module):
         return self.convolve(x, kernels[:, :, 0], 0), kernels[:, :, 1]
 
 
+def folded_attention_ok(q, k, comfy_attention):
+    """Whether small-query GQA attention should fold the query groups into rows (CUDA half precision)."""
+    heads, kv_heads = q.shape[1], k.shape[1]
+    return (
+        q.device.type == "cuda"
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and comfy_attention.method is None
+        and heads > kv_heads
+        and heads % kv_heads == 0
+        and q.shape[2] * heads * k.shape[2] <= (1 << 22)
+    )
+
+
+def gqa_folded_attention(q, k, v, mask):
+    """Attention for q [B, H, S, D] over k/v [B, Hk, T, D] with an additive mask broadcastable to [S, T].
+
+    The H/Hk query groups of each KV head become rows of one matmul, so K and V are read once per
+    KV head instead of once per query head and the mask is broadcast rather than expanded.
+    Shapes are static, so it is CUDA-graph safe. Returns [B, S, H*D].
+    """
+    batch, heads, length, head_dim = q.shape
+    kv_heads, cap = k.shape[1], k.shape[2]
+    groups = heads // kv_heads
+    scores = torch.matmul((q * head_dim ** -0.5).reshape(batch, kv_heads, groups * length, head_dim), k.transpose(-1, -2))
+    scores = scores.view(batch, kv_heads, groups, length, cap)
+    if mask is not None:
+        scores = scores + mask.view(1, 1, 1, length, cap)
+    probs = torch.softmax(scores, dim=-1, dtype=torch.float32).to(v.dtype)
+    out = torch.matmul(probs.view(batch, kv_heads, groups * length, cap), v)
+    return out.view(batch, kv_heads, groups, length, head_dim).permute(0, 3, 1, 2, 4).reshape(batch, length, heads * head_dim)
+
+
 class DraftAttention(nn.Module):
     def __init__(self, config, device, dtype, ops):
         super().__init__()
@@ -92,6 +124,8 @@ class DraftAttention(nn.Module):
         cache[0].index_copy_(2, slots, kc)
         cache[1].index_copy_(2, slots, vc)
         k, v = torch.cat((cache[0], k), dim=2), torch.cat((cache[1], v), dim=2)
+        if folded_attention_ok(q, k, self.comfy_attention):
+            return self.o_proj(gqa_folded_attention(q, k, v, mask))
         q, k, v = map(AttentionTensorContainer, (q, k, v))
         out = attention(q, k, v, self.heads, mask=mask, skip_reshape=True,
                         enable_gqa=self.heads != self.kv_heads, preferred_attention=self.comfy_attention)
@@ -125,14 +159,21 @@ class CandidateSelector(nn.Module):
         self.predecessor_codebook = ops.Embedding(config.vocab_size, rank, device=device, dtype=dtype)
         self.successor_codebook = ops.Embedding(config.vocab_size, rank, device=device, dtype=dtype)
 
+    @staticmethod
+    def _embed_codebook(codebook, indices, dtype):
+        out = codebook(indices, out_dtype=dtype)
+        return out.to(dtype) if out.dtype != dtype else out
+
     def forward(self, hidden, logits, anchor):
         unary, candidates = logits.topk(self.top_k, dim=-1, sorted=False)
         hidden = self.hidden_projection(hidden)
-        successor = self.successor_codebook(candidates)
+        dtype = hidden.dtype
+        unary = unary.to(dtype)
+        successor = self._embed_codebook(self.successor_codebook, candidates, dtype)
         path = []
         predecessor = anchor[:, 0]
         for i in range(hidden.shape[1]):
-            query = self.predecessor_codebook(predecessor) * hidden[:, i]
+            query = self._embed_codebook(self.predecessor_codebook, predecessor, dtype) * hidden[:, i]
             scores = unary[:, i] + torch.bmm(successor[:, i], query.unsqueeze(-1)).squeeze(-1)
             predecessor = candidates[:, i].gather(-1, scores.argmax(-1, keepdim=True)).squeeze(-1)
             path.append(predecessor)
@@ -165,29 +206,55 @@ class DFlash(nn.Module):
         shape = (2, batch, self.config.num_key_value_heads, self.window + block_size, self.config.head_dim)
         return [torch.zeros(shape, device=device, dtype=dtype) for _ in self.layers]
 
-    def forward(self, x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners=None):
+    def init_scratch_buffers(self, batch, device, dtype, block_size=8):
+        """Allocate persistent per-width scratch buffers outside malloc_graph so width switches cannot alias."""
+        capacity = self.window + block_size
+        half_dim = self.config.head_dim // 2
+        return (
+            torch.zeros(2, device=device, dtype=torch.long),
+            torch.empty((1, 1, block_size, half_dim, 2, 2), device=device, dtype=torch.float32),
+            torch.empty((1, 1, block_size, half_dim, 2, 2), device=device, dtype=torch.float32),
+            torch.empty(block_size, device=device, dtype=torch.long),
+            torch.empty((block_size, capacity + block_size), device=device, dtype=dtype),
+            torch.empty((batch, block_size - 1), device=device, dtype=torch.long),
+            torch.empty((batch, block_size, self.config.hidden_size), device=device, dtype=dtype),
+            torch.arange(block_size, device=device, dtype=torch.long).unsqueeze(0),
+            torch.arange(capacity, device=device, dtype=torch.long),
+        )
+
+    def forward(self, x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners=None, buffers=None):
         device = x.device
         block_size = x.shape[1]
         capacity = self.window + block_size
-        positions = torch.tensor([pos - context_length, pos], device=device)
-        context_rope = torch.empty((1, 1, context.shape[1], self.config.head_dim // 2, 2, 2), device=device, dtype=torch.float32)
-        block_rope = torch.empty((1, 1, block_size, self.config.head_dim // 2, 2, 2), device=device, dtype=torch.float32)
-        slots = torch.empty(context.shape[1], device=device, dtype=torch.long)
-        mask = torch.empty((block_size, capacity + block_size), device=device, dtype=x.dtype)
-        tokens = torch.empty((x.shape[0], block_size - 1), device=device, dtype=torch.long)
+        if buffers is not None and context.shape[1] == block_size:
+            positions, context_rope, block_rope, slots, mask, tokens, projected, row_offsets, slot_arange = buffers
+            positions[0] = pos - context_length
+            positions[1] = pos
+        else:
+            positions = torch.tensor([pos - context_length, pos], device=device)
+            context_rope = torch.empty((1, 1, context.shape[1], self.config.head_dim // 2, 2, 2), device=device, dtype=torch.float32)
+            block_rope = torch.empty((1, 1, block_size, self.config.head_dim // 2, 2, 2), device=device, dtype=torch.float32)
+            slots = torch.empty(context.shape[1], device=device, dtype=torch.long)
+            mask = torch.empty((block_size, capacity + block_size), device=device, dtype=x.dtype)
+            tokens = torch.empty((x.shape[0], block_size - 1), device=device, dtype=torch.long)
+            projected = torch.empty((*context.shape[:-1], self.config.hidden_size), device=device, dtype=x.dtype)
+            row_offsets = None
+            slot_arange = None
         attention = optimized_attention_for_device(device, mask=True, small_input=True)
         queue = comfy.model_prefetch.make_prefetch_queue(
             [[self.fc, self.hidden_norm], *self.layers, [head, self.norm, self.candidate_selector]], device,
             {"prefetch_dynamic_vbars": True})
-        projected = torch.empty((*context.shape[:-1], self.config.hidden_size), device=device, dtype=x.dtype)
 
         def project():
-            context_pos = torch.arange(context.shape[1], device=device).unsqueeze(0) + positions[0]
-            block_pos = torch.arange(block_size, device=device).unsqueeze(0) + positions[1]
+            ctx_arange = row_offsets if row_offsets is not None else torch.arange(context.shape[1], device=device).unsqueeze(0)
+            blk_arange = row_offsets if row_offsets is not None else torch.arange(block_size, device=device).unsqueeze(0)
+            cap_arange = slot_arange if slot_arange is not None else torch.arange(capacity, device=device)
+            context_pos = ctx_arange + positions[0]
+            block_pos = blk_arange + positions[1]
             context_rope.copy_(rope_matrix(precompute_freqs_cis(self.config.head_dim, context_pos, self.config.rope_parameters["rope_theta"], device=device)))
             block_rope.copy_(rope_matrix(precompute_freqs_cis(self.config.head_dim, block_pos, self.config.rope_parameters["rope_theta"], device=device)))
             slots.copy_(context_pos[0].remainder(capacity))
-            prefix_pos = positions[1] - 1 - (positions[1] - 1 - torch.arange(capacity, device=device)).remainder(capacity)
+            prefix_pos = positions[1] - 1 - (positions[1] - 1 - cap_arange).remainder(capacity)
             keys = torch.cat((prefix_pos, block_pos[0]))
             visible = (keys >= 0) & ((block_pos[0, :, None] - keys).abs() < self.window)
             mask.zero_().masked_fill_(~visible, float("-inf"))
@@ -207,6 +274,23 @@ class DFlash(nn.Module):
         comfy.model_prefetch.prefetch_queue_pop(queue, device, get_graph_owner(head, graph_owners), x.dtype, core=select, enable_graph=enable_graph, malloc_scope="draft")
         comfy.model_prefetch.prefetch_queue_pop(queue, device, None, malloc_scope="draft")
         return tokens
+
+
+def _next_dflash_width(capacity, depth_hits, remaining, visited_m16, enable_graph, context_length):
+    """Decide whether DFlash auto should switch verify width (8 <-> 16) and reset the hit window."""
+    if remaining <= 0:
+        return capacity, False
+    can_promote = visited_m16 or not enable_graph or remaining >= 256
+    if capacity == 8 and len(depth_hits) >= 4 and sum(n >= 8 for n in depth_hits[-4:]) >= 3 and can_promote:
+        return 16, True
+    if len(depth_hits) == 16:
+        full = sum(n >= 8 for n in depth_hits)
+        if capacity == 8 and full >= 3 and can_promote:
+            return 16, True
+        if capacity == 16 and context_length <= 8 and (full <= 1 or sum(depth_hits) / 16 < 4.5):
+            return 8, True
+        return capacity, True
+    return capacity, False
 
 
 def _embed_tokens(embed, tokens, dtype):
@@ -252,8 +336,13 @@ def generate_dflash(model, drafter, embeds, max_length, stop_tokens, mode, *, sa
 
     nt_buf = torch.empty((embeds.shape[0], 1), device=device, dtype=torch.long)
     feature_args = {"intermediate_output": drafter.target_layers, "final_layer_norm_intermediate": False}
-    x, features, _ = model.prefill(
-        embeds, pkv, position_ids, intermediate_tail=drafter.window - 1, **feature_args)
+    try:
+        x, features, _ = model.prefill(
+            embeds, pkv, position_ids, intermediate_tail=drafter.window - 1, **feature_args)
+    except BaseException:
+        comfy.model_prefetch.cleanup_prefetch_queues()
+        cache.set_verification_tree(None)
+        raise
     context_length = min(features.shape[2], drafter.window - 1)
     context = torch.empty((embeds.shape[0], max(max_rows, context_length), cfg.hidden_size * len(drafter.target_layers)),
                           device=device, dtype=dtype)
@@ -262,10 +351,12 @@ def generate_dflash(model, drafter, embeds, max_length, stop_tokens, mode, *, sa
     draft_states = {
         rows: (drafter.init_cache(embeds.shape[0], device, dtype, rows),
                torch.full((embeds.shape[0], rows), drafter.mask_token_id, device=device, dtype=torch.long),
-               torch.empty((embeds.shape[0], rows, cfg.hidden_size), device=device, dtype=dtype))
+               torch.empty((embeds.shape[0], rows, cfg.hidden_size), device=device, dtype=dtype),
+               drafter.init_scratch_buffers(embeds.shape[0], device, dtype, rows)
+               if hasattr(drafter, "init_scratch_buffers") else None)
         for rows in verify_widths
     }
-    draft_cache, block_tokens, block_embeds = draft_states[capacity]
+    draft_cache, block_tokens, block_embeds, draft_buffers = draft_states[capacity]
     logits = model.logits(x)[:, -1]
     pen_mask = torch.zeros((logits.shape[-1],), device=device, dtype=torch.bool) if penalized else None
     if penalized:
@@ -332,9 +423,10 @@ def generate_dflash(model, drafter, embeds, max_length, stop_tokens, mode, *, sa
         block_embeds.copy_(_embed_tokens(embed, block_tokens, dtype))
         prefill = pos == prefill_end
         feature_rows = context_length if prefill else rows
+        extra_args = {"buffers": draft_buffers} if (draft_buffers is not None and not prefill) else {}
         verify_tokens[:, 1:].copy_(drafter(
             block_embeds, context[:, :feature_rows], pos, context_length, draft_cache,
-            head, nt_buf, enable_graph=enable_graph and not prefill, graph_owners=graph_owners))
+            head, nt_buf, enable_graph=enable_graph and not prefill, graph_owners=graph_owners, **extra_args))
         ev = _embed_tokens(embed, verify_tokens, dtype)
         x, features, _ = model.model.forward(
             None, embeds=ev, attention_mask=None, past_key_values=pkv,
@@ -369,20 +461,18 @@ def generate_dflash(model, drafter, embeds, max_length, stop_tokens, mode, *, sa
                 commit = step()
             if depth_adaptive:
                 depth_hits.append(len(commit))
-                if len(depth_hits) == 16:
-                    full = sum(n >= 8 for n in depth_hits)
-                    next_rows = capacity
-                    if capacity == 8 and full >= 3 and (visited_m16 or max_length - len(ids) - len(commit) >= 1024):
-                        next_rows = 16
-                    elif capacity == 16 and context_length <= 8 and (full <= 1 or sum(depth_hits) / 16 < 4.5):
-                        next_rows = 8
+                next_rows, reset_hits = _next_dflash_width(
+                    capacity, depth_hits, max_length - len(ids) - len(commit),
+                    visited_m16, enable_graph, context_length,
+                )
+                if reset_hits:
                     depth_hits.clear()
                     if next_rows != capacity:
                         cached_end = pos - context_length
                         positions = torch.arange(max(0, cached_end - drafter.window + 1), cached_end, device=device)
                         old_slots = positions.remainder(drafter.window + capacity)
                         new_slots = positions.remainder(drafter.window + next_rows)
-                        next_cache, block_tokens, block_embeds = draft_states[next_rows]
+                        next_cache, block_tokens, block_embeds, draft_buffers = draft_states[next_rows]
                         for previous, following in zip(draft_cache, next_cache):
                             following.index_copy_(3, new_slots, previous.index_select(3, old_slots))
                         draft_cache = next_cache

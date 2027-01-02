@@ -160,11 +160,11 @@ def greedy_tokens():
 
 
 @pytest.mark.parametrize("mode,slots,length,switches", [
-    ("dflash auto", 16, 1152, [8]),
-    ("dflash auto", 16, 1153, [8, 16, 8, 16]),
-    ("dflash8", 16, 1153, [8]),
-    ("dflash16", 16, 1153, [16]),
-    ("dflash auto", 8, 1153, [8]),
+    ("dflash auto", 16, 288, [8]),
+    ("dflash auto", 16, 289, [8, 16, 8, 16]),
+    ("dflash8", 16, 289, [8]),
+    ("dflash16", 16, 289, [16]),
+    ("dflash auto", 8, 289, [8]),
 ])
 def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode, slots, length, switches, greedy_tokens):
     monkeypatch.setattr(qwen35, "SPEC_ROWS", slots)
@@ -201,7 +201,7 @@ def test_budget_depth_switches_preserve_tokens_and_ring_cache(monkeypatch, mode,
                 cache[0][:, :, :, p % capacity].fill_(p)
             index = pos - embeds.shape[1] + 1
             tokens = (expected[index:index + rows - 1] + [0] * rows)[:rows - 1]
-            if 16 <= calls < 32:
+            if 4 <= calls < 20:
                 tokens[0] = (tokens[0] + 1) % 97
             calls += 1
             return torch.tensor([tokens], device=x.device)
@@ -456,3 +456,164 @@ def test_bundled_drafter_load_clip(monkeypatch, tmp_path, native_mtp, quantized)
     for key, value in state.items():
         assert actual[key].dtype == value.dtype and actual[key].shape == value.shape, key
         assert torch.equal(actual[key].view(torch.uint8), value.view(torch.uint8)), key
+
+
+@pytest.mark.parametrize("heads,kv_heads,length,cap", [(32, 4, 16, 80), (16, 8, 8, 40), (8, 1, 3, 17)])
+def test_gqa_folded_attention_matches_sdpa(heads, kv_heads, length, cap):
+    torch.manual_seed(0)
+    q = torch.randn(2, heads, length, 64)
+    k = torch.randn(2, kv_heads, cap, 64)
+    v = torch.randn(2, kv_heads, cap, 64)
+    mask = torch.zeros(length, cap).masked_fill_(torch.rand(length, cap) < 0.3, float("-inf"))
+    mask[:, 0] = 0
+    ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask, enable_gqa=True)
+    ref = ref.transpose(1, 2).reshape(2, length, heads * 64)
+    torch.testing.assert_close(dflash.gqa_folded_attention(q, k, v, mask), ref, rtol=1e-5, atol=1e-5)
+
+
+def test_candidate_selector_casts_fp32_codebooks_to_bf16():
+    cfg = SimpleNamespace(
+        hidden_size=16, vocab_size=32,
+        dflash_config={"selector_rank": 8, "selector_top_k": 4},
+    )
+    sel = CandidateSelector(cfg, device="cpu", dtype=torch.bfloat16, ops=comfy.ops.disable_weight_init)
+    with torch.no_grad():
+        sel.hidden_projection.weight.normal_(std=0.1)
+        sel.predecessor_codebook.weight = torch.nn.Parameter(torch.randn(32, 8, dtype=torch.float32))
+        sel.successor_codebook.weight = torch.nn.Parameter(torch.randn(32, 8, dtype=torch.float32))
+    hidden = torch.randn(1, 4, 16, dtype=torch.bfloat16)
+    logits = torch.randn(1, 4, 32, dtype=torch.bfloat16)
+    anchor = torch.tensor([[3]], dtype=torch.long)
+    out = sel(hidden, logits, anchor)
+    assert out.shape == (1, 4) and out.dtype == torch.long
+
+
+def test_next_dflash_width_auto_promotion_and_hysteresis():
+    # Creative-short (tau~2.5): never promotes on 4-step or 16-step window.
+    creative = [2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3]
+    assert dflash._next_dflash_width(8, creative[:4], 512, False, True, 2) == (8, False)
+    assert dflash._next_dflash_width(8, creative, 512, False, True, 2) == (8, True)
+
+    # Chat-short: 3/4 full hits with remaining < 256 and enable_graph=True stays at 8.
+    high = [8, 8, 6, 8]
+    assert dflash._next_dflash_width(8, high, 255, False, True, 8) == (8, False)
+    assert dflash._next_dflash_width(8, high * 4, 255, False, True, 8) == (8, True)
+    # Once M16 has already been visited, graph capture cost is paid so promotion is allowed even with small remaining.
+    assert dflash._next_dflash_width(8, high, 64, True, True, 8) == (16, True)
+
+    # HumanEval / GSM8K (max_length=512): 3/4 full hits promotes immediately at step 4.
+    assert dflash._next_dflash_width(8, high, 512 - 30, False, True, 8) == (16, True)
+    assert dflash._next_dflash_width(8, [8, 8, 5, 4], 480, False, True, 4) == (8, False)
+
+    # Streaming (enable_graph=False): promotes at step 4 even when remaining < 256.
+    assert dflash._next_dflash_width(8, high, 32, False, False, 8) == (16, True)
+
+    # Long coding (2048): promotes at step 4.
+    assert dflash._next_dflash_width(8, [8, 8, 8, 8], 2048 - 33, False, True, 8) == (16, True)
+
+    # Demotion hysteresis on 16-step window: low tau drops 16 -> 8, high context_length or healthy tau stays at 16.
+    low_tau = [4] * 16
+    assert dflash._next_dflash_width(16, low_tau[:4], 512, True, True, 4) == (16, False)
+    assert dflash._next_dflash_width(16, low_tau, 512, True, True, 4) == (8, True)
+    assert dflash._next_dflash_width(16, low_tau, 512, True, True, 9) == (16, True)
+    assert dflash._next_dflash_width(16, [8, 8] + [4] * 14, 512, True, True, 4) == (16, True)
+    assert dflash._next_dflash_width(16, [8, 8] + [4] * 13 + [3], 512, True, True, 4) == (8, True)
+    assert dflash._next_dflash_width(16, [8] + [4] * 15, 512, True, True, 4) == (8, True)
+    assert dflash._next_dflash_width(16, [8, 8] + [5] * 14, 512, True, True, 5) == (16, True)
+
+    # Budget exhausted or EOS reached (remaining <= 0): never trigger a width/cache switch.
+    assert dflash._next_dflash_width(8, [8, 8, 8, 8], 0, True, False, 8) == (8, False)
+    assert dflash._next_dflash_width(8, [8] * 16, -3, True, False, 8) == (8, False)
+    assert dflash._next_dflash_width(16, low_tau, 0, True, True, 4) == (16, False)
+
+    # Sliding-window promotion on step 5 after step 4 missed the 3/4 threshold.
+    assert dflash._next_dflash_width(8, [1, 1, 8, 8], 512, False, True, 8) == (8, False)
+    assert dflash._next_dflash_width(8, [1, 1, 8, 8, 8], 512, False, True, 8) == (16, True)
+
+    # Repeated 8 -> 16 -> 8 -> 16 width switches across hit windows.
+    hits = []
+    width, visited = 8, False
+    switches = [width]
+    for commit_len in ([8, 8, 8, 8] + [4] * 16 + [8, 8, 8, 8]):
+        hits.append(commit_len)
+        next_width, reset = dflash._next_dflash_width(width, hits, 512, visited, True, 4)
+        if reset:
+            hits.clear()
+        if next_width != width:
+            width = next_width
+            visited = visited or width == 16
+            switches.append(width)
+    assert switches == [8, 16, 8, 16]
+
+
+def test_generate_dflash_cleans_up_prefetch_queues_if_prefill_raises(monkeypatch):
+    target = _tiny_model(monkeypatch)
+    target.mtp = None
+    cfg = config()
+    cfg.hidden_size, cfg.vocab_size = 64, 97
+    cfg.dflash_config["target_layer_ids"] = [0, 2]
+    target.dflash = fill(DFlash(cfg, "cpu", torch.float32, comfy.ops.manual_cast))
+
+    cleaned = []
+    monkeypatch.setattr(comfy.model_prefetch, "cleanup_prefetch_queues", lambda: cleaned.append(True))
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("prefill failure")
+
+    monkeypatch.setattr(target, "prefill", boom)
+    with pytest.raises(RuntimeError, match="prefill failure"):
+        target.generate(torch.randn(1, 5, 64), max_length=8, mtp="dflash8")
+    assert cleaned == [True]
+
+
+def test_dflash_width_switch_uses_persistent_scratch_buffers(monkeypatch):
+    import contextlib
+
+    monkeypatch.setattr(qwen35, "SPEC_ROWS", 16)
+    monkeypatch.setattr(dflash, "SPEC_ROWS", 16)
+    target = _tiny_model(monkeypatch)
+    target.mtp = None
+    embeds = torch.randn(1, 5, 64)
+    expected = target.generate(embeds.clone(), max_length=289, stop_tokens=[], do_sample=False, mtp=False)
+    calls = 0
+    switches = []
+    allocs = []
+    seen_buffers = []
+    cleanup_calls = []
+
+    class Draft:
+        window = 16
+        mask_token_id = 0
+        target_layers = [1, 2]
+
+        def init_cache(self, batch, device, dtype, block_size):
+            return [torch.full((2, batch, 1, self.window + block_size, 1), -1, device=device, dtype=dtype)]
+
+        def init_scratch_buffers(self, batch, device, dtype, block_size):
+            allocs.append(block_size)
+            return ("buf", block_size)
+
+        def __call__(self, x, context, pos, context_length, cache, head, anchor, enable_graph, graph_owners=None, buffers=None):
+            nonlocal calls
+            rows = x.shape[1]
+            if not switches or switches[-1] != rows:
+                switches.append(rows)
+            if calls > 0:
+                seen_buffers.append((rows, buffers, len(cleanup_calls)))
+            index = pos - embeds.shape[1] + 1
+            tokens = (expected[index:index + rows - 1] + [0] * rows)[:rows - 1]
+            if 4 <= calls < 20:
+                tokens[0] = (tokens[0] + 1) % 97
+            calls += 1
+            return torch.tensor([tokens], device=x.device)
+
+    target.dflash = Draft()
+    monkeypatch.setattr(comfy.model_prefetch, "malloc_graph_enabled", lambda device: True)
+    monkeypatch.setattr(comfy.model_prefetch, "malloc_graph_scope", lambda device: contextlib.nullcontext())
+    monkeypatch.setattr(comfy.model_prefetch, "cleanup_malloc_graph", lambda: cleanup_calls.append(True))
+
+    actual = target.generate(embeds.clone(), max_length=289, stop_tokens=[], do_sample=False, mtp="dflash auto")
+    assert actual == expected
+    assert switches[:3] == [8, 16, 8]
+    assert allocs == [8, 16]
+    assert all(buf == ("buf", rows) and cleanups == 0 for rows, buf, cleanups in seen_buffers)
