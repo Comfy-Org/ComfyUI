@@ -1082,3 +1082,132 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
                 assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected_base
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+def test_muse_prefetch_reads_combined_and_omits_uncredited_caches():
+    target, _ = _mini_model(torch.float32, sliding_window=8, seed=902, with_dflash=False)
+    caches = _layer_caches(target, 32, torch.float32)
+    for layer, kv in zip(target.model.layers, caches):
+        reads = layer.prefetch_reads(kv, seq_len=1)
+        # fp32 / CPU does not dispatch Kitchen flash_decode_gqa -> cache omitted from ring reads.
+        assert reads[0] is None
+        assert reads[1] is layer.self_attn.combined_qkvg
+        assert reads[2] is layer.self_attn.o_proj
+        assert reads[3] is layer.mlp.combined_gate_up
+        assert reads[4] is layer.mlp.down_proj
+
+
+def test_muse_prefetch_ring_m16_heterogeneous_global_swa_and_rollback(monkeypatch):
+    """Muse M=16 packed W4A8 + heterogeneous Global/SWA KV descriptors, rollback, and managed KVCacheModel."""
+    import comfy_kitchen
+    import comfy.model_prefetch as mp
+    from comfy.quant_ops import QuantizedTensor
+
+    cfg = muse.MuseGlimmerConfig(
+        hidden_size=256,
+        intermediate_size=256,
+        vocab_size=97,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=128,
+        sliding_window=8,
+        stop_tokens=[],
+    )
+    target = muse.MuseGlimmer(dataclasses.asdict(cfg), torch.bfloat16, "cpu", comfy.ops.manual_cast)
+    monkeypatch.setattr(mp.ck, "prefetch_ring", dataclasses.make_dataclass("R", [], namespace={"CREDIT_KV": 1, "CREDIT_DELTA": 2, "SELF_CREDIT": 1})(), raising=False)
+    monkeypatch.setattr(comfy_kitchen, "flash_attention_decode_gqa_is_available", lambda dev, dtype=None: True)
+    monkeypatch.setattr(mp, "prefetch_ring_lookahead", lambda dev: (60 << 20, 16 << 20))
+
+    # Build 4 layers: indices 0,1,2 are SWA MuseRingKV (sliding_window=8), index 3 is Global FixedKVCache.
+    caches_m1 = _layer_caches(target, 64, torch.bfloat16, ring_extra=0)
+    caches_spec = _layer_caches(target, 64, torch.bfloat16, ring_extra=16)
+    for kv in caches_m1 + caches_spec:
+        kv.index = 6
+
+    # M=1 with cap == sliding_window: BOTH SWA (capped at 8) and Global (grows past 8) emit CREDIT_KV.
+    regions_m1, kv_rows_m1, kv_groups_m1, credits_m1 = mp._prefetch_ring_plan(target.model.layers, caches_m1, 1)
+    assert credits_m1 == 1 and len(kv_groups_m1) == 4
+    ring_m1 = mp.CompiledPrefetchRing(torch.device("cpu"), (0, 1, torch.device("cpu"), (60 << 20, 16 << 20)), regions_m1, kv_rows_m1, credits_m1, kv_groups=kv_groups_m1)
+    # Advance past sliding_window=8 (to index=12): SWA stays capped at 8 rows, Global grows to 13 rows.
+    for kv in caches_m1:
+        kv.index = 12
+    updates = [[size for _, size in caches_m1[ci].prefetch_regions(1)] for ci, _ in ring_m1.kv_groups]
+    assert ring_m1.refresh(updates) is True
+    elem = 2  # bf16
+    swa_bytes = 8 * cfg.head_dim * elem
+    glob_bytes = 13 * cfg.head_dim * elem
+    per_kv = 2 * cfg.num_key_value_heads
+    assert ring_m1.descriptors[:3 * per_kv, 1].tolist() == [swa_bytes] * (3 * per_kv)
+    assert ring_m1.descriptors[3 * per_kv:, 1].tolist() == [glob_bytes] * per_kv
+
+    # Undersized ring (ring_extra=0 -> cap=8) cannot write 16 speculative rows in-place -> omitted.
+    assert target.model.layers[0].self_attn.kernel_attend(caches_m1[0], seq_len=16) is False
+    assert target.model.layers[3].self_attn.kernel_attend(caches_m1[3], seq_len=16) is True
+
+    # M=16 (DFlash16, ring_extra=16 -> SWA cap=24, Global cap=64): both SWA (windowed flash_decode_gqa)
+    # and Global (prefix flash_decode_gqa + tree_merge) emit CREDIT_KV, and packed W4A8 weights are included.
+    packed_w = QuantizedTensor.from_float(torch.randn(32, 256, dtype=torch.bfloat16), "AsymW4A8Int8Layout")
+    packed_w = QuantizedTensor(
+        packed_w._qdata, "AsymW4A8Int8Layout",
+        dataclasses.replace(packed_w._params, scale=packed_w._params.scale.new_empty(0), mma_packed=True),
+    )
+    for layer in target.model.layers:
+        layer.self_attn.combined_qkvg._v_weight = packed_w
+
+    spec_chain = []
+    for _ in range(15):
+        spec_chain = [spec_chain]
+    tree16 = llama.VerifyTree(spec_chain, 16, torch.device("cpu"))
+    for kv in caches_spec:
+        kv.set_verification_tree(tree16)
+
+    regions_16, kv_rows_16, kv_groups_16, credits_16 = mp._prefetch_ring_plan(target.model.layers, caches_spec, 16)
+    assert credits_16 == 1
+    assert [ci for ci, _ in kv_groups_16] == [0, 1, 2, 3]
+    # 4 layers * (1 packed combined_qkvg weight + per_kv KV regions).
+    assert len(regions_16) == 4 * (1 + per_kv)
+    ring_16 = mp.CompiledPrefetchRing(torch.device("cpu"), (0, 16, torch.device("cpu"), (60 << 20, 16 << 20)), regions_16, kv_rows_16, credits_16, kv_groups=kv_groups_16)
+
+    # Simulate speculative verify + partial acceptance rollback: index 6 -> +16 -> rollback 11 -> 11.
+    # SWA ring attends min(11 + 16, 24) = 24 rows; Global with VerifyTree attends committed prefix = 11 rows.
+    for kv in caches_spec:
+        kv.advance(16)
+        kv.rollback(11)
+        assert kv.index == 11
+    updates_16 = [[size for _, size in caches_spec[ci].prefetch_regions(16)] for ci, _ in ring_16.kv_groups]
+    assert ring_16.refresh(updates_16) is True
+    expected_swa_16 = min(11 + 16, 24) * cfg.head_dim * elem
+    expected_glob_16 = 11 * cfg.head_dim * elem
+    assert ring_16.descriptors[ring_16.kv_rows[:3 * per_kv], 1].tolist() == [expected_swa_16] * (3 * per_kv)
+    assert ring_16.descriptors[ring_16.kv_rows[3 * per_kv:], 1].tolist() == [expected_glob_16] * per_kv
+
+    # Managed DynamicVRAM KVCacheModel: meta key/value fails closed (returns None) until resident,
+    # rejects paged-out slots (_v_signature=None), and resolves valid resident WritableWeight._v_weight.
+    for cap in (64, 8192, 16384):
+        managed = target.init_kv_cache(1, cap, torch.device("cpu"), torch.bfloat16, ring_extra=16)
+        gkv = managed.caches[3]
+        gkv.index = cap - 24
+        assert gkv.key.device.type == "meta"
+        assert gkv.prefetch_regions(16) is None
+        real_k = torch.zeros(gkv.key.shape, dtype=torch.bfloat16)
+        real_v = torch.zeros(gkv.value.shape, dtype=torch.bfloat16)
+        gkv.storage["key"]._v_weight = real_k
+        gkv.storage["value"]._v_weight = real_v
+        # Simulate VBAR-backed pageout (_v_signature cleared while _v_weight retained) -> fails closed.
+        gkv.storage["key"]._v = "v_k"
+        gkv.storage["key"]._v_signature = None
+        assert gkv.prefetch_regions(16) is None
+        # Restore valid residency signature -> resolves exact byte sizes across 8K/16K capacities and rollback.
+        gkv.storage["key"]._v_signature = "sig_k"
+        gkv.storage["value"]._v = "v_v"
+        gkv.storage["value"]._v_signature = "sig_v"
+        regs = gkv.prefetch_regions(16, device=torch.device("cpu"))
+        expected_rows = min(gkv.index + 16, cap)
+        assert regs[0] == (real_k[0, 0].data_ptr(), expected_rows * cfg.head_dim * elem)
+        assert regs[cfg.num_key_value_heads] == (real_v[0, 0].data_ptr(), expected_rows * cfg.head_dim * elem)
+        gkv.advance(16)
+        gkv.rollback(11)
+        regs_rb = gkv.prefetch_regions(16, device=torch.device("cpu"))
+        expected_rb_rows = min(gkv.index + 16, cap)
+        assert regs_rb[0] == (real_k[0, 0].data_ptr(), expected_rb_rows * cfg.head_dim * elem)

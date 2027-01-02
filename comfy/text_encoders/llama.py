@@ -100,6 +100,41 @@ class FixedKV:
     position: torch.Tensor
     seqlen: torch.Tensor
     storage: Any = field(default=None, init=False)
+    # [B, capacity, kv heads, D] interleaves the heads its decode kernel reads: not ring-listed
+    prefetch_credit = None
+
+    def _live_tensor(self, name, device=None):
+        """Return the resident tensor backing `name` on `device` (handles DynamicVRAM KVCacheModel).
+
+        For VBAR/cast-backed `WritableWeight` slots, requires non-None `_v_weight`, valid VBAR
+        residency (`_v_signature is not None`), non-meta storage, and matching execution `device`
+        when provided. Returns `None` if paged out, uninitialized, or on the wrong device.
+        """
+        expected = device if isinstance(device, torch.device) else (None if device is None else torch.device(device))
+        if expected is not None and expected.type == "cuda" and expected.index is None:
+            expected = torch.device("cuda", torch.cuda.current_device())
+        if self.storage is not None and name in self.storage:
+            slot = self.storage[name]
+            tensor = getattr(slot, "_v_weight", None)
+            if tensor is not None:
+                # Writable VBAR pageout / set_dirty clears _v_signature while retaining _v_weight.
+                if (hasattr(slot, "_v") or getattr(slot, "comfy_cast_weights", False)) and getattr(slot, "_v_signature", None) is None:
+                    return None
+            elif not getattr(slot, "comfy_cast_weights", False):
+                tensor = getattr(slot, "weight", None)
+            else:
+                return None
+        else:
+            tensor = getattr(self, name, None)
+        if tensor is None or tensor.device.type == "meta":
+            return None
+        if expected is not None:
+            tdev = tensor.device
+            if tdev.type == "cuda" and tdev.index is None:
+                tdev = torch.device("cuda", torch.cuda.current_device())
+            if tdev != expected:
+                return None
+        return tensor
 
     def state_tensors(self):
         return {"key": (self, "key"), "value": (self, "value")}
@@ -137,6 +172,50 @@ class FixedKV:
     def rollback(self, discard=1):
         # drop the rejected verify tail; stale slots and bias are overwritten by the next write/prepare
         self.index -= discard
+
+def _kv_tensor_layout_supported(t, rows):
+    """Return True iff `t` is a 4D KV tensor with packed per-(batch, head) `rows` storage."""
+    return (
+        t.ndim == 4
+        and rows >= 0
+        and t.shape[2] >= rows
+        and t.stride(0) >= 0
+        and t.stride(1) >= 0
+        and t.stride(3) == 1
+        and (rows <= 1 or t.stride(2) == t.shape[3])
+    )
+
+
+def _kv_pair_layout_supported(key, value, rows):
+    return (
+        _kv_tensor_layout_supported(key, rows)
+        and _kv_tensor_layout_supported(value, rows)
+        and key.shape[3] * key.element_size() == value.shape[3] * value.element_size()
+    )
+
+
+def _kv_head_regions(key, value, row_bytes, rows=None):
+    """Compute per-(batch, head) KV byte addresses via integer strides (0 tensor view allocations)."""
+    if key.ndim != 4 or value.ndim != 4:
+        return None
+    row_count = key.shape[2] if rows is None else rows
+    if not _kv_pair_layout_supported(key, value, row_count):
+        return None
+    if row_bytes < 0 or row_bytes > row_count * key.shape[3] * key.element_size():
+        return None
+    regions = []
+    for t in (key, value):
+        base = t.data_ptr()
+        elem = t.element_size()
+        s0 = t.stride(0) * elem
+        s1 = t.stride(1) * elem
+        n0, n1 = t.shape[0], t.shape[1]
+        for b in range(n0):
+            b_off = base + b * s0
+            for h in range(n1):
+                regions.append((b_off + h * s1, row_bytes))
+    return regions
+
 
 @dataclass
 class FixedKVState(FixedKV):
@@ -180,6 +259,39 @@ class FixedKVState(FixedKV):
 
 class FixedKVCache(FixedKVState):
     # [B, kv heads, capacity, D] storage with shared decode position state.
+    # the GQA decode kernel credits the prefetch ring for the live rows of each (batch, kv head)
+    prefetch_credit = "kv"
+
+    def prefetch_region_state(self, seq_len, device=None):
+        """O(1) KV descriptor metadata `(key_ptr, val_ptr, num_regions, row_bytes, strides, meta)`."""
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None or key.ndim != 4 or value.ndim != 4:
+            return None
+        tree = self.tracker["tree"]
+        rows = self.index if tree is not None and seq_len == tree.rows else self.index + seq_len
+        rows = min(rows, key.shape[2])
+        if not _kv_pair_layout_supported(key, value, rows):
+            return None
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        nreg = key.shape[0] * key.shape[1] + value.shape[0] * value.shape[1]
+        return (
+            key.data_ptr(), value.data_ptr(), nreg, row_bytes,
+            (key.stride(), value.stride()),
+            (key.shape, value.shape, key.dtype, value.dtype),
+        )
+
+    def prefetch_regions(self, seq_len, device=None):
+        key = self._live_tensor("key", device=device)
+        value = self._live_tensor("value", device=device)
+        if key is None or value is None or key.ndim != 4 or value.ndim != 4:
+            return None
+        tree = self.tracker["tree"]
+        rows = self.index if tree is not None and seq_len == tree.rows else self.index + seq_len
+        rows = min(rows, key.shape[2])
+        row_bytes = rows * key.shape[-1] * key.element_size()
+        return _kv_head_regions(key, value, row_bytes, rows=rows)
+
     @classmethod
     def zeros(cls, batch, kv_heads, capacity, head_dim, device, dtype, shared):
         # zero-init: decode attends full capacity with masked tails, 0*0 stays finite
@@ -985,6 +1097,11 @@ class MLP(nn.Module):
             self.merged_input_act = None
 
     def forward(self, x, norm=None):
+        if not self.merged_mlp and norm is None:
+            shared_gu = comfy.ops.g32_linear_group_forward(x, (self.gate_proj, self.up_proj))
+            if shared_gu is not None:
+                gate_out, up_out = shared_gu
+                return self.down_proj(self.activation(gate_out) * up_out)
         # norm: the block's pre-norm, folded into the merged projection's input quantizer where supported
         gate_up = self.gate_up_proj if self.merged_mlp else self.combined_gate_up
         if norm is not None:
@@ -1220,6 +1337,7 @@ class Llama2_(nn.Module):
 
         enable_graph = self.graph_dynamic_vbar_blocks and (fixed_kv_decode or spec_decode)
         if enable_graph:
+            comfy.model_prefetch.prefetch_ring_begin(self.layers, x.device, seq_len, past_key_values)
             if decode_buffers is None:
                 x = x.clone()
             else:
@@ -1297,6 +1415,8 @@ class Llama2_(nn.Module):
             prefetch_queue, x.device, None,
             malloc_scope="block"
         )
+        if enable_graph:
+            comfy.model_prefetch.prefetch_ring_end(x.device)
 
         if only_layers is not None and (i + 1) in only_layers:  # explicit layer taps read the raw last layer output
             all_intermediate.append(x.unsqueeze(1).clone())
@@ -1367,7 +1487,16 @@ def penalty_active(repetition_penalty, presence_penalty):
     return repetition_penalty != 1.0 or (presence_penalty is not None and presence_penalty != 0.0)
 
 
+def validate_repetition_penalty(repetition_penalty):
+    if isinstance(repetition_penalty, bool) or not math.isfinite(float(repetition_penalty)) or float(repetition_penalty) <= 0.0:
+        raise ValueError(
+            f"repetition_penalty must be a finite number > 0 (use 1.0 to disable), got {repetition_penalty!r}"
+        )
+    return float(repetition_penalty)
+
+
 def apply_penalty(logits, repetition_penalty, presence_penalty):
+    repetition_penalty = validate_repetition_penalty(repetition_penalty)
     if repetition_penalty != 1.0:
         logits = torch.where(logits < 0, logits * repetition_penalty, logits / repetition_penalty)
     if presence_penalty is not None and presence_penalty != 0.0:
@@ -1434,10 +1563,19 @@ class BaseGenerate:
         if embeds.ndim == 2:
             embeds = embeds.unsqueeze(0)
 
+        repetition_penalty = validate_repetition_penalty(repetition_penalty)
         state = {} if model_state is None else model_state.metadata
+        validate_state_fn = getattr(self, "validate_model_state_compatibility", None)
+        if callable(validate_state_fn) and state:
+            validate_state_fn(state, execution_dtype=execution_dtype)
         max_cache_len = self.cache_capacity(state.get("length", 0) + embeds.shape[1] + max_length, state)
         initial_tokens = state.get("penalty_tokens", initial_tokens)
-        generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
+        if do_sample:
+            generator = torch.Generator(device=device)
+            if seed is not None:
+                generator.manual_seed(int(seed))
+        else:
+            generator = None
         cache = past_key_values = self.init_kv_cache(embeds.shape[0], max_cache_len, device, execution_dtype)
         if isinstance(cache, KVCacheModel):
             cache = cache.load(model_state, device)
@@ -1465,6 +1603,8 @@ class BaseGenerate:
         penalty_mask = None
 
         current_input_ids = initial_input_ids
+        last_host_token_id = None
+        accepts_host_token_id = bool(getattr(self.model, "_accepts_host_token_id", False))
         try:
             for step in tqdm(range(max_length), desc="Generating tokens"):
                 if step > 0:
@@ -1480,6 +1620,8 @@ class BaseGenerate:
 
                 # DeepStack visual features are injected on the prefill only; gemma4's forward lacks these kwargs.
                 extra = {}
+                if step > 0 and accepts_host_token_id and last_host_token_id is not None:
+                    extra["host_token_ids"] = [last_host_token_id]
                 if decode_buffers is not None:
                     extra["decode_buffers"] = decode_buffers
                     if rope is not None and step > 0:
@@ -1508,6 +1650,7 @@ class BaseGenerate:
                     comfy.model_prefetch.malloc_graph_end()
 
                 token_id = decode_tokens[0].item()
+                last_host_token_id = token_id
                 generated_token_ids.append(token_id)
                 report_generated_tokens(generated_token_ids)
 
