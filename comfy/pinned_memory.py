@@ -102,6 +102,8 @@ def pin_memory(module, subset="weights", size=None):
         counter[0] += 1
         module_pin["balancer_priority"] = priority
 
+    # Growing or registering the host buffer remaps pages that queued copies already reference.
+    comfy.model_management.sync_all_offload_streams()
     comfy.memory_management.extra_ram_release(comfy.memory_management.RAM_CACHE_HEADROOM)
     if (not comfy.model_management.ensure_pin_budget(size, loaded=loaded) or
         not comfy.model_management.ensure_pin_registerable(registerable_size, evict_active=not fast)):
