@@ -67,7 +67,7 @@ class UserManager():
 
         if args.multi_user:
             if os.path.isfile(self.get_users_file()):
-                with open(self.get_users_file()) as f:
+                with open(self.get_users_file(), encoding="utf-8") as f:
                     self.users = json.load(f)
             else:
                 self.users = {}
@@ -136,7 +136,7 @@ class UserManager():
 
         self.users[user_id] = name
 
-        with open(self.get_users_file(), "w") as f:
+        with open(self.get_users_file(), "w", encoding="utf-8") as f:
             json.dump(self.users, f)
 
         return user_id
