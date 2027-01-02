@@ -123,6 +123,42 @@ async def send_socket_catch_exception(function, message):
     except (aiohttp.ClientError, aiohttp.ClientPayloadError, ConnectionResetError, BrokenPipeError, ConnectionError) as err:
         logging.warning("send error: {}".format(err))
 
+def encode_view_image(file, preview, channel):
+    """Re-encode an image for /view. Large images take seconds, so this is called in a thread."""
+    buffer = BytesIO()
+    with Image.open(file) as img:
+        if preview is not None:
+            preview_info = preview.split(';')
+            image_format = preview_info[0]
+            if image_format not in ['webp', 'jpeg'] or 'a' in channel:
+                image_format = 'webp'
+
+            quality = 90
+            if preview_info[-1].isdigit():
+                quality = int(preview_info[-1])
+
+            if image_format in ['jpeg'] or channel == 'rgb':
+                img = img.convert("RGB")
+            img.save(buffer, format=image_format, quality=quality)
+            return buffer.getvalue(), f'image/{image_format}'
+
+        if channel == 'rgb':
+            if img.mode == "RGBA":
+                r, g, b, a = img.split()
+                img = Image.merge('RGB', (r, g, b))
+            else:
+                img = img.convert("RGB")
+        else:
+            if img.mode == "RGBA":
+                _, _, _, a = img.split()
+            else:
+                a = Image.new('L', img.size, 255)
+            img = Image.new('RGBA', img.size)
+            img.putalpha(a)
+        img.save(buffer, format='PNG')
+        return buffer.getvalue(), 'image/png'
+
+
 # Track deprecated paths that have been warned about to only warn once per file
 _deprecated_paths_warned = set()
 # Routes also served without the /api prefix, filled in by PromptServer.add_routes.
@@ -284,6 +320,7 @@ class PromptServer():
         self.prompt_queue = execution.PromptQueue(self)
         self.loop = loop
         self.messages = asyncio.Queue()
+        self.view_encode_lock = asyncio.Lock()
         self.client_session:Optional[aiohttp.ClientSession] = None
         self.number = 0
 
@@ -656,62 +693,13 @@ class PromptServer():
                     file = os.path.join(output_dir, filename)
 
                 if os.path.isfile(file):
-                    if 'preview' in request.rel_url.query:
-                        with Image.open(file) as img:
-                            preview_info = request.rel_url.query['preview'].split(';')
-                            image_format = preview_info[0]
-                            if image_format not in ['webp', 'jpeg'] or 'a' in request.rel_url.query.get('channel', ''):
-                                image_format = 'webp'
-
-                            quality = 90
-                            if preview_info[-1].isdigit():
-                                quality = int(preview_info[-1])
-
-                            buffer = BytesIO()
-                            if image_format in ['jpeg'] or request.rel_url.query.get('channel', '') == 'rgb':
-                                img = img.convert("RGB")
-                            img.save(buffer, format=image_format, quality=quality)
-                            buffer.seek(0)
-
-                            return web.Response(body=buffer.read(), content_type=f'image/{image_format}',
-                                                headers={"Content-Disposition": f"filename=\"{filename}\""})
-
-                    if 'channel' not in request.rel_url.query:
-                        channel = 'rgba'
-                    else:
-                        channel = request.rel_url.query["channel"]
-
-                    if channel == 'rgb':
-                        with Image.open(file) as img:
-                            if img.mode == "RGBA":
-                                r, g, b, a = img.split()
-                                new_img = Image.merge('RGB', (r, g, b))
-                            else:
-                                new_img = img.convert("RGB")
-
-                            buffer = BytesIO()
-                            new_img.save(buffer, format='PNG')
-                            buffer.seek(0)
-
-                            return web.Response(body=buffer.read(), content_type='image/png',
-                                                headers={"Content-Disposition": f"filename=\"{filename}\""})
-
-                    elif channel == 'a':
-                        with Image.open(file) as img:
-                            if img.mode == "RGBA":
-                                _, _, _, a = img.split()
-                            else:
-                                a = Image.new('L', img.size, 255)
-
-                            # alpha img
-                            alpha_img = Image.new('RGBA', img.size)
-                            alpha_img.putalpha(a)
-                            alpha_buffer = BytesIO()
-                            alpha_img.save(alpha_buffer, format='PNG')
-                            alpha_buffer.seek(0)
-
-                            return web.Response(body=alpha_buffer.read(), content_type='image/png',
-                                                headers={"Content-Disposition": f"filename=\"{filename}\""})
+                    channel = request.rel_url.query.get("channel", "")
+                    if 'preview' in request.rel_url.query or channel in ("rgb", "a"):
+                        # One image at a time, so several large images are not in RAM together.
+                        async with self.view_encode_lock:
+                            body, content_type = await asyncio.to_thread(encode_view_image, file, request.rel_url.query.get("preview"), channel)
+                        return web.Response(body=body, content_type=content_type,
+                                            headers={"Content-Disposition": f"filename=\"{filename}\""})
                     else:
                         # Use the content type from asset resolution if available,
                         # otherwise guess from the filename.
