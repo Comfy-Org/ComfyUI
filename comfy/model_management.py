@@ -1223,7 +1223,8 @@ def unet_manual_cast(weight_dtype, inference_device, supported_dtypes=[torch.flo
 
 def text_encoder_offload_device():
     if args.gpu_only:
-        return get_torch_device()
+        # Keep the encoder on its own device; loaders can redirect text_encoder_device to another GPU.
+        return text_encoder_device()
     else:
         return torch.device("cpu")
 
