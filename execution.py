@@ -1,5 +1,6 @@
 import copy
 import heapq
+from collections import Counter
 import inspect
 import logging
 import sys
@@ -1504,6 +1505,34 @@ class PromptQueue:
                     self.interrupt_prompt(prompt_id)
                     return True
         return False
+
+    def cancel_jobs(self, prompt_ids):
+        """Cancel a validated batch. A running job takes precedence over a pending one."""
+        if not prompt_ids:
+            return False
+
+        with self.mutex:
+            running = {item[1] for item in self.currently_running.values()}
+            if self.queue and len(prompt_ids) >= len(self.queue):
+                pending = Counter(item[1] for item in self.queue)
+                requested = Counter(pid for pid in prompt_ids if pid not in running)
+                if pending <= requested:
+                    for pid in prompt_ids:
+                        if pid in running:
+                            self.interrupt_prompt(pid)
+                    self.wipe_queue()
+                    return True
+
+            # Keep the exact heap layout for partial batches. A later first-match
+            # deletion can observe the difference if a client reuses a prompt ID.
+            cancelled = False
+            for pid in prompt_ids:
+                if pid in running:
+                    self.interrupt_prompt(pid)
+                    cancelled = True
+                elif self.delete_queue_item(lambda item: item[1] == pid):
+                    cancelled = True
+            return cancelled
 
     def get_tasks_remaining(self):
         with self.mutex:
