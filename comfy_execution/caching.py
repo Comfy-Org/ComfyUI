@@ -6,6 +6,7 @@ import time
 import torch
 from typing import Sequence, Mapping, Dict
 from comfy.model_patcher import is_model_patcher_output
+from comfy_api.internal import _ComfyNodeInternal
 from comfy.system_memory import virtual_memory_available
 from comfy_execution.graph import DynamicPrompt
 from comfy_execution.utils import current_prompt_id
@@ -22,7 +23,13 @@ def include_unique_id_in_input(class_type: str) -> bool:
     if class_type in NODE_CLASS_CONTAINS_UNIQUE_ID:
         return NODE_CLASS_CONTAINS_UNIQUE_ID[class_type]
     class_def = nodes.NODE_CLASS_MAPPINGS[class_type]
-    NODE_CLASS_CONTAINS_UNIQUE_ID[class_type] = "UNIQUE_ID" in class_def.INPUT_TYPES().get("hidden", {}).values()
+    v3 = issubclass(class_def, _ComfyNodeInternal)
+    # V3 schemas list a hidden input as a one-item tuple and V1 nodes as a plain string, as execution reads them.
+    unique_id = ("UNIQUE_ID",) if v3 else "UNIQUE_ID"
+    hidden = class_def.INPUT_TYPES().get("hidden", {}).values()
+    # V3 nodes that call Comfy's API read their id only for progress and price text, so identical ones keep sharing one paid call.
+    calls_api = v3 and any(key in hidden for key in (("AUTH_TOKEN_COMFY_ORG",), ("API_KEY_COMFY_ORG",)))
+    NODE_CLASS_CONTAINS_UNIQUE_ID[class_type] = unique_id in hidden and not calls_api
     return NODE_CLASS_CONTAINS_UNIQUE_ID[class_type]
 
 class CacheKeySet(ABC):
