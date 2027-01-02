@@ -393,8 +393,15 @@ class VAEComputeDtype(io.ComfyNode):
         vae = vae.clone()
         compute_dtype = node_helpers.string_to_torch_dtype(dtype)
         if compute_dtype is not None:
+            prev_uuid = getattr(vae.patcher, "patches_uuid", None)
             vae.vae_dtype = compute_dtype
             vae.patcher.set_model_compute_dtype(compute_dtype)
+            for clone_vae in vae.multigpu_clones.values():
+                matched_primary = getattr(clone_vae.patcher, "patches_uuid", None) == prev_uuid
+                clone_vae.vae_dtype = compute_dtype
+                clone_vae.patcher.set_model_compute_dtype(compute_dtype)
+                if matched_primary and hasattr(vae.patcher, "patches_uuid"):
+                    clone_vae.patcher.patches_uuid = vae.patcher.patches_uuid
         return io.NodeOutput(vae)
 
 
