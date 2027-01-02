@@ -1143,15 +1143,20 @@ def lanczos(samples, width, height):
         if has_alpha:
             alpha = result[:, -1:]
             result[:, :-1] = torch.where(alpha > 0, result[:, :-1] / alpha, 0)
-        return result.squeeze(1).clamp_(0, 1).to(samples)
+        if samples.ndim == 3:
+            result = result.squeeze(1)
+        return result.clamp_(0, 1).to(samples)
 
-    # Pillow fallback for PyTorch before 2.12.
+    # Pillow fallback for PyTorch before 2.12. It is strict and expects grayscale to be squeezed.
+    single_channel = samples.ndim == 4 and samples.shape[1] == 1
     if samples.ndim == 4:
         samples = samples.squeeze(1) if samples.shape[1] == 1 else samples.movedim(1, -1)
     images = [Image.fromarray(np.clip(255. * image.cpu().numpy(), 0, 255).astype(np.uint8)) for image in samples]
     images = [image.resize((width, height), resample=Image.Resampling.LANCZOS) for image in images]
     images = [torch.from_numpy(t).movedim(-1, 0) if (t := np.array(image).astype(np.float32) / 255.0).ndim == 3 else torch.from_numpy(t) for image in images]
     result = torch.stack(images)
+    if single_channel:
+        result = result.unsqueeze(1)
     return result.to(samples.device, samples.dtype)
 
 def common_upscale(samples, width, height, upscale_method, crop):
