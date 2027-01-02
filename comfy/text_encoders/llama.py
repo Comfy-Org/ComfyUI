@@ -1512,10 +1512,7 @@ class BaseGenerate:
                 report_generated_tokens(generated_token_ids)
 
                 if step == 0 and hasattr(self.model.embed_tokens, "_v"):
-                    # prefill's transients can evict body pages and lower the VBAR watermark: let the decode fault them back
-                    vbar = self.model.embed_tokens._v[0]
-                    comfy.model_management.reset_cast_buffers()
-                    vbar.set_watermark(vbar.max_size)
+                    comfy.model_management.begin_model_phase(self.model.embed_tokens._v[0])
 
                 if step > 0 and next_pos is not None:
                     next_pos += 1

@@ -1793,6 +1793,9 @@ class ModelPatcherDynamic(ModelPatcher):
             self.model.dynamic_vbars = {}
         if not hasattr(self.model, "dynamic_pins"):
             self.model.dynamic_pins = {}
+        if not hasattr(self.model, "dynamic_prepared_by"):
+            self.model.dynamic_prepared_by = None
+        self.prepared_object_patches = {}
         self.register_load_device(self.load_device)
         self.non_dynamic_delegate_model = None
         assert load_device is not None
@@ -1924,6 +1927,7 @@ class ModelPatcherDynamic(ModelPatcher):
         return super().memory_required(input_shape=input_shape) * 1.3 + (1024 ** 3)
 
     def restore_loaded_backups(self):
+        self.model.dynamic_prepared_by = None
         restored = self.model.model_loaded_weight_memory
         for key in list(self.backup.keys()):
             bk = self.backup.pop(key)
@@ -1934,6 +1938,20 @@ class ModelPatcherDynamic(ModelPatcher):
         self.model.model_loaded_weight_memory = 0
         return restored
 
+    def dynamic_modules(self):
+        get_modules = getattr(self.model, "get_dynamic_vram__modules", None)
+        return None if get_modules is None else frozenset(m for root in get_modules() for m in root.modules())
+
+    def is_prepared(self):
+        prepared_by = self.model.dynamic_prepared_by
+        if prepared_by is None or prepared_by() is not self or self.model.device != self.load_device:
+            return False
+        if self.model.current_weight_patches_uuid != self.patches_uuid or self.get_all_callbacks(CallbacksMP.ON_LOAD):
+            return False
+        # patch_model() has just put the CPU copy of a patched tensor back
+        if any(isinstance(obj, torch.Tensor) for obj in self.object_patches.values()) or self.object_patches != self.prepared_object_patches:
+            return False
+        return self.dynamic_modules() == self.model.dynamic_pins[self.load_device]["load_modules"]
 
     def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False, dirty=False):
 
@@ -1956,8 +1974,7 @@ class ModelPatcherDynamic(ModelPatcher):
             self.unpatch_hooks()
 
             pin_state = self.model.dynamic_pins[self.load_device]
-            get_modules = getattr(self.model, "get_dynamic_vram__modules", None)
-            modules = None if get_modules is None else frozenset(m for root in get_modules() for m in root.modules())
+            modules = self.dynamic_modules()
             if modules != pin_state["load_modules"] and self._vbar_get() is not None:
                 comfy.model_management.synchronize()
                 comfy.model_prefetch.cleanup_prefetch_queues()
@@ -2143,6 +2160,8 @@ class ModelPatcherDynamic(ModelPatcher):
                 callback(self, device_to, lowvram_model_memory, force_patch_weights, full_load)
 
             self.apply_hooks(self.forced_hooks, force_apply=True)
+            self.model.dynamic_prepared_by = weakref.ref(self)
+            self.prepared_object_patches = self.object_patches.copy()
 
     def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
         assert not force_patch_weights #See above
@@ -2260,6 +2279,13 @@ class ModelPatcherDynamic(ModelPatcher):
 
             self.unpatch_model(self.offload_device, unpatch_weights=False)
             self.patch_model(load_weights=False)
+
+            if self.is_prepared():
+                # no cast buffer reset here: some callers reload the running model in the middle of a step
+                self.model.dynamic_pins[self.load_device]["active"] = True
+                self._vbar_get().prioritize()
+                self.apply_hooks(self.forced_hooks, force_apply=True)
+                return None
 
             try:
                 self.load(device_to, dirty=dirty)

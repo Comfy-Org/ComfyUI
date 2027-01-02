@@ -1549,6 +1549,11 @@ def reset_cast_buffers():
     STREAM_AIMDO_CAST_BUFFERS.clear()
     soft_empty_cache()
 
+def begin_model_phase(vbar):
+    """Let a loaded model use the VRAM its last phase needed, e.g. between prefill and decode. Not safe inside a step."""
+    reset_cast_buffers()
+    vbar.set_watermark(vbar.max_size) # not prioritize(), that would move the model above its KV cache
+
 def new_stream(device):
     if is_device_cuda(device):
         s = torch.cuda.Stream(device=device, priority=0)
