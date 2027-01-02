@@ -1082,3 +1082,127 @@ def test_chunked_long_prefill_and_small_input_attention_flag(monkeypatch):
                 assert target.generate(embeds.clone(), max_length=10, do_sample=False, execution_dtype=torch.float32, mtp=mode) == expected_base
     finally:
         comfy.model_management.ENABLE_PYTORCH_ATTENTION = prev_attn
+
+
+@pytest.mark.parametrize("with_vision", [False, True])
+def test_clipsave_round_trip_compact_and_vision(tmp_path, with_vision):
+    """CLIPSave-style muse_glimmer.transformer.* prefix and effective muse_glimmer_config round-trip cleanly."""
+    torch.manual_seed(2027)
+    cfg = muse.MuseGlimmerConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        vocab_size=97,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        sliding_window=12,
+        pad_token_id=3,
+        stop_tokens=[4, 5],
+    )
+    cfg_dict = dataclasses.asdict(cfg)
+    cfg_dict["dflash"] = _mini_dflash_config(cfg, sliding_window=16)
+    vision_cfg = None
+    if with_vision:
+        vision_cfg = muse.MuseGlimmerVisionConfig(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            patch_size=14,
+            patch_temporal=2,
+            merge_size=2,
+            pos_emb_height=4,
+            pos_emb_width=4,
+            out_hidden_size=128,
+            projector_hidden_size=48,
+            text_hidden_size=cfg.hidden_size,
+            rms_norm_eps=cfg.rms_norm_eps,
+            image_token_id=6,
+            max_image_tokens=64,
+        )
+        cfg_dict["vision"] = dataclasses.asdict(vision_cfg)
+
+    model = muse.MuseGlimmer(cfg_dict, torch.float32, "cpu", comfy.ops.manual_cast)
+    with torch.no_grad():
+        for param in model.parameters():
+            param.normal_(0.0, 0.05)
+
+    sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    sd["muse_glimmer_config"] = torch.tensor(list(json.dumps(dataclasses.asdict(cfg) | ({"vision": cfg_dict["vision"]} if with_vision else {})).encode("utf-8")), dtype=torch.uint8)
+    vocab = {"[UNK]": 0, "hello": 1, "world": 2, "<|finetune_right_pad|>": 3,
+             "<|end_of_text|>": 4, "<|eot|>": 5, "<|patch|>": 6, "<|begin_of_text|>": 7}
+    tok = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok.add_special_tokens([token for token in vocab if token.startswith("<|")])
+    sd["tokenizer_json"] = torch.tensor(list(tok.to_str().encode("utf-8")), dtype=torch.uint8)
+
+    src_path = tmp_path / "muse_src.safetensors"
+    save_file(sd, src_path)
+    clip = comfy.sd.load_clip(
+        [str(src_path)], disable_dynamic=True,
+        model_options={"load_device": torch.device("cpu"), "offload_device": torch.device("cpu"), "dtype": torch.float32},
+    )
+
+    # Simulate CLIPSave.save(): all keys must land in the "" bucket with muse_glimmer.transformer.* untouched.
+    saved_sd = clip.state_dict_for_saving()
+    assert "muse_glimmer_config" in saved_sd
+    assert "tokenizer_json" in saved_sd
+    assert any(k.startswith("muse_glimmer.transformer.model.") for k in saved_sd)
+    assert any(k.startswith("muse_glimmer.transformer.dflash.") for k in saved_sd)
+    assert any(k.startswith("muse_glimmer.transformer.visual.") for k in saved_sd) == with_vision
+    for prefix in ("clip_l.", "clip_g.", "clip_h.", "t5xxl.", "pile_t5xl.", "mt5xl.", "umt5xxl.", "t5base.", "gemma2_2b.", "llama.", "hydit_clip."):
+        assert not any(k.startswith(prefix) for k in saved_sd), prefix
+
+    # Realize lazy tensors and apply CLIPSave's replace_prefix["transformer."] = "".
+    materialized = {k: (v.value() if hasattr(v, "value") else v).detach().clone() for k, v in saved_sd.items()}
+    materialized = comfy.utils.state_dict_prefix_replace(materialized, {"transformer.": ""})
+
+    # Direct helper checks.
+    assert muse.is_muse_state_dict(materialized)
+    assert comfy.sd.detect_te_model(materialized) == comfy.sd.TEModel.MUSE_GLIMMER_30B
+    normalized = muse.normalize_state_dict(materialized)
+    assert "model.layers.0.self_attn.gate_proj.weight" in normalized
+    assert "dflash.fc.weight" in normalized
+    assert "dflash.config" in normalized
+    assert ("visual.layers.0.attn.q_proj.weight" in normalized) == with_vision
+    parsed_cfg = muse.checkpoint_config(dict(normalized))
+    assert parsed_cfg["vocab_size"] == 97
+    assert parsed_cfg["pad_token_id"] == 3
+    assert parsed_cfg["stop_tokens"] == [4, 5]
+    assert parsed_cfg["sliding_window"] == 12
+    assert ("vision" in parsed_cfg) == with_vision
+    if with_vision:
+        assert parsed_cfg["vision"] == dataclasses.asdict(vision_cfg)
+
+    # Full reload through comfy.sd.load_clip.
+    dst_path = tmp_path / "muse_clipsaved.safetensors"
+    save_file(materialized, dst_path)
+    reloaded_clip = comfy.sd.load_clip(
+        [str(dst_path)], disable_dynamic=True,
+        model_options={"load_device": torch.device("cpu"), "offload_device": torch.device("cpu"), "dtype": torch.float32},
+    )
+    reloaded = reloaded_clip.cond_stage_model.muse_glimmer.transformer
+    assert reloaded.model.config == cfg
+    assert isinstance(reloaded.dflash, DFlash)
+    assert (reloaded.visual is not None) == with_vision
+    if with_vision:
+        assert reloaded.visual.config == vision_cfg
+    assert reloaded_clip.cond_stage_model.muse_glimmer.special_tokens["pad"] == 3
+    assert reloaded_clip.tokenizer.muse_glimmer.pad_token == 3
+    src_state = clip.cond_stage_model.muse_glimmer.transformer.state_dict()
+    dst_state = reloaded.state_dict()
+    assert dst_state.keys() == src_state.keys()
+    for key, value in src_state.items():
+        assert torch.equal(dst_state[key], value), key
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.uint8])
+def test_lazy_casting_params_disable_requires_grad(dtype):
+    tensor = torch.zeros((4, 4), dtype=dtype)
+    param = comfy.model_patcher.LazyCastingParam(None, "weight", tensor)
+    piece = comfy.model_patcher.LazyCastingParamPiece(None, "weight", tensor)
+    assert param.requires_grad is False
+    assert piece.requires_grad is False
+    assert param.dtype == dtype
+    assert piece.dtype == dtype
