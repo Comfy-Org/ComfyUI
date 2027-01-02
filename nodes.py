@@ -2558,6 +2558,7 @@ async def init_builtin_extra_nodes():
         "nodes_scail.py",
         "nodes_void.py",
         "nodes_wandancer.py",
+        "nodes_moback.py",
         "nodes_hidream_o1.py",
         "nodes_sensenova.py",
         "nodes_save_3d.py",
