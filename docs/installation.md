@@ -35,6 +35,9 @@ translations.
 
 ## Manual install (Windows, Linux)
 
+ComfyUI's minimum Python version is 3.10. Check that PyTorch and any custom nodes
+you plan to use support your chosen Python version.
+
 Python 3.14 works but some custom nodes may have issues. The free threaded variant works
 but some dependencies will enable the GIL so it's not fully supported.
 
