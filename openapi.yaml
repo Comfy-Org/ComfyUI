@@ -635,6 +635,10 @@ components:
                 previewable_outputs_count:
                     description: Count of outputs classified as previewable media types (images, video, audio, 3D, text) — a subset of outputs_count (omitted for non-terminal states)
                     type: integer
+                priority:
+                    description: Execution priority on self-hosted servers. Lower numbers run first.
+                    type: number
+                    format: double
                 status:
                     description: User-friendly job status
                     enum:
@@ -725,6 +729,10 @@ components:
                 previewable_outputs_count:
                     description: Count of outputs classified as previewable media types (images, video, audio, 3D, text) — a subset of outputs_count (omitted for non-terminal states)
                     type: integer
+                priority:
+                    description: Execution priority on self-hosted servers. Lower numbers run first.
+                    type: number
+                    format: double
                 status:
                     description: User-friendly job status
                     enum:
@@ -3555,6 +3563,57 @@ paths:
                                 $ref: '#/components/schemas/ErrorResponse'
                     description: Internal server error
             summary: Get full job details
+            tags:
+                - workflow
+        patch:
+            description: Update a pending job's priority on a self-hosted server. Lower numbers run first.
+            operationId: updateJob
+            parameters:
+                - description: Job identifier (UUID)
+                  in: path
+                  name: job_id
+                  required: true
+                  schema:
+                    format: uuid
+                    type: string
+            requestBody:
+                required: true
+                content:
+                    application/json:
+                        schema:
+                            type: object
+                            additionalProperties: false
+                            required: [priority]
+                            properties:
+                                priority:
+                                    description: Finite execution priority
+                                    type: number
+                                    format: double
+            responses:
+                "200":
+                    description: Updated job in the same format as a pending job returned by GET
+                    content:
+                        application/json:
+                            schema:
+                                type: object
+                                required: [id, status, priority]
+                                properties:
+                                    id:
+                                        type: string
+                                        format: uuid
+                                    status:
+                                        type: string
+                                        enum: [pending]
+                                    priority:
+                                        type: number
+                                        format: double
+                "400":
+                    description: Invalid JSON body, unsupported fields, or invalid priority
+                "404":
+                    description: Job not found
+                "409":
+                    description: Job is no longer pending or its ID is ambiguous
+            summary: Update a job
             tags:
                 - workflow
     /api/jobs/{job_id}/assets:
