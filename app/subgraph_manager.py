@@ -79,7 +79,7 @@ class SubgraphManager:
 
         subgraphs_dict: dict[SubgraphEntry] = {}
         for folder in folder_paths.get_folder_paths("custom_nodes"):
-            pattern = os.path.join(folder, "*/subgraphs/*.json")
+            pattern = os.path.join(glob.escape(folder), "*/subgraphs/*.json")
             for file in glob.glob(pattern):
                 file = file.replace('\\', '/')
                 node_pack = "custom_nodes." + file.split('/')[-3]
@@ -98,7 +98,7 @@ class SubgraphManager:
         blueprints_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'blueprints')
 
         if os.path.exists(blueprints_dir):
-            for file in glob.glob(os.path.join(blueprints_dir, "*.json")):
+            for file in glob.glob(os.path.join(glob.escape(blueprints_dir), "*.json")):
                 file = file.replace('\\', '/')
                 entry_id, entry = self._create_entry(file, Source.templates, "comfyui")
                 subgraphs_dict[entry_id] = entry
