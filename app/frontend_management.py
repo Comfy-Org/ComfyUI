@@ -8,10 +8,11 @@ import zipfile
 import importlib
 from dataclasses import dataclass
 from functools import cached_property
+from itertools import islice
 from pathlib import Path
 from typing import Dict, Iterator, TypedDict, Optional
 from aiohttp import web
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 
 import requests
 from typing_extensions import NotRequired
@@ -20,6 +21,9 @@ from utils.install_util import get_missing_requirements_message, get_required_pa
 
 from comfy.cli_args import DEFAULT_VERSION_STRING
 import app.logger
+
+
+RELEASES_PER_PAGE = 30  # GitHub's default page size for the releases API
 
 
 def frontend_install_warning_message():
@@ -114,6 +118,10 @@ class Release(TypedDict):
     assets: NotRequired[list[Asset]]
 
 
+def _has_frontend(release: Release) -> bool:
+    return any(asset["name"] == "dist.zip" for asset in release.get("assets", []))
+
+
 @dataclass
 class FrontEndProvider:
     owner: str
@@ -154,17 +162,19 @@ class FrontEndProvider:
     @cached_property
     def latest_prerelease(self) -> Release:
         """Get the latest pre-release version - even if it's older than the latest release"""
-        # GitHub returns releases in reverse chronological order, so the first pre-release is the
-        # latest. Stop there instead of paging through every release: each page is one request
-        # against the 60/hour unauthenticated GitHub API limit.
+        # GitHub returns releases in reverse chronological order, so the first usable pre-release is
+        # the latest. A pre-release without dist.zip has no frontend to install (some hold only
+        # screenshots). Look only at the newest page: each page is one request against the 60/hour
+        # unauthenticated GitHub API limit, and anything older is not a useful pre-release.
         # Reuse the full list if a caller already fetched it (cached_property stores it on the instance).
         releases = self.__dict__.get("all_releases")
         if releases is None:
             releases = self.iter_releases()
-        release = next((release for release in releases if release["prerelease"]), None)
+        recent = islice(releases, RELEASES_PER_PAGE)
+        release = next((release for release in recent if release["prerelease"] and _has_frontend(release)), None)
 
         if release is None:
-            raise ValueError("No pre-releases found")
+            raise ValueError(f"No usable pre-release in the {RELEASES_PER_PAGE} newest releases")
 
         return release
 
@@ -241,12 +251,18 @@ class FrontendManager:
         return get_comfy_package_versions()
 
     @classmethod
-    def default_frontend_path(cls) -> str:
+    def _package_frontend_path(cls) -> Optional[str]:
+        """The frontend bundled in comfyui-frontend-package, or None if the package can't be imported."""
         try:
             import comfyui_frontend_package
-
-            return str(importlib.resources.files(comfyui_frontend_package) / "static")
         except ImportError:
+            return None
+        return str(importlib.resources.files(comfyui_frontend_package) / "static")
+
+    @classmethod
+    def default_frontend_path(cls) -> str:
+        path = cls._package_frontend_path()
+        if path is None:
             logging.error(
                 f"""
 ********** ERROR ***********
@@ -259,6 +275,33 @@ comfyui-frontend-package is not installed.
 """.strip()
             )
             sys.exit(-1)
+        return path
+
+    @classmethod
+    def serves_bundled(cls, web_root: str) -> bool:
+        """Whether web_root is the frontend bundled in comfyui-frontend-package."""
+        try:
+            package_path = cls._package_frontend_path()  # not default_frontend_path(), which exits without the package
+        except Exception:  # a broken install can raise anything on import
+            logging.warning("Could not import comfyui-frontend-package to identify the served frontend.", exc_info=True)
+            return False
+        return package_path is not None and web_root == package_path
+
+    @classmethod
+    def served_version(cls, web_root: str) -> Optional[str]:
+        """The version of the official frontend at web_root, or None if it isn't one we can identify."""
+        path = Path(web_root)
+        if path.parent.parent == Path(cls.CUSTOM_FRONTENDS_ROOT):
+            return path.name if path.parent.name.lower() == "comfy-org_comfyui_frontend" else None
+        if not cls.serves_bundled(web_root):
+            return None
+        try:
+            return version("comfyui-frontend-package")
+        except PackageNotFoundError:
+            return None
+        except Exception as e:  # unreadable metadata: report it, but an unknown version must not stop startup
+            logging.warning(f"Could not read the comfyui-frontend-package version: {e}")
+            return None
 
     @classmethod
     def template_asset_map(cls) -> Optional[Dict[str, str]]:

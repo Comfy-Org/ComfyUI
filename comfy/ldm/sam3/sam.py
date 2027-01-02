@@ -274,7 +274,7 @@ class ViTDet(nn.Module):
         return torch.cat([cls_pos, tiled], dim=1)
 
     def forward(self, x):
-        x = self.patch_embed(x)
+        x = self.patch_embed(x * 2 - 1)  # 0..1 pixels to the [-1, 1] range the weights were trained on
         B, C, Hp, Wp = x.shape
         x = x.permute(0, 2, 3, 1).reshape(B, Hp * Wp, C)
 
@@ -365,10 +365,10 @@ class PositionEmbeddingSine(nn.Module):
         B, C, H, W = x.shape
         key = (H, W, x.device)
         if key not in self._cache:
-            gy = torch.arange(H, dtype=torch.float32, device=x.device)
-            gx = torch.arange(W, dtype=torch.float32, device=x.device)
+            gy = torch.arange(1, H + 1, dtype=torch.float32, device=x.device)
+            gx = torch.arange(1, W + 1, dtype=torch.float32, device=x.device)
             if self.normalize:
-                gy, gx = gy / (H - 1 + 1e-6), gx / (W - 1 + 1e-6)
+                gy, gx = gy / (H + 1e-6), gx / (W + 1e-6)
             yy, xx = torch.meshgrid(gy, gx, indexing="ij")
             self._cache[key] = torch.cat((self._sincos(yy), self._sincos(xx)), dim=-1).permute(2, 0, 1).unsqueeze(0)
         return self._cache[key].expand(B, -1, -1, -1)

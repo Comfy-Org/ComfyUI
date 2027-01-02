@@ -56,3 +56,47 @@ class QuiverSVGResponse(BaseModel):
     created: int | None = Field(default=None)
     data: list[QuiverSVGResponseItem] = Field(...)
     usage: QuiverSVGUsage | None = Field(default=None)
+
+
+class QuiverIconStyleAttributes(BaseModel):
+    colors: list[str] | None = Field(default=None, max_length=32)
+    line_cap: str | None = Field(default=None)
+    outline_solid: str | None = Field(default=None)
+    stroke_width: float | None = Field(default=None, gt=0)
+    viewbox_size: int | None = Field(default=None, gt=0)
+
+
+class QuiverIconStyle(BaseModel):
+    prompt: str | None = Field(default=None, max_length=10000)
+    attributes: QuiverIconStyleAttributes | None = Field(default=None)
+    references: list[QuiverImageObject] | None = Field(default=None, max_length=14)
+
+
+class QuiverIconSubject(BaseModel):
+    text: str = Field(..., min_length=1, max_length=256)
+
+
+class QuiverIconsRequest(BaseModel):
+    model: str = Field(...)
+    subjects: list[QuiverIconSubject] = Field(..., min_length=1, max_length=9)
+    style: QuiverIconStyle | None = Field(default=None)
+    sRef: str | None = Field(default=None)
+    allow_styles: bool | None = Field(default=None)
+    attributes: QuiverSVGAttributes | None = Field(default=None)
+
+
+class QuiverIconsResponseItem(BaseModel):
+    subject: str = Field(...)
+    svg: str = Field(...)
+    artwork_id: str | None = Field(default=None)
+    status: str | None = Field(default=None)
+    mime_type: str | None = Field(default="image/svg+xml")
+
+
+class QuiverIconsResponse(BaseModel):
+    id: str | None = Field(default=None)
+    created: int | None = Field(default=None)
+    data: list[QuiverIconsResponseItem] = Field(...)
+    sRef: str | None = Field(default=None)
+    style_created: bool | None = Field(default=None)
+    usage: QuiverSVGUsage | None = Field(default=None)

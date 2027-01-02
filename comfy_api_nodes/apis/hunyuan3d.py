@@ -9,6 +9,39 @@ class InputGenerateType(TypedDict):
     pbr: bool
 
 
+class Hunyuan3D36GenerateType(TypedDict):
+    generate_type: str
+    texture_resolution: str
+    pbr: bool
+    bake_lighting: bool
+
+
+class Hunyuan3D36ViewImage(BaseModel):
+    view_type: str = Field(...)
+    view_image_url: str = Field(...)
+
+
+class Hunyuan3D36Request(BaseModel):
+    prompt: str | None = Field(None)
+    image_url: str | None = Field(None)
+    multi_view_images: list[Hunyuan3D36ViewImage] | None = Field(None)
+    style: str | None = Field(None)
+    generate_type: str = Field(...)
+    face_count: int = Field(...)
+    tex_res: str | None = Field(None)
+    enable_pbr: bool | None = Field(None)
+    bake_lighting: bool | None = Field(None)
+
+
+class Hunyuan3D36ResultFile(BaseModel):
+    type: str = Field(...)
+    url: str = Field(...)
+
+
+class Hunyuan3D36Result(BaseModel):
+    data: list[Hunyuan3D36ResultFile] = Field([])
+
+
 class Hunyuan3DViewImage(BaseModel):
     ViewType: str = Field(..., description="Valid values: back, left, right.")
     ViewImageUrl: str = Field(...)
@@ -62,6 +95,10 @@ class To3DProTaskResultResponse(BaseModel):
         return values
 
 
+class To3DPartTaskResultResponse(To3DProTaskResultResponse):
+    PartSegmentationInfoUrl: str = Field("")
+
+
 class To3DProTaskQueryRequest(BaseModel):
     JobId: str = Field(...)
 
@@ -95,3 +132,42 @@ class SmartTopologyRequest(BaseModel):
     File3D: TaskFile3DInput = Field(...)
     PolygonType: str | None = Field(...)
     FaceLevel: str | None = Field(...)
+
+
+class Hunyuan3DPolygenMeshRequest(BaseModel):
+    glb_url: str | None = Field(None)
+    obj_url: str | None = Field(None)
+    fbx_url: str | None = Field(None)
+    polygon_type: str = Field(...)
+    num_of_faces: int = Field(...)
+    disable_normalization: bool = Field(...)
+
+
+class Hunyuan3DPolygenMeshFiles(BaseModel):
+    glb_url: str | None = Field(None)
+    obj_url: str | None = Field(None)
+    fbx_url: str | None = Field(None)
+
+
+class Hunyuan3DPolygenMeshResult(BaseModel):
+    data: list[Hunyuan3DPolygenMeshFiles] = Field(..., min_length=1)
+
+
+class Hunyuan3DUVFile(BaseModel):
+    type: str = Field(..., description="GLB, OBJ, or FBX")
+    url: str = Field(...)
+
+
+class Hunyuan3DUVRequest(BaseModel):
+    file: Hunyuan3DUVFile = Field(...)
+    enable_auto_smoothing: bool = Field(...)
+
+
+class Hunyuan3DUVFiles(BaseModel):
+    obj_url: str | None = Field(None)
+    fbx_url: str | None = Field(None)
+    uv_image_url: str | None = Field(None)
+
+
+class Hunyuan3DUVResult(BaseModel):
+    data: Hunyuan3DUVFiles = Field(...)

@@ -56,6 +56,7 @@ from comfy_api_nodes.apis.kling import (
     Kling4LongImageSettings,
     Kling4Settings,
     Kling4Text2VideoRequest,
+    KlingDraftToVideoRequest,
     KlingTaskCreateResponse,
     KlingTaskQueryResponse,
     KlingSolutionContent,
@@ -75,6 +76,7 @@ from comfy_api_nodes.util import (
     download_url_to_video_output,
     get_number_of_images,
     poll_op,
+    router_op,
     sync_op,
     tensor_to_base64_string,
     upload_audio_to_comfyapi,
@@ -84,6 +86,7 @@ from comfy_api_nodes.util import (
     validate_audio_duration,
     validate_image_aspect_ratio,
     validate_image_dimensions,
+    validate_output_unlinked,
     validate_string,
     validate_video_dimensions,
     validate_video_duration,
@@ -3561,6 +3564,253 @@ class Kling4LongImageNode(IO.ComfyNode):
         )
 
 
+def _kling45_resolution() -> IO.Combo.Input:
+    return IO.Combo.Input(
+        "resolution",
+        options=["480p", "1080p"],
+        default="480p",
+        tooltip="A 480p result is a draft: Kling 4.5 Draft to Final turns it into the same video at 1080p.",
+    )
+
+
+def _kling45_price_badge() -> IO.PriceBadge:
+    return IO.PriceBadge(
+        depends_on=IO.PriceBadgeDepends(widgets=["model", "model.resolution", "model.duration"]),
+        expr="""
+        (
+          $rate := $lookup(widgets, "model.resolution") = "1080p" ? 0.35178 : 0.09438;
+          {"type":"usd","usd": $rate * $lookup(widgets, "model.duration")}
+        )
+        """,
+    )
+
+
+def _kling45_draft_id_output() -> IO.String.Output:
+    return IO.String.Output(
+        "draft_id",
+        tooltip="Kling ID of a 480p result. Connect it to Kling 4.5 Draft to Final to render the 1080p final.",
+    )
+
+
+def _kling45_validate_draft_output(cls: type[IO.ComfyNode], resolution: str) -> None:
+    if resolution != "480p":
+        validate_output_unlinked(
+            cls,
+            1,
+            "Only 480p results are drafts for Kling 4.5 Draft to Final. Set resolution to 480p, "
+            "or disconnect the draft_id output",
+        )
+
+
+async def _run_kling45(cls: type[IO.ComfyNode], model: str, data: BaseModel) -> tuple[Input.Video, str]:
+    response = await router_op(cls, f"kling/{model}", response_model=KlingTaskQueryResponse, data=data)
+    for output in (response.data[0].outputs if response.data else None) or []:
+        if output.type == "video" and output.url:
+            return await download_url_to_video_output(output.url), output.id
+    raise RuntimeError(f"Kling task finished without a video output: {response.model_dump()}")
+
+
+class Kling45TextToVideoNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Kling45TextToVideoNode",
+            display_name="Kling 4.5 Text to Video",
+            category="partner/video/Kling",
+            description="Generate a video with audio from a text prompt, 3 to 45 seconds long.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "kling-4.5-preview",
+                            [
+                                IO.String.Input("prompt", multiline=True, default=""),
+                                _kling45_resolution(),
+                                IO.Combo.Input("aspect_ratio", options=["16:9", "9:16", "1:1", "21:9", "4:3", "3:4"]),
+                                _kling4_duration(45),
+                                _kling4_seed(),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                _kling45_draft_id_output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+                IO.Hidden.dynprompt,
+            ],
+            is_api_node=True,
+            price_badge=_kling45_price_badge(),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict) -> IO.NodeOutput:
+        validate_string(model["prompt"], min_length=1)
+        _kling45_validate_draft_output(cls, model["resolution"])
+        video, draft_id = await _run_kling45(
+            cls,
+            model["model"],
+            Kling4Text2VideoRequest(
+                prompt=model["prompt"],
+                settings=Kling4Settings(
+                    resolution=model["resolution"],
+                    aspect_ratio=model["aspect_ratio"],
+                    duration=model["duration"],
+                ),
+            ),
+        )
+        return IO.NodeOutput(video, draft_id)
+
+
+class Kling45ImageToVideoNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Kling45ImageToVideoNode",
+            display_name="Kling 4.5 Image to Video",
+            category="partner/video/Kling",
+            description="Generate a video with audio that starts on a first frame, ends on a last frame, or both, "
+            "3 to 45 seconds long. The video takes the aspect ratio of the first frame, "
+            "or of the last frame when it is the only one.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "kling-4.5-preview",
+                            [
+                                IO.Image.Input("first_frame", optional=True),
+                                IO.Image.Input("last_frame", optional=True),
+                                IO.String.Input(
+                                    "prompt",
+                                    multiline=True,
+                                    default="",
+                                    tooltip="Required when only last_frame is connected. Refer to the connected frames in order "
+                                    "as @Image1 and @Image2; a last_frame connected alone is @Image1.",
+                                ),
+                                _kling45_resolution(),
+                                _kling4_duration(45),
+                                _kling4_seed(),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+                _kling45_draft_id_output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+                IO.Hidden.dynprompt,
+            ],
+            is_api_node=True,
+            price_badge=_kling45_price_badge(),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict) -> IO.NodeOutput:
+        frames = []
+        if model["first_frame"] is not None:
+            frames.append(("first_frame", model["first_frame"][0]))
+        if model["last_frame"] is not None:
+            frames.append(("last_frame", model["last_frame"][0]))
+        if not frames:
+            raise ValueError("Connect first_frame, last_frame or both.")
+        if model["first_frame"] is None and not model["prompt"].strip():
+            raise ValueError("Add a prompt when only last_frame is connected.")
+        _validate_kling4_images([image for _, image in frames])
+        prompt = _kling4_prompt(model["prompt"], len(frames), 0)
+        _kling45_validate_draft_output(cls, model["resolution"])
+        urls = await upload_images_to_comfyapi(
+            cls, [image for _, image in frames], max_images=2, wait_label="Uploading frames"
+        )
+        contents = [
+            Kling4Content(type=frame_type, url=url, id=f"image_{i}")
+            for i, ((frame_type, _), url) in enumerate(zip(frames, urls), 1)
+        ]
+        if prompt.strip():
+            contents.insert(0, Kling4Content(type="prompt", text=prompt))
+        video, draft_id = await _run_kling45(
+            cls,
+            model["model"],
+            Kling4ContentsRequest(
+                contents=contents,
+                settings=Kling4Settings(resolution=model["resolution"], duration=model["duration"]),
+            ),
+        )
+        return IO.NodeOutput(video, draft_id)
+
+
+class Kling45DraftToFinalNode(IO.ComfyNode):
+
+    @classmethod
+    def define_schema(cls) -> IO.Schema:
+        return IO.Schema(
+            node_id="Kling45DraftToFinalNode",
+            display_name="Kling 4.5 Draft to Final",
+            category="partner/video/Kling",
+            description="Render a Kling 4.5 480p draft as the same video at 1080p, with the same shots, motion "
+            "and audio. Each run is billed again at the 1080p rate for the draft's length.",
+            inputs=[
+                IO.DynamicCombo.Input(
+                    "model",
+                    options=[
+                        IO.DynamicCombo.Option(
+                            "kling-4.5-preview",
+                            [
+                                IO.String.Input(
+                                    "draft_id",
+                                    default="",
+                                    tooltip="The draft_id output of a Kling 4.5 Text to Video or Image to Video "
+                                    "run at 480p, or a pasted draft ID. Set that node's seed control to fixed, "
+                                    "otherwise the next run generates a new draft instead of reusing the one you "
+                                    "reviewed. A draft can be finalized for 14 days.",
+                                ),
+                                IO.Combo.Input("resolution", options=["1080p"]),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+            outputs=[
+                IO.Video.Output(),
+            ],
+            hidden=[
+                IO.Hidden.auth_token_comfy_org,
+                IO.Hidden.api_key_comfy_org,
+                IO.Hidden.unique_id,
+            ],
+            is_api_node=True,
+            price_badge=IO.PriceBadge(
+                expr='{"type":"range_usd","min_usd":1.05534,"max_usd":15.8301,"format":{"approximate":true}}',
+            ),
+        )
+
+    @classmethod
+    async def execute(cls, model: dict) -> IO.NodeOutput:
+        validate_string(model["draft_id"], field_name="draft_id", min_length=1)
+        video, _ = await _run_kling45(
+            cls,
+            model["model"],
+            KlingDraftToVideoRequest(
+                draft_id=model["draft_id"].strip(),
+                settings=Kling4Settings(resolution=model["resolution"]),
+            ),
+        )
+        return IO.NodeOutput(video)
+
+
 class KlingExtension(ComfyExtension):
     @override
     async def get_node_list(self) -> list[type[IO.ComfyNode]]:
@@ -3590,6 +3840,9 @@ class KlingExtension(ComfyExtension):
             Kling4EditVideoNode,
             Kling4ImageNode,
             Kling4LongImageNode,
+            Kling45TextToVideoNode,
+            Kling45ImageToVideoNode,
+            Kling45DraftToFinalNode,
         ]
 
 
